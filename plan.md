@@ -1,236 +1,208 @@
 # Open Console: visión, arquitectura y roadmap
 
-12 de diciembre de 2026 · Nicolas · Documento original: https://claude.ai/artifact/DkFw8RYkmwEMVx92oS4PNs
+Diciembre de 2026 · Nicolas
 
 ## Visión
 
-Open Console convierte un PC Linux en una consola doméstica: una sola interfaz de TV, controlable con mando, que lanza todos los juegos (Steam, Epic/GOG, emuladores) con el perfil de quien juega, y que sirve sesiones aisladas a otras pantallas de la casa sin tocar el escritorio del dueño.
+Open Console convierte un PC Linux en una consola doméstica propia. Una app de escritorio arranca con el PC, habilita un servicio en red y deja que clientes Moonlight (o compatibles) usen el PC como consola. Reemplaza a Steam Big Picture: tiene su propio launcher, sus propios perfiles y lanza juegos de varias plataformas, cada perfil con sus cuentas y sus partidas.
 
-**Decisión del 12 de diciembre de 2026:** Open Console se construye como un fork de [Polaris](https://github.com/papi-ux/polaris). Cada mejora (multisesión, modo consola local) se propone upstream con PRs pequeños, y lo que el mantenedor no acepte queda en el fork para uso propio. Las secciones Arquitectura y Stack describen el plan propio original, que queda como plan B.
+Cada perfil corre en su propio espacio aislado: imagen, audio y mandos no se cruzan con otras sesiones ni con el escritorio. Pueden convivir varias consolas a la vez en el mismo PC; el límite lo ponen los recursos del hardware.
 
-La recomendación central es no construir un servidor de streaming ni un compositor propio. Open Console es un **orquestador + frontend**: reutiliza gamescope, Sunshine (o Moonshine/Wolf) y Podman, como ya lo hace podstage, y aporta lo que falta: biblioteca unificada, perfiles, gestor de sesiones múltiples y el cambio escritorio ↔ consola.
+**Decisión de diciembre de 2026:** Open Console es un sistema propio. Polaris se probó y la fricción para adoptarlo fue demasiado alta. Polaris y podstage quedan como **referencias**: no se clonan ni se copia su código; se estudia cómo resuelven cada problema y por qué.
+
+**Escenario objetivo**
+
+Tres sesiones al mismo tiempo, sin enredarse:
+
+1. Un familiar juega desde la TV del comedor (Moonlight) con su perfil.
+2. Nicolas juega desde su celular (Moonlight) con su propio perfil.
+3. Otra persona juega en el monitor del PC, en modo consola local, con los periféricos del PC.
+
+Mientras tanto, el escritorio sigue funcionando sin interrupciones.
 
 **Principios**
 
-- **Orquestar, no reimplementar.** Cada pieza difícil (encoder, compositor, protocolo Moonlight) ya existe y está mantenida; Open Console las coordina.
-- **Un perfil = un sandbox.** Cuentas, partidas, configuración y prefijos de Proton viven dentro del perfil; la biblioteca de juegos se comparte en solo lectura.
-- **El escritorio es sagrado.** Una sesión remota nunca toma la pantalla, el audio ni la entrada del escritorio; solo comparte CPU, GPU y disco.
-- **Mando primero.** Todo lo que se hace en modo consola se puede hacer con un control, sin teclado.
-- **Personal primero, open source después.** Se diseña para el PC de Nicolas, pero con configuración declarativa y sin rutas fijas, para poder publicarlo sin reescribir.
+- **Orquestar, no reimplementar.** Encoder, compositor y protocolo Moonlight ya existen y están mantenidos (gamescope, Sunshine); Open Console los coordina.
+- **Un perfil = un espacio aislado.** Cuentas, partidas, configuración y prefijos de Proton viven en el perfil; la biblioteca de juegos se comparte en solo lectura.
+- **El escritorio es sagrado.** Ninguna sesión toma la pantalla, el audio ni la entrada del escritorio; solo comparten CPU, GPU y disco.
+- **Mando primero.** Todo lo que se hace en modo consola se hace con un control, sin teclado.
+- **Mi PC primero, otros sistemas después.** Se desarrolla y prueba en el hardware de Nicolas; configuración declarativa y sin rutas fijas para poder adaptarlo y publicarlo luego.
 
 ## Requisitos
 
-Estos son los requisitos confirmados por Nicolas el 12 de diciembre de 2026, y los supuestos que todavía hay que validar.
-
 | # | Requisito | Estado |
 | --- | --- | --- |
-| R1 | Corre en Linux (el PC de Nicolas); luego se publica como open source | Confirmado |
-| R2 | Biblioteca unificada: Steam, Epic/GOG, emuladores y juegos sueltos | Confirmado |
-| R3 | Perfiles por jugador; cada uno inicia sesión con su propia cuenta de Steam y no comparte partidas | Confirmado |
-| R4 | Si dos perfiles están en la misma Steam Family, el juego instalado una vez sirve para ambos | Confirmado como deseo; viabilidad parcial (ver Riesgos) |
-| R5 | Modo escritorio y modo consola, con un botón para cambiar, como Steam Big Picture | Confirmado |
-| R6 | Modo local: se juega desde la app en el monitor del PC | Confirmado |
-| R7 | Modo remoto: servidor siempre activo, clientes Moonlight (TV, celular) obtienen una sesión aislada de video, audio y control | Confirmado |
-| R8 | Varias sesiones simultáneas, tantas como permita el hardware | Confirmado |
-| S1 | GPU NVIDIA RTX 4060 (8 GB de VRAM) | Confirmado |
+| R1 | App de escritorio que se inicia con el PC y habilita automáticamente el servicio en red | Confirmado |
+| R2 | Clientes Moonlight (o compatibles) se conectan y usan el PC como consola | Confirmado |
+| R3 | Reemplaza a Steam Big Picture con un launcher propio en visual de consola | Confirmado |
+| R4 | Biblioteca unificada de varias plataformas (Steam, Epic/GOG, emuladores, juegos sueltos), compartida entre perfiles | Confirmado |
+| R5 | Perfiles propios: cada perfil inicia sesión con sus propias cuentas; partidas y configuración separadas cuando sea posible | Confirmado |
+| R6 | Cada sesión remota corre en su propio espacio aislado: video, audio y mandos | Confirmado |
+| R7 | Varias sesiones simultáneas con perfiles distintos, sin cruce de audio ni de mandos | Confirmado |
+| R8 | El escritorio sigue funcionando sin interrupciones mientras hay sesiones activas | Confirmado |
+| R9 | La app de escritorio es donde se configura todo | Confirmado |
+| R10 | La app de escritorio puede lanzar una consola local que funciona igual que una remota (mismo launcher, cualquier perfil libre), pero usa el monitor, audio y mandos del PC en vez de dispositivos aislados y sin streaming | Confirmado |
+| R11 | Local y remotas pueden correr a la vez; el límite son los recursos del PC | Confirmado |
+| R12 | 1 slot = 1 dispositivo: cada slot acepta solo el dispositivo emparejado con él | Confirmado |
+| R13 | Al conectar se muestra el launcher estilo consola para elegir perfil | Confirmado |
+| R14 | Un perfil no puede jugar en dos dispositivos al mismo tiempo | Confirmado |
+| S1 | Máquina de desarrollo y pruebas: GPU NVIDIA RTX 4060 (8 GB de VRAM) | Confirmado |
 | S2 | Distro CachyOS (basada en Arch, no inmutable) | Confirmado |
 | S3 | Red doméstica de confianza; no se expone a internet | Supuesto |
 
-## Estado del arte
+## Referencias: podstage y Polaris
 
-Casi todas las piezas existen y son open source; ninguna junta biblioteca unificada, perfiles con cuentas separadas y varias sesiones aisladas a la vez. Ese hueco es Open Console.
+No se clona ni se copia código de ninguno. Se toman ideas y se documenta en un ADR por qué se adopta o descarta cada una.
 
-| Proyecto | Qué resuelve | Qué le falta para Open Console | Uso propuesto |
-| --- | --- | --- | --- |
-| [podstage](https://github.com/NicolasMunozC/podstage) (fork de [slooock-dev](https://github.com/slooock-dev/podstage)) | Steam Big Picture sin cabeza en Podman rootless; biblioteca compartida por OverlayFS en solo lectura; login, partidas y prefijos por sandbox; entrada en un seat dedicado, PipeWire privado; NVENC vía CDI. Python 3.11 | Una sola sesión a la vez por diseño; solo Steam; Sunshine fija la resolución al primer cliente | Base del motor de sesiones: reutilizar su modelo de sandbox y runtime |
-| [gamescope](https://wiki.archlinux.org/title/Gamescope) | Microcompositor de Valve; base de la sesión de Steam Deck; resolución virtual, HDR, VRR | Nada: es una pieza | Compositor de cada sesión, local y remota |
-| [gamescope-session](https://github.com/ChimeraOS/gamescope-session) (ChimeraOS) | Sesión de login tipo Deck y vuelta al escritorio | Lanza Steam, no un frontend propio | Modelo para el modo consola local |
-| [Sunshine](https://github.com/LizardByte/Sunshine) | Servidor Moonlight maduro, NVENC/VAAPI | Una instancia = un cliente; no crea sesiones aisladas solo | Servidor por sesión (una instancia por sandbox) |
-| [Moonshine](https://github.com/hgaiser/moonshine) | Servidor Moonlight en Rust, compositor propio por stream, encode Vulkan Video | Dos clientes a la vez no soportado (FAQ) | Backend alternativo, ya integrado en podstage |
-| [Wolf](https://games-on-whales.github.io/wolf/stable) (Games on Whales) | Varios usuarios Moonlight en un mismo host; escritorio virtual por cliente; juegos en contenedores. MIT | Docker-first, su propio modelo de apps; sin biblioteca ni perfiles de Steam | Plan B si el multisesión propio se complica |
-| [Polaris](https://github.com/papi-ux/polaris) | Host derivado de Apollo/Sunshine para Linux: sesiones privadas, Gamescope Stream, importa Steam, Heroic, Lutris y ROMs; «Spaces» por jugador (experimental). GPL-3.0 | Muy cercano a la idea; madurez del multisesión por verificar | Estudiar a fondo antes de escribir código: puede ser base o competencia |
-| [Heroic](https://heroicgameslauncher.com) / Lutris / [legendary](https://github.com/derrod/legendary) | Epic y GOG en Linux, Wine/Proton | Interfaz de escritorio | Fuente de biblioteca (legendary CLI por perfil) |
-| ES-DE / RetroArch | Frontend y núcleos de emulación | Sin perfiles ni streaming | Fuente de biblioteca de emuladores |
-
-**Límite de NVENC.** El límite de «máximo 2» ya no existe: NVIDIA lo subió a 3, luego a 5 y desde 2024 a 8 sesiones simultáneas en GeForce ([Tom's Hardware](https://www.tomshardware.com/news/nvidia-increases-concurrent-nvenc-sessions-on-consumer-gpus), [hilo de Emby](https://emby.media/community/topic/131781-nvidia-geforce-gpus-now-support-up-to-8-concurrent-encoding-sessions), que menciona 12 en drivers recientes). El límite real será la GPU renderizando 2 o 3 juegos a la vez, no el encoder.
-
-**Steam Families.** Hasta 6 miembros; cada uno juega con su cuenta, sus partidas y logros; pueden jugar juegos distintos al mismo tiempo, pero el mismo juego a la vez requiere tantas copias como jugadores. Si una cuenta es baneada por trampas, la familia también sufre ([PC Gamer](https://www.pcgamer.com/games/valve-is-improving-how-steam-family-sharing-worksbut-if-your-brother-gets-banned-for-cheating-now-so-do-you)). Para Open Console esto significa: la biblioteca instalada se comparte, el perfil no, y el mismo juego en dos sesiones solo funciona con dos copias.
-
-## Polaris frente a Open Console
-
-Polaris cubre la mayor parte de la idea. Los varios jugadores simultáneos ya están en su código, aunque bloqueados en uno por defecto, y lo único que no tiene es el modo consola local en el PC. La recomendación es contribuir a Polaris en lugar de forkearlo, y construir Open Console como el frontend de consola local que se apoya en él.
-
-| Requisito | Polaris (v1.5.0, diciembre 2026) | Estado |
+| Referencia | Idea a estudiar | Por qué nos sirve |
 | --- | --- | --- |
-| Sesión remota aislada que no toca el escritorio | «Private Stream» y Gamescope Stream; funciona sin monitor | Cubierto |
-| Perfiles con su propia cuenta de Steam | «Spaces»: cada Space tiene su login, partidas y ajustes, en un contenedor Docker con Steam, Heroic o Lutris | Cubierto |
-| Varios jugadores a la vez, cada uno en su Space | El código ya admite varios Spaces por GPU; la configuración inicial fija 1 hasta validar el presupuesto de GPU. Dos Spaces a 1080p60 en simultáneo ya se probaron en NVIDIA (septiembre 2026) | **En desarrollo upstream** |
-| Biblioteca unificada (Steam, Epic, GOG, ROMs) | Importa Steam, Heroic, Lutris y carpetas de ROMs con emulador; Epic aún no funciona dentro de Spaces | Mayormente cubierto |
-| Modo consola local en el monitor del PC, con botón escritorio ⇄ consola | No es su objetivo: es un host de streaming; la interfaz para jugar es el cliente Nova y la del host es Mission Control (web de administración) | **No cubierto** |
-| Clientes Moonlight en la TV | Compatible con Moonlight; elegir Space requiere Nova (Android; Linux y Steam Deck en beta) | Parcial |
-| NVIDIA | Es la GPU más probada; AMD e Intel en Spaces sin probar | Cubierto |
-| Requisitos del host | Docker con root (no rootless, no Podman), usuario con UID 1000 | Diferente a podstage |
+| [podstage](https://github.com/NicolasMunozC/podstage) | Steam Big Picture sin cabeza en Podman rootless | Prueba que una sesión aislada sin root es viable con NVIDIA |
+| podstage | Biblioteca compartida por OverlayFS en solo lectura | Una instalación de juegos para todos los perfiles (R4) |
+| podstage | Login, partidas y prefijos de Proton por sandbox | Modelo de perfil aislado (R5) |
+| podstage | Seat de entrada dedicado y PipeWire privado por sesión | Mandos y audio no se cruzan (R6, R7) |
+| podstage | NVENC vía CDI dentro del contenedor | GPU y encoder en contenedor rootless |
+| podstage | `apps.json` de Sunshine generado por sesión | Punto de entrada para lanzar nuestro launcher en cada sesión |
+| [Polaris](https://github.com/papi-ux/polaris) | «Spaces»: un espacio por jugador con su login, partidas y ajustes | Confirma el modelo de perfil = espacio aislado |
+| Polaris | Planificador de slots por GPU (`max_seats`, `max_encoder_sessions`) | Cómo limitar sesiones según el hardware (R11) |
+| Polaris | Gamescope Stream / sesión privada que no toca el escritorio | Sesiones remotas sin monitor (R6, R8) |
+| Polaris | Importa Steam, Heroic, Lutris y carpetas de ROMs | Fuentes de la biblioteca unificada (R4) |
+| Polaris | API HTTP que usan sus propias interfaces | Separar daemon y frontend con un contrato claro |
+| Polaris | El juego se cierra al desconectarse el cliente | Lección: queremos sesión suspendida con tiempo de gracia |
 
-**Madurez.** GPL-3.0, 428 estrellas, 21 forks, unos 2.380 commits y releases casi semanales; parece mantenido por una sola persona (papi-ux), que acepta fixes, docs, packaging y pruebas en hardware real ([repo](https://github.com/papi-ux/polaris), [guía de Spaces](https://papi-ux.com/docs/spaces/), [notas de v1.5.0](https://newreleases.io/project/github/papi-ux/polaris/release/v1.5.0)).
-
-**Por qué no forkear.** Un proyecto que cambia cada semana, con un solo mantenedor, se aleja de un fork en pocas semanas, y Nicolas quedaría manteniendo solo un servidor de streaming completo. Contribuir mantiene a Open Console encima de algo que otros también arreglan.
-
-**Camino propuesto**
-
-1. Instalar Polaris en el PC de Nicolas y probar Spaces con su GPU (reemplaza el spike de fase 0 con podstage).
-2. Abrir una discusión en el repo de Polaris: cuándo piensan subir el límite de Spaces simultáneos, y si la API HTTP es estable para que otra app lance juegos y Spaces.
-3. Si la respuesta es sí: Open Console contribuye el multisesión a Polaris y se reduce al frontend de consola local (modo escritorio ⇄ consola, selector de perfil, lanzamiento local).
-4. Si es no: Open Console sigue el plan propio de este documento, usando Polaris como referencia.
-
-**Lo que muestra el código** (revisado el 12 de diciembre de 2026, commit del 3 de diciembre)
-
-- Es grande: unas 260.000 líneas de C++ (servidor derivado de Sunshine/Apollo), más un worker en Go para los Spaces; el multisesión ocupa unas 28.000 líneas.
-- El límite de un Space no es una limitación de arquitectura. El planificador (`src/multiseat_runtime.cpp`) reparte "slots" por GPU con `max_seats` y `max_encoder_sessions`; el asistente de configuración escribe `max_seats: 1` (`src/platform/linux/spaces_activation.cpp`), y una configuración hecha a mano puede subirlo.
-- Su investigación interna ([preview status](https://github.com/papi-ux/polaris/blob/main/docs/research/container-multiseat-preview-status.md)) registra dos Spaces jugando a la vez, 15 minutos a 1080p60, con problemas de audio por Wi-Fi aún abiertos. O sea: el mantenedor ya va hacia el multisesión.
-- El juego se cierra al desconectarse el cliente; no hay sesión suspendida.
-- Ya expone una API HTTP (la que usan Mission Control y Nova), que un frontend externo podría usar.
-
-**Licencia.** Polaris es GPL-3.0, igual que Sunshine y Apollo, de donde deriva. Se puede forkear, modificar, renombrar y usar sin pedir permiso. Si se distribuye el fork, debe seguir siendo GPL-3.0, publicar su código fuente y conservar los avisos de copyright. Para uso personal sin distribuir no hay obligaciones. Conviene cambiar el nombre y el logo para no confundirse con Polaris. Una app separada que solo habla con Polaris por su API HTTP puede tener su propia licencia (esto no es asesoría legal).
-
-**Conclusión sobre el fork.** No hace falta forkear para tener multisesión, porque ya se está construyendo upstream. Lo que Polaris no tiene es el modo consola local, y eso encaja mejor como app aparte. Forkear un proyecto de 260.000 líneas que cambia cada semana solo tiene sentido si el mantenedor rechaza algo esencial; incluso entonces, el fork sería sobre todo de la parte de Spaces.
+**Licencias.** Open Console es GPL-3.0. podstage es MIT y Polaris, Sunshine y Moonlight son GPL-3.0: todos son compatibles, así que se puede incorporar código de ellos conservando avisos de copyright y atribución. Igual el camino por defecto es entender la idea y escribir lo propio. Esto no es asesoría legal.
 
 ## Arquitectura
 
-Un daemon siempre activo (`ocd`) es el centro: conoce la biblioteca y los perfiles, y crea una sesión aislada por jugador. El frontend y los clientes Moonlight solo hablan con él o con su propia sesión.
+Un daemon siempre activo (`ocd`) es el centro: conoce perfiles y biblioteca, y crea una sesión aislada por jugador. La app de escritorio y los clientes Moonlight solo hablan con el daemon o con su propia sesión.
 
 ```text
 Un daemon orquesta sesiones aisladas que solo comparten el hardware
 
-[Frontend: modo escritorio <-> modo consola]      [Clientes Moonlight: TV, celular, Deck]
-                 |                                         :  (stream directo al Sunshine de su sesión)
-                 v                                         :
-[Servicio siempre activo: API local | Perfiles | Biblioteca unificada | Gestor de sesiones]
-                                     |                     :
-        +----------------------------+---------------------+---------------+
-        v                            v                                     v
-[Sesión local]               [Sesión remota 1]                    [Sesión remota 2]
- Perfil: Nicolas              Perfil B, su cuenta de Steam         Perfil C, su cuenta de Steam
- gamescope en el monitor      gamescope headless                   gamescope headless
- Lanzada desde modo consola   Sunshine + PipeWire privado          Sunshine + PipeWire privado
- Sin streaming                Seat de mandos propio                Seat de mandos propio
-        |                            |                                     |
+[App de escritorio: configuración | botón "Consola local"]   [Clientes Moonlight: TV, celular, Deck]
+                 |                                                   :  (stream directo al Sunshine de su sesión)
+                 v                                                   :
+[ocd, servicio de usuario: API local | Perfiles | Biblioteca | Gestor de sesiones | Planificador de recursos]
+                                     |                               :
+        +----------------------------+-------------------------------+---------------+
+        v                            v                                               v
+[Slot local: este PC]         [Slot remoto: TV comedor]                      [Slot remoto: celular]
+ Cualquier perfil libre       Cualquier perfil libre                         Cualquier perfil libre
+ gamescope en el monitor      gamescope headless                             gamescope headless
+ Mandos y audio del PC        Sunshine + PipeWire privado                    Sunshine + PipeWire privado
+ Sin streaming                Seat de mandos propio                          Seat de mandos propio
+        |                            |                                               |
 [Lo único compartido: GPU (render y NVENC), CPU, juegos en solo lectura vía OverlayFS]
-```
 
-Las líneas punteadas son el video y los mandos de cada cliente Moonlight, que van directo al Sunshine de su sesión; el daemon solo crea, vigila y cierra sesiones.
+[Escritorio de Nicolas: sigue funcionando, sin compartir pantalla, audio ni entrada con las sesiones remotas]
+```
 
 **Componentes**
 
-- **Frontend.** Una sola app con dos vistas: escritorio (ventana, ratón, administración) y consola (pantalla completa, mando). El botón «Modo consola» abre una sesión gamescope a pantalla completa con la vista consola, igual que Big Picture.
-- **Biblioteca unificada.** Un índice de juegos con fuente (Steam, Epic, GOG, ROM, ejecutable), cómo lanzarlo y metadatos. Cada perfil ve los juegos que su cuenta posee o que su familia comparte.
-- **Perfiles.** Un perfil es un directorio con su `HOME` de sandbox: login de Steam, config de legendary, partidas de RetroArch, prefijos de Proton. Se elige al encender la consola o al conectar un cliente.
-- **Gestor de sesiones.** Crea un contenedor Podman por sesión con gamescope, Steam (o el launcher que toque), y para las remotas su Sunshine, su PipeWire y su seat de entrada; asigna puertos y respeta el límite de sesiones.
+- **Daemon `ocd`.** Servicio systemd de usuario que arranca al iniciar sesión en el PC. Expone la API local, publica el servicio para Moonlight y crea, vigila y cierra sesiones.
+- **App de escritorio.** Una sola app con dos vistas: administración (ventana, ratón: perfiles, biblioteca, sesiones activas) y consola (pantalla completa, mando). Se inicia con el PC (R1) y es la que lanza la consola local.
+- **Perfiles.** Un perfil es un directorio con el `HOME` de su sandbox: login de Steam, config de legendary, partidas de emuladores, prefijos de Proton. Cada perfil crea o inicia sus propias cuentas la primera vez.
+- **Biblioteca unificada.** Índice de juegos con fuente (Steam, Epic, GOG, ROM, ejecutable), cómo lanzarlo y metadatos. Los archivos se comparten en solo lectura; cada perfil ve lo que sus cuentas pueden jugar.
+- **Gestor de sesiones.** Un contenedor por sesión con gamescope y el launcher; las remotas además con su Sunshine, su PipeWire y su seat de entrada. Asigna puertos y respeta el límite de sesiones.
+- **Planificador de recursos.** Decide cuántas sesiones caben según GPU, VRAM y NVENC, con prioridad configurable para la sesión local.
+
+**Sesión local: un slot más, atado a este PC.** Funciona igual que una remota: abre el mismo launcher estilo consola, se elige cualquier perfil libre, y ese perfil monta su sandbox con sus cuentas y partidas. La única diferencia es la salida: en vez de video, audio y mandos virtuales aislados más Sunshine, usa los del PC (monitor, audio y mandos físicos) y no hay streaming. Usa gamescope en pantalla completa sobre el escritorio (no reemplaza la sesión gráfica), así el escritorio sigue vivo debajo y se vuelve con un botón. La regla de un perfil a la vez también la alcanza, y no toca a las sesiones remotas.
+
+**Modelo de sesión: la sesión es de la conexión, el perfil se monta adentro.** Primero existe la sesión aislada de un cliente (video, audio y mandos); después el jugador elige perfil y el daemon arma dentro de esa misma sesión el sandbox del perfil (cuentas, partidas, Steam). Así elegir perfil no obliga a reconectar a otro puerto.
+
+**Slots de consola: 1 slot = 1 dispositivo.** Cada slot («TV comedor», «Celular de Nicolas»…) es una instancia de Sunshine en su propio puerto con su sesión aislada, y queda atado al único dispositivo emparejado con él: ningún otro dispositivo puede conectarse a ese slot. La TV solo juega en el slot de la TV. Agregar un dispositivo nuevo es crear un slot nuevo desde la app de escritorio. La cantidad de slots activos a la vez la limita el planificador de recursos.
+
+**Lo que cambia es lo de adentro.** El slot es fijo; el perfil no. Al conectar se ve nuestro launcher estilo consola (como Big Picture) y ahí se elige quién juega.
+
+**Un perfil, una sesión a la vez.** Un perfil no puede estar activo en dos sesiones al mismo tiempo (remotas o local). Si ya está en uso, el launcher lo muestra como «en uso en TV comedor» y no deja elegirlo. Esto además evita que dos sesiones escriban las mismas partidas o el mismo login de Steam.
 
 **Ciclo de una sesión remota**
 
-1. El cliente Moonlight empareja una vez con el «servidor de la casa».
-2. Al conectarse, ve el selector de perfil (la vista consola corriendo dentro de la sesión).
-3. El daemon levanta el sandbox de ese perfil y lanza el juego elegido dentro.
-4. Al desconectarse, la sesión queda suspendida un tiempo configurable y luego se cierra.
+1. El dispositivo empareja una vez su Moonlight con su slot; desde ahí el slot solo acepta ese dispositivo.
+2. Un acceso directo de Moonlight a la app «Open Console» de ese slot conecta con un toque (Android: acceso directo de app; PC: `moonlight stream <host> "Open Console"`; Android TV: a verificar).
+3. Lo primero que se ve es nuestro launcher estilo consola con el selector de perfil; los perfiles en uso en otra sesión aparecen bloqueados.
+4. Al elegir perfil, el daemon lo reserva para esta sesión y monta el sandbox del perfil en la sesión y abre su biblioteca; el jugador lanza el juego.
+5. La sesión se cierra y libera el perfil cuando: el cliente se desconecta y vence la suspensión configurable, hay inactividad prolongada, o se fuerza el cierre desde la app de escritorio.
 
-**Pregunta de diseño abierta:** Moonlight conecta a un host y puerto. Con varias sesiones hay dos caminos: un Sunshine «portero» que muestra el selector y redirige, o una entrada por perfil en Moonlight (un host por puerto). El segundo es más simple y es el que propongo para empezar.
+## Podman frente a Docker
+
+Recomendación: **Podman rootless**, detrás de una interfaz interna de «runtime de contenedores» para poder agregar Docker más adelante. Se confirma con el spike de la fase 0.
+
+| Criterio | Podman rootless | Docker (rootful) |
+| --- | --- | --- |
+| Privilegios | Sin daemon root; cada contenedor corre como el usuario | Daemon como root; el grupo `docker` equivale a root |
+| Encaje con «el escritorio es sagrado» | Alto: una sesión comprometida no es root en el host | Menor: un error en la sesión tiene alcance de root |
+| Arranque con el PC | Servicios systemd de usuario y Quadlets, nativos | Servicio de sistema; integración de usuario menos directa |
+| GPU NVIDIA | CDI (nvidia-container-toolkit) | Runtime NVIDIA o CDI |
+| Dispositivos (uinput, `/dev/input`, `/dev/dri`) | Requiere reglas udev y permisos por usuario; más trabajo inicial | Más simple al correr como root (probable razón de Polaris) |
+| Red para streaming | `--network=host` o pasta; medir overhead | Red host directa |
+| Experiencia previa | podstage ya lo probó con este patrón | Polaris lo usa; ecosistema más grande |
+
+**A validar en el spike:** acceso a uinput y seats sin root, latencia y puertos de Sunshine con red host, NVENC vía CDI con varias sesiones a la vez.
 
 ## Stack recomendado
 
-Recomiendo Rust para el daemon y Tauri + una UI web para el frontend, con Podman y los servidores existentes debajo. Python sería más rápido de arrancar (y reutiliza podstage tal cual), pero un daemon que corre siempre y gestiona procesos, dispositivos y varias sesiones se beneficia de la robustez de Rust.
-
 | Capa | Elección | Alternativa | Por qué |
 | --- | --- | --- | --- |
-| Daemon (`ocd`) | Rust + tokio, servicio systemd de usuario | Python 3.11 (como podstage) | Proceso siempre activo; control fino de procesos, cgroups y D-Bus |
+| Daemon (`ocd`) | Rust + tokio, servicio systemd de usuario (confirmado) | — | Proceso siempre activo; control fino de procesos, cgroups y D-Bus |
 | API local | JSON sobre socket Unix + WebSocket para eventos | gRPC | Simple de consumir desde la UI y desde scripts o agentes |
-| Frontend consola | Tauri 2 + Svelte o React, navegación por mando (Gamepad API) | Godot; Qt/QML | Una sola UI para modo escritorio y modo consola; fácil de temar |
-| Contenedores | Podman rootless, una imagen «runtime» por backend | Bubblewrap / systemd-nspawn | Ya probado en podstage; NVIDIA vía CDI |
-| Compositor por sesión | gamescope (headless en remoto, embebido en local) | labwc + gamescope (como podstage hoy) | Es lo que usa Steam Deck |
-| Streaming | Sunshine, una instancia por sesión, en puertos distintos | Moonshine; Wolf como plan B | Maduro y compatible con cualquier Moonlight |
+| App de escritorio y consola | Tauri 2 + Svelte o React, navegación por mando (Gamepad API) (confirmado) | — | App nativa de escritorio, sin servidores web que levantar a mano; una sola UI para administración y consola |
+| Contenedores | Podman rootless, una imagen «runtime» por launcher | Docker; bubblewrap | Ver sección anterior |
+| Compositor por sesión | gamescope (headless en remoto, pantalla completa en local) | labwc + gamescope (como podstage) | Es lo que usa Steam Deck |
+| Streaming (servidor) | Sunshine, una instancia por slot en puertos distintos (decidido) | Wolf como referencia de modelo multicliente; servidor propio en Rust como opción futura | Maduro, probado en podstage y compatible con cualquier Moonlight |
+| Streaming (cliente) | Moonlight sin modificar, con accesos directos a la app «Open Console» | Cliente propio (fork GPL) solo si los accesos directos no alcanzan | Disponible en TV, celular, Deck y PC; alternativas cerradas (Parsec, Steam Remote Play) o con más latencia (WebRTC) |
 | Audio | PipeWire privado por sesión | — | Aislamiento sin tocar el audio del escritorio |
-| Entrada | uinput + reglas udev por seat (seat-shim de podstage) | inputplumber | Los mandos de la TV nunca llegan al escritorio |
+| Entrada | uinput + reglas udev por seat | inputplumber | Los mandos de una sesión nunca llegan a otra ni al escritorio |
 | Biblioteca | Parsers propios: Steam (`libraryfolders.vdf`, appmanifest), legendary/Heroic, carpetas de ROMs + reglas de emulador | Importar desde Lutris | Lectura local, sin APIs de terceros |
 | Metadatos y portadas | SteamGridDB (opcional, con API key) y caché local | IGDB | Estética de consola |
 | Configuración | TOML en `~/.config/open-console/`, estado en SQLite | — | Declarativo y fácil de publicar |
-| Empaquetado | Flatpak para la UI + paquete o contenedor para el daemon | AUR / RPM | Bazzite es inmutable; Flatpak y Podman encajan |
+| Empaquetado | PKGBUILD para CachyOS/Arch primero | Flatpak para la app más adelante | Es la máquina de desarrollo; otras distros después |
 
-## Riesgos y decisiones abiertas
+## Riesgos
 
-El riesgo mayor es correr varias instancias de Steam a la vez sobre la misma biblioteca; hay que probarlo en la fase 0 antes de diseñar nada encima.
-
-**Riesgos técnicos**
+El riesgo mayor es correr varias instancias de Steam con cuentas distintas sobre la misma biblioteca; se prueba en la fase 0 antes de diseñar nada encima.
 
 | Riesgo | Impacto | Mitigación |
 | --- | --- | --- |
-| Dos Steam simultáneos con distintas cuentas sobre la misma biblioteca (podstage hoy cierra el Steam del escritorio por defecto) | Alto: sin esto no hay multisesión de Steam | Spike en fase 0: dos sandboxes OverlayFS, dos logins, dos juegos distintos al mismo tiempo |
-| Steam Families: el mismo juego en dos sesiones necesita dos copias; el dueño tiene prioridad sobre su copia | Medio: dos personas no pueden jugar el mismo juego con una sola compra | Mostrarlo en la UI («copia en uso») en vez de fallar en silencio |
-| Anti-cheat (EAC, BattlEye) en contenedores y bajo Proton | Medio: algunos juegos online no corren en sandbox | Lista de compatibilidad; opción de lanzar fuera de sandbox solo en modo local |
-| Recursos: 2 o 3 juegos renderizando en una sola GPU | Alto con una RTX 4060: 8 GB de VRAM puede no alcanzar para dos juegos modernos a la vez, aunque NVENC no sea el límite | Límite configurable de sesiones y prioridad para la sesión local |
-| NVIDIA + gamescope headless y CDI en drivers nuevos | Medio | Fijar versiones probadas; `doctor` que valide el sistema |
-| Mandos que se «filtran» entre sesiones | Medio | Un seat por sesión y reglas udev, como en podstage |
-| Epic y emuladores no tienen «cuenta por perfil» nativa | Bajo | Un directorio de configuración y de partidas por perfil (legendary, RetroArch) |
-| Seguridad: el sandbox no es una frontera de seguridad y el emparejamiento de Moonshine no tiene autenticación | Bajo en casa; alto al publicar | Documentarlo; usar Sunshine con PIN por defecto |
+| Dos Steam simultáneos con distintas cuentas sobre la misma biblioteca | Alto: sin esto no hay multisesión de Steam | Spike en fase 0: dos sandboxes OverlayFS, dos logins, dos juegos distintos a la vez |
+| Steam Families: el mismo juego en dos sesiones necesita dos copias | Medio | Mostrarlo en la UI («copia en uso») en vez de fallar en silencio |
+| Anti-cheat (EAC, BattlEye) en contenedores y bajo Proton | Medio: algunos juegos online no corren en sandbox | Lista de compatibilidad; opción de lanzar fuera del sandbox solo en modo local |
+| 8 GB de VRAM para 2 o 3 juegos a la vez | Alto: el límite real es render y VRAM, no NVENC | Planificador con límite configurable y prioridad para la sesión local |
+| NVIDIA + gamescope headless + CDI en drivers nuevos | Medio | Fijar versiones probadas; `ocd doctor` que valide el sistema |
+| Mandos que se filtran entre sesiones | Medio | Un seat por sesión y reglas udev |
+| Un segundo dispositivo se empareja con un slot ya usado | Bajo: rompe R12 | Regla: 1 dispositivo = 1 sandbox. Cada slot tiene su propio estado de emparejamiento y la app de escritorio solo ofrece emparejar slots vacíos; un dispositivo nuevo siempre recibe un slot nuevo |
+| Perfil reservado que queda «trabado» si una sesión muere | Medio: el jugador no puede entrar | La reserva se libera cuando la sesión se cierra: por desconexión con vencimiento de la suspensión, por inactividad, o forzada desde la app de escritorio, que gestiona todo |
+| Sesión local y escritorio compiten por mandos y audio | Medio | Asignación explícita de dispositivos a la sesión local; devolverlos al cerrarla |
+| Epic y emuladores no tienen «cuenta por perfil» nativa | Bajo | Directorio de configuración y partidas por perfil (legendary, RetroArch) |
+| Seguridad: el sandbox no es frontera de seguridad fuerte | Bajo en casa; alto al publicar | Solo red local; Sunshine con PIN; documentarlo |
 
-**Decisiones que necesito de Nicolas**
+**Límite de NVENC.** NVIDIA subió el límite de sesiones simultáneas en GeForce a 8 desde 2024 ([Tom's Hardware](https://www.tomshardware.com/news/nvidia-increases-concurrent-nvenc-sessions-on-consumer-gpus)); el cuello de botella será la GPU renderizando varios juegos, no el encoder.
 
-- [ ] GPU y distro: confirmado, RTX 4060 en CachyOS
-- [ ] Base del proyecto: decidido el 12 de diciembre, fork de Polaris con PRs upstream
-- [ ] Lenguaje: lo define Polaris (C++ en el servidor, Go en el worker de Spaces, Vue en la interfaz)
-- [ ] Publicar la discusión para el mantenedor (borrador en la sección Plan con fork de Polaris)
-- [ ] ¿La sesión local también corre en sandbox con su perfil, o con tu Steam del escritorio?
-- [ ] Nombre definitivo y licencia (MIT, como podstage, o GPL-3.0)
+**Steam Families.** Hasta 6 miembros; cada uno juega con su cuenta, partidas y logros; juegos distintos a la vez sí, el mismo juego a la vez requiere tantas copias como jugadores. Un baneo por trampas afecta a la familia.
 
-## Plan con fork de Polaris
+## Decisiones
 
-El fork reutiliza todo lo que Polaris ya resuelve (streaming, Spaces, biblioteca) y concentra el trabajo en dos cosas: subir el límite de Spaces simultáneos y agregar el modo consola local.
-
-**Setup del fork**
-
-1. Instalar primero el release oficial para Arch (`Polaris-arch-x86_64.pkg.tar.zst` con `pacman -U`, la ruta que Polaris recomienda para CachyOS) y probar Spaces con la RTX 4060. Es la línea base para comparar.
-2. Fork hecho por Nicolas y clonado en `projects/polaris`, con `upstream` apuntando a `papi-ux/polaris`.
-3. Compilar directo en CachyOS: dependencias del bloque Arch/CachyOS de [building.md](https://github.com/papi-ux/polaris/blob/main/docs/building.md), luego `cmake -B build -DCMAKE_BUILD_TYPE=Release -DPOLARIS_ENABLE_CUDA=ON` y `cmake --build build -j$(nproc)`. Para instalar, generar el paquete Arch local que trae el repo (`-DPOLARIS_CONFIGURE_PKGBUILD=ON`), así `pacman` reemplaza y revierte limpio entre el release oficial y el build propio.
-4. Activar el CI de GitHub Actions que ya trae el repo en el fork.
-
-**Ramas**
-
-| Rama | Para qué | Base |
-| --- | --- | --- |
-| `main` | Espejo exacto de upstream; nunca se commitea directo | `upstream/main` |
-| `feat/<tema>` | Un cambio pequeño por rama, cada una es un PR candidato upstream | `upstream/main` |
-| `open-console` | Lo que usa Nicolas: `main` + todas las features, incluidas las rechazadas | `main` |
-
-**Sincronización con upstream.** Una vez por semana (Polaris publica casi cada semana): actualizar `main` desde upstream, rebasar cada `feat/*` abierta y reconstruir `open-console` mergeando `main` y las features. Cuanto menos código propio haya fuera de upstream, más barato es esto; por eso cada feature va primero como PR.
-
-**Reglas del mantenedor** ([CONTRIBUTING](https://github.com/papi-ux/polaris/blob/main/.github/CONTRIBUTING.md)): PRs chicos y enfocados con el impacto para el usuario explicado, probar en hardware las rutas afectadas, se acepta código asistido por IA si se revisa y se prueba, se hace squash al mergear, los cambios en autenticación o privilegios se marcan aparte, y las preguntas van primero en Discussions.
-
-**Borrador de la discusión para el mantenedor** (en inglés, para abrir en [Discussions](https://github.com/papi-ux/polaris/discussions)):
-
-```markdown
-Title: Interest in simultaneous Spaces and a local console mode?
-
-Hi! I've been running a podstage-style setup (headless Steam per player, streamed to Moonlight) and Polaris Spaces is very close to what I want: a home "console" PC where each family member has their own Steam account and plays on a different screen at the same time.
-
-I read the multiseat research notes and saw that the runtime already schedules seats per GPU (max_seats / max_encoder_sessions), that the setup wizard writes max_seats: 1, and that two simultaneous Spaces were tested in September. I'd like to help in two areas and wanted to check direction before sending PRs:
-
-1. Simultaneous Spaces: what validation would you want before the seat budget can be raised from Mission Control (per-GPU checks, NVENC session count, a warning when the GPU is saturated)? I can test on my NVIDIA host (RTX 4060, 8 GB) on CachyOS.
-2. Local console mode: a fullscreen, controller-first view on the host's own monitor (in a local gamescope session) to pick a Space and launch games, with a button to switch between desktop and console, similar to Big Picture. Would that fit Polaris, or would you rather keep it as a separate app using the HTTP API?
-
-Happy to keep PRs small and follow CONTRIBUTING. Thanks for the project!
-```
+- [x] GPU y distro: RTX 4060 en CachyOS
+- [x] Base del proyecto: sistema propio; podstage y Polaris como referencias
+- [ ] Runtime de contenedores: Podman rootless recomendado, se confirma tras el spike
+- [x] Lenguaje y stack: Rust (daemon) + Tauri 2 (app de escritorio)
+- [x] Servidor de streaming: Sunshine por slot; cliente: Moonlight sin modificar con accesos directos
+- [x] Modelo de sesión: la sesión es de la conexión y el perfil se monta adentro
+- [x] Licencia: GPL-3.0 (libre, copyleft, atribución obligatoria; permite uso comercial siempre que el código siga abierto)
+- [x] Sesión local: un slot más atado a este PC; mismo launcher y perfiles que las remotas, con monitor, audio y mandos del PC y sin streaming
+- [ ] Nombre definitivo
 
 ## Roadmap
 
-Cinco fases sobre el fork de Polaris, cada una cerrada por un criterio que Nicolas puede probar en su PC; las fases 1 y 2 terminan en un PR upstream.
+Cada fase cierra con un criterio que Nicolas puede probar en su PC.
 
 | Fase | Entregables | Criterio de salida |
 | --- | --- | --- |
-| 0. Fork y línea base | Release oficial y Spaces probados en tu PC; fork, build local, CI, discusión upstream | Tu build corre igual que el release oficial |
-| 1. Multisesión | Presupuesto de Spaces editable y validado por GPU y NVENC; PR upstream | Dos Spaces remotos una hora sin cortes |
-| 2. Modo consola local | Vista consola con mando en gamescope local; botón escritorio a consola; PR upstream | Eliges Space y juego solo con el mando |
-| 3. Local y remoto juntos | Space local en el monitor junto a remotos; prioridad de GPU para la sesión local | Local y dos remotas a la vez, estables |
-| 4. Extras y paquete | Epic dentro de Spaces, sesión que sobrevive a desconexión; paquete propio del fork | Lo no aceptado se instala desde el fork |
-
-La multisesión va primero porque upstream ya tiene casi todo el código y es el cambio más pequeño y con más probabilidad de aceptarse. El modo consola local es código nuevo (una vista Vue para mando y su sesión gamescope en el monitor); si el mantenedor prefiere no tenerlo en Polaris, vive en la rama `open-console` o como app aparte sobre su API.
+| 0. Spikes | Dos sandboxes de Steam con cuentas distintas y dos juegos a la vez; Podman rootless con gamescope headless + Sunshine por slot + NVENC; aislamiento de mandos y audio; acceso directo de Moonlight que entra a una app con un toque. Informe en `docs/spikes/` y ADRs | Los cuatro spikes documentados y decisión de runtime tomada |
+| 1. Una sesión remota | `ocd` mínimo que levanta un slot aislado; launcher con selector de perfil dentro de la sesión | Un toque en la TV abre el launcher, se elige perfil, se juega una hora sin cortes y el escritorio no se entera |
+| 2. Perfiles y multisesión | Perfiles con sus cuentas; biblioteca compartida; planificador de recursos | Dos remotas con perfiles distintos a la vez, sin cruce de audio ni mandos |
+| 3. App de escritorio y consola local | App de configuración; vista consola con mando; sesión local en el monitor | Local y dos remotas a la vez, estables |
+| 4. Biblioteca y robustez | Epic/GOG vía legendary, ROMs con emulador; arranque con el PC; sesión suspendida al desconectar | Todo arranca solo al prender el PC y se reconecta a una sesión suspendida |
+| 5. Publicación | PKGBUILD, docs de hardware probado, licencia | Se instala en otro PC Arch siguiendo el README |
 
 ## Documentación para agentes
 
@@ -239,19 +211,20 @@ Antes de la primera línea de código, el repositorio debe tener estos documento
 | Archivo | Contenido | Cuándo |
 | --- | --- | --- |
 | `README.md` | Qué es, estado, cómo probarlo | Fase 0 |
-| `docs/VISION.md` | Visión, principios y no-objetivos (este documento, resumido) | Fase 0 |
+| `docs/VISION.md` | Visión, principios y no-objetivos | Fase 0 |
 | `docs/ARCHITECTURE.md` | Componentes, ciclo de vida de una sesión, modelo de aislamiento, diagrama | Fase 0 |
-| `docs/adr/0001-...md` | Decisiones: lenguaje, backend de streaming, relación con podstage, licencia | Fase 0 y cada decisión nueva |
-| `docs/PROFILES.md` | Modelo de perfil: qué se aísla, qué se comparte, estructura en disco | Fase 1 |
-| `docs/API.md` | Contrato del daemon: endpoints y eventos | Fase 1 |
-| `docs/LIBRARY.md` | Formato de cada fuente (Steam, Epic, ROMs) y modelo de juego unificado | Fase 2 |
+| `docs/REFERENCES.md` | Qué se toma de podstage y Polaris y por qué | Fase 0 |
+| `docs/adr/0001-...md` | Decisiones: runtime de contenedores, lenguaje, streaming, licencia | Fase 0 y cada decisión nueva |
+| `docs/PROFILES.md` | Qué se aísla, qué se comparte, estructura en disco | Fase 2 |
+| `docs/API.md` | Contrato de `ocd`: endpoints y eventos | Fase 1 |
+| `docs/LIBRARY.md` | Formato de cada fuente y modelo de juego unificado | Fase 4 |
 | `docs/HARDWARE.md` | GPUs y distros probadas, límites conocidos | Fase 0, se actualiza |
-| `CLAUDE.md` / `AGENTS.md` | Reglas para agentes: cómo compilar, probar, convenciones, qué no tocar | Fase 0 |
+| `AGENTS.md` | Reglas para agentes: cómo compilar, probar, convenciones, qué no tocar | Fase 0 |
 | `ROADMAP.md` | Fases con criterios de salida, enlazadas a issues | Fase 0 |
 
 **Forma de trabajar con agentes**
 
-1. Un issue de GitHub por entregable, con criterio de aceptación y la fase.
-2. Un agente por issue, en su propia rama y PR; las pruebas de integración con GPU las corre Nicolas en su PC.
+1. Un issue por entregable, con criterio de aceptación y la fase.
+2. Un agente por issue, en su propia rama; las pruebas con GPU las corre Nicolas en su PC.
 3. Los spikes de la fase 0 producen un informe en `docs/spikes/` y un ADR, no código de producción.
 4. `ocd doctor` crece en cada fase y es la prueba de humo que valida el hardware.
