@@ -100,8 +100,9 @@ Un daemon orquesta sesiones aisladas que solo comparten el hardware
 
 - **Daemon `ocd`.** Servicio systemd de usuario que arranca al iniciar sesión en el PC. Expone la API local, publica el servicio para Moonlight y crea, vigila y cierra sesiones.
 - **App de escritorio.** Una sola app con dos vistas: administración (ventana, ratón: perfiles, biblioteca, sesiones activas) y consola (pantalla completa, mando). Se inicia con el PC (R1) y es la que lanza la consola local.
-- **Perfiles.** Un perfil es un directorio con el `HOME` de su sandbox: login de Steam, config de legendary, partidas de emuladores, prefijos de Proton. Cada perfil crea o inicia sus propias cuentas la primera vez.
+- **Perfiles.** Un perfil es un directorio con el `HOME` de su sandbox: login de Steam, config de legendary, partidas de emuladores, prefijos de Proton. Cada perfil inicia sus propias cuentas una sola vez desde la app de escritorio, que abre el sandbox como ventana en el PC («modo login», probado en fase 0); después las sesiones remotas arrancan con la sesión ya iniciada.
 - **Biblioteca unificada.** Índice de juegos con fuente (Steam, Epic, GOG, ROM, ejecutable), cómo lanzarlo y metadatos. Los archivos se comparten en solo lectura; cada perfil ve lo que sus cuentas pueden jugar.
+- **Dueño de la biblioteca.** Un único actor instala y actualiza juegos y runtimes (el Steam del escritorio o un sandbox dedicado). Los perfiles nunca actualizan: en fase 0 cada Steam de perfil actualizó la biblioteca por su cuenta y dupliqó juegos enteros en su capa (18 GB en 15 minutos). Por perfil quedan solo los prefijos de Proton (con partidas) y la caché de shaders.
 - **Gestor de sesiones.** Un contenedor por sesión con gamescope y el launcher; las remotas además con su Sunshine, su PipeWire y su seat de entrada. Asigna puertos y respeta el límite de sesiones.
 - **Planificador de recursos.** Decide cuántas sesiones caben según GPU, VRAM y NVENC, con prioridad configurable para la sesión local.
 
@@ -147,7 +148,7 @@ Recomendación: **Podman rootless**, detrás de una interfaz interna de «runtim
 | API local | JSON sobre socket Unix + WebSocket para eventos | gRPC | Simple de consumir desde la UI y desde scripts o agentes |
 | App de escritorio y consola | Tauri 2 + Svelte o React, navegación por mando (Gamepad API) (confirmado) | — | App nativa de escritorio, sin servidores web que levantar a mano; una sola UI para administración y consola |
 | Contenedores | Podman rootless, una imagen «runtime» por launcher | Docker; bubblewrap | Ver sección anterior |
-| Compositor por sesión | gamescope (headless en remoto, pantalla completa en local) | labwc + gamescope (como podstage) | Es lo que usa Steam Deck |
+| Compositor por sesión | labwc headless con Steam en su Xwayland (probado en fase 0); gamescope anidado a investigar | gamescope headless directo | gamescope anidado en labwc hizo que la UI de Steam se reiniciara en bucle (fase 0) |
 | Streaming (servidor) | Sunshine, una instancia por slot en puertos distintos (decidido) | Wolf como referencia de modelo multicliente; servidor propio en Rust como opción futura | Maduro, probado en podstage y compatible con cualquier Moonlight |
 | Streaming (cliente) | Moonlight sin modificar (PC → «Open Console»); el acceso directo de un toque no existe en Moonlight Android: se pospone y una app cliente propia queda como opción futura | Cliente propio (fork GPL) solo si los accesos directos no alcanzan | Disponible en TV, celular, Deck y PC; alternativas cerradas (Parsec, Steam Remote Play) o con más latencia (WebRTC) |
 | Audio | PipeWire privado por sesión | — | Aislamiento sin tocar el audio del escritorio |
@@ -163,7 +164,8 @@ El riesgo mayor es correr varias instancias de Steam con cuentas distintas sobre
 
 | Riesgo | Impacto | Mitigación |
 | --- | --- | --- |
-| Dos Steam simultáneos con distintas cuentas sobre la misma biblioteca | Alto: sin esto no hay multisesión de Steam | Spike en fase 0: dos sandboxes OverlayFS, dos logins, dos juegos distintos a la vez |
+| Dos Steam simultáneos con distintas cuentas sobre la misma biblioteca | Resuelto en fase 0 (dos cuentas, LEGO Worlds y Valheim a la vez) | Ver `docs/spikes/02-steam-sandboxes.md` |
+| Cada Steam de perfil actualiza la biblioteca compartida | Alto: duplica juegos por perfil y llena el disco | Un único dueño de la biblioteca actualiza; actualizaciones desactivadas o escritura bloqueada en `common/` dentro de los sandboxes (a validar) |
 | Steam Families: el mismo juego en dos sesiones necesita dos copias | Medio | Mostrarlo en la UI («copia en uso») en vez de fallar en silencio |
 | Anti-cheat (EAC, BattlEye) en contenedores y bajo Proton | Medio: algunos juegos online no corren en sandbox | Lista de compatibilidad; opción de lanzar fuera del sandbox solo en modo local |
 | 8 GB de VRAM para 2 o 3 juegos a la vez | Alto: el límite real es render y VRAM, no NVENC | Planificador con límite configurable y prioridad para la sesión local |
