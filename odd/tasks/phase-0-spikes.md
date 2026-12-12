@@ -24,7 +24,7 @@ Missing: sunshine, moonlight, pnpm.
 | --- | --- | --- | --- | --- | --- |
 | T1 | S2, S6 | inline | none | done (core; streaming in T4) | 841d830 |
 | T2 | S1, S6 | inline + human | second Steam account, interactive logins | done (library update finding) | 469e89c |
-| T3 | S3 | inline + human | two gamepads, listening to audio | pending | |
+| T3 | S3 | inline + human | two gamepads, listening to audio | done (needs host udev rule) | pending commit |
 | T4 | S4 | inline + human | a Moonlight device (phone/TV) | done (stream OK; shortcut deferred by user) | 7b484c8 |
 | T5 | S5 | inline | none | pending | |
 
@@ -55,3 +55,4 @@ Missing: sunshine, moonlight, pnpm.
 - L17 (parent): T3 scope: (1) WirePlumber running in the slot and slot audio reaching the Moonlight client, never the host desktop; (2) Moonlight gamepad/keyboard/mouse input reaching only its own slot: Sunshine virtual devices created via uinput appear host-wide in /dev/input, so the desktop (Hyprland/libinput, host Steam) and the other slot must not see or react to them; (3) with input working, Steam dialogs in a headless slot can be answered from Moonlight. Host-wide changes (udev rules in /etc, ufw) are proposed for the user to apply, never applied by the agent.
 - L18 (worker, T3 partial): audio works inside the slot (pipewire/wireplumber/pipewire-pulse restart loop; Sunshine sink-sunshine-stereo; host PipeWire nodes unchanged). Keyboard/mouse: no /dev/uinput in the slot, Sunshine falls back to XTest inside the slot's X server (no host device). Gamepads: /dev/uhid + oc-devtag.so (tags phys with "@<slot>") + in-container input-broker exposing only the slot's own nodes; default pad type xone (no touchpad). Virtual devices always appear in the HOST /dev/input; full isolation needs host udev rule spikes/03-input-audio/host/72-open-console-slot-input.rules + 4 system groups (root, NOT applied). Without it, ds4/ds5 touchpads and uinput devices reach Hyprland (seen briefly 4 times during probing, removed), and host Steam could open slot pads. Host already has podstage udev rules (71-podstage-*, 99-podstage-*) that make pads owned by nicolas.
 - L19 (worker): slot B's Steam again copied 4.3 GB of updates into its upper in ~1 minute (same as L15). Parent deleted it, the superseded 99-* draft rule, dangling images and the worker's /tmp scratch files; /home 18 GB free.
+- L20 (user, after installing the udev rule and groups): "si ambos funcionan independientes, ambos se escuchan independientes, y ambos controles funcionan independientes". Host check: pads root:oc-slot-a/b 660, LIBINPUT_IGNORE_DEVICE=1, each slot sees only its own event node, hyprctl no virtual devices, no Sunshine nodes in host PipeWire. B upper grew 4.3 GB again (deleted).

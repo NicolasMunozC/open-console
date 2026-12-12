@@ -179,3 +179,25 @@ Commands are run from `spikes/03-input-audio/`. Keep the **desktop Steam closed*
 6. **Answer a Steam dialog from Moonlight** (for example open a game page and back out without pressing Play). Optional, with the rule installed: open the desktop Steam and confirm it does not list a slot pad, then close it.
 7. **Audio:** make sound in each slot, for example Steam Big Picture's navigation sounds while moving with the gamepad, or a game trailer on a store page. The image has no sample sound file. Confirm that each device hears only its own slot and the PC speakers stay silent.
 8. **Stop:** `./run.sh down a; ./run.sh down b`. Report back: the agent then records `audit`, the broker logs (`podman logs oc-steam-a | grep broker`) and the upper sizes.
+
+## Result with the human (2026-12-12)
+
+Rule `72-open-console-slot-input.rules` and groups oc-slot-a (102000), oc-slot-b (102001), oc-probe-p, oc-probe-q installed by the user. Desktop Steam closed. phone-1 streamed slot A, device-b streamed slot B, at the same time.
+
+User: "si ambos funcionan independientes, ambos se escuchan independientes, y ambos controles funcionan independientes".
+
+Observed from the host during the test:
+
+| Check | Observed |
+| --- | --- |
+| Slot A pad | `/dev/input/event21`, `Sunshine (libvirtualhid) X-Box One Controller`, `root:oc-slot-a 660`, `OC_SLOT=oc-steam-a`, `LIBINPUT_IGNORE_DEVICE=1`, `ID_SEAT=seat9` |
+| Slot B pad | `/dev/input/event20`, same name, `root:oc-slot-b 660`, `OC_SLOT=oc-steam-b`, `LIBINPUT_IGNORE_DEVICE=1`, `ID_SEAT=seat9` |
+| Per-slot view | `oc-steam-a: /dev/input = event21`; `oc-steam-b: /dev/input = event20` |
+| Desktop | `hyprctl devices`: no virtual device |
+| Host audio | 8 PipeWire nodes, none from Sunshine |
+
+Notes:
+
+- `ID_SEAT` ends as `seat9`, not the rule's `seat_opencon`: a later pre-existing rule (podstage) overrides it. Not seat0, so the desktop is unaffected; the product's own rule set should own seat assignment.
+- Slot B's Steam again downloaded 4.3 GB of updates into its upper layer during the test (L15, L19). Deleted after the test.
+- After stopping both slots: no Sunshine devices left in the host `/dev/input`.
