@@ -25,7 +25,7 @@ Missing: sunshine, moonlight, pnpm.
 | T1 | S2, S6 | inline | none | done (core; streaming in T4) | 841d830 |
 | T2 | S1, S6 | inline + human | second Steam account, interactive logins | pending | |
 | T3 | S3 | inline + human | two gamepads, listening to audio | pending | |
-| T4 | S4 | inline + human | a Moonlight device (phone/TV) | pending | |
+| T4 | S4 | inline + human | a Moonlight device (phone/TV) | done (stream OK; shortcut deferred by user) | pending commit |
 | T5 | S5 | inline | none | pending | |
 
 - T1: container image with gamescope headless + Sunshine + NVIDIA via CDI, rootless; one slot reachable on its own ports; NVENC encoding confirmed in Sunshine logs.
@@ -42,3 +42,5 @@ Missing: sunshine, moonlight, pnpm.
 - L4: Power cut mid-session; PC rebooted. Branch, files and image survived. Someone edited the Containerfile during the cut (added `openssl` and an `ldd` missing-library guard); guard kept, package corrected to `openssl-3`.
 - L5: T1 verified: rootless slot with headless labwc, Sunshine wlr capture at 1920x1080, h264/hevc/av1_nvenc found, own ports 48984/48989/48990/49010, web UI 401. Report: docs/spikes/01-slot-container.md. gamescope nesting moved to T2; WirePlumber not running (T3).
 - L6: Slice boundary: e7537a8 (plan) + 841d830 (T1) form slice 1 (~526 lines).
+- L7 (user): "Es que no se puede crear un acceso directo, pero eso es lo de menos. Eso lo vemos despues ,quizas si el proyecto funciona creamos nuestra propia app en un futuro."
+- L8: T4 evidence: phone paired via GET/POST /api/pin with pairing_id, HEVC NVENC 1080p ~15 Mbps stream, user reports fluid. Report docs/spikes/04-moonlight-client.md.

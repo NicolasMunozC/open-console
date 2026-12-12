@@ -118,7 +118,7 @@ Un daemon orquesta sesiones aisladas que solo comparten el hardware
 **Ciclo de una sesión remota**
 
 1. El dispositivo empareja una vez su Moonlight con su slot; desde ahí el slot solo acepta ese dispositivo.
-2. Un acceso directo de Moonlight a la app «Open Console» de ese slot conecta con un toque (Android: acceso directo de app; PC: `moonlight stream <host> "Open Console"`; Android TV: a verificar).
+2. En Moonlight se toca el PC y luego la app «Open Console» (dos toques). El acceso directo de un toque no existe en Moonlight Android (probado en fase 0); se pospone, con una app cliente propia como opción futura.
 3. Lo primero que se ve es nuestro launcher estilo consola con el selector de perfil; los perfiles en uso en otra sesión aparecen bloqueados.
 4. Al elegir perfil, el daemon lo reserva para esta sesión y monta el sandbox del perfil en la sesión y abre su biblioteca; el jugador lanza el juego.
 5. La sesión se cierra y libera el perfil cuando: el cliente se desconecta y vence la suspensión configurable, hay inactividad prolongada, o se fuerza el cierre desde la app de escritorio.
@@ -149,7 +149,7 @@ Recomendación: **Podman rootless**, detrás de una interfaz interna de «runtim
 | Contenedores | Podman rootless, una imagen «runtime» por launcher | Docker; bubblewrap | Ver sección anterior |
 | Compositor por sesión | gamescope (headless en remoto, pantalla completa en local) | labwc + gamescope (como podstage) | Es lo que usa Steam Deck |
 | Streaming (servidor) | Sunshine, una instancia por slot en puertos distintos (decidido) | Wolf como referencia de modelo multicliente; servidor propio en Rust como opción futura | Maduro, probado en podstage y compatible con cualquier Moonlight |
-| Streaming (cliente) | Moonlight sin modificar, con accesos directos a la app «Open Console» | Cliente propio (fork GPL) solo si los accesos directos no alcanzan | Disponible en TV, celular, Deck y PC; alternativas cerradas (Parsec, Steam Remote Play) o con más latencia (WebRTC) |
+| Streaming (cliente) | Moonlight sin modificar (PC → «Open Console»); el acceso directo de un toque no existe en Moonlight Android: se pospone y una app cliente propia queda como opción futura | Cliente propio (fork GPL) solo si los accesos directos no alcanzan | Disponible en TV, celular, Deck y PC; alternativas cerradas (Parsec, Steam Remote Play) o con más latencia (WebRTC) |
 | Audio | PipeWire privado por sesión | — | Aislamiento sin tocar el audio del escritorio |
 | Entrada | uinput + reglas udev por seat | inputplumber | Los mandos de una sesión nunca llegan a otra ni al escritorio |
 | Biblioteca | Parsers propios: Steam (`libraryfolders.vdf`, appmanifest), legendary/Heroic, carpetas de ROMs + reglas de emulador | Importar desde Lutris | Lectura local, sin APIs de terceros |
@@ -197,7 +197,7 @@ Cada fase cierra con un criterio que Nicolas puede probar en su PC.
 
 | Fase | Entregables | Criterio de salida |
 | --- | --- | --- |
-| 0. Spikes | Dos sandboxes de Steam con cuentas distintas y dos juegos a la vez; Podman rootless con gamescope headless + Sunshine por slot + NVENC; aislamiento de mandos y audio; acceso directo de Moonlight que entra a una app con un toque. Informe en `docs/spikes/` y ADRs | Los cuatro spikes documentados y decisión de runtime tomada |
+| 0. Spikes | Dos sandboxes de Steam con cuentas distintas y dos juegos a la vez; Podman rootless con gamescope headless + Sunshine por slot + NVENC; aislamiento de mandos y audio; cliente Moonlight real contra un slot. Informe en `docs/spikes/` y ADRs | Los cuatro spikes documentados y decisión de runtime tomada |
 | 1. Una sesión remota | `ocd` mínimo que levanta un slot aislado; launcher con selector de perfil dentro de la sesión | Un toque en la TV abre el launcher, se elige perfil, se juega una hora sin cortes y el escritorio no se entera |
 | 2. Perfiles y multisesión | Perfiles con sus cuentas; biblioteca compartida; planificador de recursos | Dos remotas con perfiles distintos a la vez, sin cruce de audio ni mandos |
 | 3. App de escritorio y consola local | App de configuración; vista consola con mando; sesión local en el monitor | Local y dos remotas a la vez, estables |
