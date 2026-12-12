@@ -47,3 +47,4 @@ Missing: sunshine, moonlight, pnpm.
 - L9 (user): podstage images deleted on request ("Ok dale borralas"); own dangling spike images removed too. /home 95%, 24 GB free.
 - L10 (user answers for T2): library at default path (~/.local/share/Steam/steamapps, read-only); "Elegí vos de los instalados"; devices: "Tengo 2 celulares disponibles con moonlight y una google tv para testear".
 - L11 (parent decision): T2 games = LEGO Worlds (appid 332310, Proton) and Valheim (appid 892970, native). Slot A on port 48989 (phone 1), slot B on port 49089 (phone 2 or Google TV): one device per slot. Second account may not own these games; if so, the user picks another or uses Steam Family.
+- L12: T2 preparation done (23f4801): oc-steam-a/b UP at Steam sign-in, pasta networking, lib32 NVIDIA bind-mounted from host, gamescope nesting failed (CEF tab killed loop) so Steam runs on labwc Xwayland; real library stat unchanged; no input in slots (T3), sign-in via QR. Awaiting human logins.
