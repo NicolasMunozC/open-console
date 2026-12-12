@@ -22,7 +22,7 @@ Missing: sunshine, moonlight, pnpm.
 
 | ID | Specs | Route | Human needed | Status | Commit |
 | --- | --- | --- | --- | --- | --- |
-| T1 | S2, S6 | inline | none | done (core; streaming in T4) | pending commit |
+| T1 | S2, S6 | inline | none | done (core; streaming in T4) | 841d830 |
 | T2 | S1, S6 | inline + human | second Steam account, interactive logins | pending | |
 | T3 | S3 | inline + human | two gamepads, listening to audio | pending | |
 | T4 | S4 | inline + human | a Moonlight device (phone/TV) | pending | |
@@ -41,3 +41,4 @@ Missing: sunshine, moonlight, pnpm.
 - L3: Repository already existed (origin github.com/NicolasMunozC/open-console); work on branch feat/phase-0-spikes; plan rewrite committed as e7537a8.
 - L4: Power cut mid-session; PC rebooted. Branch, files and image survived. Someone edited the Containerfile during the cut (added `openssl` and an `ldd` missing-library guard); guard kept, package corrected to `openssl-3`.
 - L5: T1 verified: rootless slot with headless labwc, Sunshine wlr capture at 1920x1080, h264/hevc/av1_nvenc found, own ports 48984/48989/48990/49010, web UI 401. Report: docs/spikes/01-slot-container.md. gamescope nesting moved to T2; WirePlumber not running (T3).
+- L6: Slice boundary: e7537a8 (plan) + 841d830 (T1) form slice 1 (~526 lines).
