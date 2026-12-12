@@ -1,0 +1,39 @@
+# Spike T2 (throwaway): a console slot that runs Steam in its own sandbox.
+# Extends the T1 slot image (labwc headless + Sunshine + NVENC via CDI).
+#
+# NVIDIA userspace is NOT installed here: 64-bit libraries come from CDI and
+# 32-bit libraries are bind-mounted read-only from the host by run.sh, so the
+# image never pins a driver version. pacman is told the vulkan/GL driver
+# virtual packages are already "installed" so it does not pull nvidia-utils
+# or mesa drivers that would shadow the host ones.
+FROM localhost/open-console-slot:spike
+
+USER root
+
+RUN printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf \
+    && pacman -Syu --noconfirm --needed \
+        --assume-installed vulkan-driver \
+        --assume-installed lib32-vulkan-driver \
+        steam lib32-libglvnd lib32-vulkan-icd-loader lib32-pipewire \
+        ttf-dejavu xorg-xwayland wtype grim util-linux \
+    && ! ldd /usr/sbin/sunshine | grep 'not found' \
+    && ! ldd /usr/bin/gamescope | grep 'not found' \
+    && pacman -Scc --noconfirm
+
+# Same reason as T1: rootless containers cannot grant file capabilities.
+# gamescope may ship cap_sys_nice; strip it if present so exec does not EPERM.
+RUN if getcap /usr/bin/gamescope | grep -q cap_; then setcap -r /usr/bin/gamescope; fi; \
+    getcap /usr/bin/gamescope /usr/sbin/labwc /usr/sbin/sunshine || true
+
+# Mount points: /library holds the per-sandbox library root; the real
+# steamapps is overlaid on /library/steamapps (read-only lower layer).
+RUN mkdir -p /library && chown 1000:1000 /library
+
+COPY root-entrypoint.sh /usr/local/bin/steam-slot-root
+COPY entrypoint.sh /usr/local/bin/steam-slot-entrypoint
+RUN chmod 0755 /usr/local/bin/steam-slot-root /usr/local/bin/steam-slot-entrypoint
+
+# Started as root (in the user namespace) only to refresh the 32-bit loader
+# cache for the host NVIDIA libs; it then drops to uid 1000 (player).
+WORKDIR /home/player
+ENTRYPOINT ["/usr/local/bin/steam-slot-root"]
