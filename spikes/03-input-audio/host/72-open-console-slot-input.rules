@@ -1,0 +1,54 @@
+# Open Console spike T3 — PROPOSED, NOT INSTALLED. Needs root; see
+# docs/spikes/03-input-audio.md "Awaiting human" for the exact commands.
+#
+# Each slot's Sunshine runs with oc-devtag.so, so every virtual input device
+# it creates carries "@<slot container>" at the end of its phys (uinput) or
+# HID_PHYS (uhid parent, inherited by its hidraw and event nodes).
+# For those devices this file:
+#   1. keeps them off the desktop: LIBINPUT_IGNORE_DEVICE=1 (Hyprland/libinput
+#      never adds them) and a non-seat0 ID_SEAT, no logind uaccess ACL;
+#   2. gives them to the slot alone: OWNER root, GROUP = the slot's private
+#      host subgid, MODE 0660. The desktop user (and the desktop's Steam) is
+#      not in that group; the other slot has a different group.
+#
+# Slot group = container gid OC_SLOT_GID (run.sh) mapped by
+# --userns=keep-id for user nicolas with subgid 100000:65536. udev needs
+# names, so the human creates one system group per slot with that host gid
+# (no members; only the slot's processes carry it, through the user namespace):
+#   oc-slot-a   2001 -> 102000      oc-slot-b   2002 -> 102001
+#   oc-probe-p  2003 -> 102002      oc-probe-q  2004 -> 102003
+# Re-check with: podman run --rm --userns=keep-id --group-add 2001 ... and
+# grep Groups /proc/<pid>/status (see the report) if /etc/subgid changes.
+#
+# Order matters: 72 runs after 70-uaccess.rules (which tags every joystick
+# "uaccess" = ACL for the desktop user) and 71-podstage-input-owner.rules
+# (OWNER="nicolas"), and before 73-seat-late.rules (which applies uaccess
+# and the default seat). ":=" makes OWNER/GROUP/MODE final, so later files
+# (99-podstage-virtual-inputs.rules MODE="0600") cannot change them.
+
+# HID_PHYS lives on the hid parent; copy it down to input, event and hidraw.
+SUBSYSTEM=="input", KERNEL=="input*", SUBSYSTEMS=="hid", IMPORT{parent}="HID_PHYS"
+SUBSYSTEM=="input", KERNEL=="event*", IMPORT{parent}="HID_PHYS"
+SUBSYSTEM=="hidraw", IMPORT{parent}="HID_PHYS"
+
+# Which slot (uinput devices: phys attribute; uhid devices: HID_PHYS).
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-steam-a", ENV{OC_SLOT}="oc-steam-a"
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-steam-b", ENV{OC_SLOT}="oc-steam-b"
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-probe-p", ENV{OC_SLOT}="oc-probe-p"
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-probe-q", ENV{OC_SLOT}="oc-probe-q"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-steam-a", ENV{OC_SLOT}="oc-steam-a"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-steam-b", ENV{OC_SLOT}="oc-steam-b"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-probe-p", ENV{OC_SLOT}="oc-probe-p"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-probe-q", ENV{OC_SLOT}="oc-probe-q"
+
+# 1. Never the desktop.
+ENV{OC_SLOT}=="?*", ENV{LIBINPUT_IGNORE_DEVICE}="1", ENV{ID_SEAT}="seat_opencon", TAG-="uaccess"
+
+# 2. Only its slot.
+ENV{OC_SLOT}=="oc-steam-a", OWNER:="root", GROUP:="oc-slot-a", MODE:="0660"
+ENV{OC_SLOT}=="oc-steam-b", OWNER:="root", GROUP:="oc-slot-b", MODE:="0660"
+ENV{OC_SLOT}=="oc-probe-p", OWNER:="root", GROUP:="oc-probe-p", MODE:="0660"
+ENV{OC_SLOT}=="oc-probe-q", OWNER:="root", GROUP:="oc-probe-q", MODE:="0660"
+
+# A tagged device whose slot is not listed above: nobody but root.
+ENV{OC_SLOT}=="", SUBSYSTEM=="input", ATTRS{phys}=="*@oc-*", OWNER:="root", GROUP:="root", MODE:="0600", ENV{LIBINPUT_IGNORE_DEVICE}="1"

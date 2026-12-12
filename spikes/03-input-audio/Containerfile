@@ -1,0 +1,23 @@
+# Spike T3 (throwaway): the T2 Steam slot plus audio supervision, input
+# options and two small tools. Thin layer: the T2 image stays as is.
+#
+# Builder stage only compiles the input probe and the device-tag shim, so no
+# compiler ends up in the slot image.
+FROM docker.io/library/archlinux:latest AS build
+RUN pacman -Sy --noconfirm --needed gcc linux-api-headers libx11 && pacman -Scc --noconfirm
+COPY probe/ /src/
+RUN gcc -O2 -Wall -Wextra -o /out-oc-input-probe /src/oc-input-probe.c \
+    && gcc -O2 -Wall -Wextra -shared -fPIC -o /out-oc-devtag.so /src/oc-devtag.c -ldl \
+    && gcc -O2 -Wall -Wextra -o /out-oc-xkeylog /src/oc-xkeylog.c -lX11
+
+FROM localhost/open-console-steam:spike
+USER root
+COPY --from=build /out-oc-input-probe /usr/local/bin/oc-input-probe
+COPY --from=build /out-oc-devtag.so /usr/local/lib/oc-devtag.so
+COPY --from=build /out-oc-xkeylog /usr/local/bin/oc-xkeylog
+COPY root-entrypoint.sh /usr/local/bin/steam-slot-root
+COPY entrypoint.sh /usr/local/bin/steam-slot-entrypoint
+COPY input-broker.sh /usr/local/bin/oc-input-broker
+RUN chmod 0755 /usr/local/bin/oc-input-broker /usr/local/bin/steam-slot-root /usr/local/bin/steam-slot-entrypoint /usr/local/bin/oc-input-probe /usr/local/bin/oc-xkeylog
+WORKDIR /home/player
+ENTRYPOINT ["/usr/local/bin/steam-slot-root"]

@@ -1,0 +1,11 @@
+# Spike T3 (throwaway): a Moonlight client in a container, used only to make
+# a slot's Sunshine create its virtual input devices without a phone.
+# moonlight-qt runs inside its own headless labwc; keys are typed into its
+# window with wtype. Never paired with slots a/b (only the probe slot p).
+FROM docker.io/library/archlinux:latest
+RUN pacman -Syu --noconfirm --needed labwc moonlight-qt qt6-wayland wtype ttf-dejavu mesa \
+    && pacman -Scc --noconfirm \
+    && (setcap -r /usr/bin/labwc 2>/dev/null || true)
+COPY entrypoint.sh /usr/local/bin/moonlight-probe
+RUN chmod 0755 /usr/local/bin/moonlight-probe
+ENTRYPOINT ["/usr/local/bin/moonlight-probe"]
