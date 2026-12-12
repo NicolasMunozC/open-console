@@ -26,7 +26,7 @@ Missing: sunshine, moonlight, pnpm.
 | T2 | S1, S6 | inline + human | second Steam account, interactive logins | done (library update finding) | 469e89c |
 | T3 | S3 | inline + human | two gamepads, listening to audio | done (needs host udev rule) | 2b58055 |
 | T4 | S4 | inline + human | a Moonlight device (phone/TV) | done (stream OK; shortcut deferred by user) | 7b484c8 |
-| T5 | S5 | inline | none | pending | |
+| T5 | S5 | inline | none | done | pending commit |
 
 - T1: container image with gamescope headless + Sunshine + NVIDIA via CDI, rootless; one slot reachable on its own ports; NVENC encoding confirmed in Sunshine logs.
 - T2: two Steam sandboxes (separate HOME, OverlayFS over the real library read-only) logged into two different accounts, two different games running at once.
@@ -56,3 +56,4 @@ Missing: sunshine, moonlight, pnpm.
 - L18 (worker, T3 partial): audio works inside the slot (pipewire/wireplumber/pipewire-pulse restart loop; Sunshine sink-sunshine-stereo; host PipeWire nodes unchanged). Keyboard/mouse: no /dev/uinput in the slot, Sunshine falls back to XTest inside the slot's X server (no host device). Gamepads: /dev/uhid + oc-devtag.so (tags phys with "@<slot>") + in-container input-broker exposing only the slot's own nodes; default pad type xone (no touchpad). Virtual devices always appear in the HOST /dev/input; full isolation needs host udev rule spikes/03-input-audio/host/72-open-console-slot-input.rules + 4 system groups (root, NOT applied). Without it, ds4/ds5 touchpads and uinput devices reach Hyprland (seen briefly 4 times during probing, removed), and host Steam could open slot pads. Host already has podstage udev rules (71-podstage-*, 99-podstage-*) that make pads owned by nicolas.
 - L19 (worker): slot B's Steam again copied 4.3 GB of updates into its upper in ~1 minute (same as L15). Parent deleted it, the superseded 99-* draft rule, dangling images and the worker's /tmp scratch files; /home 18 GB free.
 - L20 (user, after installing the udev rule and groups): "si ambos funcionan independientes, ambos se escuchan independientes, y ambos controles funcionan independientes". Host check: pads root:oc-slot-a/b 660, LIBINPUT_IGNORE_DEVICE=1, each slot sees only its own event node, hyprctl no virtual devices, no Sunshine nodes in host PipeWire. B upper grew 4.3 GB again (deleted).
+- L21: T5: four reports in docs/spikes (01-04), ADR 0001 (rootless Podman) in docs/adr, plan.md updated (runtime decided, input risk resolved with host udev rule, library owner, login mode). Phase 0 exit criterion S5 met.

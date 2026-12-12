@@ -126,7 +126,7 @@ Un daemon orquesta sesiones aisladas que solo comparten el hardware
 
 ## Podman frente a Docker
 
-Recomendación: **Podman rootless**, detrás de una interfaz interna de «runtime de contenedores» para poder agregar Docker más adelante. Se confirma con el spike de la fase 0.
+Decisión (fase 0, `docs/adr/0001-container-runtime.md`): **Podman rootless**, detrás de una interfaz interna de «runtime de contenedores» para poder agregar Docker más adelante. Probado en tu PC: slot sin pantalla con NVENC, stream real a Moonlight, dos Steam con dos juegos a la vez, audio y mandos aislados por slot.
 
 | Criterio | Podman rootless | Docker (rootful) |
 | --- | --- | --- |
@@ -170,7 +170,7 @@ El riesgo mayor es correr varias instancias de Steam con cuentas distintas sobre
 | Anti-cheat (EAC, BattlEye) en contenedores y bajo Proton | Medio: algunos juegos online no corren en sandbox | Lista de compatibilidad; opción de lanzar fuera del sandbox solo en modo local |
 | 8 GB de VRAM para 2 o 3 juegos a la vez | Alto: el límite real es render y VRAM, no NVENC | Planificador con límite configurable y prioridad para la sesión local |
 | NVIDIA + gamescope headless + CDI en drivers nuevos | Medio | Fijar versiones probadas; `ocd doctor` que valide el sistema |
-| Mandos que se filtran entre sesiones | Medio | Un seat por sesión y reglas udev |
+| Mandos que se filtran entre sesiones | Resuelto en fase 0, requiere root una vez | Los dispositivos virtuales siempre aparecen en el `/dev/input` del host; una regla udev del instalador (`72-open-console-slot-input.rules`) y un grupo de sistema por slot los dejan solo para su slot e invisibles para el escritorio. Teclado y mouse van por XTest dentro del slot |
 | Un segundo dispositivo se empareja con un slot ya usado | Bajo: rompe R12 | Regla: 1 dispositivo = 1 sandbox. Cada slot tiene su propio estado de emparejamiento y la app de escritorio solo ofrece emparejar slots vacíos; un dispositivo nuevo siempre recibe un slot nuevo |
 | Perfil reservado que queda «trabado» si una sesión muere | Medio: el jugador no puede entrar | La reserva se libera cuando la sesión se cierra: por desconexión con vencimiento de la suspensión, por inactividad, o forzada desde la app de escritorio, que gestiona todo |
 | Sesión local y escritorio compiten por mandos y audio | Medio | Asignación explícita de dispositivos a la sesión local; devolverlos al cerrarla |
@@ -185,7 +185,7 @@ El riesgo mayor es correr varias instancias de Steam con cuentas distintas sobre
 
 - [x] GPU y distro: RTX 4060 en CachyOS
 - [x] Base del proyecto: sistema propio; podstage y Polaris como referencias
-- [ ] Runtime de contenedores: Podman rootless recomendado, se confirma tras el spike
+- [x] Runtime de contenedores: Podman rootless (ADR 0001)
 - [x] Lenguaje y stack: Rust (daemon) + Tauri 2 (app de escritorio)
 - [x] Servidor de streaming: Sunshine por slot; cliente: Moonlight sin modificar con accesos directos
 - [x] Modelo de sesión: la sesión es de la conexión y el perfil se monta adentro
