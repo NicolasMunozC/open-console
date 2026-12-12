@@ -1,0 +1,43 @@
+# Phase 0: spikes
+
+Validate the four risky premises of `plan.md` on Nicolas's PC before any product code.
+Each spike produces a report in `docs/spikes/` and, when it decides something, an ADR in `docs/adr/`. Spike scripts live in `spikes/<n>-<name>/` and are throwaway, never product code.
+
+## Specs
+
+- S1 (plan.md, Roadmap phase 0): "Dos sandboxes de Steam con cuentas distintas y dos juegos a la vez"
+- S2 (plan.md, Roadmap phase 0): "Podman rootless con gamescope headless + Sunshine por slot + NVENC"
+- S3 (plan.md, Roadmap phase 0): "aislamiento de mandos y audio"
+- S4 (plan.md, Roadmap phase 0): "acceso directo de Moonlight que entra a una app con un toque"
+- S5 (plan.md, Roadmap phase 0 exit): "Los cuatro spikes documentados y decisión de runtime tomada"
+- S6 (plan.md, Principios): "El escritorio es sagrado. Ninguna sesión toma la pantalla, el audio ni la entrada del escritorio" — spikes must not modify the real Steam library, the desktop's Steam login, or the desktop audio/input; the real library is mounted read-only (OverlayFS lower layer).
+
+## Environment (observed 2026-12-12)
+
+CachyOS rolling, Hyprland (Wayland); RTX 4060 8 GB, driver 620.85.02; 12 CPUs, 15 GB RAM.
+podman 6.2.1 rootless (netavark, cgroup v2), subuid 100000:65536; docker 29.10.1 active; nvidia-container-toolkit 1.20.2 with CDI at /etc/cdi/nvidia.yaml; gamescope 3.17.0; steam 1.0.0.87; pipewire 1.6.12; /dev/uinput group input (user in input? no: user groups are sys network nopasswdlogin rfkill users video storage lp audio wheel; uinput has an ACL "+").
+Missing: sunshine, moonlight, pnpm.
+
+## Tasks
+
+| ID | Specs | Route | Human needed | Status | Commit |
+| --- | --- | --- | --- | --- | --- |
+| T1 | S2, S6 | inline | none | done (core; streaming in T4) | pending commit |
+| T2 | S1, S6 | inline + human | second Steam account, interactive logins | pending | |
+| T3 | S3 | inline + human | two gamepads, listening to audio | pending | |
+| T4 | S4 | inline + human | a Moonlight device (phone/TV) | pending | |
+| T5 | S5 | inline | none | pending | |
+
+- T1: container image with gamescope headless + Sunshine + NVIDIA via CDI, rootless; one slot reachable on its own ports; NVENC encoding confirmed in Sunshine logs.
+- T2: two Steam sandboxes (separate HOME, OverlayFS over the real library read-only) logged into two different accounts, two different games running at once.
+- T3: two slots running; each gamepad and audio stream reaches only its own slot and never the desktop.
+- T4: Moonlight paired to one slot; a shortcut to the "Open Console" app starts the stream in one tap; a second device cannot use that slot.
+- T5: reports for T1-T4, ADR 0001 container runtime decision, plan.md updated.
+
+## Log
+
+- L1 (user, 2026-12-12, answering "¿Arrancamos?" after the four phase-0 spikes were proposed): "ok"
+- L2: Environment inventory observed (see Environment). An accidental `steam --version` during the inventory started a Steam instance; it was stopped (kill -TERM of that pid) and no Steam process remained.
+- L3: Repository already existed (origin github.com/NicolasMunozC/open-console); work on branch feat/phase-0-spikes; plan rewrite committed as e7537a8.
+- L4: Power cut mid-session; PC rebooted. Branch, files and image survived. Someone edited the Containerfile during the cut (added `openssl` and an `ldd` missing-library guard); guard kept, package corrected to `openssl-3`.
+- L5: T1 verified: rootless slot with headless labwc, Sunshine wlr capture at 1920x1080, h264/hevc/av1_nvenc found, own ports 48984/48989/48990/49010, web UI 401. Report: docs/spikes/01-slot-container.md. gamescope nesting moved to T2; WirePlumber not running (T3).

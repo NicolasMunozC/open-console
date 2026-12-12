@@ -1,0 +1,31 @@
+# Spike T1 (throwaway): one console slot in a rootless container.
+# labwc runs headless (wlroots), Sunshine captures it via wlr-screencopy and
+# encodes with NVENC; NVIDIA userspace is injected from the host through CDI.
+FROM docker.io/library/archlinux:latest
+
+ARG SUNSHINE_PKG=https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/sunshine-2026.914.233613-1-x86_64.pkg.tar.zst
+
+RUN pacman -Syu --noconfirm --needed \
+        labwc wlr-randr gamescope vulkan-tools mesa-utils \
+        pipewire wireplumber pipewire-pulse dbus \
+        procps-ng iproute2 openssl-3 \
+    && curl -fsSL -o /tmp/sunshine.pkg.tar.zst "$SUNSHINE_PKG" \
+    && pacman -U --noconfirm /tmp/sunshine.pkg.tar.zst \
+    && rm /tmp/sunshine.pkg.tar.zst \
+    && ! ldd /usr/sbin/sunshine | grep 'not found' \
+    && pacman -Scc --noconfirm
+
+# Rootless containers cannot grant file capabilities; exec fails with EPERM.
+# cap_sys_nice (scheduling priority) and cap_sys_admin (KMS capture) are not
+# needed: the slot captures via wlr-screencopy.
+RUN setcap -r /usr/sbin/labwc && setcap -r /usr/sbin/sunshine
+
+# Player user; run with --userns=keep-id so uid 1000 maps to the host user.
+RUN useradd -m -u 1000 -G input,video,audio player
+
+COPY entrypoint.sh /usr/local/bin/slot-entrypoint
+RUN chmod 0755 /usr/local/bin/slot-entrypoint
+
+USER player
+WORKDIR /home/player
+ENTRYPOINT ["/usr/local/bin/slot-entrypoint"]
