@@ -24,7 +24,7 @@ Missing: sunshine, moonlight, pnpm.
 | --- | --- | --- | --- | --- | --- |
 | T1 | S2, S6 | inline | none | done (core; streaming in T4) | 841d830 |
 | T2 | S1, S6 | inline + human | second Steam account, interactive logins | done (library update finding) | 469e89c |
-| T3 | S3 | inline + human | two gamepads, listening to audio | done (needs host udev rule) | pending commit |
+| T3 | S3 | inline + human | two gamepads, listening to audio | done (needs host udev rule) | 2b58055 |
 | T4 | S4 | inline + human | a Moonlight device (phone/TV) | done (stream OK; shortcut deferred by user) | 7b484c8 |
 | T5 | S5 | inline | none | pending | |
 
