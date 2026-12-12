@@ -28,16 +28,27 @@ pipewire & sleep 0.5
 wireplumber & pipewire-pulse &
 log "pipewire started (private, runtime dir $XDG_RUNTIME_DIR)"
 
-# Headless wlroots compositor; gamescope + Steam run as a client inside it.
-export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=1
-labwc &
+# LOGIN_MODE=1: one-time account setup. labwc runs as a window on the host
+# desktop (wayland backend, host socket mounted at HOST_WAYLAND) so the user
+# can sign in with keyboard/mouse; no Sunshine. Otherwise headless.
+LOGIN_MODE="${LOGIN_MODE:-0}"
+if [ "$LOGIN_MODE" = 1 ]; then
+    [ -S "${HOST_WAYLAND:-}" ] || { log "login mode needs HOST_WAYLAND socket"; exit 1; }
+    log "login mode: labwc as a window on the host desktop"
+    WLR_BACKENDS=wayland WAYLAND_DISPLAY="$HOST_WAYLAND" labwc &
+else
+    # Headless wlroots compositor; Steam runs as a client inside it.
+    export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=1
+    labwc &
+fi
+LABWC_PID=$!
 for _ in $(seq 50); do
     [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break
     sleep 0.2
 done
 [ -S "$XDG_RUNTIME_DIR/wayland-0" ] || { log "labwc did not create wayland-0"; exit 1; }
 export WAYLAND_DISPLAY=wayland-0
-wlr-randr --output HEADLESS-1 --custom-mode "$SLOT_RES" || log "wlr-randr failed; keeping default mode"
+[ "$LOGIN_MODE" = 1 ] || wlr-randr --output HEADLESS-1 --custom-mode "$SLOT_RES" || log "wlr-randr failed; keeping default mode"
 wlr-randr || true
 
 # Point the sandbox Steam at /library (overlay over the real steamapps) as a
@@ -91,6 +102,12 @@ fi
         sleep 3
     done
 ) &
+
+if [ "$LOGIN_MODE" = 1 ]; then
+    log "sign in to Steam in the window; close it (or ./run.sh down) when done"
+    wait "$LABWC_PID" || true
+    exit 0
+fi
 
 # Sunshine config and pairing state live in the persistent HOME.
 mkdir -p "$HOME/.config/sunshine"

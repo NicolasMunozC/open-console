@@ -83,3 +83,55 @@ Both slots are UP and at the Steam sign-in screen. Commands run from `spikes/02-
 7. **Report back.** The agent then records the evidence (`./run.sh status`, `./run.sh shot a|b`, `du -sh spikes/.state/steam-*/upper`, the before/after `stat` of the real library), restarts one slot (`./run.sh down a && ./run.sh up a`) to show that pairing and the Steam login survive, and checks `spikes/.state/steam-*/upper` for what the games wrote.
 
 Stop the slots with `./run.sh down a` / `./run.sh down b`.
+
+## Result with the human (2026-12-12)
+
+S1 met: two Steam sandboxes, two different accounts, two different games running at the same time on one RTX 4060.
+
+### Sign-in: login mode on the desktop
+
+The headless slots had no usable input (no uinput, T3) and `grim` screenshots of the Steam window came out black, so the QR could not be shown. Added `./run.sh login a|b`: the same sandbox (same HOME, same library overlay) with labwc using the wayland backend as a window on the host desktop (host Wayland socket mounted), no Sunshine. The user signed in with "Remember me"; after `./run.sh up a|b` the headless slot logged on alone:
+
+| Slot | Account (SteamID) | Observed |
+| --- | --- | --- |
+| A | <steam-account-1> | `RecvMsgClientLogOnResponse() : processing complete`, `SetLoginState: Success - OK` |
+| B | <steam-account-2> | `RecvMsgClientLogOnResponse() : processing complete` |
+
+Product implication: account sign-in is a one-time, per-profile action of the desktop app, shown as a window on the PC; remote sessions then start already logged in.
+
+### Two games at once
+
+Games were started from the login-mode windows (dialogs like "Play Valheim" and Proton setup need input that the headless slot lacks; `steam://rungameid` from outside started a session but stopped at a dialog).
+
+| Check | Observed |
+| --- | --- |
+| Slot A process | `LEGO_Worlds_DX11.EXE` under `Proton - Experimental`, `SteamLaunch AppId=332310` |
+| Slot B process | `/library/steamapps/common/Valheim/valheim.x86_64`, `SteamLaunch AppId=892970` |
+| VRAM per game | LEGO Worlds 1129 MiB, Valheim 846 MiB |
+| GPU total | 93 % utilization, 3736 / 8188 MiB, 62.9 °C (desktop included) |
+| Host | load average 11.6 (12 CPUs), RAM 7 of 15 GB |
+| Real library | stat of appmanifest_332310.acf, appmanifest_892970.acf, libraryfolders.vdf unchanged |
+
+### Finding: each sandbox's Steam updates the shared library on its own
+
+After about 15 minutes the overlay upper dirs held 18 GB: A 6.0 GB, B 12 GB.
+
+| Upper content | A | B |
+| --- | --- | --- |
+| common/ (copied-up game and runtime files) | 3.7 GB | 7.2 GB |
+| shadercache/ | 0.6 GB | 3.0 GB |
+| compatdata/ (Proton prefixes) | 1.6 GB | 1.2 GB |
+
+`common/` is not OverlayFS overhead: each sandbox's Steam ran updates by itself. B applied the Valheim update (Bundles files of 1763, 723, 545 MB); A updated SteamLinuxRuntime_4 and even Project Zomboid, which was never launched. Every write copies the whole file into that sandbox's upper layer, so each profile ends up with its own copy of updated games and the shared library stops being shared. Disk went from 20 GB to 12 GB free.
+
+Consequences for the design (input for ADR and plan):
+
+- Sandboxes must not update the library. Game and runtime updates happen once, in one place (a "library owner": the desktop's Steam or a dedicated updater sandbox), and sandboxes see the result.
+- Inside sandboxes, automatic updates must be off (to verify: Steam per-app "only update when launched", download restrictions, or blocking writes to `common/`).
+- What must stay per profile: compatdata (Proton prefixes with saves) and possibly shadercache; these are expected to grow per profile.
+- A game whose library copy is outdated may refuse to launch until updated; the owner must keep the library current.
+
+### Other observations
+
+- `grim` captures of the Xwayland Steam window are black; the Moonlight stream was not checked in this run.
+- Stopping the B login container needed SIGKILL after 10 s; sign-in persisted anyway.

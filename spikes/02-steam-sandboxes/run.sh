@@ -3,6 +3,7 @@
 # its own Sunshine and a private overlay over the real Steam library.
 #
 # Usage: ./run.sh build | up a|b | down a|b | logs a|b | status
+#        ./run.sh login a|b           one-time Steam sign-in in a window on this desktop
 #        ./run.sh shot a|b            screenshot of the slot output (PNG in state dir)
 #        ./run.sh launch a|b <appid>  ask the slot's Steam to run a game
 #        ./run.sh type a|b <text>     type text into the slot (virtual keyboard)
@@ -70,6 +71,29 @@ case "${1:-}" in
             $(lib32_args) \
             "$IMAGE"
         ;;
+    login)
+        slot "${2:-}"
+        host_sock="${XDG_RUNTIME_DIR:?}/${WAYLAND_DISPLAY:?}"
+        [ -S "$host_sock" ] || { echo "no host wayland socket at $host_sock" >&2; exit 1; }
+        podman container exists "$NAME" && podman stop -t 10 "$NAME" >/dev/null
+        mkdir -p "$DIR/home" "$DIR/library/steamapps" "$DIR/upper" "$DIR/work"
+        # Same HOME and library overlay as the slot; no published ports.
+        # shellcheck disable=SC2046
+        podman run -d --rm --name "$NAME-login" --hostname "$NAME" \
+            --userns=keep-id --user 0 \
+            --device nvidia.com/gpu=all \
+            --network=pasta \
+            --shm-size=1g --ulimit host \
+            -e LOGIN_MODE=1 -e HOST_WAYLAND=/tmp/host-wayland/socket \
+            -v "$host_sock:/tmp/host-wayland/socket" \
+            -v "$DIR/home:/home/player" \
+            -v "$DIR/library:/library" \
+            -v "$REAL_STEAMAPPS:/library/steamapps:O,upperdir=$DIR/upper,workdir=$DIR/work" \
+            $(lib32_args) \
+            "$IMAGE"
+        echo "Sign in in the window, then: ./run.sh down-login ${2} && ./run.sh up ${2}"
+        ;;
+    down-login) slot "${2:-}"; podman stop -t 10 "$NAME-login" ;;
     down) slot "${2:-}"; podman stop -t 10 "$NAME" ;;
     logs) slot "${2:-}"; podman logs -f "$NAME" ;;
     status)
