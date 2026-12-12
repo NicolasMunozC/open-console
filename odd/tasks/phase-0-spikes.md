@@ -44,3 +44,6 @@ Missing: sunshine, moonlight, pnpm.
 - L6: Slice boundary: e7537a8 (plan) + 841d830 (T1) form slice 1 (~526 lines).
 - L7 (user): "Es que no se puede crear un acceso directo, pero eso es lo de menos. Eso lo vemos despues ,quizas si el proyecto funciona creamos nuestra propia app en un futuro."
 - L8: T4 evidence: phone paired via GET/POST /api/pin with pairing_id, HEVC NVENC 1080p ~15 Mbps stream, user reports fluid. Report docs/spikes/04-moonlight-client.md.
+- L9 (user): podstage images deleted on request ("Ok dale borralas"); own dangling spike images removed too. /home 95%, 24 GB free.
+- L10 (user answers for T2): library at default path (~/.local/share/Steam/steamapps, read-only); "Elegí vos de los instalados"; devices: "Tengo 2 celulares disponibles con moonlight y una google tv para testear".
+- L11 (parent decision): T2 games = LEGO Worlds (appid 332310, Proton) and Valheim (appid 892970, native). Slot A on port 48989 (phone 1), slot B on port 49089 (phone 2 or Google TV): one device per slot. Second account may not own these games; if so, the user picks another or uses Steam Family.
