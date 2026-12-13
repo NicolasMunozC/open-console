@@ -27,7 +27,7 @@ Missing: sunshine, moonlight, pnpm.
 | T3 | S3 | inline + human | two gamepads, listening to audio | done (needs host udev rule) | f22bfe4 |
 | T4 | S4 | inline + human | a Moonlight device (phone/TV) | done (stream OK; shortcut deferred by user) | b5cb20f |
 | T5 | S5 | inline | none | done | ee98e7f |
-| T6 | S6 | worker | none | pending | |
+| T6 | S6 | worker | none | done (hostile-slot uhid gap open) | e7ef6b8 |
 | T7 | S5, S6 | worker | none | done | 33e6971 |
 
 - T1: container image with gamescope headless + Sunshine + NVIDIA via CDI, rootless; one slot reachable on its own ports; NVENC encoding confirmed in Sunshine logs.
@@ -64,3 +64,4 @@ Missing: sunshine, moonlight, pnpm.
 - L22: History of feat/phase-0-spikes after e7537a8 rewritten before publishing (user chose "Limpiar y publicar"): SteamIDs, LAN IPs, used PINs and pairing ids replaced by placeholders; commit ids above updated to the published ones. Published: main = feat/phase-0-spikes = 3580756.
 - L23: Independent read-only review of published main 60887bb (gentle-ai-verify): privacy clean; findings 1-7 (untagged/forged uhid bypasses isolation; Sunshine web UI default creds slot/slot on LAN; missing no-new-privs and fail-open umount; login mode exposes raw Hyprland socket; oc-devtag truncation and udev catch-all gaps; overlay lower-layer updates unsupported while mounted; stale plan sections and missing LICENSE).
 - L24 (user): "En cuanto al 2, creo que despues cuando creemos la app, la idea es desde ahi configurar todo eso cuando se crea un \"slot\". lo demas dale." → T6 (hardening) and T7 (docs) opened; finding 2 deferred to slot creation in the app; findings 1, 4, 6 become phase-1 design items.
+- L25: T6 done (e7ef6b8): no-new-privileges + setpriv --bounding-set=-all --no-new-privs (player CapBnd 0, NoNewPrivs 1), fail-closed host /dev detach (forced umount failure → exit 1), oc-devtag refuses truncated tags and resets fd state, udev HID_PHYS catch-all (installed copy must be replaced with sudo), broker skips empty dev. Remaining gap: untagged/forged uhid from a hostile slot (phase 1). T7 done (33e6971).
