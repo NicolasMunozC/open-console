@@ -20,7 +20,7 @@ Risky mechanisms (mounting a profile into a running slot, the launcher UI inside
 
 | ID | Specs | Route | Human needed | Risk | Status | Commit |
 | --- | --- | --- | --- | --- | --- | --- |
-| T1 | S3, S8 | worker (spike) | none | item 2 | done (independent verify pending) | d47dc85 |
+| T1 | S3, S8 | worker (spike) | none | item 2 | done (verified) | d47dc85 |
 | T2 | S4, S9 | worker (spike) | gamepad check | none | done (Moonlight + real pad pending) | 11e0ac1 |
 | T3 | S5, S8 | worker (spike) + human | run Steam as profile B | item 1 | pending | |
 | T4 | S1, S9 | inline | none | none | done | 61c3fbe |
@@ -43,3 +43,4 @@ Risky mechanisms (mounting a profile into a running slot, the launcher UI inside
 - L3: Ordering: T1, T2 run in parallel (independent spikes, disjoint dirs, slots p and q); T3 after T1 (needs the profile mount); T4 can start any time; T5 after T1+T4; T6 after T2+T5; T7 last.
 - L4: T1 done (d47dc85): mechanism (a) per-profile child mount+pid namespace from the container root ns recommended (ADR 0002 Proposed); session PIDs unchanged across switch with a Moonlight probe connected; fail-closed rc 3/4/5; library lower unchanged. Gaps: Steam not run (graceful stop, pressure-vessel), shared netns/IPC/X11/uhid. Independent read-only verify of d47dc85 still pending (item 2). User: stop after T1/T2 and continue tomorrow.
 - L5: T2 done (11e0ac1): Tauri 2 runs fullscreen in headless labwc (Wayland native; Xwayland needs WEBKIT_DISABLE_DMABUF_RENDERER=1), NVENC found; WebKitGTK Gamepad API unreliable in slots (no udev hotplug, needs focus) → T6 uses Rust evdev reader with Tauri events; +304 MB image, ~500 MB RSS; slot needs an init (zombies under Sunshine PID 1); Moonlight keyboard reaches X11 only (inferred). Human steps pending: real Moonlight stream + real pad on slot q. Next session: independent verify of T1, then T3.
+- L6: Independent read-only verify of T1 (d47dc85): S3 and S8 met; every T1 clause proven by recorded evidence (isolation of other profiles and host /dev, X11/PipeWire/pads reach profile, switch without session restart, fail-closed rc 3/4/5, library lower unchanged, nnp=1 capbnd=0). No blockers. Follow-ups for T5+: serialize pick/stop in ocd (no lock today: TOCTOU between assert_clean and unshare, unlocked $CTL/active); shared netns/IPC/Wayland/X11 by design (a profile X client can snoop session X input); /dev/uhid visible (S10 gap); assert_clean checks only /home/player and /library/steamapps; Steam graceful stop and pressure-vessel untested (T3/T5); login mode still mounts HOME at start (T5); stop_profile may misreport an unreaped zombie parent as alive.
