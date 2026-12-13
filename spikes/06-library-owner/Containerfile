@@ -1,0 +1,15 @@
+# Spike phase-1 T3 (throwaway): the T1 profile-mount image plus the library
+# owner mechanism. Thin layer: the T1 image stays as is, these files replace
+# the in-container root tool, the mechanism-a profile setup and the profile
+# session stand-in, and add the real-Steam profile session for the human step.
+FROM localhost/open-console-profile:spike
+USER root
+COPY oc-profile /usr/local/bin/oc-profile
+COPY setup-a.sh /usr/local/lib/oc-profile/setup-a.sh
+COPY profile-game.sh /usr/local/bin/oc-profile-session
+COPY profile-steam.sh /usr/local/bin/oc-profile-steam
+RUN chmod 0755 /usr/local/bin/oc-profile /usr/local/lib/oc-profile/setup-a.sh \
+        /usr/local/bin/oc-profile-session /usr/local/bin/oc-profile-steam \
+    && mkdir -p /library/steamapps /run/oc-library-holders
+WORKDIR /
+ENTRYPOINT ["/usr/local/bin/oc-slot-root"]

@@ -1,0 +1,183 @@
+#!/bin/bash
+# Spike phase-1 T3: in-container root tool (what ocd will call with
+# `podman exec -u 0 <slot> oc-profile ...`). Built on T1's oc-profile
+# (`spikes/04-profile-mount/oc-profile`): mechanism a only -- a per-profile
+# child mount namespace + pid namespace created from R (ADR 0002 recommends
+# it) -- plus the library modes of T3 and the owner-only rule of S5/L27.
+#
+#   oc-profile pick <name> <open|owner|nonowner> <launch|update|steam>
+#                                  stop the active profile (if any), mount the
+#                                  library in that mode, start the profile
+#   oc-profile stop                kill the profile's processes, drop its holder
+#   oc-profile status              active profile, its processes, library holders
+#
+# Library modes:
+#   open      T1 baseline: one overlay lower (the shared library), every write
+#             copies the file up into the profile's upper
+#   owner     same overlay shape; only the library owner may use it (rc 7 for
+#             another profile) and only while no other holder exists (rc 6)
+#   nonowner  the owner's committed layer as an extra lower, plus a read-only
+#             overlay on steamapps/common so game files can never be written
+#
+# Actions: launch (acts as the game), update (acts as Steam applying an
+# update), steam (real Steam, human step).
+# Env: OC_SLOT_NAME (holder name), OC_LIBRARY_OWNER (default a).
+set -u
+CTL=/run/oc-ctl
+LIB=/usr/local/lib/oc-profile
+HOLDERS=/run/oc-library-holders
+SLOT=${OC_SLOT_NAME:-unknown}
+OWNER=${OC_LIBRARY_OWNER:-a}
+log() { echo "[oc-profile] $*"; }
+die() { echo "[oc-profile] $*" >&2; exit "${2:-1}"; }
+[ "$(id -u)" = 0 ] || die "must run as root of the slot user namespace" 2
+[ -e $CTL/session.pinned ] || die "slot session not started" 2
+SESSION_NS=$CTL/session.mnt   # pinned session mount ns (root-entrypoint.sh)
+GROUPS_ARG=$(cat $CTL/groups)
+
+# Profile processes are the only ones in a NESTED pid namespace: their
+# /proc/<pid>/status NSpid line has two ids as seen from the slot. (Root of
+# the slot has no CAP_SYS_PTRACE, so it cannot read /proc/<player pid>/ns/*;
+# status is world-readable.)
+profile_pids() {
+    local p
+    for p in /proc/[0-9]*; do
+        awk '/^NSpid:/{exit !(NF>=3)}' "$p/status" 2>/dev/null && echo "${p#/proc/}"
+    done
+}
+
+# Library holders: one file per (slot, profile) in a host-shared dir, so a
+# second slot sees that the library is in use. ocd owns the cross-slot part;
+# the slot only records and checks.
+holders_own_clear() { rm -f "$HOLDERS/$SLOT".* 2>/dev/null || true; }
+holders_foreign() {
+    local f
+    for f in "$HOLDERS"/*; do
+        [ -e "$f" ] || continue
+        case "${f##*/}" in "$SLOT".*) continue ;; esac
+        echo "${f##*/}"
+    done
+}
+# The owner updates the shared library, so it needs the library to itself
+# (phase-0 L27: update only when no other slot has the library mounted).
+require_exclusive() {
+    [ "$1" = owner ] || return 0
+    local h
+    h=$(holders_foreign | tr '\n' ' ')
+    [ -z "$h" ] || die "library is mounted by: $h; the owner updates only while no other slot or profile has it mounted (L27)" 6
+}
+
+stop_profile() {
+    if [ -f $CTL/active ]; then
+        local name mode action init uns
+        read -r name mode action init uns < $CTL/active
+        log "stopping profile $name (mode $mode, init pid $init)"
+        # SIGKILL to the pid-namespace init kills every process in that namespace.
+        # (Real Steam: ask it to shut down first, then this -- T5.)
+        kill -KILL "$init" 2>/dev/null
+        # The root `unshare` parent (outside the pid ns) exits after its child.
+        for _ in $(seq 50); do [ -z "$(profile_pids)" ] && ! kill -0 "$uns" 2>/dev/null && break; sleep 0.1; done
+        [ -z "$(profile_pids)" ] || die "profile $name processes still alive: $(profile_pids | tr '\n' ' ')"
+        ! kill -0 "$uns" 2>/dev/null || die "profile $name unshare parent $uns still alive"
+        rm -f $CTL/active
+        log "profile $name stopped"
+    else
+        log "no active profile"
+    fi
+    holders_own_clear
+}
+
+kill_failed() { # $1 = unshare pid: undo a start that did not complete
+    kill -KILL "$1" $(profile_pids) 2>/dev/null
+    for _ in $(seq 50); do [ -z "$(profile_pids)" ] && break; sleep 0.1; done
+    holders_own_clear
+}
+
+# Fail closed on stray state: profile processes nobody tracks, or a profile
+# mount left in the session namespace. Only the neutral tmpfs may be on
+# /home/player in P and nothing on /library/steamapps.
+assert_clean() {
+    [ -z "$(profile_pids)" ] || die "untracked profile processes alive: $(profile_pids | tr '\n' ' '); refusing" 5
+    local n
+    n=$(nsenter --mount=$SESSION_NS -- awk '$5=="/home/player" || $5=="/library/steamapps"' /proc/self/mountinfo | wc -l)
+    [ "$n" = 1 ] || die "session namespace has $n mounts on /home/player + /library/steamapps (expected only the neutral HOME); refusing" 5
+}
+
+wait_started() { # $1 = unshare pid, $2 = name, $3 = mode, $4 = action
+    local uns=$1 init="" rc
+    for _ in $(seq 100); do
+        [ -e $CTL/ready ] && break
+        if ! kill -0 "$uns" 2>/dev/null; then
+            wait "$uns"; rc=$?
+            sed 's/^/  | /' $CTL/profile.log >&2
+            kill_failed "$uns"
+            die "profile $2 setup failed (rc $rc); no profile process started" 4
+        fi
+        sleep 0.1
+    done
+    [ -e $CTL/ready ] || { kill_failed "$uns"; die "profile $2 setup timed out" 4; }
+    # Started = the pid-ns init (the unshare child; it may not exist yet) is
+    # the profile session, dropped to the player.
+    for _ in $(seq 50); do
+        init=$(pgrep -P "$uns" | head -1)
+        if [ -n "$init" ] && grep -q '^Uid:\s*1000\s' /proc/"$init"/status 2>/dev/null \
+            && grep -q '^NoNewPrivs:\s*1' /proc/"$init"/status \
+            && grep -q '^CapBnd:\s*0*$' /proc/"$init"/status; then
+            echo "$2 $3 $4 $init $uns" > $CTL/active
+            log "profile $2 running (mode $3, action $4): init pid $init ($(grep NSpid /proc/"$init"/status | tr -s '\t' ' '))"
+            return 0
+        fi
+        sleep 0.1
+    done
+    kill_failed "$uns"
+    sed 's/^/  | /' $CTL/profile.log >&2
+    die "profile $2 did not reach uid 1000 / no_new_privs / empty bounding set; killed" 4
+}
+
+pick() {
+    local name=${1:-} mode=${2:-} action=${3:-launch}
+    [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "bad profile name '$name'" 2
+    [[ "$mode" =~ ^(open|owner|nonowner)$ ]] || die "mode must be open, owner or nonowner" 2
+    [[ "$action" =~ ^(launch|update|steam)$ ]] || die "action must be launch, update or steam" 2
+    # Only the owner profile may mount in owner mode (S5: the first profile).
+    [ "$mode" != owner ] || [ "$name" = "$OWNER" ] \
+        || die "profile '$name' is not the library owner (owner: '$OWNER'); only it updates the library" 7
+    # Checked before stopping the active profile: a refused owner start must
+    # leave the running slot untouched.
+    require_exclusive "$mode"
+    stop_profile
+    assert_clean
+    local P=/run/oc-profiles/$name
+    [ -d "$P/home" ] && [ -d "$P/lib-upper" ] && [ -d "$P/lib-work" ] \
+        || die "profile '$name' has no home/, lib-upper/ or lib-work/ in the profile store" 3
+    rm -f $CTL/ready
+    : > $CTL/profile.log
+    echo "$mode $action" > "$HOLDERS/$SLOT.$name" || die "cannot record the library holder" 4
+    setsid unshare --mount --propagation slave --pid --fork -- \
+        $LIB/setup-a.sh "$name" "$mode" "$action" >>$CTL/profile.log 2>&1 </dev/null &
+    wait_started $! "$name" "$mode" "$action"
+}
+
+status() {
+    if [ -f $CTL/active ]; then
+        local name mode action init uns p
+        read -r name mode action init uns < $CTL/active
+        echo "active: $name mode=$mode action=$action init=$init unshare-parent=$uns"
+        for p in $(profile_pids); do
+            printf '  %s uid=%s nnp=%s capbnd=%s %s\n' "$p" \
+                "$(awk '/^Uid:/{print $2}' /proc/$p/status)" "$(awk '/^NoNewPrivs:/{print $2}' /proc/$p/status)" \
+                "$(awk '/^CapBnd:/{print $2}' /proc/$p/status)" "$(tr '\0' ' ' < /proc/$p/cmdline | cut -c1-80)"
+        done
+    else
+        echo "active: none"
+    fi
+    echo "library holders: $(ls -A $HOLDERS 2>/dev/null | tr '\n' ' ')"
+    echo "library overlay mounts in R (should be 0): $(grep -c ' /library/steamapps ' /proc/self/mountinfo)"
+}
+
+case "${1:-}" in
+    pick) shift; pick "$@" ;;
+    stop) stop_profile ;;
+    status) status ;;
+    *) die "usage: oc-profile pick <name> <open|owner|nonowner> <launch|update|steam> | stop | status" 2 ;;
+esac
