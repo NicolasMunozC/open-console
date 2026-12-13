@@ -32,7 +32,7 @@ Times in logs are UTC (host local time is UTC-3).
 | `client/` | Throwaway image `localhost/open-console-moonlight-probe:spike` with `moonlight-qt` 6.2.0 in a headless labwc. It runs in the probe slot's network namespace. Paired only with probe slot p. |
 | `run.sh` | Same commands as T2 (same HOMEs, same `:O` overlay over the real steamapps, same lib32 binds, same ports), plus `audio`, `vinput`, `audit`, `probe`, `client`, `client-up`, `client-stream`, `client-down`, and probe slots `p` (49189) and `q` (49289), which have their own HOMEs, no Steam and no library. |
 | `gamepad-matrix.sh` | Loops over Sunshine gamepad types with the probe client and writes host snapshots to `spikes/.state/input-probe/matrix.txt`. |
-| `host/72-open-console-slot-input.rules` | Host udev rule (needs root). The T3 version was installed by the user (see "Result with the human"). The T6 revision adds a catch-all for unknown slot tags and must replace the installed copy (see "Review follow-up (T6)"). |
+| `host/72-open-console-slot-input.rules` | Host udev rule (needs root). The T3 version was installed by the user (see "Result with the human"). The T6 revision adds a catch-all for unknown slot tags; the user installed it (byte-identical to the repo copy, checked with `cmp`). |
 
 Input modes (`run.sh` env): `INPUT=uhid` (default) passes `--device /dev/uhid` only. `INPUT=all` adds `/dev/uinput`, and is for tests only. `INPUT=none` is the T2 behaviour. `DEVTAG=1` and `BROKER=1` are the defaults. The broker adds `--cap-add SYS_ADMIN` (this user namespace only) and `-v /dev:/run/oc-host-dev:ro`. `SLOT_GAMEPAD` defaults to `xone`. Per-slot groups: a=2001, b=2002, p=2003, q=2004 (container gids).
 
@@ -225,7 +225,7 @@ Observed checks (probe slot p, no client, `STEAM=0`):
 - Sunshine: `Found H.264 encoder: h264_nvenc`, `Found HEVC encoder: hevc_nvenc`, `Found AV1 encoder: av1_nvenc`. `Failed to gain CAP_SYS_ADMIN` is the T1 message (KMS only, unused).
 - Forced failure: a fake `umount` that exits 32 gives `[slot] cannot detach the host /dev view …; refusing to start the player session`, container exit 1. A fake `umount` that exits 0 without unmounting gives `[slot] host /dev view still visible after umount; …`, exit 1.
 
-The installed rule must be replaced by a human (root):
+The user installed this revision (root); `cmp` against the repo copy is silent. Command used:
 
 ```sh
 sudo install -m 644 spikes/03-input-audio/host/72-open-console-slot-input.rules /etc/udev/rules.d/72-open-console-slot-input.rules && sudo udevadm control --reload
