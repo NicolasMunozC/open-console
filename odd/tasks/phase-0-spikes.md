@@ -23,10 +23,10 @@ Missing: sunshine, moonlight, pnpm.
 | ID | Specs | Route | Human needed | Status | Commit |
 | --- | --- | --- | --- | --- | --- |
 | T1 | S2, S6 | inline | none | done (core; streaming in T4) | 841d830 |
-| T2 | S1, S6 | inline + human | second Steam account, interactive logins | done (library update finding) | 469e89c |
-| T3 | S3 | inline + human | two gamepads, listening to audio | done (needs host udev rule) | 2b58055 |
-| T4 | S4 | inline + human | a Moonlight device (phone/TV) | done (stream OK; shortcut deferred by user) | 7b484c8 |
-| T5 | S5 | inline | none | done | 79339cf |
+| T2 | S1, S6 | inline + human | second Steam account, interactive logins | done (library update finding) | 087d9d3 |
+| T3 | S3 | inline + human | two gamepads, listening to audio | done (needs host udev rule) | f22bfe4 |
+| T4 | S4 | inline + human | a Moonlight device (phone/TV) | done (stream OK; shortcut deferred by user) | b5cb20f |
+| T5 | S5 | inline | none | done | ee98e7f |
 
 - T1: container image with gamescope headless + Sunshine + NVIDIA via CDI, rootless; one slot reachable on its own ports; NVENC encoding confirmed in Sunshine logs.
 - T2: two Steam sandboxes (separate HOME, OverlayFS over the real library read-only) logged into two different accounts, two different games running at once.
@@ -47,7 +47,7 @@ Missing: sunshine, moonlight, pnpm.
 - L9 (user): podstage images deleted on request ("Ok dale borralas"); own dangling spike images removed too. /home 95%, 24 GB free.
 - L10 (user answers for T2): library at default path (~/.local/share/Steam/steamapps, read-only); "Elegí vos de los instalados"; devices: "Tengo 2 celulares disponibles con moonlight y una google tv para testear".
 - L11 (parent decision): T2 games = LEGO Worlds (appid 332310, Proton) and Valheim (appid 892970, native). Slot A on port 48989 (phone 1), slot B on port 49089 (phone 2 or Google TV): one device per slot. Second account may not own these games; if so, the user picks another or uses Steam Family.
-- L12: T2 preparation done (23f4801): oc-steam-a/b UP at Steam sign-in, pasta networking, lib32 NVIDIA bind-mounted from host, gamescope nesting failed (CEF tab killed loop) so Steam runs on labwc Xwayland; real library stat unchanged; no input in slots (T3), sign-in via QR. Awaiting human logins.
+- L12: T2 preparation done (fbcad1a): oc-steam-a/b UP at Steam sign-in, pasta networking, lib32 NVIDIA bind-mounted from host, gamescope nesting failed (CEF tab killed loop) so Steam runs on labwc Xwayland; real library stat unchanged; no input in slots (T3), sign-in via QR. Awaiting human logins.
 - L13 (user): "Lo que me acuerdo es que podstage lo maneja en modo que logeo aqui en pc y despues hace el remoto o algo asi" → added `run.sh login a|b` (sandbox as a window on the desktop for one-time sign-in). Both accounts signed in; headless slots then logged on alone (A <steam-account-1>, B <steam-account-2>).
 - L14: S1 verified: LEGO Worlds (Proton) in A and Valheim (native) in B running at once; VRAM 1129 + 846 MiB; GPU 93 %, 3736/8188 MiB. Real library stat unchanged.
 - L15: Finding: each sandbox's Steam updated the shared library by itself (Valheim update in B, SteamLinuxRuntime_4 and Project Zomboid in A); upper dirs reached 18 GB; disk 12 GB free. Both sandboxes shut down. Design input: one library owner updates; sandboxes never update.
@@ -57,3 +57,4 @@ Missing: sunshine, moonlight, pnpm.
 - L19 (worker): slot B's Steam again copied 4.3 GB of updates into its upper in ~1 minute (same as L15). Parent deleted it, the superseded 99-* draft rule, dangling images and the worker's /tmp scratch files; /home 18 GB free.
 - L20 (user, after installing the udev rule and groups): "si ambos funcionan independientes, ambos se escuchan independientes, y ambos controles funcionan independientes". Host check: pads root:oc-slot-a/b 660, LIBINPUT_IGNORE_DEVICE=1, each slot sees only its own event node, hyprctl no virtual devices, no Sunshine nodes in host PipeWire. B upper grew 4.3 GB again (deleted).
 - L21: T5: four reports in docs/spikes (01-04), ADR 0001 (rootless Podman) in docs/adr, plan.md updated (runtime decided, input risk resolved with host udev rule, library owner, login mode). Phase 0 exit criterion S5 met.
+- L22: History of feat/phase-0-spikes after e7537a8 rewritten before publishing (user chose "Limpiar y publicar"): SteamIDs, LAN IPs, used PINs and pairing ids replaced by placeholders; commit ids above updated to the published ones. Published: main = feat/phase-0-spikes = 3580756.
