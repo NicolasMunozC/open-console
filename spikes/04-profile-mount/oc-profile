@@ -1,0 +1,166 @@
+#!/bin/bash
+# Spike phase-1 T1: in-container root tool (stand-in for what ocd calls with
+# `podman exec -u 0 <slot> oc-profile ...`). Runs in R (podman --init makes
+# `podman exec` land in the container's first mount namespace).
+#
+#   oc-profile pick <name> [a|b]   stop the active profile (if any), mount
+#                                  <name>, start its processes; exit 0 only
+#                                  when the profile session runs as uid 1000
+#   oc-profile stop                kill the profile's processes, unmount
+#   oc-profile status              active profile and its processes
+#
+# Mechanisms:
+#   a  per-profile child mount namespace (slave of R) + pid namespace; the
+#      profile HOME and library overlay are mounted only there (setup-a.sh)
+#   b  detached mounts (open_tree / fsmount) moved into the session namespace
+#      P (oc-mvmount); the profile processes run in P, in their own pid ns
+# Env: OC_FAULT=<step> injects a failure: a: proc|tmp|home|library|detach|drop;
+#      b: home|library.
+set -u
+CTL=/run/oc-ctl
+LIB=/usr/local/lib/oc-profile
+log() { echo "[oc-profile] $*"; }
+die() { echo "[oc-profile] $*" >&2; exit "${2:-1}"; }
+[ "$(id -u)" = 0 ] || die "must run as root of the slot user namespace" 2
+[ -e $CTL/session.pinned ] || die "slot session not started" 2
+SESSION_NS=$CTL/session.mnt   # pinned session mount ns (root-entrypoint.sh)
+GROUPS_ARG=$(cat $CTL/groups)
+
+# Profile processes are the only ones in a NESTED pid namespace: their
+# /proc/<pid>/status NSpid line has two ids as seen from the slot. (Root of
+# the slot has no CAP_SYS_PTRACE, so it cannot read /proc/<player pid>/ns/*;
+# status is world-readable.)
+profile_pids() {
+    local p
+    for p in /proc/[0-9]*; do
+        awk '/^NSpid:/{exit !(NF>=3)}' "$p/status" 2>/dev/null && echo "${p#/proc/}"
+    done
+}
+
+stop_profile() {
+    [ -f $CTL/active ] || { log "no active profile"; return 0; }
+    local name mech init uns
+    read -r name mech init uns < $CTL/active
+    log "stopping profile $name (mech $mech, init pid $init)"
+    # SIGKILL to the pid-namespace init kills every process in that namespace.
+    # (Real Steam: ask it to shut down first, then this.)
+    kill -KILL "$init" 2>/dev/null
+    # The root `unshare` parent (outside the pid ns) exits after its child.
+    for _ in $(seq 50); do [ -z "$(profile_pids)" ] && ! kill -0 "$uns" 2>/dev/null && break; sleep 0.1; done
+    [ -z "$(profile_pids)" ] || die "profile $name processes still alive: $(profile_pids | tr '\n' ' ')"
+    ! kill -0 "$uns" 2>/dev/null || die "profile $name unshare parent $uns still alive"
+    if [ "$mech" = b ]; then
+        # Not lazy: EBUSY here would mean something still uses the profile view.
+        nsenter --mount=$SESSION_NS -- umount /library/steamapps || die "umount library in session ns failed"
+        nsenter --mount=$SESSION_NS -- umount /home/player || die "umount HOME in session ns failed"
+    fi
+    # Mechanism a: the profile mount namespace had only these members (the
+    # pid-ns processes and the unshare parent), so it is gone with its mounts.
+    rm -f $CTL/active
+    log "profile $name stopped"
+}
+
+kill_failed() { # $1 = unshare pid, $2 = mech: undo a start that did not complete
+    kill -KILL "$1" $(profile_pids) 2>/dev/null
+    for _ in $(seq 50); do [ -z "$(profile_pids)" ] && break; sleep 0.1; done
+    if [ "$2" = b ]; then
+        nsenter --mount=$SESSION_NS -- umount /library/steamapps 2>/dev/null
+        nsenter --mount=$SESSION_NS -- umount /home/player 2>/dev/null
+    fi
+}
+
+# Fail closed on stray state: profile processes nobody tracks, or a profile
+# mount left in the session namespace. Only the neutral tmpfs may be on
+# /home/player in P and nothing on /library/steamapps.
+assert_clean() {
+    [ -z "$(profile_pids)" ] || die "untracked profile processes alive: $(profile_pids | tr '\n' ' '); refusing" 5
+    local n
+    n=$(nsenter --mount=$SESSION_NS -- awk '$5=="/home/player" || $5=="/library/steamapps"' /proc/self/mountinfo | wc -l)
+    [ "$n" = 1 ] || die "session namespace has $n mounts on /home/player + /library/steamapps (expected only the neutral HOME); refusing" 5
+}
+
+wait_started() { # $1 = unshare pid (our child), $2 = name, $3 = mech
+    local uns=$1 init="" rc
+    for _ in $(seq 100); do
+        [ -e $CTL/ready ] && break
+        if ! kill -0 "$uns" 2>/dev/null; then
+            wait "$uns"; rc=$?
+            sed 's/^/  | /' $CTL/profile.log >&2
+            die "profile $2 setup failed (rc $rc); no profile process started" 4
+        fi
+        sleep 0.1
+    done
+    [ -e $CTL/ready ] || { kill_failed "$uns" "$3"; die "profile $2 setup timed out" 4; }
+    # Started = the pid-ns init (the unshare child; it may not exist yet) is
+    # the profile session, dropped to the player.
+    for _ in $(seq 50); do
+        init=$(pgrep -P "$uns" | head -1)
+        if [ -n "$init" ] && grep -q '^Uid:\s*1000\s' /proc/"$init"/status 2>/dev/null \
+            && grep -q '^NoNewPrivs:\s*1' /proc/"$init"/status \
+            && grep -q '^CapBnd:\s*0*$' /proc/"$init"/status; then
+            echo "$2 $3 $init $uns" > $CTL/active
+            log "profile $2 running (mech $3): init pid $init ($(grep NSpid /proc/"$init"/status | tr -s '\t' ' '))"
+            return 0
+        fi
+        sleep 0.1
+    done
+    kill_failed "$uns" "$3"
+    sed 's/^/  | /' $CTL/profile.log >&2
+    die "profile $2 did not reach uid 1000 / no_new_privs / empty bounding set; killed" 4
+}
+
+pick() {
+    local name=${1:-} mech=${2:-a}
+    [[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "bad profile name '$name'" 2
+    [[ "$mech" =~ ^[ab]$ ]] || die "mechanism must be a or b" 2
+    stop_profile
+    assert_clean
+    local P=/run/oc-profiles/$name
+    [ -d "$P/home" ] && [ -d "$P/lib-upper" ] && [ -d "$P/lib-work" ] \
+        || die "profile '$name' has no home/, lib-upper/ or lib-work/ in the profile store" 3
+    rm -f $CTL/ready
+    : > $CTL/profile.log
+    if [ "$mech" = a ]; then
+        setsid unshare --mount --propagation slave --pid --fork -- \
+            $LIB/setup-a.sh "$name" >>$CTL/profile.log 2>&1 </dev/null &
+        wait_started $! "$name" a
+        return
+    fi
+    # Mechanism b.
+    if [ "${OC_FAULT:-}" = home ] || ! $LIB/oc-mvmount bind "$P/home" $SESSION_NS /home/player; then
+        die "mount of HOME into the session ns failed; no profile process started" 4
+    fi
+    if [ "${OC_FAULT:-}" = library ] || ! $LIB/oc-mvmount overlay /run/oc-library "$P/lib-upper" "$P/lib-work" $SESSION_NS /library/steamapps; then
+        nsenter --mount=$SESSION_NS -- umount /home/player
+        die "library overlay into the session ns failed (HOME rolled back); no profile process started" 4
+    fi
+    nsenter --mount=$SESSION_NS -- grep -q "/profiles/$name/home /home/player " /proc/self/mountinfo \
+        || { nsenter --mount=$SESSION_NS -- umount /library/steamapps /home/player; die "HOME not visible in the session ns" 4; }
+    echo ok > $CTL/ready
+    # shellcheck disable=SC2086
+    setsid nsenter --mount=$SESSION_NS -- unshare --pid --fork -- \
+        setpriv --reuid=1000 --regid=1000 $GROUPS_ARG --inh-caps=-all --bounding-set=-all --no-new-privs \
+        env -i HOME=/home/player USER=player LOGNAME=player PATH=/usr/local/bin:/usr/bin:/bin \
+        LANG=C.UTF-8 DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/tmp/xdg-player \
+        OC_PROFILE="$name" OC_MECH=b /usr/local/bin/oc-profile-session >>$CTL/profile.log 2>&1 </dev/null &
+    wait_started $! "$name" b
+}
+
+status() {
+    [ -f $CTL/active ] || { echo "active: none"; return 0; }
+    local name mech init uns p
+    read -r name mech init uns < $CTL/active
+    echo "active: $name mech=$mech init=$init unshare-parent=$uns"
+    for p in $(profile_pids); do
+        printf '  %s uid=%s nnp=%s capbnd=%s %s\n' "$p" \
+            "$(awk '/^Uid:/{print $2}' /proc/$p/status)" "$(awk '/^NoNewPrivs:/{print $2}' /proc/$p/status)" \
+            "$(awk '/^CapBnd:/{print $2}' /proc/$p/status)" "$(tr '\0' ' ' < /proc/$p/cmdline | cut -c1-80)"
+    done
+}
+
+case "${1:-}" in
+    pick) shift; pick "$@" ;;
+    stop) stop_profile ;;
+    status) status ;;
+    *) die "usage: oc-profile pick <name> [a|b] | stop | status" 2 ;;
+esac

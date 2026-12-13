@@ -1,0 +1,18 @@
+# Spike phase-1 T1 (throwaway): one slot whose session (Sunshine, labwc,
+# private PipeWire, input broker) starts with NO profile, and an in-container
+# root tool that mounts a profile's HOME (+ a per-profile library overlay)
+# later and starts that profile's processes. Thin layer over the T3 image
+# (broker, oc-devtag.so, oc-xkeylog, oc-input-probe come from it).
+FROM localhost/open-console-input:spike
+USER root
+COPY root-entrypoint.sh /usr/local/bin/oc-slot-root
+COPY session.sh /usr/local/bin/oc-slot-session
+COPY oc-profile /usr/local/bin/oc-profile
+COPY profile-setup-a.sh /usr/local/lib/oc-profile/setup-a.sh
+COPY oc-mvmount.py /usr/local/lib/oc-profile/oc-mvmount
+COPY profile-session.sh /usr/local/bin/oc-profile-session
+RUN chmod 0755 /usr/local/bin/oc-slot-root /usr/local/bin/oc-slot-session /usr/local/bin/oc-profile \
+        /usr/local/lib/oc-profile/setup-a.sh /usr/local/lib/oc-profile/oc-mvmount /usr/local/bin/oc-profile-session \
+    && mkdir -p /library/steamapps /run/oc-profiles /run/oc-library /var/lib/oc-slot
+WORKDIR /
+ENTRYPOINT ["/usr/local/bin/oc-slot-root"]
