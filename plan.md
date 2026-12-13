@@ -209,6 +209,8 @@ Cada fase cierra con un criterio que Nicolas puede probar en su PC.
 
 ## Pendientes de diseño para la fase 1
 
+**Decisiones de Nicolas (fase 0, L27):** el dueño de la biblioteca es el primer slot/perfil y actualiza solo cuando ningún otro slot la tiene montada; los mandos siguen creándose dentro del slot (aislamiento entre slots verificado) y el caso de un slot malicioso que cree dispositivos sin marca queda como riesgo aceptado para uso doméstico, a revisar antes de publicar para terceros; el modo login y su socket restringido se diseñan junto con la UI de escritorio.
+
 La fase 0 probó el camino cooperativo; la revisión posterior dejó estos puntos abiertos, que se resuelven antes de construir encima:
 
 1. **Dispositivos de entrada fuera del alcance del slot.** Cualquier proceso del slot con `/dev/uhid` puede crear dispositivos sin etiqueta o con etiqueta falsificada. Opciones: crear los dispositivos fuera del slot (por ejemplo, un servicio del host) o validar las etiquetas en vez de confiar en ellas.
