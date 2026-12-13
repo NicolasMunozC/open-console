@@ -59,7 +59,7 @@ case "${1:-}" in
         done
         # shellcheck disable=SC2046
         podman run -d --rm --name "$NAME" --hostname "$NAME" \
-            --userns=keep-id --user 0 \
+            --userns=keep-id --user 0 --security-opt no-new-privileges \
             --device nvidia.com/gpu=all \
             --network=pasta $(publish_args "$PORT") \
             --shm-size=1g --ulimit host \
@@ -80,7 +80,7 @@ case "${1:-}" in
         # Same HOME and library overlay as the slot; no published ports.
         # shellcheck disable=SC2046
         podman run -d --rm --name "$NAME-login" --hostname "$NAME" \
-            --userns=keep-id --user 0 \
+            --userns=keep-id --user 0 --security-opt no-new-privileges \
             --device nvidia.com/gpu=all \
             --network=pasta \
             --shm-size=1g --ulimit host \

@@ -24,15 +24,15 @@ Times in logs are UTC (host local time is UTC-3).
 | --- | --- |
 | `Containerfile` | Adds `oc-input-probe`, `oc-devtag.so`, `oc-xkeylog`, the broker, and the new entrypoints. |
 | `entrypoint.sh` | Copy of the T2 entrypoint with these changes: `pipewire`, `wireplumber` and `pipewire-pulse` are each supervised (restart loop, log in `~/.local/state/open-console/<daemon>.log`), and WirePlumber starts only after the `pipewire-0` socket exists. `STEAM=0` skips Steam. `gamepad = $SLOT_GAMEPAD`. `DISPLAY=:0` is set for Sunshine (XTest). An optional `LD_PRELOAD` and `SUNSHINE_LOG_LEVEL` are supported. |
-| `root-entrypoint.sh` | `ldconfig` as in T2. With `OC_BROKER=1` it makes `/dev` shared, starts the broker, and runs the player session in a child mount namespace (slave) where the host `/dev` view is detached. It drops to uid 1000 with the slot's extra group `OC_SLOT_GID`. |
-| `input-broker.sh` | Runs as root inside the user namespace. Every 0.25 s it looks for event and hidraw nodes whose `phys` or `HID_PHYS` ends in `@<slot>`, bind-mounts them at the same path in the slot's `/dev`, and unmounts them when they disappear or their number is reused. |
+| `root-entrypoint.sh` | `ldconfig` as in T2. With `OC_BROKER=1` it makes `/dev` shared, starts the broker, and runs the player session in a child mount namespace (slave) where the host `/dev` view is detached. It drops to uid 1000 with the slot's extra group `OC_SLOT_GID`. Since T6 it exits non-zero if the host `/dev` view cannot be detached, and the drop clears the bounding set and sets no_new_privs. |
+| `input-broker.sh` | Runs as root inside the user namespace. Every 0.25 s it looks for event and hidraw nodes whose `phys` or `HID_PHYS` ends in `@<slot>`, bind-mounts them at the same path in the slot's `/dev`, and unmounts them as soon as the path no longer belongs to a device tagged for this slot (gone, or its number reused by another device). |
 | `probe/oc-devtag.c` | `LD_PRELOAD` for Sunshine. It appends `@$OC_SLOT_TAG` to the phys of every uinput device (`UI_SET_PHYS` / `UI_DEV_CREATE`) and uhid device (`UHID_CREATE2`). Names and ids are untouched. |
 | `probe/oc-input-probe.c` | Creates one virtual pad, keyboard, mouse, touch or uhid pad, holds it, then destroys it. It sends no key or pointer events. |
 | `probe/oc-xkeylog.c` | An X11 window that prints the key, button and motion events it receives. |
 | `client/` | Throwaway image `localhost/open-console-moonlight-probe:spike` with `moonlight-qt` 6.2.0 in a headless labwc. It runs in the probe slot's network namespace. Paired only with probe slot p. |
 | `run.sh` | Same commands as T2 (same HOMEs, same `:O` overlay over the real steamapps, same lib32 binds, same ports), plus `audio`, `vinput`, `audit`, `probe`, `client`, `client-up`, `client-stream`, `client-down`, and probe slots `p` (49189) and `q` (49289), which have their own HOMEs, no Steam and no library. |
 | `gamepad-matrix.sh` | Loops over Sunshine gamepad types with the probe client and writes host snapshots to `spikes/.state/input-probe/matrix.txt`. |
-| `host/72-open-console-slot-input.rules` | **Proposed** host udev rule (needs root, not installed). `host/99-open-console-slot-input.rules` is a superseded draft (comment only) and can be deleted. |
+| `host/72-open-console-slot-input.rules` | Host udev rule (needs root). The T3 version was installed by the user (see "Result with the human"). The T6 revision adds a catch-all for unknown slot tags and must replace the installed copy (see "Review follow-up (T6)"). |
 
 Input modes (`run.sh` env): `INPUT=uhid` (default) passes `--device /dev/uhid` only. `INPUT=all` adds `/dev/uinput`, and is for tests only. `INPUT=none` is the T2 behaviour. `DEVTAG=1` and `BROKER=1` are the defaults. The broker adds `--cap-add SYS_ADMIN` (this user namespace only) and `-v /dev:/run/oc-host-dev:ro`. `SLOT_GAMEPAD` defaults to `xone`. Per-slot groups: a=2001, b=2002, p=2003, q=2004 (container gids).
 
@@ -121,7 +121,7 @@ At the end, the audit shows only the pre-existing `ydotoold virtual device` (not
 1. **Sunshine's PS pads and every uinput device bypass name-based rules.** `ds4`/`ds5` are named `Wireless Controller` with an empty evdev phys, and the uinput keyboard and mouse are `libvirtualhid …`. Fix: the slot never gets `/dev/uinput` (keyboard and mouse use XTest), the default pad is `xone`, and devices are matched by a per-slot tag instead of by name.
 2. **All slots' devices look identical.** Every slot uses the same names, `HID_UNIQ` `…/sunshine-gamepad-0`, and phys `libvirtualhid/uhid/<vid:pid>/<n>`. Fix: the `oc-devtag.so` preload appends `@<slot>` to phys or `HID_PHYS`. Observed: `[oc-devtag] uhid CREATE phys=libvirtualhid/uhid/045e:0b20/3@oc-probe-p`. `hid-playstation` does not copy phys to its evdev children, so rules must read `HID_PHYS` from the HID parent.
 3. **Kernel devices never appear in the container.** Rootless containers cannot `mknod`, and the nodes are created after the container starts. Fix: the broker, which uses bind mounts by a namespaced root with `CAP_SYS_ADMIN`. Steam found the hot-plugged node without udev in the container.
-4. **Stale binds.** A bind keeps `major:minor`, so if the kernel reuses an event number for another slot's device, a stale bind would open it. The broker compares `major:minor` on every pass and unmounts mismatches. Residual race: up to 0.25 s.
+4. **Stale binds.** The kernel reuses event and hidraw numbers, and a reused number has the same `major:minor` (`event21` is always `13:85`). A bind of a removed device's node therefore opens whatever device gets that number next, which may belong to another slot. The bound inode keeps the old owner and group, so the host udev rule does not stop this. Comparing `major:minor` cannot detect a reuse. The real guard is the tag check: every pass re-reads phys or `HID_PHYS` and unbinds any path that is no longer this slot's. Residual window: up to one poll interval (0.25 s) plus the pass itself. A file opened through the stale node in that window stays open after the unbind, because removing a bind does not revoke open fds. Phase 1 needs an event-driven broker (udev or netlink monitor) and a revoke (`EVIOCREVOKE` on evdev) to close it.
 5. **Pairing API.** `POST /api/pin` needs `pairing_id` from `GET /api/pin` (`pairing_id must contain exactly 32 hexadecimal characters`), as in T4.
 6. **`--rm` removal is asynchronous.** An immediate `up` after `down` failed with "name already in use". `down` and `client-down` now wait.
 7. **Moonlight-qt forwards gamepad input only when its window is focused.** After one `wtype` key, events flowed. This matters for the probe client only.
@@ -201,3 +201,36 @@ Notes:
 - `ID_SEAT` ends as `seat9`, not the rule's `seat_opencon`: a later pre-existing rule (podstage) overrides it. Not seat0, so the desktop is unaffected; the product's own rule set should own seat assignment.
 - Slot B's Steam again downloaded 4.3 GB of updates into its upper layer during the test (L15, L19). Deleted after the test.
 - After stopping both slots: no Sunshine devices left in the host `/dev/input`.
+
+## Review follow-up (T6)
+
+Hardening after the independent phase-0 review (`odd/tasks/phase-0-spikes.md` L23, T6). Date: 2026-12-13 (UTC).
+
+What changed:
+
+| Area | Change |
+| --- | --- |
+| Privileges | Every slot `podman run` (T2 and T3 `up` and `login`, and the T3 `probe`) passes `--security-opt no-new-privileges`. Both `root-entrypoint.sh` drop with `setpriv --reuid=1000 --regid=1000 <groups> --inh-caps=-all --bounding-set=-all --no-new-privs`. `ldconfig`, `mount --make-shared /dev`, `unshare --mount` and the broker run before the drop and still work under no-new-privileges. Only the broker (root of the user namespace) keeps `CAP_SYS_ADMIN`. |
+| Fail closed | In the player's child mount namespace, if `umount -l /run/oc-host-dev` fails, or `/run/oc-host-dev/input` is still visible afterwards, the container exits 1 before any player process starts. |
+| `oc-devtag.c` | The shim no longer truncates. If the original phys plus `@<slot>` does not fit (64-byte uhid phys field, 128-byte uinput buffer), the create fails with `ENAMETOOLONG` and the log shows `[oc-devtag] REFUSED …`. A failed default `UI_SET_PHYS` before `UI_DEV_CREATE` also refuses the create. The uhid phys is read with `strnlen(…, 64)`, so the field may lack a NUL. Writes longer than `struct uhid_event` are still tagged. Per-fd state is cleared on `close`, `close_range` and `dup2`/`dup3`. |
+| Udev rule | A catch-all for uhid devices whose `HID_PHYS` is `*@oc-*` with no known slot (input and hidraw) sets `root:root 0600`, `LIBINPUT_IGNORE_DEVICE=1`, `ID_SEAT=seat_opencon` and `TAG-="uaccess"`. The uinput `phys` catch-all gets the same seat and uaccess handling. The header now describes the installed state. |
+| Broker | Entries with an empty `dev` file are skipped. The stale-bind rationale is corrected (Problems, item 4). |
+| `run.sh` | The subgid comment is corrected: container gid maps to host `99999 + SGID` (observed 2001 → 102000). The usage text lists slot `q`. |
+
+Observed checks (probe slot p, no client, `STEAM=0`):
+
+- `podman inspect oc-probe-p`: `SecurityOpt [no-new-privileges]`.
+- Player processes (`sunshine` as PID 1, the entrypoint, `pipewire`, `wireplumber`, `pipewire-pulse`, `labwc`): `Uid 1000`, `CapPrm/CapEff/CapInh/CapAmb 0`, `CapBnd: 0000000000000000`, `NoNewPrivs: 1`. Broker: `Uid 0`, `CapBnd 00000000802405fb`, `NoNewPrivs: 1`, in a separate mount namespace.
+- Player namespace: no `oc-host-dev` mount in `/proc/self/mountinfo`, and `/run/oc-host-dev` is empty. The broker's namespace still has the devtmpfs at `/run/oc-host-dev`.
+- Sunshine: `Found H.264 encoder: h264_nvenc`, `Found HEVC encoder: hevc_nvenc`, `Found AV1 encoder: av1_nvenc`. `Failed to gain CAP_SYS_ADMIN` is the T1 message (KMS only, unused).
+- Forced failure: a fake `umount` that exits 32 gives `[slot] cannot detach the host /dev view …; refusing to start the player session`, container exit 1. A fake `umount` that exits 0 without unmounting gives `[slot] host /dev view still visible after umount; …`, exit 1.
+
+The installed rule must be replaced by a human (root):
+
+```sh
+sudo install -m 644 spikes/03-input-audio/host/72-open-console-slot-input.rules /etc/udev/rules.d/72-open-console-slot-input.rules && sudo udevadm control --reload
+```
+
+The T2 image (`localhost/open-console-steam:spike`) still contains the old T2 `root-entrypoint.sh` until it is rebuilt (`spikes/02-steam-sandboxes/run.sh build`). The T3 image overrides that file and was rebuilt.
+
+Known remaining gap, not fixed here: **isolation is not solved against a hostile slot.** The tag comes only from the `LD_PRELOAD` on Sunshine. Any process in a slot can open the slot's `/dev/uhid` and create an UNTAGGED device, which udev treats like any other HID device and the host desktop may use. It can also create a FORGED device tagged as another slot (for example `…@oc-steam-b`), which that slot's broker then exposes and udev gives to that slot's group. The isolation shown in T3 holds only for a cooperative Sunshine. This is a phase-1 design item: the host side, not the slot, must decide which slot a device belongs to (for example a host-side device creator, or a per-slot uhid proxy). The stale-bind window of the broker (Problems, item 4) is also open.

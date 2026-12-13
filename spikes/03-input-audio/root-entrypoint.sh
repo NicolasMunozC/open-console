@@ -3,6 +3,13 @@
 # cache (run.sh bind-mounts the host 32-bit NVIDIA libs into /usr/lib32 at
 # start), optionally starts the per-slot input broker, then drops to the
 # player user (uid 1000 = host user via keep-id).
+#
+# Privileges (T6): run.sh starts the container with
+# --security-opt no-new-privileges, and the drop to the player clears the
+# inheritable and bounding capability sets and sets no_new_privs again, so
+# the player session ends with CapBnd 0 and NoNewPrivs 1. Only the broker
+# (root of this user namespace, started before the drop) keeps CAP_SYS_ADMIN
+# for its bind mounts.
 set -eu
 ldconfig || echo "[slot] ldconfig failed; 32-bit NVIDIA libs may not resolve" >&2
 
@@ -16,6 +23,7 @@ export GROUPS_ARG
 
 drop() {
     exec setpriv --reuid=1000 --regid=1000 $GROUPS_ARG --inh-caps=-all \
+        --bounding-set=-all --no-new-privs \
         env HOME=/home/player USER=player LOGNAME=player \
         /usr/local/bin/steam-slot-entrypoint "$@"
 }
@@ -29,9 +37,19 @@ if [ "${OC_BROKER:-0}" = 1 ]; then
     mount --make-shared /dev
     /usr/local/bin/oc-input-broker &
     export OC_IN_CHILD_NS=1
-    exec unshare --mount --propagation slave -- /bin/sh -c '
-        umount -l /run/oc-host-dev
+    # Fail closed: if the host /dev view cannot be detached from the player's
+    # namespace, exit non-zero before any player process starts.
+    exec unshare --mount --propagation slave -- /bin/sh -euc '
+        if ! umount -l /run/oc-host-dev; then
+            echo "[slot] cannot detach the host /dev view (/run/oc-host-dev); refusing to start the player session" >&2
+            exit 1
+        fi
+        if [ -e /run/oc-host-dev/input ]; then
+            echo "[slot] host /dev view still visible after umount; refusing to start the player session" >&2
+            exit 1
+        fi
         exec setpriv --reuid=1000 --regid=1000 $GROUPS_ARG --inh-caps=-all \
+            --bounding-set=-all --no-new-privs \
             env HOME=/home/player USER=player LOGNAME=player \
             /usr/local/bin/steam-slot-entrypoint "$@"' sh "$@"
 fi

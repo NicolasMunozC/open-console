@@ -2,11 +2,11 @@
 # Spike T3: the T2 Steam slots plus audio supervision and Moonlight input.
 # Same HOMEs and the same read-only library overlay as T2 (spikes/.state).
 #
-# Usage: ./run.sh build | up a|b|p | down a|b|p | logs a|b|p | status
+# Usage: ./run.sh build | up a|b|p|q | down a|b|p|q | logs a|b|p|q | status
 #        ./run.sh login a|b           one-time Steam sign-in in a window on this desktop
-#        ./run.sh shot a|b|p | launch a|b <appid> | type a|b <text> | key a|b <key>...
-#        ./run.sh audio a|b|p         private PipeWire state of the slot
-#        ./run.sh vinput a|b|p        GET /api/virtual-input/status
+#        ./run.sh shot a|b|p|q | launch a|b <appid> | type a|b <text> | key a|b <key>...
+#        ./run.sh audio a|b|p|q       private PipeWire state of the slot
+#        ./run.sh vinput a|b|p|q      GET /api/virtual-input/status
 #        ./run.sh audit               host view: virtual input devices, seats, Hyprland, host audio nodes
 #        ./run.sh probe <mode> <name> [probe args]   one throwaway virtual device (see probe/)
 #        ./run.sh client-build | client p <pin> | client-stream p | client-down
@@ -72,8 +72,9 @@ input_args() {
     if [ "${BROKER:-1}" = 1 ] && [ "${INPUT:-uhid}" != none ] && [ "${DEVTAG:-1}" = 1 ]; then
         printf -- '--cap-add SYS_ADMIN -v /dev:/run/oc-host-dev:ro -e OC_BROKER=1 '
     fi
-    # Per-slot supplementary group (container gid SGID = host subgid 100999+SGID),
-    # the group the proposed udev rule gives this slot's devices to.
+    # Per-slot supplementary group: container gid SGID maps to host subgid
+    # 99999+SGID with keep-id and subgid 100000:65536 (observed 2001 -> 102000,
+    # 2003 -> 102002), the group the host udev rule gives this slot's devices to.
     printf -- '-e OC_SLOT_GID=%s ' "$SGID"
 }
 
@@ -106,7 +107,7 @@ case "${1:-}" in
         fi
         # shellcheck disable=SC2046
         podman run -d --rm --name "$NAME" --hostname "$NAME" \
-            --userns=keep-id --user 0 \
+            --userns=keep-id --user 0 --security-opt no-new-privileges \
             --device nvidia.com/gpu=all \
             $(input_args) \
             --network=pasta $(publish_args "$PORT") \
@@ -127,7 +128,7 @@ case "${1:-}" in
         # Same HOME and library overlay as the slot; no published ports, no input devices.
         # shellcheck disable=SC2046
         podman run -d --rm --name "$NAME-login" --hostname "$NAME" \
-            --userns=keep-id --user 0 \
+            --userns=keep-id --user 0 --security-opt no-new-privileges \
             --device nvidia.com/gpu=all \
             --network=pasta \
             --shm-size=1g --ulimit host \
@@ -194,7 +195,7 @@ for k,v in d.items():
     probe)
         shift
         podman run --rm --name "oc-input-probe-$$" --network=none \
-            --userns=keep-id --user 1000 \
+            --userns=keep-id --user 1000 --security-opt no-new-privileges \
             --device /dev/uinput --device /dev/uhid \
             --entrypoint /usr/local/bin/oc-input-probe "$IMAGE" "$@"
         ;;

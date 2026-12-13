@@ -1,5 +1,9 @@
-# Open Console spike T3 — PROPOSED, NOT INSTALLED. Needs root; see
-# docs/spikes/03-input-audio.md "Awaiting human" for the exact commands.
+# Open Console spike T3/T6: host udev rule for the slot input devices.
+# State: the T3 version is INSTALLED on the spike PC at
+# /etc/udev/rules.d/72-open-console-slot-input.rules (by the user, L20, with
+# the four groups below). This T6 revision adds the catch-all for unknown
+# slot tags on uhid devices (HID_PHYS); the installed copy must be REPLACED
+# with this file (root), see docs/spikes/03-input-audio.md "Review follow-up (T6)".
 #
 # Each slot's Sunshine runs with oc-devtag.so, so every virtual input device
 # it creates carries "@<slot container>" at the end of its phys (uinput) or
@@ -50,5 +54,8 @@ ENV{OC_SLOT}=="oc-steam-b", OWNER:="root", GROUP:="oc-slot-b", MODE:="0660"
 ENV{OC_SLOT}=="oc-probe-p", OWNER:="root", GROUP:="oc-probe-p", MODE:="0660"
 ENV{OC_SLOT}=="oc-probe-q", OWNER:="root", GROUP:="oc-probe-q", MODE:="0660"
 
-# A tagged device whose slot is not listed above: nobody but root.
-ENV{OC_SLOT}=="", SUBSYSTEM=="input", ATTRS{phys}=="*@oc-*", OWNER:="root", GROUP:="root", MODE:="0600", ENV{LIBINPUT_IGNORE_DEVICE}="1"
+# A tagged device whose slot is not listed above (unknown or malformed
+# "@oc-*" tag): nobody but root, never the desktop. uhid devices carry the
+# tag in HID_PHYS (input and hidraw), uinput devices in the phys attribute.
+ENV{OC_SLOT}=="", SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-*", OWNER:="root", GROUP:="root", MODE:="0600", ENV{LIBINPUT_IGNORE_DEVICE}="1", ENV{ID_SEAT}="seat_opencon", TAG-="uaccess"
+ENV{OC_SLOT}=="", SUBSYSTEM=="input", ATTRS{phys}=="*@oc-*", OWNER:="root", GROUP:="root", MODE:="0600", ENV{LIBINPUT_IGNORE_DEVICE}="1", ENV{ID_SEAT}="seat_opencon", TAG-="uaccess"

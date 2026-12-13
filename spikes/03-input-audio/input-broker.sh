@@ -13,6 +13,16 @@
 # "@$OC_SLOT_TAG" (set by the oc-devtag.so preload in Sunshine). Each one is
 # bind-mounted onto an empty file at the same path in the container's /dev;
 # mounts propagate into the player's namespace (/dev is shared, child is slave).
+#
+# Stale binds: the kernel reuses event and hidraw numbers, and a reused number
+# has the SAME major:minor (event21 is always 13:85). A bind of a removed
+# device's node therefore opens whatever device gets that number next, which
+# may belong to another slot, and the inode keeps the old owner/group, so the
+# host udev rule does not stop it. The real guard is the tag check: every pass
+# re-reads the phys/HID_PHYS behind each bound path and unbinds it as soon as
+# it is not this slot's. Window: up to one poll interval (0.25 s) plus the
+# pass itself; a file opened through the stale node in that window stays open
+# after the unbind (bind removal does not revoke open fds).
 set -u
 HOST_DEV="${HOST_DEV:-/run/oc-host-dev}"
 TAG="@${OC_SLOT_TAG:?OC_SLOT_TAG not set}"
@@ -64,10 +74,14 @@ while true; do
         [ -e "$c" ] || continue
         ours "$c" || continue
         name=${c##*/}; case "$name" in event*) rel=input/$name ;; *) rel=$name ;; esac
-        want[/dev/$rel]=$(cat "$c/dev" 2>/dev/null)
+        dev=$(cat "$c/dev" 2>/dev/null) || dev=""
+        # Device vanished between the tag check and this read: skip it.
+        [ -n "$dev" ] || continue
+        want[/dev/$rel]=$dev
     done
-    # Drop nodes whose device is gone or whose number now belongs to another device
-    # (a stale bind keeps the major:minor and would open the new device).
+    # Unbind every path that is no longer a device of this slot (gone, or its
+    # number reused by another slot's device: the tag check above no longer
+    # selects it). Comparing major:minor alone would not catch a reuse.
     for dst in "${!bound[@]}"; do
         [ "${want[$dst]:-}" = "${bound[$dst]}" ] || unbind_node "$dst"
     done
