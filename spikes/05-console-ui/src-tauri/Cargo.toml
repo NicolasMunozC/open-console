@@ -1,0 +1,30 @@
+[package]
+name = "open-console-ui"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Spike 05 (throwaway): console launcher platform check (Tauri 2 in a slot)"
+
+# Own workspace root: this spike is not a member of the repo workspace.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Fallback gamepad path: read the slot's evdev nodes directly (no udev needed).
+evdev = "0.12"
+
+[features]
+# Without tauri-cli, custom-protocol must be on so the frontend is embedded
+# (otherwise Tauri expects a dev server).
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 4

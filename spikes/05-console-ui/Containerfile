@@ -1,0 +1,27 @@
+# Spike 05 (throwaway): the T3 probe slot plus a Tauri 2 console launcher.
+#
+# Stages:
+#   ui-base  T3 slot image + WebKitGTK 4.1 runtime (same pacman sync, so the
+#            builder and the slot link against identical library versions).
+#   builder  ui-base + rust/gcc; run.sh runs cargo in it with the source and a
+#            cached CARGO_HOME/target under spikes/.state/console-ui (no compiler
+#            in the slot image).
+#   final    ui-base + the app binary and the uhid test pad (from --build-context bin=...).
+FROM localhost/open-console-input:spike AS ui-base
+USER root
+RUN pacman -Sy --noconfirm --needed webkit2gtk-4.1 && pacman -Scc --noconfirm \
+    && ! ldd /usr/lib/libwebkit2gtk-4.1.so.0 | grep 'not found'
+
+FROM ui-base AS builder
+RUN pacman -S --noconfirm --needed rust gcc pkgconf && pacman -Scc --noconfirm
+
+FROM ui-base
+# --chmod at COPY time: a later RUN chmod would store the 7 MB binary twice.
+COPY --from=bin --chmod=0755 open-console-ui /usr/local/bin/open-console-ui
+COPY --from=bin --chmod=0755 oc-pad /usr/local/bin/oc-pad
+# The T3 player entrypoint stays as is; the wrapper starts the launcher next to it.
+RUN mv /usr/local/bin/steam-slot-entrypoint /usr/local/bin/steam-slot-entrypoint-t3 \
+    && ! ldd /usr/local/bin/open-console-ui | grep 'not found'
+COPY --chmod=0755 console-ui-session.sh /usr/local/bin/steam-slot-entrypoint
+WORKDIR /home/player
+ENTRYPOINT ["/usr/local/bin/steam-slot-root"]
