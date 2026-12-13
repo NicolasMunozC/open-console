@@ -20,7 +20,7 @@ Risky mechanisms (mounting a profile into a running slot, the launcher UI inside
 
 | ID | Specs | Route | Human needed | Risk | Status | Commit |
 | --- | --- | --- | --- | --- | --- | --- |
-| T1 | S3, S8 | worker (spike) | none | item 2 | pending | |
+| T1 | S3, S8 | worker (spike) | none | item 2 | done (independent verify pending) | d47dc85 |
 | T2 | S4, S9 | worker (spike) | gamepad check | none | pending | |
 | T3 | S5, S8 | worker (spike) + human | run Steam as profile B | item 1 | pending | |
 | T4 | S1, S9 | inline | none | none | done | 61c3fbe |
@@ -41,3 +41,4 @@ Risky mechanisms (mounting a profile into a running slot, the launcher UI inside
 - L1 (user): "Listo continua" — start phase 1 after the phase-0 review fixes (phase-0 doc L23-L27).
 - L2 (user, ask): after picking a profile → "Grilla propia con los juegos de Steam"; library owner → "El primer perfil (cuenta)"; reuse spike accounts → "Sí, reutilizar A y B".
 - L3: Ordering: T1, T2 run in parallel (independent spikes, disjoint dirs, slots p and q); T3 after T1 (needs the profile mount); T4 can start any time; T5 after T1+T4; T6 after T2+T5; T7 last.
+- L4: T1 done (d47dc85): mechanism (a) per-profile child mount+pid namespace from the container root ns recommended (ADR 0002 Proposed); session PIDs unchanged across switch with a Moonlight probe connected; fail-closed rc 3/4/5; library lower unchanged. Gaps: Steam not run (graceful stop, pressure-vessel), shared netns/IPC/X11/uhid. Independent read-only verify of d47dc85 still pending (item 2). User: stop after T1/T2 and continue tomorrow.
