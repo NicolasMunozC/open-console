@@ -27,12 +27,16 @@ Missing: sunshine, moonlight, pnpm.
 | T3 | S3 | inline + human | two gamepads, listening to audio | done (needs host udev rule) | f22bfe4 |
 | T4 | S4 | inline + human | a Moonlight device (phone/TV) | done (stream OK; shortcut deferred by user) | b5cb20f |
 | T5 | S5 | inline | none | done | ee98e7f |
+| T6 | S6 | worker | none | pending | |
+| T7 | S5, S6 | worker | none | pending | |
 
 - T1: container image with gamescope headless + Sunshine + NVIDIA via CDI, rootless; one slot reachable on its own ports; NVENC encoding confirmed in Sunshine logs.
 - T2: two Steam sandboxes (separate HOME, OverlayFS over the real library read-only) logged into two different accounts, two different games running at once.
 - T3: two slots running; each gamepad and audio stream reaches only its own slot and never the desktop.
 - T4: Moonlight paired to one slot; a shortcut to the "Open Console" app starts the stream in one tap; a second device cannot use that slot.
 - T5: reports for T1-T4, ADR 0001 container runtime decision, plan.md updated.
+- T6: harden the spike slots after the phase-0 review: no-new-privileges (podman --security-opt and setpriv --no-new-privs --bounding-set=-all), root-entrypoint fails closed if the host /dev view cannot be unmounted, oc-devtag refuses truncated tags and resets per-fd state on close, udev rule catch-all for untagged HID_PHYS @oc-* devices and current header, input-broker fixes (skip empty dev, correct rationale), run.sh subgid comment.
+- T7: sync docs with the review: plan.md stale sections (compositor, network, input stack, shortcut/one tap, PIN wording), ADR 0001 costs and the input-isolation claim (cooperative Sunshine only), phase-1 design items (untagged/forged uhid, restricted Wayland socket for login mode, safe library-owner updates of the overlay lower layer, per-slot web UI credentials configured by the app when a slot is created), spike report corrections, GPL-3.0 LICENSE file.
 
 ## Log
 
@@ -58,3 +62,5 @@ Missing: sunshine, moonlight, pnpm.
 - L20 (user, after installing the udev rule and groups): "si ambos funcionan independientes, ambos se escuchan independientes, y ambos controles funcionan independientes". Host check: pads root:oc-slot-a/b 660, LIBINPUT_IGNORE_DEVICE=1, each slot sees only its own event node, hyprctl no virtual devices, no Sunshine nodes in host PipeWire. B upper grew 4.3 GB again (deleted).
 - L21: T5: four reports in docs/spikes (01-04), ADR 0001 (rootless Podman) in docs/adr, plan.md updated (runtime decided, input risk resolved with host udev rule, library owner, login mode). Phase 0 exit criterion S5 met.
 - L22: History of feat/phase-0-spikes after e7537a8 rewritten before publishing (user chose "Limpiar y publicar"): SteamIDs, LAN IPs, used PINs and pairing ids replaced by placeholders; commit ids above updated to the published ones. Published: main = feat/phase-0-spikes = 3580756.
+- L23: Independent read-only review of published main 60887bb (gentle-ai-verify): privacy clean; findings 1-7 (untagged/forged uhid bypasses isolation; Sunshine web UI default creds slot/slot on LAN; missing no-new-privs and fail-open umount; login mode exposes raw Hyprland socket; oc-devtag truncation and udev catch-all gaps; overlay lower-layer updates unsupported while mounted; stale plan sections and missing LICENSE).
+- L24 (user): "En cuanto al 2, creo que despues cuando creemos la app, la idea es desde ahi configurar todo eso cuando se crea un \"slot\". lo demas dale." → T6 (hardening) and T7 (docs) opened; finding 2 deferred to slot creation in the app; findings 1, 4, 6 become phase-1 design items.
