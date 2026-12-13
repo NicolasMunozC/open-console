@@ -23,7 +23,7 @@ Risky mechanisms (mounting a profile into a running slot, the launcher UI inside
 | T1 | S3, S8 | worker (spike) | none | item 2 | pending | |
 | T2 | S4, S9 | worker (spike) | gamepad check | none | pending | |
 | T3 | S5, S8 | worker (spike) + human | run Steam as profile B | item 1 | pending | |
-| T4 | S1, S9 | inline | none | none | pending | |
+| T4 | S1, S9 | inline | none | none | done | 61c3fbe |
 | T5 | S1, S3, S6, S7, S9 | worker | none | item 2 | pending | |
 | T6 | S4, S9 | worker | none | none | pending | |
 | T7 | S2, S4, S7 | inline + human | Moonlight on the TV, one hour of play | none | pending | |
