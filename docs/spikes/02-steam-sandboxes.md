@@ -86,7 +86,7 @@ Stop the slots with `./run.sh down a` / `./run.sh down b`.
 
 ## Result with the human (2026-12-12)
 
-S1 met: two Steam sandboxes, two different accounts, two different games running at the same time on one RTX 4060.
+S1 met: two Steam sandboxes, two different accounts, two different games running at the same time on one RTX 4060. Both games ran in the login-mode containers (sandbox windows on the desktop), not in the headless slots, and the Moonlight stream was not checked (see "Two games at once").
 
 ### Sign-in: login mode on the desktop
 
@@ -99,9 +99,11 @@ The headless slots had no usable input (no uinput, T3) and `grim` screenshots of
 
 Product implication: account sign-in is a one-time, per-profile action of the desktop app, shown as a window on the PC; remote sessions then start already logged in.
 
+Caveat: login mode mounts the raw host Wayland socket (Hyprland) into the container. Anything in the sandbox can then use what Hyprland offers any client: screencopy of the desktop, virtual keyboard and pointer, and the clipboard. A restricted socket (security-context-v1 or compositor permissions) is a phase-1 design item.
+
 ### Two games at once
 
-Games were started from the login-mode windows (dialogs like "Play Valheim" and Proton setup need input that the headless slot lacks; `steam://rungameid` from outside started a session but stopped at a dialog).
+**Both games ran in the login-mode containers**, as windows on the desktop (labwc on the host Wayland socket), **not in the headless slots**, and the Moonlight stream was not checked. Running two games in headless slots while streaming is not shown by this spike. Games were started from the login-mode windows (dialogs like "Play Valheim" and Proton setup need input that the headless slot lacks; `steam://rungameid` from outside started a session but stopped at a dialog).
 
 | Check | Observed |
 | --- | --- |
@@ -130,6 +132,7 @@ Consequences for the design (input for ADR and plan):
 - Inside sandboxes, automatic updates must be off (to verify: Steam per-app "only update when launched", download restrictions, or blocking writes to `common/`).
 - What must stay per profile: compatdata (Proton prefixes with saves) and possibly shadercache; these are expected to grow per profile.
 - A game whose library copy is outdated may refuse to launch until updated; the owner must keep the library current.
+- The real library is the overlay's lower layer. OverlayFS does not support changing the lower layer while an overlay that uses it is mounted (the result is undefined). The library owner can therefore not update in place while slots run: options are to update only when no slot has the library mounted, or to use versioned snapshots of the library. Phase-1 design item.
 
 ### Other observations
 

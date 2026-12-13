@@ -22,7 +22,7 @@ Mientras tanto, el escritorio sigue funcionando sin interrupciones.
 
 **Principios**
 
-- **Orquestar, no reimplementar.** Encoder, compositor y protocolo Moonlight ya existen y están mantenidos (gamescope, Sunshine); Open Console los coordina.
+- **Orquestar, no reimplementar.** Encoder, compositor y protocolo Moonlight ya existen y están mantenidos (labwc, gamescope, Sunshine); Open Console los coordina.
 - **Un perfil = un espacio aislado.** Cuentas, partidas, configuración y prefijos de Proton viven en el perfil; la biblioteca de juegos se comparte en solo lectura.
 - **El escritorio es sagrado.** Ninguna sesión toma la pantalla, el audio ni la entrada del escritorio; solo comparten CPU, GPU y disco.
 - **Mando primero.** Todo lo que se hace en modo consola se hace con un control, sin teclado.
@@ -87,9 +87,10 @@ Un daemon orquesta sesiones aisladas que solo comparten el hardware
         v                            v                                               v
 [Slot local: este PC]         [Slot remoto: TV comedor]                      [Slot remoto: celular]
  Cualquier perfil libre       Cualquier perfil libre                         Cualquier perfil libre
- gamescope en el monitor      gamescope headless                             gamescope headless
+ gamescope en el monitor      labwc headless (Steam en Xwayland)             labwc headless (Steam en Xwayland)
  Mandos y audio del PC        Sunshine + PipeWire privado                    Sunshine + PipeWire privado
- Sin streaming                Seat de mandos propio                          Seat de mandos propio
+ Sin streaming                Mandos uhid etiquetados por slot               Mandos uhid etiquetados por slot
+                              Red propia (pasta, puertos publicados)         Red propia (pasta, puertos publicados)
         |                            |                                               |
 [Lo único compartido: GPU (render y NVENC), CPU, juegos en solo lectura vía OverlayFS]
 
@@ -100,10 +101,10 @@ Un daemon orquesta sesiones aisladas que solo comparten el hardware
 
 - **Daemon `ocd`.** Servicio systemd de usuario que arranca al iniciar sesión en el PC. Expone la API local, publica el servicio para Moonlight y crea, vigila y cierra sesiones.
 - **App de escritorio.** Una sola app con dos vistas: administración (ventana, ratón: perfiles, biblioteca, sesiones activas) y consola (pantalla completa, mando). Se inicia con el PC (R1) y es la que lanza la consola local.
-- **Perfiles.** Un perfil es un directorio con el `HOME` de su sandbox: login de Steam, config de legendary, partidas de emuladores, prefijos de Proton. Cada perfil inicia sus propias cuentas una sola vez desde la app de escritorio, que abre el sandbox como ventana en el PC («modo login», probado en fase 0); después las sesiones remotas arrancan con la sesión ya iniciada.
+- **Perfiles.** Un perfil es un directorio con el `HOME` de su sandbox: login de Steam, config de legendary, partidas de emuladores, prefijos de Proton. Cada perfil inicia sus propias cuentas una sola vez desde la app de escritorio, que abre el sandbox como ventana en el PC («modo login», probado en fase 0); después las sesiones remotas arrancan con la sesión ya iniciada. Hoy el modo login monta el socket Wayland del escritorio sin restricciones (ver «Pendientes de diseño para la fase 1»).
 - **Biblioteca unificada.** Índice de juegos con fuente (Steam, Epic, GOG, ROM, ejecutable), cómo lanzarlo y metadatos. Los archivos se comparten en solo lectura; cada perfil ve lo que sus cuentas pueden jugar.
-- **Dueño de la biblioteca.** Un único actor instala y actualiza juegos y runtimes (el Steam del escritorio o un sandbox dedicado). Los perfiles nunca actualizan: en fase 0 cada Steam de perfil actualizó la biblioteca por su cuenta y dupliqó juegos enteros en su capa (18 GB en 15 minutos). Por perfil quedan solo los prefijos de Proton (con partidas) y la caché de shaders.
-- **Gestor de sesiones.** Un contenedor por sesión con gamescope y el launcher; las remotas además con su Sunshine, su PipeWire y su seat de entrada. Asigna puertos y respeta el límite de sesiones.
+- **Dueño de la biblioteca.** Un único actor instala y actualiza juegos y runtimes (el Steam del escritorio o un sandbox dedicado). Los perfiles nunca actualizan: en fase 0 cada Steam de perfil actualizó la biblioteca por su cuenta y dupliqó juegos enteros en su capa (18 GB en 15 minutos). Por perfil quedan solo los prefijos de Proton (con partidas) y la caché de shaders. OverlayFS no admite cambiar la capa inferior mientras hay slots que la montan, así que cómo actualiza el dueño sin romper los slots queda como pendiente de diseño de la fase 1.
+- **Gestor de sesiones.** Un contenedor por sesión con su compositor y el launcher. En las remotas el compositor es labwc headless con Steam en su Xwayland (probado en fase 0; gamescope anidado en labwc falló y queda a investigar), y además cada una tiene su Sunshine, su PipeWire privado, su entrada aislada (mandos uhid etiquetados por slot, teclado y mouse por XTest dentro del slot) y su propia red (pasta) con los puertos de Sunshine publicados. Asigna puertos y respeta el límite de sesiones.
 - **Planificador de recursos.** Decide cuántas sesiones caben según GPU, VRAM y NVENC, con prioridad configurable para la sesión local.
 
 **Sesión local: un slot más, atado a este PC.** Funciona igual que una remota: abre el mismo launcher estilo consola, se elige cualquier perfil libre, y ese perfil monta su sandbox con sus cuentas y partidas. La única diferencia es la salida: en vez de video, audio y mandos virtuales aislados más Sunshine, usa los del PC (monitor, audio y mandos físicos) y no hay streaming. Usa gamescope en pantalla completa sobre el escritorio (no reemplaza la sesión gráfica), así el escritorio sigue vivo debajo y se vuelve con un botón. La regla de un perfil a la vez también la alcanza, y no toca a las sesiones remotas.
@@ -118,7 +119,7 @@ Un daemon orquesta sesiones aisladas que solo comparten el hardware
 
 **Ciclo de una sesión remota**
 
-1. El dispositivo empareja una vez su Moonlight con su slot; desde ahí el slot solo acepta ese dispositivo.
+1. El dispositivo empareja una vez su Moonlight con su slot; la app de escritorio aprueba ese emparejamiento por la API de Sunshine del slot y desde ahí el slot solo acepta ese dispositivo.
 2. En Moonlight se toca el PC y luego la app «Open Console» (dos toques). El acceso directo de un toque no existe en Moonlight Android (probado en fase 0); se pospone, con una app cliente propia como opción futura.
 3. Lo primero que se ve es nuestro launcher estilo consola con el selector de perfil; los perfiles en uso en otra sesión aparecen bloqueados.
 4. Al elegir perfil, el daemon lo reserva para esta sesión y monta el sandbox del perfil en la sesión y abre su biblioteca; el jugador lanza el juego.
@@ -134,11 +135,11 @@ Decisión (fase 0, `docs/adr/0001-container-runtime.md`): **Podman rootless**, d
 | Encaje con «el escritorio es sagrado» | Alto: una sesión comprometida no es root en el host | Menor: un error en la sesión tiene alcance de root |
 | Arranque con el PC | Servicios systemd de usuario y Quadlets, nativos | Servicio de sistema; integración de usuario menos directa |
 | GPU NVIDIA | CDI (nvidia-container-toolkit) | Runtime NVIDIA o CDI |
-| Dispositivos (uinput, `/dev/input`, `/dev/dri`) | Requiere reglas udev y permisos por usuario; más trabajo inicial | Más simple al correr como root (probable razón de Polaris) |
-| Red para streaming | `--network=host` o pasta; medir overhead | Red host directa |
+| Dispositivos de entrada (`/dev/uhid`, `/dev/input`) y GPU (`/dev/dri`, CDI) | Sin `/dev/uinput` en el slot; mandos por `/dev/uhid` con un broker dentro del contenedor; una regla udev en el host (root una vez) | Más simple al correr como root (probable razón de Polaris), pero aislar los dispositivos del escritorio igual necesita la regla udev del host |
+| Red para streaming | `--network=pasta` por slot con los puertos de Sunshine publicados (probado en fase 0); la red host compartiría con el escritorio el socket X11 abstracto del slot | Red host o bridge con puertos publicados |
 | Experiencia previa | podstage ya lo probó con este patrón | Polaris lo usa; ecosistema más grande |
 
-**A validar en el spike:** acceso a uinput y seats sin root, latencia y puertos de Sunshine con red host, NVENC vía CDI con varias sesiones a la vez.
+**Resultado de la fase 0:** mandos sin root dentro del slot (la regla udev del host sí requiere root una vez), red pasta con puertos propios por slot y dos slots transmitiendo con NVENC vía CDI a la vez. Queda medir la latencia; los límites conocidos están en «Pendientes de diseño para la fase 1».
 
 ## Stack recomendado
 
@@ -150,9 +151,9 @@ Decisión (fase 0, `docs/adr/0001-container-runtime.md`): **Podman rootless**, d
 | Contenedores | Podman rootless, una imagen «runtime» por launcher | Docker; bubblewrap | Ver sección anterior |
 | Compositor por sesión | labwc headless con Steam en su Xwayland (probado en fase 0); gamescope anidado a investigar | gamescope headless directo | gamescope anidado en labwc hizo que la UI de Steam se reiniciara en bucle (fase 0) |
 | Streaming (servidor) | Sunshine, una instancia por slot en puertos distintos (decidido) | Wolf como referencia de modelo multicliente; servidor propio en Rust como opción futura | Maduro, probado en podstage y compatible con cualquier Moonlight |
-| Streaming (cliente) | Moonlight sin modificar (PC → «Open Console»); el acceso directo de un toque no existe en Moonlight Android: se pospone y una app cliente propia queda como opción futura | Cliente propio (fork GPL) solo si los accesos directos no alcanzan | Disponible en TV, celular, Deck y PC; alternativas cerradas (Parsec, Steam Remote Play) o con más latencia (WebRTC) |
+| Streaming (cliente) | Moonlight sin modificar (PC → «Open Console»); el acceso directo de un toque no existe en Moonlight Android: se pospone y una app cliente propia queda como opción futura | Cliente propio (fork GPL), por ejemplo para entrar sin pasar por la lista de apps | Disponible en TV, celular, Deck y PC; alternativas cerradas (Parsec, Steam Remote Play) o con más latencia (WebRTC) |
 | Audio | PipeWire privado por sesión | — | Aislamiento sin tocar el audio del escritorio |
-| Entrada | uinput + reglas udev por seat | inputplumber | Los mandos de una sesión nunca llegan a otra ni al escritorio |
+| Entrada | Sin `/dev/uinput` en los slots. Mandos por `/dev/uhid` etiquetados por slot + broker dentro del contenedor + regla udev del host; teclado y mouse por XTest dentro del slot (probado en fase 0) | inputplumber; proxy de entrada propio | Los dispositivos virtuales siempre aparecen en el `/dev/input` del host; la etiqueta y la regla los dejan solo para su slot y fuera del escritorio |
 | Biblioteca | Parsers propios: Steam (`libraryfolders.vdf`, appmanifest), legendary/Heroic, carpetas de ROMs + reglas de emulador | Importar desde Lutris | Lectura local, sin APIs de terceros |
 | Metadatos y portadas | SteamGridDB (opcional, con API key) y caché local | IGDB | Estética de consola |
 | Configuración | TOML en `~/.config/open-console/`, estado en SQLite | — | Declarativo y fácil de publicar |
@@ -165,17 +166,17 @@ El riesgo mayor es correr varias instancias de Steam con cuentas distintas sobre
 | Riesgo | Impacto | Mitigación |
 | --- | --- | --- |
 | Dos Steam simultáneos con distintas cuentas sobre la misma biblioteca | Resuelto en fase 0 (dos cuentas, LEGO Worlds y Valheim a la vez) | Ver `docs/spikes/02-steam-sandboxes.md` |
-| Cada Steam de perfil actualiza la biblioteca compartida | Alto: duplica juegos por perfil y llena el disco | Un único dueño de la biblioteca actualiza; actualizaciones desactivadas o escritura bloqueada en `common/` dentro de los sandboxes (a validar) |
+| Cada Steam de perfil actualiza la biblioteca compartida | Alto: duplica juegos por perfil y llena el disco | Un único dueño de la biblioteca actualiza; actualizaciones desactivadas o escritura bloqueada en `common/` dentro de los sandboxes (a validar). Cómo actualiza el dueño sin cambiar la capa inferior bajo slots montados es pendiente de diseño de la fase 1 |
 | Steam Families: el mismo juego en dos sesiones necesita dos copias | Medio | Mostrarlo en la UI («copia en uso») en vez de fallar en silencio |
 | Anti-cheat (EAC, BattlEye) en contenedores y bajo Proton | Medio: algunos juegos online no corren en sandbox | Lista de compatibilidad; opción de lanzar fuera del sandbox solo en modo local |
 | 8 GB de VRAM para 2 o 3 juegos a la vez | Alto: el límite real es render y VRAM, no NVENC | Planificador con límite configurable y prioridad para la sesión local |
-| NVIDIA + gamescope headless + CDI en drivers nuevos | Medio | Fijar versiones probadas; `ocd doctor` que valide el sistema |
-| Mandos que se filtran entre sesiones | Resuelto en fase 0, requiere root una vez | Los dispositivos virtuales siempre aparecen en el `/dev/input` del host; una regla udev del instalador (`72-open-console-slot-input.rules`) y un grupo de sistema por slot los dejan solo para su slot e invisibles para el escritorio. Teclado y mouse van por XTest dentro del slot |
-| Un segundo dispositivo se empareja con un slot ya usado | Bajo: rompe R12 | Regla: 1 dispositivo = 1 sandbox. Cada slot tiene su propio estado de emparejamiento y la app de escritorio solo ofrece emparejar slots vacíos; un dispositivo nuevo siempre recibe un slot nuevo |
+| NVIDIA + labwc headless + CDI (y bibliotecas de 32 bits montadas desde el host) en drivers nuevos | Medio | Fijar versiones probadas; `ocd doctor` que valide el sistema |
+| Mandos que se filtran entre sesiones | Resuelto en fase 0 solo con un Sunshine cooperativo; requiere root una vez | Los dispositivos virtuales siempre aparecen en el `/dev/input` del host; una regla udev del instalador (`72-open-console-slot-input.rules`) y un grupo de sistema por slot los dejan solo para su slot e invisibles para el escritorio. Teclado y mouse van por XTest dentro del slot. Límite: cualquier proceso del slot con `/dev/uhid` puede crear dispositivos sin etiqueta o con etiqueta falsificada; pendiente de diseño de la fase 1 |
+| Un segundo dispositivo se empareja con un slot ya usado | Bajo: rompe R12 | Regla: 1 dispositivo = 1 sandbox. Cada slot tiene su propio estado de emparejamiento y la app de escritorio solo ofrece emparejar slots vacíos; un dispositivo nuevo siempre recibe un slot nuevo. El rechazo se hace por la API de emparejamiento (sin probar; pendiente de la fase 1) |
 | Perfil reservado que queda «trabado» si una sesión muere | Medio: el jugador no puede entrar | La reserva se libera cuando la sesión se cierra: por desconexión con vencimiento de la suspensión, por inactividad, o forzada desde la app de escritorio, que gestiona todo |
 | Sesión local y escritorio compiten por mandos y audio | Medio | Asignación explícita de dispositivos a la sesión local; devolverlos al cerrarla |
 | Epic y emuladores no tienen «cuenta por perfil» nativa | Bajo | Directorio de configuración y partidas por perfil (legendary, RetroArch) |
-| Seguridad: el sandbox no es frontera de seguridad fuerte | Bajo en casa; alto al publicar | Solo red local; Sunshine con PIN; documentarlo |
+| Seguridad: el sandbox no es frontera de seguridad fuerte | Bajo en casa; alto al publicar | Solo red local. El emparejamiento se aprueba por la web UI/API de Sunshine de cada slot: sus credenciales deben ser propias de cada slot y las configura la app de escritorio al crear el slot. Hasta entonces, las credenciales por defecto de los spikes son inseguras en la LAN. Documentarlo |
 
 **Límite de NVENC.** NVIDIA subió el límite de sesiones simultáneas en GeForce a 8 desde 2024 ([Tom's Hardware](https://www.tomshardware.com/news/nvidia-increases-concurrent-nvenc-sessions-on-consumer-gpus)); el cuello de botella será la GPU renderizando varios juegos, no el encoder.
 
@@ -187,7 +188,7 @@ El riesgo mayor es correr varias instancias de Steam con cuentas distintas sobre
 - [x] Base del proyecto: sistema propio; podstage y Polaris como referencias
 - [x] Runtime de contenedores: Podman rootless (ADR 0001)
 - [x] Lenguaje y stack: Rust (daemon) + Tauri 2 (app de escritorio)
-- [x] Servidor de streaming: Sunshine por slot; cliente: Moonlight sin modificar con accesos directos
+- [x] Servidor de streaming: Sunshine por slot; cliente: Moonlight sin modificar (PC → «Open Console»; la entrada de un solo paso se pospone)
 - [x] Modelo de sesión: la sesión es de la conexión y el perfil se monta adentro
 - [x] Licencia: GPL-3.0 (libre, copyleft, atribución obligatoria; permite uso comercial siempre que el código siga abierto)
 - [x] Sesión local: un slot más atado a este PC; mismo launcher y perfiles que las remotas, con monitor, audio y mandos del PC y sin streaming
@@ -199,12 +200,23 @@ Cada fase cierra con un criterio que Nicolas puede probar en su PC.
 
 | Fase | Entregables | Criterio de salida |
 | --- | --- | --- |
-| 0. Spikes | Dos sandboxes de Steam con cuentas distintas y dos juegos a la vez; Podman rootless con gamescope headless + Sunshine por slot + NVENC; aislamiento de mandos y audio; cliente Moonlight real contra un slot. Informe en `docs/spikes/` y ADRs | Los cuatro spikes documentados y decisión de runtime tomada |
-| 1. Una sesión remota | `ocd` mínimo que levanta un slot aislado; launcher con selector de perfil dentro de la sesión | Un toque en la TV abre el launcher, se elige perfil, se juega una hora sin cortes y el escritorio no se entera |
+| 0. Spikes | Dos sandboxes de Steam con cuentas distintas y dos juegos a la vez; Podman rootless con gamescope headless + Sunshine por slot + NVENC (resultado: labwc headless; gamescope anidado falló); aislamiento de mandos y audio; cliente Moonlight real contra un slot. Informe en `docs/spikes/` y ADRs | Los cuatro spikes documentados y decisión de runtime tomada |
+| 1. Una sesión remota | `ocd` mínimo que levanta un slot aislado; launcher con selector de perfil dentro de la sesión; resolver los «Pendientes de diseño para la fase 1» | Desde Moonlight en la TV (PC → «Open Console») se abre el launcher, se elige perfil, se juega una hora sin cortes y el escritorio no se entera |
 | 2. Perfiles y multisesión | Perfiles con sus cuentas; biblioteca compartida; planificador de recursos | Dos remotas con perfiles distintos a la vez, sin cruce de audio ni mandos |
 | 3. App de escritorio y consola local | App de configuración; vista consola con mando; sesión local en el monitor | Local y dos remotas a la vez, estables |
 | 4. Biblioteca y robustez | Epic/GOG vía legendary, ROMs con emulador; arranque con el PC; sesión suspendida al desconectar | Todo arranca solo al prender el PC y se reconecta a una sesión suspendida |
 | 5. Publicación | PKGBUILD, docs de hardware probado, licencia | Se instala en otro PC Arch siguiendo el README |
+
+## Pendientes de diseño para la fase 1
+
+La fase 0 probó el camino cooperativo; la revisión posterior dejó estos puntos abiertos, que se resuelven antes de construir encima:
+
+1. **Dispositivos de entrada fuera del alcance del slot.** Cualquier proceso del slot con `/dev/uhid` puede crear dispositivos sin etiqueta o con etiqueta falsificada. Opciones: crear los dispositivos fuera del slot (por ejemplo, un servicio del host) o validar las etiquetas en vez de confiar en ellas.
+2. **Socket Wayland restringido para el modo login.** Hoy el modo login monta el socket de Hyprland sin restricciones, así que el sandbox alcanza captura de pantalla, teclado y puntero virtuales y portapapeles del escritorio. Opciones: security-context-v1 o permisos del compositor.
+3. **Actualización segura de la biblioteca por su dueño.** OverlayFS no admite cambiar la capa inferior mientras hay slots que la montan. Opciones: actualizar solo cuando no hay slots corriendo, o capas inferiores versionadas (snapshots).
+4. **Credenciales de administración por slot.** La web UI/API de Sunshine de cada slot usa credenciales propias, configuradas por la app de escritorio al crear el slot, y su puerto de administración escucha solo en loopback.
+5. **gamescope anidado.** Investigar por qué la UI de Steam se reinicia en bucle dentro de gamescope anidado en labwc, o usar gamescope solo por juego.
+6. **Rechazo del segundo dispositivo.** Probar que el slot rechaza a un segundo dispositivo por la API de emparejamiento (R12).
 
 ## Documentación para agentes
 

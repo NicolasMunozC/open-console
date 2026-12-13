@@ -6,6 +6,8 @@ Date: 2026-12-12 · Task: `odd/tasks/phase-0-spikes.md` T1 (S2, S6) · Scripts: 
 
 A rootless Podman container runs a headless wlroots compositor, a stand-in game and a Sunshine instance on its own ports, and Sunshine encodes with NVENC on the RTX 4060. No root daemon, no host display, no host audio involved.
 
+> **Superseded for networking by spikes 02 and 03.** This T1 slot used `--network=host`. That shares the slot's X11 abstract socket with the host (spike 02, problem 5) and exposed the Sunshine web UI, with default credentials, on all host interfaces. Later slots use `--network=pasta` with only the Sunshine ports published.
+
 Not yet proven here: a real Moonlight client streaming from the slot (T4), audio and gamepad isolation (T3), and gamescope nested inside the slot (T2, with Steam).
 
 ## Setup
@@ -35,7 +37,7 @@ Not yet proven here: a real Moonlight client streaming from the slot (T4), audio
 ## Open points
 
 - **WirePlumber** is not in the process list after start (only `pipewire` and `pipewire-pulse`); its log shows only notices about the system bus. Investigate in T3 before testing audio.
-- **Host network**: every slot uses `--network=host` with its own base port. Simple, but each slot's ports must be allocated by the daemon; port collisions are the daemon's job.
+- **Host network (historical, superseded)**: in T1 the slot used `--network=host` with its own base port. Spike 02 replaced it with a per-slot network namespace (`--network=pasta`) and published ports, because host networking shares the slot's X11 abstract socket with the desktop and exposes the web UI on every interface. Allocating each slot's ports is still the daemon's job.
 - **Sunshine ports**: base 48989 produced 48984 (base-5), 48989, 48990 (web UI, base+1) and 49010 (base+21) on TCP; UDP video/audio ports to confirm during T4.
 - **Disk**: `/home` was at 96% (23 GB free) at the start; the image is ~1-2 GB. Clean old images before T2.
 

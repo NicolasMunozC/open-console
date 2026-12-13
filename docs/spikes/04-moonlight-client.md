@@ -10,7 +10,7 @@ An Android phone running Moonlight added the slot by `IP:port` (`<host-lan-ip>:4
 
 | Check | Observed |
 | --- | --- |
-| Pending pairing visible | `GET /api/pin` → `{"pairings":[{"address":"<device-a-ip>","id":"<pairing-id>","name":"roth"}]}` |
+| Pending pairing visible | `GET /api/pin` → `{"pairings":[{"address":"<device-a-ip>","id":"<pairing-id>","name":"<device-name>"}]}` |
 | Pairing by API | `POST /api/pin {"pairing_id", "pin":"<pin>", "name":"android-phone"}` → `{"status":true}` |
 | Paired clients | `GET /api/clients/list` → one cert, `android-phone`, enabled |
 | Stream | Sunshine: `New streaming session started [active sessions: 1]`, `CLIENT CONNECTED`, `Creating encoder [hevc_nvenc]`, `Streaming bitrate is 14988000`, 1920x1080 |
