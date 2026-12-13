@@ -28,7 +28,7 @@ Missing: sunshine, moonlight, pnpm.
 | T4 | S4 | inline + human | a Moonlight device (phone/TV) | done (stream OK; shortcut deferred by user) | b5cb20f |
 | T5 | S5 | inline | none | done | ee98e7f |
 | T6 | S6 | worker | none | pending | |
-| T7 | S5, S6 | worker | none | pending | |
+| T7 | S5, S6 | worker | none | done | 33e6971 |
 
 - T1: container image with gamescope headless + Sunshine + NVIDIA via CDI, rootless; one slot reachable on its own ports; NVENC encoding confirmed in Sunshine logs.
 - T2: two Steam sandboxes (separate HOME, OverlayFS over the real library read-only) logged into two different accounts, two different games running at once.
