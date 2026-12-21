@@ -6,10 +6,16 @@ FROM localhost/open-console-profile:spike
 USER root
 COPY oc-profile /usr/local/bin/oc-profile
 COPY setup-a.sh /usr/local/lib/oc-profile/setup-a.sh
+COPY tool-dirs.sh /usr/local/lib/oc-profile/tool-dirs.sh
 COPY profile-game.sh /usr/local/bin/oc-profile-session
 COPY profile-steam.sh /usr/local/bin/oc-profile-steam
 RUN chmod 0755 /usr/local/bin/oc-profile /usr/local/lib/oc-profile/setup-a.sh \
+        /usr/local/lib/oc-profile/tool-dirs.sh \
         /usr/local/bin/oc-profile-session /usr/local/bin/oc-profile-steam \
-    && mkdir -p /library/steamapps /run/oc-library-holders
+    && mkdir -p /library/steamapps /run/oc-library-holders \
+    && dbus-uuidgen --ensure=/etc/machine-id \
+    && ln -sfn /etc/machine-id /var/lib/dbus/machine-id \
+    && sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen \
+    && locale-gen
 WORKDIR /
 ENTRYPOINT ["/usr/local/bin/oc-slot-root"]

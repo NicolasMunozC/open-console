@@ -60,6 +60,27 @@ case "$mode" in
         mount -t overlay oc-lib-common-ro \
             -o "lowerdir=$OL/common:/run/oc-library/common,userxattr" \
             /library/steamapps/common || fail "read-only overlay on steamapps/common failed"
+        # Steam's tool directories (Steam Linux Runtime/Proton, and Steamworks
+        # Shared) are the smallest writable exception inside common: the
+        # read-only common overlay covers everything else, and pressure-vessel
+        # needs to lock .ref in the runtime and Proton opens dist.lock. Writes
+        # copy up only into this profile's upper, never into the real library.
+        tool_list=$(/usr/local/lib/oc-profile/tool-dirs.sh /run/oc-library "$OL" 2>/dev/null || true)
+        while IFS= read -r tool; do
+            [ -n "$tool" ] || continue
+            lower=
+            for base in "$OL/common/$tool" "/run/oc-library/common/$tool"; do
+                [ -d "$base" ] && lower="${lower:+$lower:}$base"
+            done
+            [ -n "$lower" ] || continue
+            mkdir -p "$P/lib-upper/common/$tool" "$P/lib-tool-work/$tool"
+            mount -t overlay "oc-tool-$name" \
+                -o "lowerdir=$lower,upperdir=$P/lib-upper/common/$tool,workdir=$P/lib-tool-work/$tool,userxattr" \
+                "/library/steamapps/common/$tool" \
+                || fail "writable tool overlay for '$tool' failed"
+        done <<EOF
+$tool_list
+EOF
         ;;
     *) fail "unknown library mode '$mode'" ;;
 esac
@@ -101,6 +122,18 @@ if [ "$mode" = nonowner ]; then
 else
     [ -w /library/steamapps/common ] || fail "the owner cannot write steamapps/common"
 fi
+
+# Optional udev database entries for libudev consumers that require
+# ID_INPUT_JOYSTICK (WebKitGTK's libmanette Gamepad API, spike 05). Steam
+# detected a broker-bound hot-plugged pad without udev in spike 03, so this
+# is not required for Steam; it covers the evdev nodes present at profile
+# start (hot-plugged later: `./run.sh udevdb <slot>` from the host).
+mkdir -p /run/udev/data 2>/dev/null || true
+for n in /sys/class/input/event*; do
+    [ -e "/dev/input/${n##*/}" ] || continue
+    mm=$(cat "$n/dev" 2>/dev/null) || continue
+    printf 'E:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\n' > "/run/udev/data/c$mm" 2>/dev/null || true
+done
 
 step drop
 echo ok > /run/oc-ctl/ready

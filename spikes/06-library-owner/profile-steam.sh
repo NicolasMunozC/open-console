@@ -37,6 +37,18 @@ EOF
     echo "profile-steam: seeded libraryfolders.vdf with /library"
 fi
 echo "profile-steam: starting steam -gamepadui ($OC_LIB_MODE library, DISPLAY=$DISPLAY)"
+# In non-owner mode the tool dirs are writable overlays so pressure-vessel can
+# lock .ref; send its ~620 MB mutable runtime copy to the profile HOME instead
+# of copying it up into lib-upper/common. The product runner must set the same
+# variable when it invokes a game directly.
+if [ "$OC_LIB_MODE" = nonowner ]; then
+    PRESSURE_VESSEL_VARIABLE_DIR=$HOME/.local/share/open-console/pressure-vessel
+    mkdir -p "$PRESSURE_VESSEL_VARIABLE_DIR"
+    export PRESSURE_VESSEL_VARIABLE_DIR
+fi
+# Private session bus per profile (replaces the slot session bus inherited in
+# phase 0, which a profile namespace never sees; profiles must not share one).
+# dbus-run-session sets DBUS_SESSION_BUS_ADDRESS for Steam and its runtime.
 # Steam writes its own logs under Steam/logs; keep stdout in the profile log.
 # shellcheck disable=SC2086
-exec steam ${STEAM_ARGS:--gamepadui}
+exec dbus-run-session -- steam ${STEAM_ARGS:--gamepadui}
