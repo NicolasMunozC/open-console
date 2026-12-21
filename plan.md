@@ -192,6 +192,7 @@ El riesgo mayor es correr varias instancias de Steam con cuentas distintas sobre
 - [x] Modelo de sesión: la sesión es de la conexión y el perfil se monta adentro
 - [x] Licencia: GPL-3.0 (libre, copyleft, atribución obligatoria; permite uso comercial siempre que el código siga abierto)
 - [x] Sesión local: un slot más atado a este PC; mismo launcher y perfiles que las remotas, con monitor, audio y mandos del PC y sin streaming
+- [x] Puertos de Sunshine por consola: puerto base fijo por slot, 49289 + 100*(n-1), asignado al crear la consola y guardado en su config; `ocd` nunca lo recalcula
 - [ ] Nombre definitivo
 
 ## Roadmap
@@ -210,6 +211,8 @@ Cada fase cierra con un criterio que Nicolas puede probar en su PC.
 ## Pendientes de diseño para la fase 1
 
 **Decisiones de Nicolas (fase 0, L27):** el dueño de la biblioteca es el primer slot/perfil y actualiza solo cuando ningún otro slot la tiene montada; los mandos siguen creándose dentro del slot (aislamiento entre slots verificado) y el caso de un slot malicioso que cree dispositivos sin marca queda como riesgo aceptado para uso doméstico, a revisar antes de publicar para terceros; el modo login y su socket restringido se diseñan junto con la UI de escritorio.
+
+**Decisión de Nicolas (fase 1, L7): puertos de Sunshine por consola.** Cada consola (slot aislado) n tiene un puerto base fijo propio: 49289 + 100*(n-1) (49289, 49389, ...). No se usa +1 porque un Sunshine ocupa un bloque de unos 27 puertos alrededor de su base (base-5 emparejamiento HTTPS, base HTTP, base+1 web UI, ~base+9..base+13 UDP de video, control y audio, base+21 RTSP) y chocaría con el siguiente; los pasos de 100 dan margen y rangos de firewall simples por consola (por ejemplo 49384-49410). El puerto se asigna una sola vez al crear la consola y queda en su config: `ocd` nunca lo recalcula ni lo cambia (borrar la consola 2 no mueve la 3). Al crear se toma el primer índice libre y se comprueba que todo el bloque esté libre en el host (por ejemplo, sin chocar con un Sunshine del escritorio en 47989). Cada consola guarda su propio estado persistente de Sunshine (certificado y uniqueid), nunca compartido, para que Moonlight la vea como un host distinto aunque comparta IP; el emparejamiento de Moonlight depende de esa identidad y no del puerto, así que cambiar el puerto no obliga a re-emparejar (basta volver a agregar IP:puerto_nuevo y Moonlight reconoce el mismo UUID) y re-emparejar solo hace falta si se regenera el estado de Sunshine o se elimina el cliente; esto último es conocimiento de Moonlight/Sunshine y queda por confirmar con celulares reales en la prueba de dos sesiones. Reutilizar el índice de una consola borrada es inocuo (UUID nuevo); como mucho queda una entrada vieja en Moonlight.
 
 La fase 0 probó el camino cooperativo; la revisión posterior dejó estos puntos abiertos, que se resuelven antes de construir encima:
 
