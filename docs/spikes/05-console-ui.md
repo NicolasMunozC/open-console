@@ -9,8 +9,8 @@ Times in logs are UTC. Probe slot `q` (`oc-probe-q`, base port 49289, group `oc-
 | Point | Status | Short evidence |
 | --- | --- | --- |
 | 1. Tauri 2 app builds for this host and runs fullscreen in the slot's headless labwc | **met** | Tauri 2.13.1 / wry 0.58.2 / WebKitGTK 2.54.4. A grim screenshot inside the slot shows the 1920×1080 page. Works on **Wayland** with no WebKit variables. Also works on **Xwayland** (`GDK_BACKEND=x11`), but only with `WEBKIT_DISABLE_DMABUF_RENDERER=1`. |
-| 2. Sunshine in that slot captures it with NVENC | **met for the slot side** (no client stream) | Sunshine: wlr capture of `HEADLESS-1` 1920x1080, `Found H.264/HEVC/AV1 encoder: *_nvenc`. A real Moonlight stream from slot q was not run (no paired client), see "Awaiting human". |
-| 3. Gamepad API sees the slot's uhid pad and a button press | **met with two conditions; fallback proven** | `gamepadconnected 0 Sunshine (libvirtualhid) X-Box One Controller mapping=standard`, then `api #0 button 0 down`. This needs (a) a udev database entry for the node and (b) the pad to exist and the window to be active **before** the page starts. A pad hot-plugged later is never seen. The fallback (Rust reads evdev and emits Tauri events) saw every pad, hot-plugged or not, in every run. |
+| 2. Sunshine in that slot captures it with NVENC | **met, real stream** | Sunshine: wlr capture of `HEADLESS-1` 1920x1080, `Found H.264/HEVC/AV1 encoder: *_nvenc`. A real Moonlight stream from a phone to slot q worked and showed the launcher fullscreen, see "Human check (done)". |
+| 3. Gamepad API sees the slot's uhid pad and a button press | **met with two conditions; fallback proven with a real Moonlight pad** | `gamepadconnected 0 Sunshine (libvirtualhid) X-Box One Controller mapping=standard`, then `api #0 button 0 down`. This needs (a) a udev database entry for the node and (b) the pad to exist and the window to be active **before** the page starts. A pad hot-plugged later is never seen. The fallback (Rust reads evdev and emits Tauri events) saw every pad, hot-plugged or not, in every run. |
 | 4. Measurements | **met** | Image +304 MB. Binary 7.0 MB. Process start → first frame 430–665 ms on Wayland, 233–319 ms on X11. PSS about 295 MB (RSS about 500 MB). |
 
 **Recommendation for T6:** use the Rust evdev reader as the launcher's gamepad input, and pass navigation to the page as Tauri events. Do not rely on WebKitGTK's Gamepad API. In a slot, a pad appears when the Moonlight client connects, so usually after the launcher has started. libmanette needs udev, which the slot does not have, so it can never see that pad (details below).
@@ -129,13 +129,21 @@ The machine reproduction of F3 is `./run.sh up; ./run.sh focus; ./run.sh pad --i
 - `df -h /home`: 77 GB free at the start, **76 GB free** at the end.
 - Scratch: `spikes/.state/console-ui/` (1.3 GB: `cargo/` cache, `out/` binaries, `home/` slot HOME with the Sunshine state and `console-ui.log`, `build*.log`, `pad*.log`, `shot-*.png`). It is gitignored.
 
-## Awaiting human (optional)
+## Human check (done)
 
-A real Moonlight check of slot q with a real on-screen or physical gamepad. Keep the desktop Steam closed. Run from `spikes/05-console-ui/`:
+Real Moonlight on a phone against slot `q` (base port 49289) with the Moonlight on-screen gamepad, run by Nicolas on 2026-12-13 (UTC). Steps used: `./run.sh up`; add the PC as `<host-lan-ip>:49289` in Moonlight on the phone and pair it; enter the PIN in the slot's web UI at `https://127.0.0.1:49290` (user `slot`, password `slot`); stream "Open Console" and press A and the D-pad.
 
-1. `./run.sh up`. For Moonlight keyboard as well, use `UI_BACKEND=x11 WEBKIT_DISABLE_DMABUF_RENDERER=1 ./run.sh up`.
-2. In Moonlight on the phone, add the PC `<host-lan-ip>:49289` and pair it. Enter the PIN in the slot's web UI at `https://<host-lan-ip>:49290` (user `slot`, password `slot`; the state stays in `spikes/.state/console-ui/home`).
-3. Stream "Open Console". Expected: the launcher grid fills the screen.
-4. Press A and the D-pad on the Moonlight gamepad. Expected: the "evdev (Rust fallback)" panel shows `Sunshine (libvirtualhid) X-Box One Controller`, the event list shows `evdev … button 0x130 = 1`, and the D-pad moves the focused tile. The "Gamepad API" panel is expected to stay at `0 mandos` (hotplug, see above).
-5. Optional, to see the API path: with the stream still open, run `./run.sh udevdb && ./run.sh focus && ./run.sh restart-ui`, then press A. Expected: `gamepadconnected … mapping=standard`.
-6. Report what you saw. Then `./run.sh uilog | tail -40` (for the agent) and `./run.sh down`.
+| Point | Observed |
+| --- | --- |
+| Stream | Worked: Sunshine captured the launcher with NVENC and Moonlight on the phone showed the full-screen launcher grid. |
+| Pads in the slot | The "evdev (Rust fallback)" panel showed `Sunshine (libvirtualhid) X-Box One Controller`, hot-plugged after the launcher started. A gave `button 0x130 = 1/0`; the D-pad moved the focused tile (`ABS_HAT0X/Y` 16/17). |
+| Gamepad API panel | Stayed at `0 mandos`, as the spike predicted (no hotplug, needs udev db + active window). |
+| What the pad really sends | Raw evdev capture in the slot as uid 1000, gid 2004 over two runs: ABS 0,1 (left stick), 2 (LT), 3,4 (right stick), 5 (RT), 16,17 (hat); KEY 304 A, 305 B, 307 X, 308 Y, 310 TL, 311 TR, 314 SELECT, 315 START. Every control arrives; the spike UI only maps hat + A, so sticks with a deadzone are T6 work. |
+| Moonlight keyboard | Not tested. |
+
+Findings from the run:
+
+1. **Host firewall.** `ufw` on the host blocked the slot's port block from the LAN while Sunshine answered locally with HTTP 200; opening the block (49284–49310 TCP/UDP for the local subnet) fixed it. Already recorded as L8 / T8 (`oc-firewall`).
+2. **`localhost` is IPv6 first, pasta is IPv4 only.** `https://localhost:49290` fails (localhost resolves to `::1`; the pasta forward listens on IPv4 only) while `https://127.0.0.1:49290` works. The desktop app must show `127.0.0.1:<base+1>` for the slot web UI, or slots must also listen on IPv6.
+3. **No mDNS in the slot.** Sunshine logs `Failed to create client: Daemon not running` (no Avahi daemon reachable in the slot), so the host had to be added manually as `<lan-ip>:<base>`. mDNS per console is T8.
+4. **Moonlight (Android) pairing quirk.** A first pairing attempt left Moonlight closing on tap. Fixed by force-stopping Moonlight, deleting the PC entry, restarting the slot and opening the slot's web UI PIN page **before** requesting the PIN.

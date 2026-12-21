@@ -9,9 +9,9 @@ With a fake library (no Steam, no game) the mechanism holds, on top of the T1 pe
 - **A non-owner profile launches an already-installed game without copying game files up.** In the T1 baseline the same launch copied the whole 1 MiB game file into the profile's upper; with `steamapps/common` mounted read-only in the non-owner profile every write to a game file fails `EROFS`, the profile's upper stays at 12–16 KB with **0 files under `common/`**, and the game file is still readable.
 - **The owner profile updates.** Its writes land in the owner's own layer (`profiles/a/lib-upper`), the shared library (the overlay lower) stays byte-identical (mtime, size and sha256 of all 8 files, checked before and after every phase), and the next non-owner mount sees the new build.
 - **The owner update is refused while another slot has the library mounted**: `pick` exits **6** and leaves the running slot untouched (phase-0 L27).
-- **Steam tool dirs are the only writable exception inside `common/` (real-library throwaway test).** Pressure-vessel needs to lock `.ref` in its runtime and Proton locks `dist.lock`; those Steam tool directories (identified from tool appmanifests) are writable per-profile through the non-owner overlay, while every game directory stays under the read-only overlay. The throwaway test on the real library shows the previous `.ref` `EROFS` failure (RED), then the runtime runs with only a 0-byte `.ref` copied into the profile upper and the 620 MB mutable runtime copy relocated to the profile HOME (GREEN); `real-snapshot` is unchanged. Full Steam + game launch as B remains the human run.
+- **Steam tool dirs are the only writable exception inside `common/` (real-library throwaway test).** Pressure-vessel needs to lock `.ref` in its runtime and Proton locks `dist.lock`; those Steam tool directories (identified from tool appmanifests) are writable per-profile through the non-owner overlay, while every game directory stays under the read-only overlay. The throwaway test on the real library shows the previous `.ref` `EROFS` failure (RED), then the runtime runs with only a 0-byte `.ref` copied into the profile upper and the 620 MB mutable runtime copy relocated to the profile HOME (GREEN); `real-snapshot` is unchanged. Full Steam + game launch as B was run afterwards by the human (see "Human run (real Steam) — results").
 
-The three options the task names were evaluated: **Steam configuration alone is not a guarantee** (the fake appmanifest already declared the app fully installed, and the copy-up happened anyway); **read-only `steamapps/common` in the overlay is the guarantee**; **both** is the recommendation (the read-only mount enforces, Steam's per-app update setting only reduces the attempts and the error surface). Real Steam as B and A is **not** run here: the exact steps for Nicolas are below, with the expected output of every check.
+The three options the task names were evaluated: **Steam configuration alone is not a guarantee** (the fake appmanifest already declared the app fully installed, and the copy-up happened anyway); **read-only `steamapps/common` in the overlay is the guarantee**; **both** is the recommendation (the read-only mount enforces, Steam's per-app update setting only reduces the attempts and the error surface). Real Steam as B and A is **not** run in the machine run here: the exact steps for Nicolas are below, with the expected output of every check, and the results of his run are in "Human run (real Steam) — results".
 
 **Specs covered.** **S5** (only the owner profile updates the shared library; other profiles never update it): enforced by the mounts plus two refusals — a non-owner may not use owner mode (rc 7) and the owner may not update while anyone else holds the library (rc 6) — and observed in sections 2–5; the real-Steam confirmation is the human run. **S8** (the desktop is sacred, the real Steam library is only ever a read-only lower layer): the shared library was unchanged (mtime, size, sha256) after every phase, including the owner's update, and nothing in the run touched the desktop — headless slots, no Steam on the host, the library mounted read-only.
 
@@ -247,6 +247,36 @@ Everything runs from `spikes/06-library-owner/`. **Preconditions:** the phase-0 
 
 If any of the expected values does not appear, stop and report: the interesting failures are (a) Steam refusing to launch (pressure-vessel error other than the expected tool-dir `.ref`/`dist.lock` files), (b) game files or game data under `profiles/b/lib-upper/common` (0-byte tool-dir lock files are expected), (c) `real-snapshot` changing.
 
+## Human run (real Steam) — results
+
+Nicolas ran the human steps on slot `oc-lib-owner-p` (`p`) with the real library mounted read-only and a second phone streaming via Moonlight (2026-12-13 UTC). Three fixes were needed during the run, all in commit `30f280a` and documented in §Problems 6–8: per-profile D-Bus + `/etc/machine-id`, the slot gamepad stack (devtag/broker/slot gid), and writable overlays for Steam tool dirs plus `PRESSURE_VESSEL_VARIABLE_DIR`.
+
+**Profile b (non-owner) — launch works, library untouched.**
+
+| Check | Observed |
+| --- | --- |
+| Steam Big Picture as b | Listed **12 apps** from `/library`. |
+| Game launch | LEGO Worlds (appid 332310, Proton 11 + Steam Linux Runtime 4) launched and played normally. |
+| Moonlight on-screen gamepad | Worked in Steam Big Picture and inside the game (user confirmed: "Si funciona con el mando de pantalla", "si abrio el juego y estoy jugando dentro lo mas normal.", "Si funcionaba bien el control"). |
+| Non-tool files under b's `lib-upper/common` after playing | **0** |
+| Tool files under b's `lib-upper/common` | Only `common/Proton 11.0/dist.lock` and `common/SteamLinuxRuntime_4/steamrt4_platform_4.0.20261110.268882/files/.ref` |
+| `./run.sh upper b` | `302M (462 files)` — the Proton prefix and shader cache, no game data (`40K`, 0 common files once b stopped) |
+| `real-snapshot` before the run, while playing and after b stopped | identical: `common bytes: 20674236322`, `game dirs: 16`, `fingerprint: f87575d6f16e2e91bb14bd3231a4562b45cb0e33827b4e8f2de91d7ae5ed30e7` |
+
+**Profile a (owner) — verify works, and copies the whole game up.**
+
+| Check | Observed |
+| --- | --- |
+| `./run.sh stop p` then `./run.sh pick p a owner steam` | rc **0**, holders `oc-lib-owner-p.a` |
+| "Verify integrity of game files" on LEGO Worlds, `content_log.txt` | `starting commit from "/library/steamapps/downloading/332310" to "/library/steamapps/common/LEGO Worlds" : 3 updated, 0 moved`, then `finished update … (BuildID 3833060)`; no error |
+| Resulting layer | `./run.sh upper a` → `4.8G (30796 files)`; `lib-upper/common` holds LEGO Worlds, all Proton/SLR tool dirs, Steamworks Shared and a stray `common/Steam.dll`; **28828 files under `common`** |
+| `real-snapshot` after the owner verify | still identical (S8 holds for the owner too) |
+| Human step 10, last check (b sees the owner's newer build) | **not run** |
+
+**Finding: the owner flow needs a consolidate step.** "Verify integrity" opens files read-write, so OverlayFS copied up the **whole** game and tool dirs into the owner's layer, not just the 3 repaired files (`4.8G` for a 3-file verify; the owner's upper is also a lower of every non-owner mount). The owner flow therefore needs a **consolidate** step: apply the owner's upper onto the real library while no slot holds it. This is the concrete evidence for the open item 7 ("who owns the library against the desktop's Steam") and becomes a named follow-up for T5 (phase-1 task doc, L9).
+
+Also seen: before the gamepad stack was added, Sunshine's untagged pad node was owned by the desktop user (`0600`, group `input`), i.e. slot input visible to the desktop session (§Problems 7). Dangling images `616f6ed343ee` and `a0344a4728d4` were removed.
+
 ## Problems found and fixes
 
 1. **A redirection error on a special built-in killed the setup shell.** The non-owner self-check `: > /library/steamapps/common/.oc-ro-probe` failed with `EROFS` and, because `:` is a special built-in, the shell exited with 1 before the intended `fail` message (the profile still refused to start, but with a misleading cause). Fix: run the probe in a subshell (`( : > … ) 2>/dev/null`).
@@ -260,8 +290,8 @@ If any of the expected values does not appear, stop and report: the interesting 
 
 ## Risks and remaining gaps
 
-- **Real Steam did not yet see the fixed input stack.** The tag/broker/slot-group path was verified with `oc-input-probe` in a throwaway container, not with a Moonlight gamepad in Steam. Slot p still ran the old image during this change; the human re-run (§Problems 7) is pending.
-- **Real Steam unverified** in every mode (appmanifest churn, `downloading/` + apply, full game launch and games writing next to their binary). The pressure-vessel `.ref` path and Proton `dist.lock` were verified offline in a throwaway container against the real library (§Evidence 7, §Problems 8); the Steam client + game launch as B is still the human run. Steps above; no result claimed.
+- **Owner update flow: verify/update copies the whole game up.** Real Steam verified as owner (`pick p a owner steam`, rc 0) and "Verify integrity" copied the entire game and tool dirs into `profiles/a/lib-upper` (`4.8G`, 28828 files under `common`) because Steam opens files read-write; the real library stayed identical. Without a consolidate step (apply the owner's upper onto the real library while no slot holds it) owner updates duplicate disk permanently. Named T5 follow-up in the phase-1 task doc (L9); also the open question of §Owner update flow item 7 (who writes the real library against the desktop's Steam).
+- **Non-owner launched the real game and the real Steam did see the fixed input stack.** Steam Big Picture listed 12 apps from `/library`; LEGO Worlds (Proton 11 + SLR 4) launched and played with the Moonlight on-screen gamepad working in Steam and in the game; only tool-dir lock files copied up (`302M` upper: prefix + shader cache), `real-snapshot` identical before, during and after. Still **unverified**: the step-10 check that a non-owner sees the owner's newer build with real Steam (fake-library only, §Evidence 3), appmanifest churn and Steam complaints on a read-only `common/`, `downloading/` + apply in a non-owner, and games that write next to their binary.
 - **Owner-committed layer as a lower** was measured only in the fake library: a 1 MiB file and small metadata. Real cases include a game updated in place and a removed file (whiteout in the owner's upper, honoured as a lower of the non-owner overlay) — the semantics are the standard OverlayFS ones, but a real update is untested.
 - **The desktop's Steam writes the same real library** (`common/`, appmanifests) while slots may have it as a lower: OverlayFS does not support that. Not exercised here (no desktop Steam update during the run); it is the unresolved design question in "Owner update flow" item 7.
 - **Holder expiry is the spike's model, not a rule**: holders left by a crashed slot block owner updates until something removes them; `ocd` must own that (T5).
