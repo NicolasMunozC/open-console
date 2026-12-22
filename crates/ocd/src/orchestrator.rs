@@ -5,7 +5,7 @@
 use crate::config::Config;
 use crate::library::{LibrarySnapshot, LibraryWarning};
 use crate::registry::{
-    LibraryAccess, ObservedSession, RebuildConflict, RegistryError, RegistrySnapshot,
+    LibraryAccess, ObservedSession, ProfileState, RebuildConflict, RegistryError, RegistrySnapshot,
     SessionRegistry, SessionState,
 };
 use crate::runtime::{
@@ -49,6 +49,7 @@ pub enum OrchestratorError {
     LaunchRequiresActive { console: u32 },
     ProfileHomeMissing { profile: String, path: PathBuf },
     ProfileNotMounted { console: u32, profile: String },
+    ConfigReload(String),
 }
 
 impl fmt::Display for OrchestratorError {
@@ -103,6 +104,7 @@ impl fmt::Display for OrchestratorError {
                 f,
                 "profile '{profile}' is not mounted in console {console}; restart the console and try again"
             ),
+            Self::ConfigReload(message) => f.write_str(message),
         }
     }
 }
@@ -176,9 +178,9 @@ fn classify_status(status: &ConsoleStatus) -> StatusClass {
 }
 
 pub struct Orchestrator {
-    config: Config,
+    config: RwLock<Config>,
     registry: SessionRegistry,
-    runtime: PodmanRuntime,
+    runtime: RwLock<Arc<PodmanRuntime>>,
     state: Mutex<State>,
     console_locks: Mutex<BTreeMap<u32, Arc<Mutex<()>>>>,
     rebuild_lock: RwLock<()>,
@@ -188,13 +190,124 @@ impl Orchestrator {
     pub fn new(config: Config, runtime: PodmanRuntime) -> Self {
         let registry = SessionRegistry::new(&config);
         Self {
-            config,
+            config: RwLock::new(config),
             registry,
-            runtime,
+            runtime: RwLock::new(Arc::new(runtime)),
             state: Mutex::new(State::default()),
             console_locks: Mutex::new(BTreeMap::new()),
             rebuild_lock: RwLock::new(()),
         }
+    }
+
+    pub fn config_snapshot(&self) -> Config {
+        self.config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn runtime(&self) -> Arc<PodmanRuntime> {
+        self.runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Validate and atomically apply a new configuration. Removing or
+    /// changing a profile/console in use (or the library while any console
+    /// uses it) is refused and leaves the current configuration untouched.
+    pub fn reload_config(&self, candidate: Config) -> Result<Config, OrchestratorError> {
+        candidate
+            .validate()
+            .map_err(OrchestratorError::ConfigReload)?;
+        let _exclusive = self
+            .rebuild_lock
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.begin_operation()?;
+        let current = self.config_snapshot();
+        let registry_snapshot = self.registry.snapshot();
+        let running = self.lock_state().running.clone();
+        for old in &current.profiles {
+            let changed = match candidate.profiles.iter().find(|p| p.id == old.id) {
+                None => true,
+                Some(new) => new.name != old.name || new.home != old.home,
+            };
+            if !changed {
+                continue;
+            }
+            let held = registry_snapshot
+                .profiles
+                .iter()
+                .find(|entry| entry.profile == old.id)
+                .map(|entry| !matches!(entry.state, ProfileState::Free))
+                .unwrap_or(false);
+            let mounted = running
+                .values()
+                .any(|entry| entry.mounted_profiles.contains(&old.id));
+            if held || mounted {
+                return Err(OrchestratorError::ConfigReload(format!(
+                    "profile '{}' is in use; stop the console or release the profile before removing or changing it",
+                    old.id
+                )));
+            }
+        }
+        for old in &current.consoles {
+            let changed = match candidate.consoles.iter().find(|c| c.index == old.index) {
+                None => true,
+                Some(new) => new.name != old.name || new.port != old.port,
+            };
+            if !changed {
+                continue;
+            }
+            let is_running = running.contains_key(&old.index);
+            let has_session = registry_snapshot
+                .sessions
+                .iter()
+                .find(|entry| entry.console == old.index)
+                .map(|entry| !matches!(entry.state, SessionState::Idle))
+                .unwrap_or(false);
+            if is_running || has_session {
+                return Err(OrchestratorError::ConfigReload(format!(
+                    "console {} is in use; stop it or release its profile before removing or changing it",
+                    old.index
+                )));
+            }
+        }
+        let old_library = current.steamapps_path().ok();
+        let new_library = candidate.steamapps_path().ok();
+        let library_changed = old_library != new_library;
+        let any_in_use = !running.is_empty()
+            || registry_snapshot
+                .sessions
+                .iter()
+                .any(|entry| !matches!(entry.state, SessionState::Idle));
+        if library_changed && any_in_use {
+            return Err(OrchestratorError::ConfigReload(
+                "Steam library configuration is in use; stop all consoles and release profiles before changing it".to_string(),
+            ));
+        }
+        {
+            let mut config = self
+                .config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *config = candidate.clone();
+        }
+        self.registry.sync_catalog(&candidate);
+        if library_changed {
+            let old_runtime = self.runtime();
+            let mut runtime_config = old_runtime.config().clone();
+            if let Ok(path) = candidate.steamapps_path() {
+                runtime_config.library_steamapps = path;
+            }
+            let runtime = PodmanRuntime::new_arc(runtime_config, old_runtime.port_probe());
+            *self
+                .runtime
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(runtime);
+        }
+        Ok(candidate)
     }
 
     pub fn snapshot(&self) -> RegistrySnapshot {
@@ -225,8 +338,8 @@ impl Orchestrator {
         self.begin_operation()?;
         let lock = self.console_lock(console);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let console_config = self
-            .config
+        let config = self.config_snapshot();
+        let console_config = config
             .consoles
             .iter()
             .find(|entry| entry.index == console)
@@ -238,7 +351,7 @@ impl Orchestrator {
                 return Err(OrchestratorError::Runtime(
                     RuntimeError::ContainerConflict {
                         console,
-                        name: self.runtime.container_name(console),
+                        name: self.runtime().container_name(console),
                         detail,
                     },
                 ));
@@ -247,13 +360,13 @@ impl Orchestrator {
                 return Err(OrchestratorError::ConsolePending { console });
             }
             if entry.stopped && !entry.instance.is_empty() {
-                self.runtime.stop(console, &entry.instance)?;
+                self.runtime().stop(console, &entry.instance)?;
                 self.lock_state().running.remove(&console);
                 self.remove_snapshot(console);
             } else if entry.instance.is_empty() {
                 match self.adopt_running_console(console)? {
                     Some(adopted) if adopted.stopped => {
-                        self.runtime.stop(console, &adopted.instance)?;
+                        self.runtime().stop(console, &adopted.instance)?;
                         self.lock_state().running.remove(&console);
                         self.remove_snapshot(console);
                     }
@@ -272,7 +385,7 @@ impl Orchestrator {
                 return Err(OrchestratorError::ConsoleHasSession { console });
             }
         }
-        match self.runtime.start(&console_config, &self.config.profiles) {
+        match self.runtime().start(&console_config, &config.profiles) {
             Ok(started) => {
                 self.lock_state().running.insert(
                     console,
@@ -342,7 +455,7 @@ impl Orchestrator {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.begin_operation()?;
         let config_known = self
-            .config
+            .config_snapshot()
             .consoles
             .iter()
             .any(|entry| entry.index == console);
@@ -365,7 +478,7 @@ impl Orchestrator {
                     return Err(OrchestratorError::Runtime(
                         RuntimeError::ContainerConflict {
                             console,
-                            name: self.runtime.container_name(console),
+                            name: self.runtime().container_name(console),
                             detail,
                         },
                     ));
@@ -382,7 +495,7 @@ impl Orchestrator {
             let Some(entry) = entry else {
                 return Ok(());
             };
-            match self.runtime.stop(console, &entry.instance) {
+            match self.runtime().stop(console, &entry.instance) {
                 Ok(()) => {
                     self.lock_state().running.remove(&console);
                     self.remove_snapshot(console);
@@ -395,14 +508,14 @@ impl Orchestrator {
                 return Err(OrchestratorError::Runtime(
                     RuntimeError::ContainerConflict {
                         console,
-                        name: self.runtime.container_name(console),
+                        name: self.runtime().container_name(console),
                         detail: "no recorded container instance; refusing to stop by name"
                             .to_string(),
                     },
                 ));
             };
             let ticket = self.registry.begin_release(console)?;
-            match self.runtime.stop(console, &entry.instance) {
+            match self.runtime().stop(console, &entry.instance) {
                 Ok(()) => {
                     ticket.confirm_success()?;
                     self.lock_state().running.remove(&console);
@@ -445,7 +558,7 @@ impl Orchestrator {
         self.check_profile_mounted_and_home(console, profile, &entry)?;
         let ticket = self.registry.begin_pick(console, profile, access)?;
         self.capture_library_snapshot(console);
-        match self.runtime.exec_pick(console, &entry.instance, profile) {
+        match self.runtime().exec_pick(console, &entry.instance, profile) {
             Ok(()) => {
                 ticket.confirm_success()?;
                 Ok(())
@@ -496,12 +609,12 @@ impl Orchestrator {
         let switch_ticket = self.registry.begin_switch(console, profile, access)?;
         self.ensure_library_baseline(console);
         match self
-            .runtime
+            .runtime()
             .exec_stop(console, &entry.instance, DEFAULT_PROFILE_STOP_TIMEOUT_SECS)
         {
             Ok(()) => {
                 let start_ticket = switch_ticket.confirm_old_stopped()?;
-                match self.runtime.exec_pick(console, &entry.instance, profile) {
+                match self.runtime().exec_pick(console, &entry.instance, profile) {
                     Ok(()) => {
                         start_ticket.confirm_success()?;
                         Ok(())
@@ -552,7 +665,7 @@ impl Orchestrator {
             return Err(OrchestratorError::ConsoleNotRunning { console });
         };
         match self
-            .runtime
+            .runtime()
             .exec_stop(console, &entry.instance, DEFAULT_PROFILE_STOP_TIMEOUT_SECS)
         {
             Ok(()) => {
@@ -587,7 +700,7 @@ impl Orchestrator {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.begin_operation()?;
         if !self
-            .config
+            .config_snapshot()
             .consoles
             .iter()
             .any(|entry| entry.index == console)
@@ -610,7 +723,7 @@ impl Orchestrator {
             return Err(OrchestratorError::LaunchRequiresActive { console });
         }
         match self
-            .runtime
+            .runtime()
             .exec_launch(console, &entry.instance, source.container_arg(), id)
         {
             Ok(()) => Ok(()),
@@ -662,7 +775,7 @@ impl Orchestrator {
                 return Ok(RecheckOutcome::Vanished);
             }
         };
-        match self.runtime.status(console, &entry.instance) {
+        match self.runtime().status(console, &entry.instance) {
             Ok(status) => match classify_status(&status) {
                 StatusClass::Unknown => Ok(RecheckOutcome::Unknown),
                 StatusClass::Idle => {
@@ -703,7 +816,7 @@ impl Orchestrator {
                     Ok(RecheckOutcome::StartFailed { profile })
                 }
             },
-            Err(_) => match self.runtime.container_exists(console) {
+            Err(_) => match self.runtime().container_exists(console) {
                 Ok(false) => {
                     if was_active {
                         let ticket = self.registry.begin_release(console)?;
@@ -734,7 +847,7 @@ impl Orchestrator {
         if self.lock_state().rebuilt {
             return Err(OrchestratorError::RebuildAlreadyDone);
         }
-        let listed = self.runtime.list_running_consoles_report()?;
+        let listed = self.runtime().list_running_consoles_report()?;
         let mut conflicts: Vec<RebuildConflict> = listed
             .invalid_labels
             .into_iter()
@@ -747,7 +860,7 @@ impl Orchestrator {
         let mut running: BTreeMap<u32, RunningConsole> = BTreeMap::new();
 
         for console in listed.consoles {
-            match self.runtime.inspect(console) {
+            match self.runtime().inspect(console) {
                 Ok(None) => vanished.push(console),
                 Err(_) => {
                     running.insert(console, RunningConsole::default());
@@ -804,7 +917,7 @@ impl Orchestrator {
                         // remove it by id; no profile session is observed.
                         continue;
                     }
-                    match self.runtime.status(console, &instance) {
+                    match self.runtime().status(console, &instance) {
                         Ok(status) => match classify_status(&status) {
                             StatusClass::Idle => {}
                             StatusClass::Observed(profile) => {
@@ -833,7 +946,7 @@ impl Orchestrator {
                             }
                             StatusClass::Unknown => unreadable.push(console),
                         },
-                        Err(_) => match self.runtime.container_exists(console) {
+                        Err(_) => match self.runtime().container_exists(console) {
                             Ok(false) => {
                                 vanished.push(console);
                                 running.remove(&console);
@@ -891,7 +1004,7 @@ impl Orchestrator {
         if snapshots.is_empty() {
             return Vec::new();
         }
-        let library_path = self.runtime.library_steamapps().to_path_buf();
+        let library_path = self.runtime().library_steamapps().to_path_buf();
         let mut warnings = Vec::new();
         match LibrarySnapshot::capture(&library_path) {
             Err(err) => {
@@ -936,7 +1049,7 @@ impl Orchestrator {
         &self,
         console: u32,
     ) -> Result<Option<RunningConsole>, OrchestratorError> {
-        let info = match self.runtime.inspect(console) {
+        let info = match self.runtime().inspect(console) {
             Ok(Some(info)) => info,
             Ok(None) => {
                 self.lock_state().running.remove(&console);
@@ -944,7 +1057,7 @@ impl Orchestrator {
             }
             Err(err) => return Err(OrchestratorError::Runtime(err)),
         };
-        let name = self.runtime.container_name(console);
+        let name = self.runtime().container_name(console);
         if info.console != Some(console) {
             return Err(OrchestratorError::Runtime(
                 RuntimeError::ContainerConflict {
@@ -991,7 +1104,7 @@ impl Orchestrator {
                     return Err(OrchestratorError::Runtime(
                         RuntimeError::ContainerConflict {
                             console,
-                            name: self.runtime.container_name(console),
+                            name: self.runtime().container_name(console),
                             detail,
                         },
                     ));
@@ -1037,7 +1150,8 @@ impl Orchestrator {
         profile: &str,
         entry: &RunningConsole,
     ) -> Result<(), OrchestratorError> {
-        let Some(profile_config) = self.config.profiles.iter().find(|p| p.id == profile) else {
+        let config = self.config_snapshot();
+        let Some(profile_config) = config.profiles.iter().find(|p| p.id == profile) else {
             return Ok(());
         };
         if !entry.mounted_profiles.contains(profile) {
@@ -1059,7 +1173,7 @@ impl Orchestrator {
     }
 
     fn container_exists_for_reconcile(&self, console: u32) -> Option<bool> {
-        self.runtime.container_exists(console).ok()
+        self.runtime().container_exists(console).ok()
     }
 
     fn console_lock(&self, console: u32) -> Arc<Mutex<()>> {
@@ -1081,7 +1195,7 @@ impl Orchestrator {
     }
 
     fn capture_library_snapshot(&self, console: u32) {
-        let baseline = LibrarySnapshot::capture(self.runtime.library_steamapps()).ok();
+        let baseline = LibrarySnapshot::capture(self.runtime().library_steamapps()).ok();
         self.lock_state().snapshots.insert(console, baseline);
     }
 

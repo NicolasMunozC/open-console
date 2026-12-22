@@ -301,6 +301,20 @@ impl SessionRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Update the known profiles and consoles after a validated config
+    /// reload. Sessions already in flight are preserved; removed consoles
+    /// were validated as idle before this call.
+    pub fn sync_catalog(&self, config: &Config) {
+        let mut inner = self.lock();
+        let consoles: BTreeSet<u32> = config.consoles.iter().map(|c| c.index).collect();
+        let profiles: BTreeSet<String> = config.profiles.iter().map(|p| p.id.clone()).collect();
+        inner.profiles = profiles;
+        inner.consoles = consoles.clone();
+        inner
+            .sessions
+            .retain(|console, _| consoles.contains(console));
+    }
+
     pub fn snapshot(&self) -> RegistrySnapshot {
         let inner = self.lock();
         let mut holders: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();

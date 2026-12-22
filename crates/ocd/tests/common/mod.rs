@@ -39,21 +39,53 @@ impl Drop for TempDir {
 pub struct TestEnv {
     pub temp: TempDir,
     pub xdg_config_home: PathBuf,
+    pub xdg_data_home: PathBuf,
+    pub xdg_runtime_dir: PathBuf,
     pub home: PathBuf,
 }
 
 impl TestEnv {
     pub fn new() -> Self {
         let temp = TempDir::new();
-        let xdg_config_home = temp.path().join("xdg");
+        let xdg_config_home = temp.path().join("xdg-config");
         let home = temp.path().join("home");
-        fs::create_dir_all(&xdg_config_home).expect("create XDG dir");
-        fs::create_dir_all(&home).expect("create HOME dir");
+        let xdg_data_home = home.join(".local/share");
+        let xdg_runtime_dir = temp.path().join("xdg-runtime");
+        for dir in [&xdg_config_home, &xdg_data_home, &xdg_runtime_dir, &home] {
+            fs::create_dir_all(dir).expect("create test env dir");
+        }
         Self {
             temp,
             xdg_config_home,
+            xdg_data_home,
+            xdg_runtime_dir,
             home,
         }
+    }
+
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.xdg_runtime_dir.join("open-console")
+    }
+
+    pub fn admin_socket(&self) -> PathBuf {
+        self.runtime_dir().join("ocd.sock")
+    }
+
+    pub fn slot_dir(&self, console: u32) -> PathBuf {
+        self.runtime_dir()
+            .join("consoles")
+            .join(console.to_string())
+    }
+
+    pub fn slot_socket(&self, console: u32) -> PathBuf {
+        self.slot_dir(console).join("ocd.sock")
+    }
+
+    pub fn apply_env(&self, cmd: &mut Command) {
+        cmd.env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.xdg_config_home)
+            .env("XDG_DATA_HOME", &self.xdg_data_home)
+            .env("XDG_RUNTIME_DIR", &self.xdg_runtime_dir);
     }
 
     pub fn config_dir(&self) -> PathBuf {
@@ -80,9 +112,8 @@ impl TestEnv {
 
     fn ocd_with_xdg(&self, args: &[&str], xdg: Option<&Path>) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocd"));
-        cmd.args(args)
-            .env("HOME", &self.home)
-            .env_remove("XDG_DATA_HOME");
+        cmd.args(args);
+        self.apply_env(&mut cmd);
         match xdg {
             Some(path) => cmd.env("XDG_CONFIG_HOME", path),
             None => cmd.env_remove("XDG_CONFIG_HOME"),
@@ -176,7 +207,7 @@ impl FakePodman {
                 ("open-console.version", version),
                 ("open-console.profiles", "a,b"),
                 ("open-console.instance", "inst-test"),
-                ("open-console.contract", "1"),
+                ("open-console.contract", ocd::CONTAINER_CONTRACT_VERSION),
             ],
         );
     }

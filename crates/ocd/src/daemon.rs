@@ -1,0 +1,994 @@
+//! `ocd serve`: Unix-socket HTTP/WebSocket daemon, event hub and background
+//! rebuild/recheck loops.
+
+use crate::api::ApiError;
+use crate::config::{config_path_from_env, load_config, runtime_dir_from_env, Config};
+use crate::error::OcdError;
+use crate::library::LibraryWarning;
+use crate::orchestrator::Orchestrator;
+use crate::registry::{ProfileState, RegistrySnapshot, SessionState};
+use crate::runtime::{PodmanRuntime, RuntimeConfig};
+use crate::server_handlers::{build_admin_router, build_slot_router};
+use axum::Router;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
+use tower::ServiceExt;
+
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+fn env_positive(name: &str, default: usize, minimum: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value >= minimum)
+        .unwrap_or(default)
+}
+
+pub fn read_timeout() -> Duration {
+    Duration::from_millis(env_positive("OCD_READ_TIMEOUT_MS", 5000, 20) as u64)
+}
+
+pub fn max_connections_per_socket() -> usize {
+    env_positive("OCD_MAX_CONNECTIONS", 64, 1)
+}
+
+pub fn event_queue_capacity() -> usize {
+    env_positive("OCD_EVENT_QUEUE_CAPACITY", 16, 1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventScope {
+    Admin,
+    Slot(u32),
+}
+
+struct Subscriber {
+    scope: EventScope,
+    tx: mpsc::Sender<String>,
+    cancel: watch::Sender<bool>,
+}
+
+struct EventInner {
+    next_seq: u64,
+    subscribers: BTreeMap<u64, Subscriber>,
+    next_id: u64,
+    last_state: Option<String>,
+}
+
+pub struct DaemonState {
+    pub orchestrator: Arc<Orchestrator>,
+    pub runtime_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub recheck_interval: Duration,
+    ready: AtomicBool,
+    rebuild_error: Mutex<Option<String>>,
+    events: Mutex<EventInner>,
+    listeners: tokio::sync::Mutex<HashMap<u32, JoinHandle<()>>>,
+    pub reload_lock: tokio::sync::Mutex<()>,
+    last_warnings: Mutex<Option<String>>,
+    recheck_inflight: Mutex<HashSet<u32>>,
+    library_check_inflight: AtomicBool,
+    pub shutdown: watch::Receiver<bool>,
+}
+
+impl DaemonState {
+    pub fn new(
+        orchestrator: Arc<Orchestrator>,
+        runtime_dir: PathBuf,
+        config_path: PathBuf,
+        recheck_interval: Duration,
+        shutdown: watch::Receiver<bool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            orchestrator,
+            runtime_dir,
+            config_path,
+            recheck_interval,
+            ready: AtomicBool::new(false),
+            rebuild_error: Mutex::new(None),
+            events: Mutex::new(EventInner {
+                next_seq: 0,
+                subscribers: BTreeMap::new(),
+                next_id: 1,
+                last_state: None,
+            }),
+            listeners: tokio::sync::Mutex::new(HashMap::new()),
+            reload_lock: tokio::sync::Mutex::new(()),
+            last_warnings: Mutex::new(None),
+            recheck_inflight: Mutex::new(HashSet::new()),
+            library_check_inflight: AtomicBool::new(false),
+            shutdown,
+        })
+    }
+
+    pub fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    pub fn rebuild_error(&self) -> Option<String> {
+        self.rebuild_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn mark_ready(&self, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                self.rebuild_error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                self.ready.store(true, Ordering::Release);
+            }
+            Err(err) => {
+                *self
+                    .rebuild_error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(err);
+                self.ready.store(false, Ordering::Release);
+            }
+        }
+        self.publish_state();
+    }
+
+    pub fn status_json(&self) -> Value {
+        let error = self.rebuild_error();
+        json!({
+            "ready": self.ready(),
+            "rebuild_error": error,
+            "version": env!("CARGO_PKG_VERSION"),
+            "recheck_interval_ms": self.recheck_interval.as_millis() as u64,
+        })
+    }
+
+    fn profiles_values(
+        &self,
+        config: &Config,
+        snapshot: &RegistrySnapshot,
+        slot: bool,
+    ) -> Vec<Value> {
+        config
+            .profiles
+            .iter()
+            .map(|profile| {
+                let state = snapshot
+                    .profiles
+                    .iter()
+                    .find(|entry| entry.profile == profile.id)
+                    .map(|entry| entry.state.clone())
+                    .unwrap_or(ProfileState::Free);
+                profile_json(config, profile, state, slot)
+            })
+            .collect()
+    }
+
+    fn consoles_values(
+        &self,
+        config: &Config,
+        snapshot: &RegistrySnapshot,
+        running: &[u32],
+    ) -> Vec<Value> {
+        let mut consoles: Vec<_> = config.consoles.clone();
+        consoles.sort_by_key(|console| console.index);
+        consoles
+            .iter()
+            .map(|console| {
+                let state = session_state(snapshot, console.index);
+                json!({
+                    "index": console.index,
+                    "name": console.name,
+                    "port": console.port,
+                    "running": running.contains(&console.index),
+                    "session": session_json(&state),
+                })
+            })
+            .collect()
+    }
+
+    pub fn profiles_json(&self, slot: bool) -> Value {
+        let config = self.orchestrator.config_snapshot();
+        let snapshot = self.orchestrator.snapshot();
+        json!({ "profiles": self.profiles_values(&config, &snapshot, slot) })
+    }
+
+    pub fn consoles_json(&self) -> Value {
+        let config = self.orchestrator.config_snapshot();
+        let snapshot = self.orchestrator.snapshot();
+        let running = self.orchestrator.running_consoles();
+        json!({ "consoles": self.consoles_values(&config, &snapshot, &running) })
+    }
+
+    pub fn session_json_for(&self, console: u32) -> Value {
+        let snapshot = self.orchestrator.snapshot();
+        json!({ "session": session_json(&session_state(&snapshot, console)) })
+    }
+
+    pub fn snapshot_value(&self, scope: EventScope) -> Value {
+        match scope {
+            EventScope::Admin => {
+                let config = self.orchestrator.config_snapshot();
+                let snapshot = self.orchestrator.snapshot();
+                let running = self.orchestrator.running_consoles();
+                json!({
+                    "ready": self.ready(),
+                    "rebuild_error": self.rebuild_error(),
+                    "profiles": self.profiles_values(&config, &snapshot, false),
+                    "consoles": self.consoles_values(&config, &snapshot, &running),
+                })
+            }
+            EventScope::Slot(console) => {
+                let config = self.orchestrator.config_snapshot();
+                let snapshot = self.orchestrator.snapshot();
+                let console_name = console_name(&config, console);
+                json!({
+                    "ready": self.ready(),
+                    "console_name": console_name,
+                    "profiles": self.profiles_values(&config, &snapshot, true),
+                    "session": session_json(&session_state(&snapshot, console)),
+                })
+            }
+        }
+    }
+
+    pub fn publish_state(&self) {
+        let mut inner = self.event_lock();
+        let admin_snapshot = self.snapshot_value(EventScope::Admin);
+        let key = admin_snapshot.to_string();
+        if inner.last_state.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        inner.last_state = Some(key);
+        inner.next_seq += 1;
+        let seq = inner.next_seq;
+        let admin_payload =
+            json!({"type": "state", "seq": seq, "snapshot": admin_snapshot}).to_string();
+        let scopes: BTreeSet<u32> = inner
+            .subscribers
+            .values()
+            .filter_map(|sub| match sub.scope {
+                EventScope::Slot(console) => Some(console),
+                EventScope::Admin => None,
+            })
+            .collect();
+        let mut slot_payloads: HashMap<u32, String> = HashMap::new();
+        for console in scopes {
+            let snapshot = self.snapshot_value(EventScope::Slot(console));
+            slot_payloads.insert(
+                console,
+                json!({"type": "state", "seq": seq, "snapshot": snapshot}).to_string(),
+            );
+        }
+        let mut failed = Vec::new();
+        for (&id, sub) in &inner.subscribers {
+            let payload = match sub.scope {
+                EventScope::Admin => &admin_payload,
+                EventScope::Slot(console) => match slot_payloads.get(&console) {
+                    Some(payload) => payload,
+                    None => continue,
+                },
+            };
+            if sub.tx.try_send(payload.clone()).is_err() {
+                let _ = sub.cancel.send(true);
+                failed.push(id);
+            }
+        }
+        for id in failed {
+            inner.subscribers.remove(&id);
+        }
+    }
+
+    pub fn publish_library_warnings(&self, warnings: &[LibraryWarning]) {
+        if warnings.is_empty() {
+            return;
+        }
+        let key = warnings
+            .iter()
+            .map(|warning| format!("{warning:?}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        {
+            let mut last = self
+                .last_warnings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.as_deref() == Some(key.as_str()) {
+                return;
+            }
+            *last = Some(key);
+        }
+        let mut inner = self.event_lock();
+        let mut failed = Vec::new();
+        for warning in warnings {
+            let console = match warning {
+                LibraryWarning::Changed(change) => change.console,
+                LibraryWarning::Unreadable { console, .. } => *console,
+            };
+            inner.next_seq += 1;
+            let seq = inner.next_seq;
+            let admin_warning = warning_json(warning, false);
+            let admin_payload = json!({
+                "type": "library_warning",
+                "seq": seq,
+                "warning": admin_warning,
+            })
+            .to_string();
+            let slot_payload = json!({
+                "type": "library_warning",
+                "seq": seq,
+                "warning": warning_json(warning, true),
+            })
+            .to_string();
+            for (&id, sub) in &inner.subscribers {
+                let payload = match sub.scope {
+                    EventScope::Admin => &admin_payload,
+                    EventScope::Slot(own) if own == console => &slot_payload,
+                    EventScope::Slot(_) => continue,
+                };
+                if sub.tx.try_send(payload.clone()).is_err() {
+                    let _ = sub.cancel.send(true);
+                    failed.push(id);
+                }
+            }
+            for id in &failed {
+                inner.subscribers.remove(id);
+            }
+            failed.clear();
+        }
+    }
+
+    pub fn subscribe_events(self: &Arc<Self>, scope: EventScope) -> EventSubscription {
+        let mut inner = self.event_lock();
+        let seq = inner.next_seq;
+        let snapshot = self.snapshot_value(scope);
+        let snapshot_text =
+            json!({"type": "snapshot", "seq": seq, "snapshot": snapshot}).to_string();
+        let (tx, rx) = mpsc::channel(event_queue_capacity());
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let id = inner.next_id;
+        inner.next_id += 1;
+        inner.subscribers.insert(
+            id,
+            Subscriber {
+                scope,
+                tx,
+                cancel: cancel_tx,
+            },
+        );
+        EventSubscription {
+            id,
+            snapshot: snapshot_text,
+            rx,
+            cancel: cancel_rx,
+        }
+    }
+
+    pub fn remove_subscriber(&self, id: u64) {
+        self.event_lock().subscribers.remove(&id);
+    }
+
+    fn event_lock(&self) -> MutexGuard<'_, EventInner> {
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub async fn sync_listeners(self: &Arc<Self>, config: &Config) -> Result<(), ApiError> {
+        let wanted: BTreeSet<u32> = config.consoles.iter().map(|c| c.index).collect();
+        let mut listeners = self.listeners.lock().await;
+        let removed: Vec<u32> = listeners
+            .keys()
+            .copied()
+            .filter(|index| !wanted.contains(index))
+            .collect();
+        for index in removed {
+            if let Some(handle) = listeners.remove(&index) {
+                handle.abort();
+            }
+            let path = slot_socket_path(&self.runtime_dir, index);
+            let _ = fs::remove_file(path);
+        }
+        for index in wanted {
+            if listeners.contains_key(&index) || *self.shutdown.borrow() {
+                continue;
+            }
+            let handle =
+                spawn_slot_listener(self.clone(), index, self.shutdown.clone()).map_err(|err| {
+                    ApiError::new(
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "socket_error",
+                        format!("cannot listen on slot socket for console {index}: {err}"),
+                    )
+                })?;
+            listeners.insert(index, handle);
+        }
+        Ok(())
+    }
+
+    pub async fn abort_listeners(&self) {
+        let mut listeners = self.listeners.lock().await;
+        for (index, handle) in listeners.drain() {
+            handle.abort();
+            let _ = fs::remove_file(slot_socket_path(&self.runtime_dir, index));
+        }
+    }
+
+    pub fn try_start_recheck(&self, console: u32) -> bool {
+        self.recheck_inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(console)
+    }
+
+    pub fn finish_recheck(&self, console: u32) {
+        self.recheck_inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&console);
+    }
+}
+
+pub struct EventSubscription {
+    pub id: u64,
+    pub snapshot: String,
+    pub rx: mpsc::Receiver<String>,
+    pub cancel: watch::Receiver<bool>,
+}
+
+fn session_state(snapshot: &RegistrySnapshot, console: u32) -> SessionState {
+    snapshot
+        .sessions
+        .iter()
+        .find(|entry| entry.console == console)
+        .map(|entry| entry.state.clone())
+        .unwrap_or(SessionState::Idle)
+}
+
+pub fn session_state_name(state: &SessionState) -> &'static str {
+    match state {
+        SessionState::Idle => "idle",
+        SessionState::Starting(_) => "starting",
+        SessionState::Active(_) => "active",
+        SessionState::Switching { .. } => "switching",
+        SessionState::Stopping { .. } => "stopping",
+        SessionState::StopFailed { .. } => "stop_failed",
+        SessionState::StartFailed(_) => "start_failed",
+        SessionState::Blocked { .. } => "blocked",
+        SessionState::Unknown => "unknown",
+    }
+}
+
+fn access_name(access: crate::registry::LibraryAccess) -> &'static str {
+    match access {
+        crate::registry::LibraryAccess::Play => "play",
+        crate::registry::LibraryAccess::Update => "update",
+    }
+}
+
+pub fn session_json(state: &SessionState) -> Value {
+    match state {
+        SessionState::Idle => json!({"state": "idle"}),
+        SessionState::Starting(held) => json!({
+            "state": "starting", "profile": held.profile, "access": access_name(held.access)
+        }),
+        SessionState::Active(held) => json!({
+            "state": "active", "profile": held.profile, "access": access_name(held.access)
+        }),
+        SessionState::StartFailed(held) => json!({
+            "state": "start_failed", "profile": held.profile, "access": access_name(held.access)
+        }),
+        SessionState::Switching { old, new } => json!({
+            "state": "switching", "profile": new.profile, "old_profile": old.profile,
+            "access": access_name(new.access)
+        }),
+        SessionState::Stopping { held }
+        | SessionState::StopFailed { held }
+        | SessionState::Blocked { held } => json!({
+            "state": session_state_name(state),
+            "profiles": held.iter().map(|h| h.profile.clone()).collect::<Vec<_>>(),
+        }),
+        SessionState::Unknown => json!({"state": "unknown"}),
+    }
+}
+
+pub fn console_name(config: &Config, console: u32) -> Option<String> {
+    config
+        .consoles
+        .iter()
+        .find(|entry| entry.index == console)
+        .map(|entry| entry.name.clone())
+}
+
+fn profile_json(
+    config: &Config,
+    profile: &crate::config::Profile,
+    state: ProfileState,
+    slot: bool,
+) -> Value {
+    let mut obj = json!({"id": profile.id, "name": profile.name});
+    match state {
+        ProfileState::Free => {
+            obj["state"] = json!("free");
+        }
+        ProfileState::InUse { console } => {
+            let name =
+                console_name(config, console).unwrap_or_else(|| format!("console {console}"));
+            let message = format!("en uso en {name}");
+            if slot {
+                obj["state"] = json!("in_use");
+                obj["console_name"] = json!(name);
+                obj["message"] = json!(message);
+            } else {
+                obj["state"] = json!("in_use");
+                obj["console"] = json!(console);
+                obj["console_name"] = json!(name);
+                obj["message"] = json!(message);
+            }
+        }
+        ProfileState::Conflict { consoles } => {
+            let names: Vec<String> = consoles
+                .iter()
+                .map(|console| {
+                    console_name(config, *console).unwrap_or_else(|| format!("console {console}"))
+                })
+                .collect();
+            obj["state"] = json!("conflict");
+            obj["message"] = json!(format!("en uso en {}", names.join(", ")));
+            if !slot {
+                obj["consoles"] = json!(consoles);
+                obj["console_names"] = json!(names);
+            }
+        }
+        ProfileState::Unknown { console } => {
+            obj["state"] = json!("unknown");
+            obj["message"] = json!("estado desconocido");
+            if !slot {
+                obj["console"] = json!(console);
+                obj["console_name"] =
+                    json!(console_name(config, console)
+                        .unwrap_or_else(|| format!("console {console}")));
+            }
+        }
+    }
+    obj
+}
+
+fn warning_json(warning: &LibraryWarning, slot: bool) -> Value {
+    match warning {
+        LibraryWarning::Changed(change) => json!({
+            "kind": "changed",
+            "console": change.console,
+            "appid": change.appid,
+            "name": change.name,
+            "old_build_id": change.old_build_id,
+            "new_build_id": change.new_build_id,
+            "old_state_flags": change.old_state_flags,
+            "new_state_flags": change.new_state_flags,
+            "message": change.to_string(),
+        }),
+        LibraryWarning::Unreadable {
+            console,
+            path,
+            message,
+        } => {
+            if slot {
+                json!({
+                    "kind": "unreadable",
+                    "console": console,
+                    "message": "la biblioteca de Steam no está disponible",
+                })
+            } else {
+                json!({
+                    "kind": "unreadable",
+                    "console": console,
+                    "path": path.display().to_string(),
+                    "message": message,
+                })
+            }
+        }
+    }
+}
+
+pub fn recheck_interval() -> Duration {
+    std::env::var("OCD_RECHECK_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| *ms >= 10)
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_millis(1000))
+}
+
+fn rebuild_backoff() -> Duration {
+    std::env::var("OCD_REBUILD_BACKOFF_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| *ms >= 10)
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_millis(100))
+}
+
+pub fn slot_socket_path(runtime_dir: &Path, console: u32) -> PathBuf {
+    runtime_dir
+        .join("consoles")
+        .join(console.to_string())
+        .join("ocd.sock")
+}
+
+pub fn admin_socket_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("ocd.sock")
+}
+
+fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    if !dir.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        builder.mode(0o700);
+        builder.create(dir)?;
+    }
+    let metadata = fs::metadata(dir)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} is not a directory", dir.display()),
+        ));
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+fn prepare_socket_path(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("socket path {} is a directory", path.display()),
+        )),
+        Ok(_) => fs::remove_file(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn bind_socket(path: &Path) -> io::Result<UnixListener> {
+    prepare_socket_path(path)?;
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+fn spawn_slot_listener(
+    daemon: Arc<DaemonState>,
+    console: u32,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<JoinHandle<()>> {
+    let consoles_dir = daemon.runtime_dir.join("consoles");
+    let console_dir = consoles_dir.join(console.to_string());
+    ensure_private_dir(&daemon.runtime_dir)?;
+    ensure_private_dir(&consoles_dir)?;
+    ensure_private_dir(&console_dir)?;
+    let path = console_dir.join("ocd.sock");
+    let listener = bind_socket(&path)?;
+    let router = build_slot_router(daemon, console);
+    Ok(spawn_listener(listener, router, shutdown))
+}
+
+fn spawn_listener(
+    listener: UnixListener,
+    router: Router,
+    shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut shutdown = shutdown;
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections_per_socket()));
+        let mut tasks: JoinSet<()> = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            if let Ok(permit) = semaphore.clone().try_acquire_owned() {
+                                let permit = Arc::new(permit);
+                                let router = router
+                                    .clone()
+                                    .layer(axum::Extension(permit.clone()));
+                                let conn_shutdown = shutdown.clone();
+                                tasks.spawn(async move {
+                                    serve_connection(stream, router, conn_shutdown, permit).await;
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    while tasks.try_join_next().is_some() {}
+                }
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            }
+        }
+        tasks.abort_all();
+    })
+}
+
+async fn serve_connection(
+    stream: UnixStream,
+    router: Router,
+    mut shutdown: watch::Receiver<bool>,
+    _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+) {
+    let io = TokioIo::new(stream);
+    let service = router
+        .map_request(|req: hyper::Request<hyper::body::Incoming>| req.map(axum::body::Body::new));
+    let hyper_service = TowerToHyperService::new(service);
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(Some(read_timeout()));
+    let conn = builder.serve_connection(io, hyper_service).with_upgrades();
+    futures_util::pin_mut!(conn);
+    loop {
+        tokio::select! {
+            result = conn.as_mut() => {
+                let _ = result;
+                break;
+            }
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(300),
+                        conn.as_mut(),
+                    ).await;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn spawn_signal_handler(tx: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(_) => return,
+            };
+        let mut int = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        {
+            Ok(signal) => signal,
+            Err(_) => return,
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        let _ = tx.send(true);
+    });
+}
+
+/// Entry point for `ocd serve`. Binds the admin and slot sockets, starts the
+/// background loops, and serves until SIGTERM/SIGINT.
+pub fn run_serve() -> Result<(), OcdError> {
+    let runtime_dir = runtime_dir_from_env()?;
+    let config_path = config_path_from_env()?;
+    let config = load_config(&config_path)?;
+    ensure_private_dir(&runtime_dir).map_err(|err| {
+        OcdError::failure(format!(
+            "cannot prepare runtime directory {}: {err}",
+            runtime_dir.display()
+        ))
+    })?;
+
+    let lock_path = runtime_dir.join("ocd.lock");
+    let mut lock_options = fs::OpenOptions::new();
+    lock_options.read(true).write(true).create(true);
+    lock_options.mode(0o600);
+    let lock_file = lock_options.open(&lock_path).map_err(|err| {
+        OcdError::failure(format!(
+            "cannot open daemon lock {}: {err}",
+            lock_path.display()
+        ))
+    })?;
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(_) => {
+            return Err(OcdError::failure(
+                "another ocd daemon is already running for this user",
+            ))
+        }
+    }
+    let _daemon_lock = lock_file;
+    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+
+    let runtime_config = RuntimeConfig::for_config(&config)?;
+    let mut runtime_config = runtime_config;
+    runtime_config.runtime_dir = runtime_dir.clone();
+    let use_free_probe = std::env::var("OCD_PORT_PROBE")
+        .map(|v| v == "free")
+        .unwrap_or(false);
+    let runtime = if use_free_probe {
+        struct FreeProbe;
+        impl crate::console::PortProbe for FreeProbe {
+            fn first_busy_port(&self, _base: u16) -> Result<Option<u16>, OcdError> {
+                Ok(None)
+            }
+        }
+        PodmanRuntime::new(runtime_config, Box::new(FreeProbe))
+    } else {
+        PodmanRuntime::with_system_probe(runtime_config)
+    };
+    let orchestrator = Arc::new(Orchestrator::new(config.clone(), runtime));
+    let recheck = recheck_interval();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let state = DaemonState::new(
+        orchestrator,
+        runtime_dir.clone(),
+        config_path,
+        recheck,
+        shutdown_rx.clone(),
+    );
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| OcdError::failure(format!("cannot start tokio runtime: {err}")))?;
+    let result = runtime.block_on(serve_async(state, config, runtime_dir, shutdown_tx));
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    result
+}
+
+async fn serve_async(
+    state: Arc<DaemonState>,
+    config: Config,
+    runtime_dir: PathBuf,
+    shutdown_tx: watch::Sender<bool>,
+) -> Result<(), OcdError> {
+    spawn_signal_handler(shutdown_tx);
+    let shutdown = state.shutdown.clone();
+    let admin_path = admin_socket_path(&runtime_dir);
+    let admin_listener = bind_socket(&admin_path).map_err(|err| {
+        OcdError::failure(format!(
+            "cannot listen on admin socket {}: {err}",
+            admin_path.display()
+        ))
+    })?;
+    state
+        .sync_listeners(&config)
+        .await
+        .map_err(|err| OcdError::failure(err.message))?;
+    let admin_router = build_admin_router(state.clone());
+    let admin_handle = spawn_listener(admin_listener, admin_router, shutdown.clone());
+
+    let rebuild_state = state.clone();
+    let rebuild_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        rebuild_loop(rebuild_state, rebuild_shutdown).await;
+    });
+    let recheck_state = state.clone();
+    let recheck_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        recheck_loop(recheck_state, recheck_shutdown).await;
+    });
+
+    let mut wait_shutdown = shutdown.clone();
+    let _ = wait_shutdown.changed().await;
+    admin_handle.abort();
+    state.abort_listeners().await;
+    let _ = fs::remove_file(&admin_path);
+    for console in config.consoles {
+        let _ = fs::remove_file(slot_socket_path(&runtime_dir, console.index));
+    }
+    drop(state);
+    Ok(())
+}
+
+async fn rebuild_loop(state: Arc<DaemonState>, mut shutdown: watch::Receiver<bool>) {
+    let mut backoff = rebuild_backoff();
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let orchestrator = state.orchestrator.clone();
+        let result = tokio::task::spawn_blocking(move || orchestrator.rebuild())
+            .await
+            .unwrap_or(Err(
+                crate::orchestrator::OrchestratorError::RebuildAlreadyDone,
+            ));
+        match result {
+            Ok(_) => {
+                state.mark_ready(Ok(()));
+                return;
+            }
+            Err(crate::orchestrator::OrchestratorError::RebuildAlreadyDone) => {
+                state.mark_ready(Ok(()));
+                return;
+            }
+            Err(err) => {
+                state.mark_ready(Err(err.to_string()));
+            }
+        }
+        let wait = backoff;
+        backoff = (backoff * 2).min(Duration::from_secs(2));
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() { return; }
+            }
+        }
+    }
+}
+
+async fn recheck_loop(state: Arc<DaemonState>, mut shutdown: watch::Receiver<bool>) {
+    let mut interval = tokio::time::interval(state.recheck_interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() { return; }
+            }
+            _ = interval.tick() => {
+                if !state.ready() {
+                    continue;
+                }
+                let snapshot = state.orchestrator.snapshot();
+                let consoles: Vec<u32> = snapshot
+                    .sessions
+                    .iter()
+                    .filter(|entry| {
+                        matches!(entry.state, SessionState::Unknown | SessionState::Active(_))
+                    })
+                    .map(|entry| entry.console)
+                    .collect();
+                for console in consoles {
+                    if !state.try_start_recheck(console) {
+                        continue;
+                    }
+                    let daemon = state.clone();
+                    let orchestrator = state.orchestrator.clone();
+                    tokio::spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            orchestrator.recheck_console(console)
+                        })
+                        .await;
+                        daemon.finish_recheck(console);
+                        daemon.publish_state();
+                    });
+                }
+                if !state.library_check_inflight.swap(true, Ordering::AcqRel) {
+                    let daemon = state.clone();
+                    let orchestrator = state.orchestrator.clone();
+                    tokio::spawn(async move {
+                        let warnings = tokio::task::spawn_blocking(move || {
+                            orchestrator.check_library_changes()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        daemon.publish_library_warnings(&warnings);
+                        daemon
+                            .library_check_inflight
+                            .store(false, Ordering::Release);
+                    });
+                }
+            }
+        }
+    }
+}

@@ -418,6 +418,22 @@ pub fn config_dir_from_env() -> Result<PathBuf, OcdError> {
     ))
 }
 
+pub fn runtime_dir_from_env() -> Result<PathBuf, OcdError> {
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let path = PathBuf::from(&xdg);
+        if !xdg.is_empty() && path.is_absolute() {
+            return Ok(path.join(CONFIG_DIR_NAME));
+        }
+    }
+    Err(OcdError::failure(
+        "cannot determine runtime directory: set XDG_RUNTIME_DIR to an absolute path",
+    ))
+}
+
+pub fn admin_socket_path_from_env() -> Result<PathBuf, OcdError> {
+    Ok(runtime_dir_from_env()?.join("ocd.sock"))
+}
+
 pub fn config_path_from_env() -> Result<PathBuf, OcdError> {
     Ok(config_dir_from_env()?.join(CONFIG_FILE_NAME))
 }

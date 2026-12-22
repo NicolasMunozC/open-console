@@ -185,6 +185,7 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
         container_gone_timeout: Duration::from_secs(15),
         logs_tail_lines: 5,
         container_name_prefix: name_prefix,
+        runtime_dir: temp.join("runtime/open-console"),
     };
     let config_for_rebuild = config.clone();
     let runtime_config_for_rebuild = runtime_config.clone();

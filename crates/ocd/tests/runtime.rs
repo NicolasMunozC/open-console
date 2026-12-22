@@ -8,6 +8,7 @@ use ocd::{
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, Instant};
 
 struct FreeProbe;
@@ -72,6 +73,7 @@ fn fixture(env: &TestEnv) -> (RuntimeConfig, FakePodman, Console, Vec<Profile>) 
         container_gone_timeout: Duration::from_millis(200),
         logs_tail_lines: 20,
         container_name_prefix: "open-console-".to_string(),
+        runtime_dir: env.temp.path().join("runtime").join("open-console"),
     };
     let console = Console {
         index: 1,
@@ -122,6 +124,7 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
     let library = config.library_steamapps.clone();
     let hostdev = config.host_dev.clone();
     let uhid = config.uhid.clone().unwrap();
+    let runtime_dir = config.runtime_dir.clone();
     let rt = runtime(config);
 
     let started = rt.start(&console, &profiles).expect("start");
@@ -138,6 +141,7 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         vec!["image", "exists", "localhost/open-console:dev"]
     );
     let state = data.join("consoles").join("1");
+    let api_dir = runtime_dir.join("consoles").join("1");
     let home_a = env.profile_home("a");
     let home_b = env.profile_home("b");
     let mount_home_a = data.join("profiles/a/home");
@@ -160,7 +164,7 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         "--label".into(),
         version_label,
         "--label".into(),
-        "open-console.contract=1".into(),
+        "open-console.contract=2".into(),
         "--label".into(),
         "open-console.profiles=a,b".into(),
         "--label".into(),
@@ -217,6 +221,8 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         "-v".into(),
         format!("{}:/run/oc-library:ro", library.display()),
         "-v".into(),
+        format!("{}:/run/oc-api:ro", api_dir.display()),
+        "-v".into(),
         format!("{}:/run/oc-host-dev:ro", hostdev.display()),
         "-v".into(),
         "/usr/lib32/libnvidia-test.so:/usr/lib32/libnvidia-test.so:ro".into(),
@@ -237,6 +243,8 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         ]
     );
     assert_eq!(mode(&state), 0o700);
+    assert_eq!(mode(&runtime_dir), 0o700);
+    assert_eq!(mode(&api_dir), 0o700);
     assert_eq!(mode(&mount_home_a), 0o700);
     assert_eq!(mode(&upper_a), 0o700);
     assert_eq!(mode(&work_a), 0o700);
@@ -1224,7 +1232,7 @@ fn stop_removes_a_stopped_leftover_by_id_without_stop_command() {
         &[
             ("open-console.console", "1"),
             ("open-console.version", env!("CARGO_PKG_VERSION")),
-            ("open-console.contract", "1"),
+            ("open-console.contract", "2"),
             ("open-console.profiles", "a,b"),
             ("open-console.instance", "inst-test"),
         ],
@@ -1282,7 +1290,7 @@ fn absence_is_only_confirmed_by_container_exists_exit_one() {
         &[
             ("open-console.console", "1"),
             ("open-console.version", env!("CARGO_PKG_VERSION")),
-            ("open-console.contract", "1"),
+            ("open-console.contract", "2"),
             ("open-console.profiles", "a,b"),
             ("open-console.instance", "inst-test"),
         ],
@@ -1326,4 +1334,40 @@ fn absence_is_only_confirmed_by_container_exists_exit_one() {
     fake2.clear("container-exists.rc");
     rt2.stop(1, "inst-test")
         .expect("container-exists exit 1 confirms absence");
+}
+
+#[test]
+fn console_api_dir_is_created_at_0700_before_the_container_starts_and_mounted_read_only() {
+    let env = TestEnv::new();
+    let (config, fake, console, profiles) = fixture(&env);
+    let runtime_dir = config.runtime_dir.clone();
+    let api_dir = runtime_dir.join("consoles").join("1");
+    let rt = runtime(config);
+    fake.set("image.gate", "1");
+    let handle = thread::spawn(move || rt.start(&console, &profiles));
+    let started = fake.control.join("image.started");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !started.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started.exists(), "image probe did not start");
+    assert_eq!(
+        mode(&api_dir),
+        0o700,
+        "api dir must exist before podman run"
+    );
+    fake.clear("image.gate");
+    handle.join().unwrap().expect("start");
+    let run = fake
+        .invocations()
+        .into_iter()
+        .find(|call| call.first().map(String::as_str) == Some("run"))
+        .expect("run invocation");
+    let mount = format!("{}:/run/oc-api:ro", api_dir.display());
+    assert!(run.contains(&mount), "{run:?}");
+    let contract = run
+        .iter()
+        .find(|arg| arg.starts_with("open-console.contract="))
+        .expect("contract label");
+    assert_eq!(contract, "open-console.contract=2");
 }

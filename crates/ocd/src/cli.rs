@@ -1,7 +1,11 @@
+use crate::client::{admin_call, notify_config_changed};
 use crate::config::{config_path_from_env, load_config};
 use crate::console::{add_console, remove_console, SystemPortProbe};
+use crate::daemon::run_serve;
 use crate::error::OcdError;
 use crate::profile::add_profile;
+use crate::store::write_config_atomic;
+use serde_json::{json, Value};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -10,12 +14,21 @@ pub const USAGE: &str = "usage: ocd <command>\n\
 commands:\n\
 \x20 help        show this help\n\
 \x20 --version   print the version\n\
+\x20 serve       run the daemon\n\
+\x20 status      show daemon status\n\
 \x20 profile add <id> --name <name> --home <dir>\n\
 \x20             register an existing directory as a profile\n\
 \x20 profile list\n\
 \x20 console add [--name <name>]\n\
 \x20 console list\n\
-\x20 console remove <n>\n";
+\x20 console remove <n>\n\
+\x20 console start <n>\n\
+\x20 console stop <n>\n\
+\x20 console recheck <n>\n\
+\x20 session pick <n> <profile>\n\
+\x20 session release <n>\n\
+\x20 session launch <n> <source> <id>\n\
+\x20 games       list installed games\n";
 
 pub fn run_cli<I>(args: I) -> ExitCode
 where
@@ -44,8 +57,27 @@ fn run(args: &[String]) -> Result<(), OcdError> {
             print!("{USAGE}");
             Ok(())
         }
+        Some("serve") => {
+            if args.len() != 1 {
+                return Err(OcdError::usage("serve takes no arguments"));
+            }
+            run_serve()
+        }
+        Some("status") => {
+            if args.len() != 1 {
+                return Err(OcdError::usage("status takes no arguments"));
+            }
+            cli_status()
+        }
+        Some("games") => {
+            if args.len() != 1 {
+                return Err(OcdError::usage("games takes no arguments"));
+            }
+            cli_games()
+        }
         Some("profile") => run_profile(&args[1..]),
         Some("console") => run_console(&args[1..]),
+        Some("session") => run_session(&args[1..]),
         Some(other) => Err(OcdError::usage(format!("unknown command '{other}'"))),
     }
 }
@@ -117,7 +149,14 @@ fn profile_add(args: &[String]) -> Result<(), OcdError> {
     let name = name.ok_or_else(|| OcdError::usage("missing required option '--name'"))?;
     let home = home.ok_or_else(|| OcdError::usage("missing required option '--home'"))?;
     let config_path = config_path_from_env()?;
+    let previous = load_config(&config_path).ok();
     let added = add_profile(&config_path, &id, &name, Path::new(&home))?;
+    if let Err(err) = notify_config_changed() {
+        if let Some(previous) = previous {
+            let _ = write_config_atomic(&config_path, &previous);
+        }
+        return Err(err);
+    }
     println!("added profile '{}'", added.profile.id);
     Ok(())
 }
@@ -138,11 +177,56 @@ fn run_console(args: &[String]) -> Result<(), OcdError> {
             Ok(())
         }
         Some("remove") => console_remove(&args[1..]),
+        Some("start") => console_lifecycle(&args[1..], "start"),
+        Some("stop") => console_lifecycle(&args[1..], "stop"),
+        Some("recheck") => console_lifecycle(&args[1..], "recheck"),
         None => Err(OcdError::usage("missing console subcommand")),
         Some(other) => Err(OcdError::usage(format!(
             "unknown console subcommand '{other}'"
         ))),
     }
+}
+
+fn parse_console_number(arguments: &[String], command: &str) -> Result<u32, OcdError> {
+    if arguments.is_empty() {
+        return Err(OcdError::usage(format!(
+            "console {command} requires a console number"
+        )));
+    }
+    if arguments.len() > 1 {
+        return Err(OcdError::usage(format!(
+            "console {command} takes one console number"
+        )));
+    }
+    let raw = &arguments[0];
+    let index: u32 = raw
+        .parse()
+        .map_err(|_| OcdError::usage(format!("invalid console number '{raw}'")))?;
+    if index == 0 {
+        return Err(OcdError::usage("console number must be 1 or greater"));
+    }
+    Ok(index)
+}
+
+fn console_lifecycle(args: &[String], action: &str) -> Result<(), OcdError> {
+    let index = parse_console_number(args, action)?;
+    let value = admin_call("POST", &format!("/consoles/{index}/{action}"), Some(""))?;
+    match action {
+        "start" => println!("started console {index}"),
+        "stop" => println!("stopped console {index}"),
+        "recheck" => {
+            let outcome = value
+                .get("outcome")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            match value.get("profile").and_then(Value::as_str) {
+                Some(profile) => println!("rechecked console {index}: {outcome} ({profile})"),
+                None => println!("rechecked console {index}: {outcome}"),
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn console_add(args: &[String]) -> Result<(), OcdError> {
@@ -167,6 +251,7 @@ fn console_add(args: &[String]) -> Result<(), OcdError> {
         }
     }
     let path = config_path_from_env()?;
+    let previous = load_config(&path).ok();
     let probe = SystemPortProbe;
     let console = add_console(&path, name.as_deref(), &probe, |skip| {
         eprintln!(
@@ -174,6 +259,12 @@ fn console_add(args: &[String]) -> Result<(), OcdError> {
             skip.index, skip.port
         );
     })?;
+    if let Err(err) = notify_config_changed() {
+        if let Some(previous) = previous {
+            let _ = write_config_atomic(&path, &previous);
+        }
+        return Err(err);
+    }
     println!(
         "added console {} (port {}): {}",
         console.index, console.port, console.name
@@ -182,21 +273,124 @@ fn console_add(args: &[String]) -> Result<(), OcdError> {
 }
 
 fn console_remove(args: &[String]) -> Result<(), OcdError> {
-    if args.is_empty() {
-        return Err(OcdError::usage("console remove requires a console number"));
-    }
-    if args.len() > 1 {
-        return Err(OcdError::usage("console remove takes one console number"));
-    }
-    let raw = &args[0];
-    let index: u32 = raw
-        .parse()
-        .map_err(|_| OcdError::usage(format!("invalid console number '{raw}'")))?;
-    if index == 0 {
-        return Err(OcdError::usage("console number must be 1 or greater"));
-    }
+    let index = parse_console_number(args, "remove")?;
     let path = config_path_from_env()?;
+    let previous = load_config(&path).ok();
     let removed = remove_console(&path, index)?;
+    if let Err(err) = notify_config_changed() {
+        if let Some(previous) = previous {
+            let _ = write_config_atomic(&path, &previous);
+        }
+        return Err(err);
+    }
     println!("removed console {}", removed.index);
+    Ok(())
+}
+
+fn run_session(args: &[String]) -> Result<(), OcdError> {
+    match args.first().map(String::as_str) {
+        Some("pick") => {
+            if args.len() != 3 {
+                return Err(OcdError::usage("usage: ocd session pick <n> <profile>"));
+            }
+            let index = parse_console_number(&args[1..2], "pick")?;
+            let profile = &args[2];
+            let body = json!({"profile": profile}).to_string();
+            admin_call("POST", &format!("/consoles/{index}/profile"), Some(&body))?;
+            println!("picked profile '{profile}' for console {index}");
+            Ok(())
+        }
+        Some("release") => {
+            if args.len() != 2 {
+                return Err(OcdError::usage("usage: ocd session release <n>"));
+            }
+            let index = parse_console_number(&args[1..2], "release")?;
+            admin_call("DELETE", &format!("/consoles/{index}/profile"), None)?;
+            println!("released console {index}");
+            Ok(())
+        }
+        Some("launch") => {
+            if args.len() != 4 {
+                return Err(OcdError::usage(
+                    "usage: ocd session launch <n> <source> <id>",
+                ));
+            }
+            let index = parse_console_number(&args[1..2], "launch")?;
+            let source = &args[2];
+            let id = &args[3];
+            let body = json!({"source": source, "id": id}).to_string();
+            admin_call("POST", &format!("/consoles/{index}/launch"), Some(&body))?;
+            println!("launched {source}:{id} in console {index}");
+            Ok(())
+        }
+        None => Err(OcdError::usage("missing session subcommand")),
+        Some(other) => Err(OcdError::usage(format!(
+            "unknown session subcommand '{other}'"
+        ))),
+    }
+}
+
+fn cli_status() -> Result<(), OcdError> {
+    let status = admin_call("GET", "/status", None)?;
+    let ready = status
+        .get("ready")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    println!("ready\t{}", if ready { "yes" } else { "no" });
+    if let Some(error) = status.get("rebuild_error").and_then(Value::as_str) {
+        println!("rebuild_error\t{error}");
+    }
+    if let Some(version) = status.get("version").and_then(Value::as_str) {
+        println!("version\t{version}");
+    }
+    if ready {
+        let profiles = admin_call("GET", "/profiles", None)?;
+        if let Some(entries) = profiles.get("profiles").and_then(Value::as_array) {
+            for entry in entries {
+                let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+                let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+                let state = entry.get("state").and_then(Value::as_str).unwrap_or("");
+                let message = entry.get("message").and_then(Value::as_str);
+                match message {
+                    Some(message) => println!("profile\t{id}\t{name}\t{state}\t{message}"),
+                    None => println!("profile\t{id}\t{name}\t{state}"),
+                }
+            }
+        }
+        let consoles = admin_call("GET", "/consoles", None)?;
+        if let Some(entries) = consoles.get("consoles").and_then(Value::as_array) {
+            for entry in entries {
+                let index = entry.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+                let port = entry.get("port").and_then(Value::as_u64).unwrap_or(0);
+                let running = entry
+                    .get("running")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let session = entry
+                    .get("session")
+                    .and_then(|session| session.get("state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("idle");
+                println!(
+                    "console\t{index}\t{name}\t{port}\t{}\t{session}",
+                    if running { "running" } else { "stopped" }
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cli_games() -> Result<(), OcdError> {
+    let value = admin_call("GET", "/games", None)?;
+    if let Some(games) = value.get("games").and_then(Value::as_array) {
+        for game in games {
+            let source = game.get("source").and_then(Value::as_str).unwrap_or("");
+            let id = game.get("id").and_then(Value::as_str).unwrap_or("");
+            let name = game.get("name").and_then(Value::as_str).unwrap_or("");
+            println!("{source}\t{id}\t{name}");
+        }
+    }
     Ok(())
 }

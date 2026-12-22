@@ -58,7 +58,8 @@ Console `n` uses base port `49289 + 100 * (n - 1)` (49289, 49389, …). One Suns
 - Consoles are limited to the fixed pool of 8 (indexes 1–8, bases 49289–49989; the highest block ends at 50010, well within 65535). When no index is left the command fails with a clear error. Starting a console also rechecks its whole block on the host and names the busy port if it cannot start.
 - Stored ports are trusted on load; the formula is only used when creating a new console. Reusing a deleted console's index is harmless because each console later keeps its own Sunshine identity.
 - The Sunshine web UI port (`base+1/tcp`) is published on `127.0.0.1` only; the other published ports use the console block as before.
-- Console containers carry labels for the console index, a random instance id, the profiles mounted at start and a separate container-contract version (`open-console.contract`). The package version label is informational. A contract mismatch only refuses new picks with a "restart the console" error; stop, release and recheck still work after an `ocd` upgrade. A stopped leftover container with our labels is removed by id on start or stop; a foreign container with the same name is refused untouched.
+- Console containers carry labels for the console index, a random instance id, the profiles mounted at start and a separate container-contract version (`open-console.contract`, currently `2`). The package version label is informational. A contract mismatch only refuses new picks with a "restart the console" error; stop, release and recheck still work after an `ocd` upgrade. A stopped leftover container with our labels is removed by id on start or stop; a foreign container with the same name is refused untouched.
+- Before starting console `n`, `ocd` creates `$XDG_RUNTIME_DIR/open-console/consoles/<n>/` with mode `0700` and mounts that directory read-only at `/run/oc-api` inside console `n` only. The slot socket is `ocd.sock` inside it. Profile processes never see `/run/oc-api`.
 - `ocd` computes the container input group id (`OC_SLOT_GID`) from the host group `oc-console-<n>` in `/etc/group`, the user's uid/primary gid from `/etc/passwd` (falling back to `id -un`, `id -u`, `id -g` when there is no passwd entry) and all their `/etc/subgid` ranges (matched by user name or numeric uid). It follows the host mapping of `podman run --userns=keep-id --user 0`: host subgid gids at offset `O` in the concatenated ranges (file order) map to container gid `O` when `O < primary_gid`, and to `O + 1` when `O >= primary_gid` (the primary gid occupies the container gid slot at `primary_gid`). A host group equal to the primary gid is refused. See `images/console/host/README.md`; the host setup installs the groups once.
 
 ## Writes, locking and permissions
@@ -71,17 +72,52 @@ Every change (adding/removing a profile or console) holds an exclusive lock (`op
 
 Rejected input leaves `config.toml` byte-identical.
 
+## Daemon runtime and environment
+
+`ocd serve` owns the per-user runtime directory `$XDG_RUNTIME_DIR/open-console/` (mode `0700`, socket files `0600`):
+
+- `ocd.sock`: admin API socket; `ocd.lock`: single-daemon lock file.
+- `consoles/<n>/ocd.sock`: slot API socket, host directory mounted read-only at `/run/oc-api` in console `n`.
+
+A second daemon for the same runtime directory fails with `another ocd daemon is already running for this user`; a stale socket left after a crash is replaced after taking the lock. `SIGTERM`/`SIGINT` stop the daemon cleanly and leave console containers running.
+
+Environment variables for the daemon (the test/development overrides are also used by the integration tests):
+
+| Variable | Meaning |
+| --- | --- |
+| `OCD_RECHECK_INTERVAL_MS` | Background recheck interval in ms (default `1000`, minimum `10`) |
+| `OCD_REBUILD_BACKOFF_MS` | Initial rebuild retry backoff in ms (default `100`, minimum `10`) |
+| `OCD_READ_TIMEOUT_MS` | Request read timeout in ms (default `5000`, minimum `20`) |
+| `OCD_MAX_CONNECTIONS` | Maximum concurrent connections per socket (default `64`) |
+| `OCD_EVENT_QUEUE_CAPACITY` | Bounded event queue per WebSocket client (default `16`) |
+| `OCD_PODMAN`, `OCD_IMAGE` | Podman binary and image overrides |
+| `OCD_HOST_DEV`, `OCD_UHID`, `OCD_GPU_DEVICE` | Host device overrides (empty `OCD_UHID`/`OCD_GPU_DEVICE` disables) |
+| `OCD_GROUP_FILE`, `OCD_SUBGID_FILE`, `OCD_PASSWD_FILE`, `OCD_USER`, `OCD_ID_COMMAND` | Host identity resolution overrides |
+| `OCD_LIB32_BINDS` | Colon-separated 32-bit library binds (`""` disables discovery) |
+| `OCD_INSTANCE_ID`, `OCD_PORT_PROBE=free` | Deterministic instance id / port probe for tests |
+
 ## Commands
 
 ```bash
+ocd serve
+ocd status
 ocd profile add <id> --name <name> --home <abs dir>
 ocd profile list
 ocd console add [--name <name>]
 ocd console list
 ocd console remove <n>
+ocd console start <n>
+ocd console stop <n>
+ocd console recheck <n>
+ocd session pick <n> <profile>
+ocd session release <n>
+ocd session launch <n> <source> <id>
+ocd games
 ```
 
 - `profile list` prints tab-separated `id`, `name` and `home`.
 - `console list` prints tab-separated `index`, `name` and base `port`, ordered by `index`.
+- `status`, `console start|stop|recheck`, `session pick|release|launch` and `games` talk to the running daemon over the admin socket (see `docs/API.md`).
+- `profile add`, `console add` and `console remove` write the config file as before; when a daemon is running they then ask it to reload the config and report a refusal (exit `1`, restoring the previous config file). Without a daemon they behave exactly as before.
 
-Exit codes: `0` success, `2` usage error, `1` any other failure. Results go to stdout; errors go to stderr prefixed with `ocd: `.
+Exit codes: `0` success, `2` usage error, `1` any other failure (including no daemon running). Results go to stdout; errors go to stderr prefixed with `ocd: `.

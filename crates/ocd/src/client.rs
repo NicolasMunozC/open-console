@@ -1,0 +1,181 @@
+//! Minimal blocking HTTP/1.1 client over the admin Unix socket for the CLI.
+
+use crate::config::admin_socket_path_from_env;
+use crate::error::OcdError;
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::Duration;
+
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Debug)]
+pub struct Response {
+    pub status: u16,
+    pub body: String,
+}
+
+#[derive(Debug)]
+pub enum RequestError {
+    NotRunning { socket: PathBuf, reason: String },
+    Failed(String),
+}
+
+pub fn request(method: &str, path: &str, body: Option<&str>) -> Result<Response, RequestError> {
+    let socket = match admin_socket_path_from_env() {
+        Ok(socket) => socket,
+        Err(err) => {
+            return Err(RequestError::NotRunning {
+                socket: PathBuf::from("$XDG_RUNTIME_DIR/open-console/ocd.sock"),
+                reason: err.to_string(),
+            })
+        }
+    };
+    let mut stream = UnixStream::connect(&socket).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+            RequestError::NotRunning {
+                socket: socket.clone(),
+                reason: if err.kind() == std::io::ErrorKind::NotFound {
+                    "socket not found".to_string()
+                } else {
+                    "connection refused".to_string()
+                },
+            }
+        }
+        _ => RequestError::Failed(format!(
+            "cannot connect to daemon socket {}: {err}",
+            socket.display()
+        )),
+    })?;
+    let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
+    let payload = body.unwrap_or("");
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|err| RequestError::Failed(format!("cannot write to daemon: {err}")))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|err| RequestError::Failed(format!("cannot read from daemon: {err}")))?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| RequestError::Failed("malformed HTTP response from daemon".to_string()))?;
+    let status_line = head
+        .lines()
+        .next()
+        .ok_or_else(|| RequestError::Failed("empty HTTP response from daemon".to_string()))?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/") {
+        return Err(RequestError::Failed(format!(
+            "malformed HTTP status line from daemon: '{status_line}'"
+        )));
+    }
+    let status: u16 = parts
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| {
+            RequestError::Failed("malformed HTTP status code from daemon".to_string())
+        })?;
+    let chunked = head.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let body = if chunked {
+        decode_chunked(body)?
+    } else {
+        body.to_string()
+    };
+    Ok(Response { status, body })
+}
+
+fn decode_chunked(mut input: &str) -> Result<String, RequestError> {
+    let mut out = String::new();
+    loop {
+        let Some((size_line, rest)) = input.split_once("\r\n") else {
+            return Err(RequestError::Failed(
+                "malformed chunked HTTP response from daemon".to_string(),
+            ));
+        };
+        let size_text = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| RequestError::Failed("invalid HTTP chunk size".to_string()))?;
+        if size == 0 {
+            break;
+        }
+        let Some(chunk) = rest.get(..size) else {
+            return Err(RequestError::Failed("truncated HTTP chunk".to_string()));
+        };
+        out.push_str(chunk);
+        input = rest
+            .get(size..)
+            .and_then(|rest| rest.strip_prefix("\r\n"))
+            .ok_or_else(|| RequestError::Failed("malformed HTTP chunk terminator".to_string()))?;
+    }
+    Ok(out)
+}
+
+pub fn error_message(response: &Response) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(&response.body) {
+        if let Some(message) = value
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+        {
+            return message.to_string();
+        }
+    }
+    if response.body.trim().is_empty() {
+        format!("daemon returned HTTP {}", response.status)
+    } else {
+        format!(
+            "daemon returned HTTP {}: {}",
+            response.status,
+            response.body.trim()
+        )
+    }
+}
+
+pub fn is_success(response: &Response) -> bool {
+    (200..300).contains(&response.status)
+}
+
+pub fn admin_call(method: &str, path: &str, body: Option<&str>) -> Result<Value, OcdError> {
+    let response = request(method, path, body).map_err(|err| match err {
+        RequestError::NotRunning { socket, reason } => OcdError::failure(format!(
+            "no daemon is running at {} ({reason})",
+            socket.display()
+        )),
+        RequestError::Failed(message) => OcdError::failure(message),
+    })?;
+    if !is_success(&response) {
+        return Err(OcdError::failure(error_message(&response)));
+    }
+    if response.body.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&response.body)
+        .map_err(|err| OcdError::failure(format!("invalid response from daemon: {err}")))
+}
+
+/// Ask a running daemon to reload after a CLI config change. Without a
+/// daemon this is a no-op so the old CLI behaviour is unchanged.
+pub fn notify_config_changed() -> Result<(), OcdError> {
+    match request("POST", "/config/reload", Some("")) {
+        Ok(response) if is_success(&response) => Ok(()),
+        Ok(response) => Err(OcdError::failure(format!(
+            "daemon refused config reload: {}",
+            error_message(&response)
+        ))),
+        Err(RequestError::NotRunning { .. }) => Ok(()),
+        Err(RequestError::Failed(message)) => Err(OcdError::failure(format!(
+            "cannot ask the daemon to reload the config: {message}"
+        ))),
+    }
+}

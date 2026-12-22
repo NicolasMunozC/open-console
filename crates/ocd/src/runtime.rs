@@ -20,7 +20,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,7 @@ pub const DEFAULT_IMAGE: &str = "localhost/open-console:dev";
 pub const DEFAULT_PROFILE_STOP_TIMEOUT_SECS: u64 = 20;
 /// Container label contract version. The package version label is
 /// informational; this one gates new picks, never stop/release/recheck.
-pub const CONTAINER_CONTRACT_VERSION: &str = "1";
+pub const CONTAINER_CONTRACT_VERSION: &str = "2";
 
 /// Typed failure of the in-container `oc-profile` helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -458,6 +458,9 @@ pub struct RuntimeConfig {
     pub container_gone_timeout: Duration,
     pub logs_tail_lines: usize,
     pub container_name_prefix: String,
+    /// Host runtime directory; console API directories live under
+    /// `<runtime_dir>/consoles/<n>` and are mounted at `/run/oc-api`.
+    pub runtime_dir: PathBuf,
 }
 
 impl Default for RuntimeConfig {
@@ -501,7 +504,89 @@ impl Default for RuntimeConfig {
             container_gone_timeout: Duration::from_secs(10),
             logs_tail_lines: 20,
             container_name_prefix: DEFAULT_CONTAINER_NAME_PREFIX.to_string(),
+            runtime_dir: default_runtime_dir(),
         }
+        .with_env_overrides()
+    }
+}
+
+impl RuntimeConfig {
+    fn with_env_overrides(mut self) -> Self {
+        fn path_var(name: &str) -> Option<PathBuf> {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        }
+        if let Some(path) = path_var("OCD_PODMAN") {
+            self.podman = path;
+        }
+        if let Ok(image) = std::env::var("OCD_IMAGE") {
+            if !image.is_empty() {
+                self.image = image;
+            }
+        }
+        if let Some(path) = path_var("OCD_HOST_DEV") {
+            self.host_dev = path;
+        }
+        if let Ok(value) = std::env::var("OCD_UHID") {
+            self.uhid = if value.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(value))
+            };
+        }
+        if let Ok(value) = std::env::var("OCD_GPU_DEVICE") {
+            self.gpu_device = if value.is_empty() { None } else { Some(value) };
+        }
+        if let Some(path) = path_var("OCD_GROUP_FILE") {
+            self.group_file = path;
+        }
+        if let Some(path) = path_var("OCD_SUBGID_FILE") {
+            self.subgid_file = path;
+        }
+        if let Some(path) = path_var("OCD_PASSWD_FILE") {
+            self.passwd_file = path;
+        }
+        if let Ok(user) = std::env::var("OCD_USER") {
+            if !user.is_empty() {
+                self.user = user;
+            }
+        }
+        if let Some(path) = path_var("OCD_ID_COMMAND") {
+            self.id_command = path;
+        }
+        if let Ok(value) = std::env::var("OCD_LIB32_BINDS") {
+            self.lib32_binds = Some(
+                value
+                    .split(':')
+                    .filter(|part| !part.is_empty())
+                    .map(PathBuf::from)
+                    .collect(),
+            );
+        }
+        if let Ok(instance) = std::env::var("OCD_INSTANCE_ID") {
+            if !instance.is_empty() {
+                self.instance_id = Some(instance);
+            }
+        }
+        self
+    }
+}
+
+/// Host runtime directory for the daemon and per-console API directories.
+pub(crate) fn default_runtime_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let path = PathBuf::from(&xdg);
+        if !xdg.is_empty() && path.is_absolute() {
+            return path.join(crate::config::CONFIG_DIR_NAME);
+        }
+    }
+    match std::env::var_os("HOME") {
+        Some(home) if !home.is_empty() => PathBuf::from(home)
+            .join(".local/share")
+            .join(crate::config::CONFIG_DIR_NAME)
+            .join("run"),
+        _ => PathBuf::from("/tmp/open-console"),
     }
 }
 
@@ -543,12 +628,20 @@ enum CleanupOutcome {
 
 pub struct PodmanRuntime {
     config: RuntimeConfig,
-    port_probe: Box<dyn PortProbe + Send + Sync>,
+    port_probe: Arc<dyn PortProbe + Send + Sync>,
 }
 
 impl PodmanRuntime {
     pub fn new(config: RuntimeConfig, port_probe: Box<dyn PortProbe + Send + Sync>) -> Self {
+        Self::new_arc(config, Arc::from(port_probe))
+    }
+
+    pub fn new_arc(config: RuntimeConfig, port_probe: Arc<dyn PortProbe + Send + Sync>) -> Self {
         Self { config, port_probe }
+    }
+
+    pub(crate) fn port_probe(&self) -> Arc<dyn PortProbe + Send + Sync> {
+        Arc::clone(&self.port_probe)
     }
 
     pub fn with_system_probe(config: RuntimeConfig) -> Self {
@@ -605,6 +698,7 @@ impl PodmanRuntime {
         validate_mount_path(&self.config.library_steamapps)?;
         validate_mount_path(&self.config.host_dev)?;
         validate_mount_path(&console_dir)?;
+        validate_mount_path(&self.console_api_dir(console.index))?;
         for profile in &profiles_sorted {
             validate_mount_path(&profile.home)?;
             validate_mount_path(&self.profile_layer_dir(&profile.id, "home"))?;
@@ -1465,6 +1559,11 @@ impl PodmanRuntime {
         ));
         args.push("-v".into());
         args.push(format!(
+            "{}:/run/oc-api:ro",
+            self.console_api_dir(console.index).display()
+        ));
+        args.push("-v".into());
+        args.push(format!(
             "{}:/run/oc-host-dev:ro",
             self.config.host_dev.display()
         ));
@@ -1484,6 +1583,13 @@ impl PodmanRuntime {
             .join(console.to_string())
     }
 
+    pub(crate) fn console_api_dir(&self, console: u32) -> PathBuf {
+        self.config
+            .runtime_dir
+            .join("consoles")
+            .join(console.to_string())
+    }
+
     fn profile_layer_dir(&self, profile: &str, layer: &str) -> PathBuf {
         self.config
             .data_dir
@@ -1496,6 +1602,9 @@ impl PodmanRuntime {
         ensure_private_dir(&self.config.data_dir)?;
         ensure_private_dir(&self.config.data_dir.join("consoles"))?;
         ensure_private_dir(&self.console_state_dir(console))?;
+        ensure_private_dir(&self.config.runtime_dir)?;
+        ensure_private_dir(&self.config.runtime_dir.join("consoles"))?;
+        ensure_private_dir(&self.console_api_dir(console))?;
         ensure_private_dir(&self.config.data_dir.join("profiles"))?;
         for profile in profiles {
             ensure_private_dir(&self.profile_layer_dir(&profile.id, "home"))?;
