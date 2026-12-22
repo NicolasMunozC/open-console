@@ -7,6 +7,7 @@ mod error;
 mod library;
 mod profile;
 mod registry;
+mod runtime;
 mod store;
 
 pub use cli::{run_cli, USAGE};
@@ -27,5 +28,10 @@ pub use registry::{
     HeldProfile, LibraryAccess, ObservedSession, PickTicket, ProfileSnapshot, ProfileState,
     RebuildConflict, RegistryError, RegistrySnapshot, ReleaseTicket, SessionRegistry,
     SessionSnapshot, SessionState, StartTicket, SwitchTicket,
+};
+pub use runtime::{
+    ConsoleStatus, HelperError, ListedConsoles, PodmanRuntime, RuntimeConfig, RuntimeError,
+    StartedConsole, CONTAINER_CONTRACT_VERSION, CONTAINER_VERSION, DEFAULT_CONTAINER_NAME_PREFIX,
+    DEFAULT_IMAGE, DEFAULT_PROFILE_STOP_TIMEOUT_SECS,
 };
 pub use store::{update_config, write_config_atomic};

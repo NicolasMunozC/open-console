@@ -1,0 +1,273 @@
+#!/bin/sh
+# Checked-in fake podman used by tests. Tests never write this file; each test
+# creates a symlink named `podman` in its own temp dir pointing here, and the
+# per-test state lives in siblings of the symlink (argv.log and control/).
+set -u
+self_dir=$(cd "$(dirname "$0")" && pwd)
+log="$self_dir/argv.log"
+control="$self_dir/control"
+{
+  printf 'BEGIN\n'
+  for a in "$@"; do printf '%s\n' "$a"; done
+  printf 'END\n'
+} >> "$log"
+
+resolve_container_dir() {
+  arg=$1
+  if [ -d "$control/containers/$arg" ]; then
+    printf '%s\n' "$control/containers/$arg"
+    return 0
+  fi
+  for d in "$control/containers"/*; do
+    [ -d "$d" ] || continue
+    if [ -f "$d/id" ] && [ "$(cat "$d/id" 2>/dev/null)" = "$arg" ]; then
+      printf '%s\n' "$d"
+      return 0
+    fi
+  done
+  return 1
+}
+
+remove_container_dir() {
+  d=$1
+  [ -d "$d" ] || return 0
+  if [ -d "$d/labels" ]; then
+    for f in "$d/labels"/*; do
+      [ -f "$f" ] && rm -f "$f" 2>/dev/null
+    done
+    rmdir "$d/labels" 2>/dev/null || true
+  fi
+  rm -f "$d/running" "$d/id" 2>/dev/null || true
+  rmdir "$d" 2>/dev/null || true
+}
+
+maybe_gate() {
+  if [ -f "$control/$1.gate" ]; then
+    : > "$control/$1.started"
+    while [ -f "$control/$1.gate" ]; do sleep 0.02; done
+  fi
+}
+
+maybe_sleep() {
+  if [ -f "$control/$1.sleep" ]; then
+    sleep "$(cat "$control/$1.sleep")"
+    : > "$control/$1.completed-sleep"
+  fi
+}
+
+mutate_library() {
+  if [ -f "$control/mutate-src" ] && [ -f "$control/mutate-dest" ]; then
+    cat "$control/mutate-src" > "$(cat "$control/mutate-dest")"
+  fi
+}
+
+cmd=$1
+shift
+case "$cmd" in
+  image)
+    maybe_gate "image"
+    maybe_sleep "image"
+    rc=$(cat "$control/image.rc" 2>/dev/null || printf '0')
+    [ -f "$control/image.stderr" ] && cat "$control/image.stderr" >&2
+    if [ -f "$control/image.orphan" ]; then
+      setsid sleep 1 &
+    fi
+    exit "$rc"
+    ;;
+  run)
+    name=""; labels_tmp=""; prev=""
+    for a in "$@"; do
+      if [ "$prev" = "--name" ]; then name=$a; fi
+      if [ "$prev" = "--label" ]; then labels_tmp="$labels_tmp$a
+"; fi
+      prev=$a
+    done
+    make_container() {
+      d="$control/containers/$name"
+      mkdir -p "$d/labels"
+      id=$(cat "$control/run.id" 2>/dev/null || printf 'id-%s' "$name")
+      printf '%s' "$id" > "$d/id"
+      printf '1\n' > "$d/running"
+      printf '%s' "$labels_tmp" | while IFS= read -r kv; do
+        [ -n "$kv" ] || continue
+        key=${kv%%=*}
+        val=${kv#*=}
+        printf '%s' "$val" > "$d/labels/$key"
+      done
+    }
+    if [ -f "$control/run.rc" ]; then
+      rc=$(cat "$control/run.rc")
+    elif [ -n "$name" ] && [ -d "$control/containers/$name" ]; then
+      printf 'Error: name "%s" is already in use\n' "$name" >&2
+      exit 125
+    else
+      rc=0
+    fi
+    [ -f "$control/run.stderr" ] && cat "$control/run.stderr" >&2
+    if [ -f "$control/run.prebuild" ] && [ -n "$name" ] && [ ! -d "$control/containers/$name" ]; then
+      make_container
+    fi
+    maybe_gate "run"
+    maybe_sleep "run"
+    mutate_library
+    if [ "$rc" = "0" ] && [ -n "$name" ] && [ ! -d "$control/containers/$name" ]; then
+      make_container
+    fi
+    if [ -f "$control/run.orphan" ]; then
+      setsid sleep 1 &
+    fi
+    if [ "$rc" = "0" ]; then cat "$control/containers/$name/id" 2>/dev/null || printf 'fakecontainerid\n'; fi
+    exit "$rc"
+    ;;
+  exec)
+    maybe_gate "exec"
+    maybe_sleep "exec"
+    cname=""; sub=""; prev=""; found=0
+    for a in "$@"; do
+      if [ "$a" = "oc-profile" ]; then
+        cname=$prev
+        found=1
+        continue
+      fi
+      if [ "$found" = 1 ] && [ -z "$sub" ]; then sub=$a; fi
+      prev=$a
+    done
+    if [ "$found" != 1 ]; then
+      printf 'Error: no such container\n' >&2
+      exit 125
+    fi
+    dir=$(resolve_container_dir "$cname") || {
+      printf 'Error: no such container: %s\n' "$cname" >&2
+      exit 125
+    }
+    cname=$(basename "$dir")
+    if [ ! -f "$dir/running" ]; then
+      printf 'Error: container %s is not running\n' "$cname" >&2
+      exit 125
+    fi
+    maybe_gate "oc-profile.$sub"
+    maybe_sleep "oc-profile.$sub"
+    mutate_library
+    rc=$(cat "$control/oc-profile.$sub.rc" 2>/dev/null || printf '0')
+    if [ "$rc" != "0" ]; then
+      if [ -f "$control/oc-profile.$sub.stderr" ]; then
+        cat "$control/oc-profile.$sub.stderr" >&2
+      else
+        printf '[oc-profile] fake %s failure\n' "$sub" >&2
+      fi
+      exit "$rc"
+    fi
+    if [ "$sub" = "status" ]; then
+      if [ -f "$control/status-$cname.json" ]; then
+        cat "$control/status-$cname.json"
+      elif [ -f "$control/status.json" ]; then
+        cat "$control/status.json"
+      else
+        printf '{"profile":null,"running":false,"session_ready":true,"busy":false}\n'
+      fi
+    fi
+    exit 0
+    ;;
+  stop)
+    maybe_gate "stop"
+    maybe_sleep "stop"
+    arg=""
+    for a in "$@"; do arg=$a; done
+    if [ -f "$control/stop.rc" ]; then
+      rc=$(cat "$control/stop.rc")
+    elif dir=$(resolve_container_dir "$arg"); then
+      rc=0
+    else
+      rc=125
+    fi
+    if [ -f "$control/stop.stderr" ]; then
+      cat "$control/stop.stderr" >&2
+    elif [ "$rc" = "125" ]; then
+      printf 'Error: no such container: %s\n' "$arg" >&2
+    fi
+    if [ "$rc" = "0" ] && [ ! -f "$control/stop.keep" ]; then
+      dir=$(resolve_container_dir "$arg" 2>/dev/null || true)
+      [ -n "${dir:-}" ] && remove_container_dir "$dir"
+    fi
+    exit "$rc"
+    ;;
+  container)
+    sub=$1
+    shift
+    case "$sub" in
+      exists)
+        maybe_gate "container-exists"
+        maybe_sleep "container-exists"
+        if [ -f "$control/container-exists.rc" ]; then
+          [ -f "$control/container-exists.stderr" ] && cat "$control/container-exists.stderr" >&2
+          exit "$(cat "$control/container-exists.rc")"
+        fi
+        name=$1
+        if [ -d "$control/containers/$name" ]; then exit 0; fi
+        exit 1
+        ;;
+      inspect)
+        maybe_gate "container-inspect"
+        maybe_sleep "container-inspect"
+        if [ -f "$control/container-inspect.rc" ]; then
+          [ -f "$control/container-inspect.stderr" ] && cat "$control/container-inspect.stderr" >&2
+          exit "$(cat "$control/container-inspect.rc")"
+        fi
+        arg=$1
+        dir=$(resolve_container_dir "$arg") || {
+          printf 'Error: no such container: %s\n' "$arg" >&2
+          exit 125
+        }
+        cname=$(basename "$dir")
+        id=$(cat "$dir/id" 2>/dev/null || printf 'id-%s' "$cname")
+        running=false
+        [ -f "$dir/running" ] && running=true
+        labels=""
+        if [ -d "$dir/labels" ]; then
+          for f in "$dir/labels"/*; do
+            [ -f "$f" ] || continue
+            key=${f##*/}
+            val=$(cat "$f")
+            [ -n "$labels" ] && labels="$labels,"
+            labels="$labels\"$key\":\"$val\""
+          done
+        fi
+        printf '[{"Id":"%s","Name":"%s","State":{"Running":%s},"Config":{"Labels":{%s}}}]\n' \
+          "$id" "$cname" "$running" "$labels"
+        exit 0
+        ;;
+    esac
+    exit 2
+    ;;
+  rm)
+    maybe_gate "rm"
+    maybe_sleep "rm"
+    arg=""
+    for a in "$@"; do arg=$a; done
+    rc=$(cat "$control/rm.rc" 2>/dev/null || printf '0')
+    if [ "$rc" = "0" ] && [ ! -f "$control/rm.keep" ]; then
+      dir=$(resolve_container_dir "$arg" 2>/dev/null || true)
+      [ -n "${dir:-}" ] && remove_container_dir "$dir"
+    fi
+    [ -f "$control/rm.stderr" ] && cat "$control/rm.stderr" >&2
+    exit "$rc"
+    ;;
+  logs)
+    maybe_gate "logs"
+    maybe_sleep "logs"
+    rc=$(cat "$control/logs.rc" 2>/dev/null || printf '0')
+    if [ -f "$control/logs.txt" ]; then cat "$control/logs.txt"; else printf 'fake log\n'; fi
+    [ -f "$control/logs.stderr" ] && cat "$control/logs.stderr" >&2
+    exit "$rc"
+    ;;
+  ps)
+    maybe_gate "ps"
+    maybe_sleep "ps"
+    rc=$(cat "$control/ps.rc" 2>/dev/null || printf '0')
+    [ -f "$control/ps.out" ] && cat "$control/ps.out"
+    [ -f "$control/ps.stderr" ] && cat "$control/ps.stderr" >&2
+    exit "$rc"
+    ;;
+esac
+printf 'fake podman: unsupported command %s\n' "$cmd" >&2
+exit 2
