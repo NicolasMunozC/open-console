@@ -3,7 +3,8 @@ mod common;
 use common::{FakePodman, TestEnv};
 use ocd::{
     Console, ConsoleStatus, HelperError, OcdError, PodmanRuntime, PortProbe, Profile,
-    RuntimeConfig, RuntimeError,
+    RuntimeConfig, RuntimeError, DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_CONTAINER_GONE_TIMEOUT_SECS,
+    DEFAULT_CONTAINER_STOP_TIMEOUT_SECS,
 };
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -1370,4 +1371,31 @@ fn console_api_dir_is_created_at_0700_before_the_container_starts_and_mounted_re
         .find(|arg| arg.starts_with("open-console.contract="))
         .expect("contract label");
     assert_eq!(contract, "open-console.contract=2");
+}
+
+#[test]
+fn default_stop_timeouts_leave_clear_margins_for_graceful_shutdown() {
+    let defaults = RuntimeConfig::default();
+    assert_eq!(DEFAULT_CONTAINER_STOP_TIMEOUT_SECS, 45);
+    assert_eq!(
+        defaults.container_stop_timeout_secs,
+        DEFAULT_CONTAINER_STOP_TIMEOUT_SECS
+    );
+    assert_eq!(
+        defaults.command_timeout,
+        Duration::from_secs(DEFAULT_COMMAND_TIMEOUT_SECS)
+    );
+    assert_eq!(
+        defaults.container_gone_timeout,
+        Duration::from_secs(DEFAULT_CONTAINER_GONE_TIMEOUT_SECS)
+    );
+    assert!(
+        defaults.command_timeout >= Duration::from_secs(DEFAULT_CONTAINER_STOP_TIMEOUT_SECS + 30),
+        "client command timeout must be clearly above the podman stop grace"
+    );
+    assert!(
+        defaults.container_gone_timeout
+            >= Duration::from_secs(DEFAULT_CONTAINER_STOP_TIMEOUT_SECS + 10),
+        "post-stop wait must be clearly above the podman stop grace"
+    );
 }

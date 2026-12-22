@@ -89,11 +89,14 @@ Before the first successful rebuild, additions are accepted and removals or chan
 
 The daemon runs at most one operation per console at a time (admin, slot and background recheck): a concurrent request gets `409 console_busy`, background recheck skips busy consoles, the blocking thread pool is bounded to `32` threads, and read routes never wait on an operation. WebSocket messages and frames are limited to `1024` bytes; larger sends close the client. Events are published when a reservation is taken and when it ends, whatever the outcome; a slot receives library warnings only for its own console.
 
+Container death/stop detection is event-driven through one long-lived `podman events --format json --filter label=open-console.console` child, which is restarted with backoff if it ends and killed with the daemon (including `SIGKILL` through a parent-death signal). The periodic safety pass runs every 30 s for `Active` and running idle consoles; `Unknown` consoles use a faster backoff from 2 s up to 30 s. Library change checks read manifests only, at the 30 s pass and after a pick.
+
 The following test/development overrides are honored only in debug builds (`cargo test`/`cargo build`); release binaries ignore every `OCD_*` variable and use the defaults:
 
 | Variable | Meaning (debug/test builds only) |
 | --- | --- |
-| `OCD_RECHECK_INTERVAL_MS` | Background recheck interval in ms (default `1000`, minimum `10`) |
+| `OCD_RECHECK_INTERVAL_MS` | Slow safety recheck interval in ms (default `30000`, minimum `10`; a short value also shortens the first `Unknown` retry) |
+| `OCD_EVENTS_BACKOFF_MS` | Initial `podman events` restart backoff in ms (default `250`, minimum `10`) |
 | `OCD_REBUILD_BACKOFF_MS` | Initial rebuild retry backoff in ms (default `100`, minimum `10`) |
 | `OCD_READ_TIMEOUT_MS` | Request read timeout in ms (default `5000`, minimum `20`) |
 | `OCD_MAX_CONNECTIONS` | Maximum concurrent connections per socket (default `64`) |

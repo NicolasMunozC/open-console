@@ -126,6 +126,16 @@ impl TestEnv {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocd"));
         cmd.args(args);
         self.apply_env(&mut cmd);
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         for (key, value) in extra {
             cmd.env(key, value);
         }
@@ -136,6 +146,16 @@ impl TestEnv {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocd"));
         cmd.args(args);
         self.apply_env(&mut cmd);
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         match xdg {
             Some(path) => cmd.env("XDG_CONFIG_HOME", path),
             None => cmd.env_remove("XDG_CONFIG_HOME"),

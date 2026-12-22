@@ -253,6 +253,14 @@ impl Orchestrator {
         self.runtime().port_probe()
     }
 
+    pub(crate) fn podman_program(&self) -> PathBuf {
+        self.runtime().config().podman.clone()
+    }
+
+    pub(crate) fn container_name_prefix(&self) -> String {
+        self.runtime().config().container_name_prefix.clone()
+    }
+
     pub fn config_snapshot(&self) -> Config {
         self.config
             .read()
@@ -899,6 +907,11 @@ impl Orchestrator {
                 return Ok(RecheckOutcome::Vanished);
             }
         };
+        if was_idle_running {
+            // Idle consoles only need their container inspected; the profile
+            // helper is not running, so avoid the extra helpers/exec calls.
+            return Ok(RecheckOutcome::Idle);
+        }
         match self.runtime().status(console, &entry.instance) {
             Ok(status) => match classify_status(&status) {
                 StatusClass::Unknown => Ok(RecheckOutcome::Unknown),

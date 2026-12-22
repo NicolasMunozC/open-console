@@ -297,10 +297,111 @@ impl WsClient {
     }
 }
 
+fn child_pids_of(root: u32) -> Vec<u32> {
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|text| text.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(rest) = stat.rfind(')').map(|index| &stat[index + 2..]) else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let _state = fields.next();
+        let Some(ppid) = fields.next().and_then(|text| text.parse::<u32>().ok()) else {
+            continue;
+        };
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut result = Vec::new();
+    let mut stack = children.get(&root).cloned().unwrap_or_default();
+    while let Some(pid) = stack.pop() {
+        result.push(pid);
+        if let Some(kids) = children.get(&pid) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    result
+}
+
+fn processes_in_groups(groups: &[u32]) -> Vec<u32> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|text| text.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(rest) = stat.rfind(')').map(|index| &stat[index + 2..]) else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let Some(pgrp) = fields.get(2).and_then(|text| text.parse::<u32>().ok()) else {
+            continue;
+        };
+        if groups.contains(&pgrp) {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+fn kill_process_tree(root: u32, signal: i32) {
+    let descendants = child_pids_of(root);
+    for pid in descendants.into_iter().rev() {
+        unsafe {
+            libc::kill(pid as i32, signal);
+        }
+    }
+    unsafe {
+        libc::kill(root as i32, signal);
+        libc::kill(-(root as i32), signal);
+    }
+}
+
+fn set_child_lifetime(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+fn processes_with_cmdline_containing(needle: &str) -> Vec<u32> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|text| text.parse::<u32>().ok()) else {
+            continue;
+        };
+        if let Ok(bytes) = fs::read(entry.path().join("cmdline")) {
+            let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
+            if cmdline.contains(needle) && pid != std::process::id() {
+                found.push(pid);
+            }
+        }
+    }
+    found
+}
+
 struct TestDaemon {
     world: TestEnv,
     fake: FakePodman,
     child: Option<Child>,
+    orphan_cleanup: Vec<u32>,
     group: PathBuf,
     library: PathBuf,
 }
@@ -348,6 +449,7 @@ impl TestDaemon {
             world,
             fake,
             child: None,
+            orphan_cleanup: Vec::new(),
             group,
             library,
         }
@@ -375,10 +477,14 @@ impl TestDaemon {
             .env("OCD_INSTANCE_ID", "inst-test")
             .env("OCD_PORT_PROBE", "free")
             .env("OCD_RECHECK_INTERVAL_MS", "50")
-            .env("OCD_REBUILD_BACKOFF_MS", "20");
+            .env("OCD_REBUILD_BACKOFF_MS", "20")
+            .env("OCD_EVENTS_BACKOFF_MS", "20");
         #[cfg(target_os = "linux")]
         unsafe {
             cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -488,6 +594,32 @@ impl TestDaemon {
         fs::write(self.world.config_path(), text).unwrap();
     }
 
+    fn emit_events(&self, lines: &[&str]) {
+        let path = self.fake.control.join("events.emit");
+        let tmp = self.fake.control.join("events.emit.tmp");
+        fs::write(&tmp, format!("{}\n", lines.join("\n"))).unwrap();
+        fs::rename(&tmp, &path).unwrap();
+        wait_until("events consumed", || !path.exists());
+    }
+
+    fn events_pid(&self) -> u32 {
+        fs::read_to_string(self.fake.control.join("events.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    fn events_invocations(&self) -> usize {
+        fs::read_to_string(self.fake.control.join("events.starts"))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn dead_pid(pid: u32) -> bool {
+        !Path::new(&format!("/proc/{pid}")).exists()
+    }
+
     fn with_before_library(&self, base: &str, extra: &str) -> String {
         let marker = "[library]";
         match base.find(marker) {
@@ -499,19 +631,51 @@ impl TestDaemon {
     fn terminate_gracefully(&mut self) -> Option<std::process::ExitStatus> {
         let child = self.child.as_mut()?;
         let pid = child.id();
-        let _ = Command::new("kill")
-            .arg("-TERM")
-            .arg(pid.to_string())
-            .status();
+        let descendants = child_pids_of(pid);
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
         let status = child.wait().expect("wait daemon");
         self.child = None;
+        for child_pid in descendants {
+            unsafe {
+                libc::kill(child_pid as i32, libc::SIGKILL);
+            }
+        }
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
         Some(status)
     }
 
     fn kill(&mut self) {
         if let Some(mut child) = self.child.take() {
+            let pid = child.id();
+            kill_process_tree(pid, libc::SIGKILL);
             let _ = child.kill();
             let _ = child.wait();
+        }
+        self.cleanup_orphans();
+    }
+
+    fn kill_daemon_only(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let pid = child.id();
+            self.orphan_cleanup.extend(child_pids_of(pid));
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+            let _ = child.wait();
+        }
+    }
+
+    fn cleanup_orphans(&mut self) {
+        let pids: Vec<u32> = std::mem::take(&mut self.orphan_cleanup);
+        for pid in pids {
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
         }
     }
 }
@@ -1653,6 +1817,8 @@ fn spawn_serve_and_wait_failure(f: &TestDaemon, extra: &[(&str, &str)]) -> std::
             Some(_) => return child.wait_with_output().expect("wait output"),
             None => {
                 if Instant::now() >= deadline {
+                    let pid = child.id();
+                    kill_process_tree(pid, libc::SIGKILL);
                     let _ = child.kill();
                     let _ = child.wait();
                     panic!("ocd serve did not refuse the invalid setup");
@@ -1870,6 +2036,7 @@ fn cli_killed_mid_config_change_leaves_file_and_daemon_consistent() {
         &home_c.display().to_string(),
     ]);
     f.world.apply_env(&mut cmd);
+    set_child_lifetime(&mut cmd);
     let mut child = cmd.spawn().expect("spawn cli");
     wait_for_path(&marker);
     child.kill().expect("kill cli");
@@ -1906,6 +2073,7 @@ fn daemon_killed_between_config_write_and_apply_recovers_consistent() {
         &home_c.display().to_string(),
     ]);
     f.world.apply_env(&mut cmd);
+    set_child_lifetime(&mut cmd);
     let mut child = cmd.stderr(Stdio::null()).spawn().expect("spawn cli");
     wait_for_path(&marker);
     f.kill();
@@ -2187,4 +2355,240 @@ fn config_mutations_validate_and_leave_file_and_daemon_unchanged() {
     assert_eq!(profiles["profiles"].as_array().unwrap().len(), 2);
     let consoles = f.admin("GET", "/consoles", None).json();
     assert_eq!(consoles["consoles"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn events_stream_wakes_only_the_affected_console() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    f.start_console(2);
+    wait_for_path(&f.fake.control.join("events.pid"));
+    f.fake.clear_log();
+    f.fake.remove_container("open-console-1");
+    let event = json!({
+        "ID": "id-open-console-1",
+        "Name": "open-console-1",
+        "Status": "died",
+        "Type": "container",
+        "Attributes": {"open-console.console": "1"}
+    })
+    .to_string();
+    f.emit_events(&[&event]);
+    wait_until("event-driven console 1 not running", || {
+        f.admin("GET", "/consoles", None).json()["consoles"][0]["running"] == false
+    });
+    assert_eq!(
+        f.admin("GET", "/consoles", None).json()["consoles"][1]["running"],
+        true
+    );
+    let calls = f.fake.invocations();
+    assert!(
+        calls.iter().any(|call| call
+            == &vec![
+                "container".to_string(),
+                "inspect".to_string(),
+                "open-console-1".to_string()
+            ]),
+        "console 1 was not rechecked: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.windows(2).any(|w| w == ["inspect", "open-console-2"])),
+        "console 2 was rechecked by console 1 event: {calls:?}"
+    );
+}
+
+#[test]
+fn events_ignore_foreign_containers_and_garbage_lines() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    f.start_console(2);
+    wait_for_path(&f.fake.control.join("events.pid"));
+    f.fake.clear_log();
+    f.fake.remove_container("open-console-2");
+    let foreign = json!({
+        "Name": "foreign",
+        "Status": "died",
+        "Type": "container",
+        "Attributes": {"open-console.console": "1"}
+    })
+    .to_string();
+    let wrong_name = json!({
+        "Name": "open-console-1",
+        "Status": "died",
+        "Type": "container",
+        "Attributes": {}
+    })
+    .to_string();
+    let valid = json!({
+        "Name": "open-console-2",
+        "Status": "stop",
+        "Type": "container",
+        "Attributes": {"open-console.console": "2"}
+    })
+    .to_string();
+    f.emit_events(&["garbage not json", "{", &foreign, &wrong_name, &valid]);
+    wait_until("valid event for console 2 woke recheck", || {
+        f.admin("GET", "/consoles", None).json()["consoles"][1]["running"] == false
+    });
+    let calls = f.fake.invocations();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.windows(2).any(|w| w == ["inspect", "open-console-1"])),
+        "foreign/garbage event woke console 1: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.windows(2).any(|w| w == ["inspect", "open-console-2"])),
+        "valid event did not wake console 2: {calls:?}"
+    );
+}
+
+#[test]
+fn events_stream_restarts_after_ending() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    wait_for_path(&f.fake.control.join("events.pid"));
+    wait_until("first events stream started", || {
+        f.events_invocations() >= 1
+    });
+    let first_pid = f.events_pid();
+    fs::write(f.fake.control.join("events.exit"), "exit\n").unwrap();
+    wait_until("events stream restarted", || f.events_invocations() >= 2);
+    wait_until("new events pid written", || {
+        f.fake.control.join("events.pid").exists() && f.events_pid() != first_pid
+    });
+    f.fake.clear_log();
+    f.fake.remove_container("open-console-1");
+    let event = json!({
+        "Name": "open-console-1",
+        "Status": "died",
+        "Type": "container",
+        "Attributes": {"open-console.console": "1"}
+    })
+    .to_string();
+    f.emit_events(&[&event]);
+    wait_until("restarted stream wakes recheck", || {
+        f.admin("GET", "/consoles", None).json()["consoles"][0]["running"] == false
+    });
+}
+
+#[test]
+fn events_child_is_not_orphaned_on_daemon_exit() {
+    let mut f = TestDaemon::new();
+    f.start();
+    wait_for_path(&f.fake.control.join("events.pid"));
+    let pid = f.events_pid();
+    assert!(Path::new(&format!("/proc/{pid}")).exists());
+    let status = f.terminate_gracefully().expect("exit status");
+    assert_eq!(status.code(), Some(0));
+    wait_until("events child gone after SIGTERM", || {
+        TestDaemon::dead_pid(pid)
+    });
+}
+
+#[test]
+fn events_child_is_not_orphaned_on_daemon_kill9() {
+    let mut f = TestDaemon::new();
+    f.start();
+    wait_for_path(&f.fake.control.join("events.pid"));
+    let pid = f.events_pid();
+    assert!(Path::new(&format!("/proc/{pid}")).exists());
+    f.kill_daemon_only();
+    wait_until("events child gone after SIGKILL", || {
+        TestDaemon::dead_pid(pid)
+    });
+}
+
+#[test]
+fn slow_periodic_pass_detects_vanished_idle_console() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "100");
+    });
+    f.start_console(1);
+    wait_for_path(&f.fake.control.join("events.pid"));
+    f.fake.remove_container("open-console-1");
+    wait_until("slow periodic pass sees vanished console", || {
+        f.admin("GET", "/consoles", None).json()["consoles"][0]["running"] == false
+    });
+}
+
+#[test]
+fn killing_daemon_leaves_no_process_of_this_run() {
+    let mut f = TestDaemon::new();
+    f.start();
+    f.start_console(1);
+    f.pick(1, "a");
+    f.fake.set("oc-profile.launch.gate", "1");
+    let socket = f.world.admin_socket();
+    let handle = thread::spawn(move || {
+        let _ = unix_request(
+            &socket,
+            "POST",
+            "/consoles/1/launch",
+            Some(r#"{"source":"steam","id":"100"}"#),
+        );
+    });
+    wait_for_path(&f.fake.control.join("oc-profile.launch.started"));
+    wait_for_path(&f.fake.control.join("events.pid"));
+    let pid = f.pid();
+    let events_pid = f.events_pid();
+    let needle = f.world.temp.path().display().to_string();
+    let tracked = child_pids_of(pid);
+    assert!(tracked.contains(&events_pid), "{tracked:?}");
+    assert!(!processes_with_cmdline_containing(&needle).is_empty());
+    f.kill();
+    let _ = handle.join();
+    let mut groups = vec![pid];
+    groups.extend(tracked.iter().copied());
+    wait_until("entire daemon process tree gone", || {
+        TestDaemon::dead_pid(pid)
+            && tracked.iter().all(|child| TestDaemon::dead_pid(*child))
+            && processes_with_cmdline_containing(&needle).is_empty()
+            && processes_in_groups(&groups).is_empty()
+    });
+}
+
+#[test]
+fn killed_daemon_ends_gated_fake_podman_child() {
+    let mut f = TestDaemon::new();
+    f.start();
+    f.start_console(1);
+    f.pick(1, "a");
+    f.fake.set("oc-profile.launch.gate", "1");
+    let socket = f.world.admin_socket();
+    let handle = thread::spawn(move || {
+        let _ = unix_request(
+            &socket,
+            "POST",
+            "/consoles/1/launch",
+            Some(r#"{"source":"steam","id":"100"}"#),
+        );
+    });
+    wait_for_path(&f.fake.control.join("oc-profile.launch.started"));
+    wait_for_path(&f.fake.control.join("events.pid"));
+    let events_pid = f.events_pid();
+    let pid = f.pid();
+    let tracked = child_pids_of(pid);
+    let needle = f.world.temp.path().display().to_string();
+    f.kill_daemon_only();
+    let _ = handle.join();
+    wait_until("daemon children end after direct SIGKILL", || {
+        TestDaemon::dead_pid(events_pid)
+            && tracked.iter().all(|child| TestDaemon::dead_pid(*child))
+            && processes_with_cmdline_containing(&needle).is_empty()
+    });
 }

@@ -18,11 +18,13 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 use tower::ServiceExt;
 
@@ -105,6 +107,7 @@ pub struct DaemonState {
     console_ops: Mutex<HashMap<u32, OpKind>>,
     console_ops_version: watch::Sender<u64>,
     library_check_inflight: AtomicBool,
+    recheck_wake: Notify,
     pub shutdown: watch::Receiver<bool>,
 }
 
@@ -153,6 +156,7 @@ impl DaemonState {
             console_ops: Mutex::new(HashMap::new()),
             console_ops_version: watch::channel(0u64).0,
             library_check_inflight: AtomicBool::new(false),
+            recheck_wake: Notify::new(),
             shutdown,
         })
     }
@@ -295,6 +299,7 @@ impl DaemonState {
             return;
         }
         inner.last_state = Some(key);
+        self.recheck_wake.notify_one();
         inner.next_seq += 1;
         let seq = inner.next_seq;
         let admin_payload =
@@ -427,6 +432,24 @@ impl DaemonState {
         self.events
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn spawn_library_check(self: &Arc<Self>) {
+        if self.library_check_inflight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let daemon = self.clone();
+        let orchestrator = self.orchestrator.clone();
+        tokio::spawn(async move {
+            let warnings =
+                tokio::task::spawn_blocking(move || orchestrator.check_library_changes())
+                    .await
+                    .unwrap_or_default();
+            daemon.publish_library_warnings(&warnings);
+            daemon
+                .library_check_inflight
+                .store(false, Ordering::Release);
+        });
     }
 
     pub async fn sync_listeners(self: &Arc<Self>, config: &Config) -> Result<(), ApiError> {
@@ -678,12 +701,29 @@ fn warning_json(warning: &LibraryWarning, slot: bool) -> Value {
     }
 }
 
-pub fn recheck_interval() -> Duration {
+fn recheck_override() -> Option<Duration> {
     crate::test_overrides::var("OCD_RECHECK_INTERVAL_MS")
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|ms| *ms >= 10)
         .map(Duration::from_millis)
-        .unwrap_or(Duration::from_millis(1000))
+}
+
+pub fn recheck_interval() -> Duration {
+    recheck_override().unwrap_or(Duration::from_secs(30))
+}
+
+fn unknown_recheck_initial() -> Duration {
+    recheck_override()
+        .map(|override_interval| override_interval.min(Duration::from_secs(2)))
+        .unwrap_or_else(|| Duration::from_secs(2))
+}
+
+fn events_backoff_initial() -> Duration {
+    crate::test_overrides::var("OCD_EVENTS_BACKOFF_MS")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| *ms >= 10)
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_millis(250))
 }
 
 fn rebuild_backoff() -> Duration {
@@ -996,13 +1036,20 @@ async fn serve_async(
     });
     let recheck_state = state.clone();
     let recheck_shutdown = shutdown.clone();
-    tokio::spawn(async move {
+    let recheck_handle = tokio::spawn(async move {
         recheck_loop(recheck_state, recheck_shutdown).await;
+    });
+    let events_state = state.clone();
+    let events_shutdown = shutdown.clone();
+    let events_handle = tokio::spawn(async move {
+        events_loop(events_state, events_shutdown).await;
     });
 
     let mut wait_shutdown = shutdown.clone();
     let _ = wait_shutdown.changed().await;
     admin_handle.abort();
+    recheck_handle.abort();
+    let _ = tokio::time::timeout(Duration::from_millis(400), events_handle).await;
     state.abort_listeners().await;
     let _ = fs::remove_file(&admin_path);
     for console in config.consoles {
@@ -1048,60 +1095,273 @@ async fn rebuild_loop(state: Arc<DaemonState>, mut shutdown: watch::Receiver<boo
     }
 }
 
-async fn recheck_loop(state: Arc<DaemonState>, mut shutdown: watch::Receiver<bool>) {
-    let mut interval = tokio::time::interval(state.recheck_interval);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    interval.tick().await;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecheckClass {
+    Normal,
+    Unknown,
+}
+
+struct RecheckSchedule {
+    class: RecheckClass,
+    next_due: tokio::time::Instant,
+    backoff: Duration,
+}
+
+fn recheck_candidates(state: &DaemonState) -> BTreeMap<u32, RecheckClass> {
+    if !state.ready() {
+        return BTreeMap::new();
+    }
+    let snapshot = state.orchestrator.snapshot();
+    let mut candidates = BTreeMap::new();
+    for session in snapshot.sessions {
+        match session.state {
+            SessionState::Unknown => {
+                candidates.insert(session.console, RecheckClass::Unknown);
+            }
+            SessionState::Active(_) => {
+                candidates.insert(session.console, RecheckClass::Normal);
+            }
+            _ => {}
+        }
+    }
+    for console in state.orchestrator.running_consoles() {
+        candidates.entry(console).or_insert(RecheckClass::Normal);
+    }
+    candidates
+}
+
+pub(crate) fn spawn_console_recheck(state: &Arc<DaemonState>, console: u32) {
+    if !state.ready() {
+        return;
+    }
+    let Some(guard) = state.try_begin_background_op(console) else {
+        return;
+    };
+    let daemon = state.clone();
+    let orchestrator = state.orchestrator.clone();
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            orchestrator.recheck_console(console)
+        })
+        .await;
+        daemon.publish_state();
+    });
+}
+
+/// Parse one `podman events --format json` line. Foreign containers,
+/// malformed JSON and unrelated statuses are ignored.
+pub(crate) fn parse_event_console(line: &str, container_name_prefix: &str) -> Option<u32> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    if let Some(kind) = value.get("Type").and_then(Value::as_str) {
+        if kind != "container" {
+            return None;
+        }
+    }
+    let status = value
+        .get("Status")
+        .and_then(Value::as_str)?
+        .to_ascii_lowercase();
+    let relevant = status.contains("die")
+        || status.contains("stop")
+        || status.contains("kill")
+        || status.contains("exit")
+        || status.contains("remove")
+        || status.contains("oom")
+        || status.contains("cleanup");
+    if !relevant {
+        return None;
+    }
+    let attributes = value
+        .get("Attributes")
+        .or_else(|| value.pointer("/Actor/Attributes"))?;
+    let console: u32 = match attributes.get("open-console.console")? {
+        Value::String(text) => text.parse().ok()?,
+        Value::Number(number) => u32::try_from(number.as_u64()?).ok()?,
+        _ => return None,
+    };
+    if console == 0 || console > crate::console::MAX_CONSOLE_INDEX {
+        return None;
+    }
+    if let Some(name) = value.get("Name").and_then(Value::as_str) {
+        if !name.is_empty() && name != format!("{container_name_prefix}{console}") {
+            return None;
+        }
+    }
+    Some(console)
+}
+
+async fn events_loop(state: Arc<DaemonState>, mut shutdown: watch::Receiver<bool>) {
+    let mut backoff = events_backoff_initial();
     loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let podman = state.orchestrator.podman_program();
+        let name_prefix = state.orchestrator.container_name_prefix();
+        let mut cmd = tokio::process::Command::new(podman);
+        cmd.args([
+            "events",
+            "--format",
+            "json",
+            "--filter",
+            "label=open-console.console",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+        #[cfg(target_os = "linux")]
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                let wait = backoff;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() { return; }
+                    }
+                }
+                continue;
+            }
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let wait = backoff;
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() { return; }
+                }
+            }
+            continue;
+        };
+        let started = tokio::time::Instant::now();
+        let mut reader = BufReader::new(stdout);
+        let mut buffer = Vec::new();
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return;
+                    }
+                }
+                line = reader.read_until(b'\n', &mut buffer) => {
+                    match line {
+                        Ok(0) | Err(_) => {
+                            let _ = child.wait().await;
+                            break;
+                        }
+                        Ok(_) => {
+                            let text = String::from_utf8_lossy(&buffer);
+                            if let Some(console) =
+                                parse_event_console(&text, &name_prefix)
+                            {
+                                spawn_console_recheck(&state, console);
+                            }
+                            buffer.clear();
+                        }
+                    }
+                }
+            }
+        }
+        if started.elapsed() >= Duration::from_secs(30) {
+            backoff = events_backoff_initial();
+        }
+        let wait = backoff;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() { return; }
+            }
+        }
+    }
+}
+
+async fn recheck_loop(state: Arc<DaemonState>, mut shutdown: watch::Receiver<bool>) {
+    let mut schedule: BTreeMap<u32, RecheckSchedule> = BTreeMap::new();
+    loop {
+        let now = tokio::time::Instant::now();
+        let candidates = recheck_candidates(&state);
+        schedule.retain(|console, _| candidates.contains_key(console));
+        for (&console, &class) in &candidates {
+            let existing_matches = schedule
+                .get(&console)
+                .map(|entry| entry.class == class)
+                .unwrap_or(false);
+            if existing_matches {
+                continue;
+            }
+            let (backoff, class) = match class {
+                RecheckClass::Normal => (state.recheck_interval, RecheckClass::Normal),
+                RecheckClass::Unknown => (unknown_recheck_initial(), RecheckClass::Unknown),
+            };
+            schedule.insert(
+                console,
+                RecheckSchedule {
+                    class,
+                    next_due: now + backoff,
+                    backoff,
+                },
+            );
+        }
+        let next_due = schedule.values().map(|entry| entry.next_due).min();
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() { return; }
             }
-            _ = interval.tick() => {
-                if !state.ready() {
-                    continue;
+            _ = state.recheck_wake.notified() => {}
+            _ = async {
+                match next_due {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
                 }
-                let snapshot = state.orchestrator.snapshot();
-                let mut consoles: BTreeSet<u32> = snapshot
-                    .sessions
-                    .iter()
-                    .filter(|entry| {
-                        matches!(entry.state, SessionState::Unknown | SessionState::Active(_))
-                    })
-                    .map(|entry| entry.console)
-                    .collect();
-                consoles.extend(state.orchestrator.running_consoles());
-                for console in consoles {
-                    let Some(guard) = state.try_begin_background_op(console) else {
-                        continue;
-                    };
-                    let daemon = state.clone();
-                    let orchestrator = state.orchestrator.clone();
-                    tokio::spawn(async move {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _guard = guard;
-                            orchestrator.recheck_console(console)
-                        })
-                        .await;
-                        daemon.publish_state();
-                    });
-                }
-                if !state.library_check_inflight.swap(true, Ordering::AcqRel) {
-                    let daemon = state.clone();
-                    let orchestrator = state.orchestrator.clone();
-                    tokio::spawn(async move {
-                        let warnings = tokio::task::spawn_blocking(move || {
-                            orchestrator.check_library_changes()
-                        })
-                        .await
-                        .unwrap_or_default();
-                        daemon.publish_library_warnings(&warnings);
-                        daemon
-                            .library_check_inflight
-                            .store(false, Ordering::Release);
-                    });
+            } => {}
+        }
+        if *shutdown.borrow() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let mut due = Vec::new();
+        let mut normal_due = false;
+        let consoles: Vec<u32> = schedule.keys().copied().collect();
+        for console in consoles {
+            let Some(entry) = schedule.get_mut(&console) else {
+                continue;
+            };
+            if entry.next_due <= now {
+                due.push(console);
+                match entry.class {
+                    RecheckClass::Normal => {
+                        normal_due = true;
+                        entry.next_due = now + state.recheck_interval;
+                    }
+                    RecheckClass::Unknown => {
+                        entry.backoff = (entry.backoff * 2).min(Duration::from_secs(30));
+                        entry.next_due = now + entry.backoff;
+                    }
                 }
             }
+        }
+        for console in due {
+            spawn_console_recheck(&state, console);
+        }
+        if normal_due {
+            state.spawn_library_check();
         }
     }
 }

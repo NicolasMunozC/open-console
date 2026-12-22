@@ -405,10 +405,12 @@ async fn admin_pick(
         return Err(ApiError::bad_request("profile id must not be empty"));
     }
     let profile = request.profile.clone();
-    run_orchestrator(&ctx.daemon, console, false, move |orch| {
+    let result = run_orchestrator(&ctx.daemon, console, false, move |orch| {
         orch.pick(console, &profile, crate::registry::LibraryAccess::Play)
     })
-    .await?;
+    .await;
+    ctx.daemon.spawn_library_check();
+    result?;
     Ok(Json(json!({
         "console": console,
         "profile": request.profile,
@@ -464,10 +466,12 @@ async fn slot_pick(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, A
         return Err(ApiError::bad_request("profile id must not be empty"));
     }
     let profile = request.profile.clone();
-    run_orchestrator(&ctx.daemon, console, true, move |orch| {
+    let result = run_orchestrator(&ctx.daemon, console, true, move |orch| {
         orch.pick(console, &profile, crate::registry::LibraryAccess::Play)
     })
-    .await?;
+    .await;
+    ctx.daemon.spawn_library_check();
+    result?;
     Ok(Json(json!({"profile": request.profile, "state": "active"})))
 }
 

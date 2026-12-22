@@ -21,7 +21,8 @@ Contract for phase 1 (`ocd serve`, T5e2). The daemon speaks HTTP/1.1 with JSON o
 - Before serving operations, `ocd` rebuilds state from running containers. While podman is not answering it retries with backoff and every request except `GET /status` and config additions returns `503 daemon_not_ready`.
 - `SIGTERM` and `SIGINT` stop the daemon cleanly and remove its sockets; console containers keep running. A restarted daemon rebuilds from those containers and the slot sockets are recreated under `/run/oc-api`.
 - One operation in flight per console, taken before any blocking thread is used and released when the operation ends, not when its client leaves: admin and slot start/stop/recheck/pick/release/launch requests for a busy console return `409 console_busy`. The blocking thread pool is bounded (`32` threads). A client disconnect during a slow operation does not cancel it or drop its reservation. Read routes (`/status`, `/profiles`, `/consoles`, `/games`, events) never wait on an operation, and one slow console does not block other consoles.
-- Background rechecks run every 1000 ms by default (`OCD_RECHECK_INTERVAL_MS` in debug builds) and recheck `Unknown`, `Active` and running idle consoles; a recheck skips a console that is busy. A vanished idle console stops showing as running and can be started again. State changes and library change warnings are published as events.
+- Detection is event-driven: the daemon keeps one long-lived `podman events --format json --filter label=open-console.console` process. A relevant event (`died`/`stop`/`remove`-style status) for a container carrying our `open-console.console` label wakes a recheck of that console immediately; foreign containers, malformed JSON lines and unrelated statuses are ignored. If the stream ends it is restarted with backoff (250 ms doubling to 30 s), and the child is killed with the daemon on clean shutdown and on `SIGKILL` (no orphan). A background recheck skips a console that is busy.
+- A slow periodic safety pass remains: every 30 s by default for `Active` and running idle consoles, and faster with backoff for `Unknown` consoles (2 s doubling to 30 s). A vanished idle console stops showing as running and can be started again. Library change checks only read Steam manifests, at the 30 s pass and after a pick. State changes and library change warnings are published as events.
 - Events publish the state when a reservation is taken (for example `starting` with the profile `in_use`) and again when it ends, whatever the outcome, so a subscriber that connects mid-pick receives the final correction. Library warnings are sent to a slot only for its own console.
 - With a daemon running, the daemon is the only writer of `config.toml`: CLI config commands send the change to the daemon, which validates, writes atomically and applies it under one lock. A refused or interrupted CLI change never reaches the file; a client killed mid-request may still complete on the daemon. Before the first successful rebuild, additions are accepted and removals/changes are refused. Config reload validates the whole file and applies it atomically or rejects it leaving the current configuration untouched; external edits of the file followed by `POST /config/reload` still work. Added profiles and consoles appear; removing or changing a profile/console in use, or the library while any console uses it, is refused with `409 config_in_use`. While a console operation is in progress, additions are still accepted and removals/changes are refused with `409 config_in_use` (busy).
 
@@ -32,7 +33,7 @@ Contract for phase 1 (`ocd serve`, T5e2). The daemon speaks HTTP/1.1 with JSON o
 - Concurrent connections per socket: `64`; connections above the limit are dropped.
 - Per-client event queue: `16` events; a slow client that fills it is dropped without blocking other clients or requests.
 - WebSocket messages and frames: at most `1024` bytes each. A client that sends more is closed; clients sending partial frames stay bounded by the 1024-byte frame limit, so total memory is bounded even with 64 clients sending partial frames.
-- The numeric limits above can be lowered through test overrides only in debug builds (`OCD_READ_TIMEOUT_MS`, `OCD_MAX_CONNECTIONS`, `OCD_EVENT_QUEUE_CAPACITY`, see `docs/CONFIG.md`); release binaries ignore those overrides.
+- The numeric limits above, the slow recheck interval (`OCD_RECHECK_INTERVAL_MS`, where a short value also shortens the initial `Unknown` retry) and the events restart backoff (`OCD_EVENTS_BACKOFF_MS`) can be lowered through test overrides only in debug builds (see `docs/CONFIG.md`); release binaries ignore those overrides.
 
 ## Error shape
 
@@ -88,7 +89,7 @@ Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `Orche
 ```
 
 - Game: `{"source":"steam","id":"332310","name":"LEGO Worlds","fully_installed":true}`. Games are identified by `source` + `id`; other sources fit later.
-- Status: `{"ready":true,"rebuild_error":null,"version":"0.1.0","recheck_interval_ms":1000}`.
+- Status: `{"ready":true,"rebuild_error":null,"version":"0.1.0","recheck_interval_ms":30000}`.
 
 ## Admin API
 
@@ -110,7 +111,7 @@ Available while rebuilding: `200` with `ready:false` and a `rebuild_error` strin
 
 ### `POST /consoles/{n}/stop`
 
-`200 {"console":1,"running":false}`. Releases any session; a failed stop keeps the reservation held (`stop_unconfirmed`/`container_not_removed`).
+`200 {"console":1,"running":false}`. Releases any session; a failed stop keeps the reservation held (`stop_unconfirmed`/`container_not_removed`). `podman stop` is given a 45-second grace period (`-t 45`) so the image can stop Steam and the session gracefully; the daemon's client-side command timeout (90 s default) and post-stop wait (60 s default) are clearly larger instead of killing the stop midway.
 
 ### `POST /consoles/{n}/recheck`
 

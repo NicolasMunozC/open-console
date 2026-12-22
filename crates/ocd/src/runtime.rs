@@ -32,6 +32,16 @@ pub const CONTAINER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_CONTAINER_NAME_PREFIX: &str = "open-console-";
 pub const DEFAULT_IMAGE: &str = "localhost/open-console:dev";
 pub const DEFAULT_PROFILE_STOP_TIMEOUT_SECS: u64 = 20;
+/// Grace period given to `podman stop` so the image can stop Steam and the
+/// session gracefully (inside the container: `oc-profile stop --timeout 20`
+/// first, then the session).
+pub const DEFAULT_CONTAINER_STOP_TIMEOUT_SECS: u64 = 45;
+/// Client-side timeout for podman commands (well above the container stop
+/// grace so `podman stop` is not killed midway).
+pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 90;
+/// How long `ocd` waits for a stopped container to disappear after the
+/// `podman stop`/`rm` call returns.
+pub const DEFAULT_CONTAINER_GONE_TIMEOUT_SECS: u64 = 60;
 /// Container label contract version. The package version label is
 /// informational; this one gates new picks, never stop/release/recheck.
 pub const CONTAINER_CONTRACT_VERSION: &str = "2";
@@ -508,11 +518,11 @@ impl Default for RuntimeConfig {
             id_command: PathBuf::from("id"),
             instance_id: None,
             lib32_binds: None,
-            command_timeout: Duration::from_secs(60),
+            command_timeout: Duration::from_secs(DEFAULT_COMMAND_TIMEOUT_SECS),
             start_timeout: Duration::from_secs(30),
             poll_interval: Duration::from_millis(100),
-            container_stop_timeout_secs: 10,
-            container_gone_timeout: Duration::from_secs(10),
+            container_stop_timeout_secs: DEFAULT_CONTAINER_STOP_TIMEOUT_SECS,
+            container_gone_timeout: Duration::from_secs(DEFAULT_CONTAINER_GONE_TIMEOUT_SECS),
             logs_tail_lines: 20,
             container_name_prefix: DEFAULT_CONTAINER_NAME_PREFIX.to_string(),
             runtime_dir: default_runtime_dir(),
@@ -1989,6 +1999,16 @@ fn run_timed(
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
     let mut child = command.spawn().map_err(|err| RuntimeError::Spawn {
         command: display.clone(),

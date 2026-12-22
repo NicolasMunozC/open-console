@@ -3,14 +3,26 @@
 # creates a symlink named `podman` in its own temp dir pointing here, and the
 # per-test state lives in siblings of the symlink (argv.log and control/).
 set -u
+original_parent=${PPID:-0}
 self_dir=$(cd "$(dirname "$0")" && pwd)
 log="$self_dir/argv.log"
 control="$self_dir/control"
+lock_tries=0
+got_lock=0
+while ! mkdir "$log.lock" 2>/dev/null; do
+  lock_tries=$((lock_tries+1))
+  kill -0 "$original_parent" 2>/dev/null || exit 1
+  [ -d "$control" ] || exit 1
+  [ "$lock_tries" -ge 300 ] && break
+  sleep 0.01
+done
+if [ -d "$log.lock" ] && [ "$lock_tries" -lt 300 ]; then got_lock=1; fi
 {
   printf 'BEGIN\n'
   for a in "$@"; do printf '%s\n' "$a"; done
   printf 'END\n'
 } >> "$log"
+[ "$got_lock" = 1 ] && rmdir "$log.lock" 2>/dev/null || true
 
 resolve_container_dir() {
   arg=$1
@@ -44,7 +56,17 @@ remove_container_dir() {
 maybe_gate() {
   if [ -f "$control/$1.gate" ]; then
     : > "$control/$1.started"
-    while [ -f "$control/$1.gate" ]; do sleep 0.02; done
+    gate_tries=0
+    while [ -f "$control/$1.gate" ]; do
+      [ -d "$control" ] || exit 1
+      kill -0 "$original_parent" 2>/dev/null || exit 1
+      gate_tries=$((gate_tries+1))
+      if [ "$gate_tries" -ge 600 ]; then
+        printf 'fake podman: gate %s timed out\n' "$1" >&2
+        exit 1
+      fi
+      sleep 0.05
+    done
   fi
 }
 
@@ -267,6 +289,28 @@ case "$cmd" in
     [ -f "$control/ps.out" ] && cat "$control/ps.out"
     [ -f "$control/ps.stderr" ] && cat "$control/ps.stderr" >&2
     exit "$rc"
+    ;;
+  events)
+    echo $$ > "$control/events.pid"
+    printf 'start\n' >> "$control/events.starts"
+    event_tries=0
+    while :; do
+      [ -d "$control" ] || exit 0
+      kill -0 "$original_parent" 2>/dev/null || exit 0
+      event_tries=$((event_tries+1))
+      if [ "$event_tries" -ge 600 ]; then
+        exit 0
+      fi
+      if [ -f "$control/events.exit" ]; then
+        rm -f "$control/events.exit"
+        exit 0
+      fi
+      if [ -f "$control/events.emit" ]; then
+        cat "$control/events.emit"
+        rm -f "$control/events.emit"
+      fi
+      sleep 0.05
+    done
     ;;
 esac
 printf 'fake podman: unsupported command %s\n' "$cmd" >&2

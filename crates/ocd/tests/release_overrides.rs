@@ -75,7 +75,7 @@ fn release_binary_ignores_test_overrides() {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).unwrap();
     let text = String::from_utf8_lossy(&raw);
-    assert!(text.contains("\"recheck_interval_ms\":1000"), "{text}");
+    assert!(text.contains("\"recheck_interval_ms\":30000"), "{text}");
     assert!(!text.contains("9999"), "{text}");
     drop(child);
     let _ = fs::remove_dir_all(&temp);
