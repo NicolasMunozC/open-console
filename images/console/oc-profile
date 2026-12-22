@@ -1,0 +1,662 @@
+#!/bin/bash
+# Open Console in-container profile helper. Runs as root of the console's user
+# namespace (podman exec -u 0) in the container's first mount namespace R.
+#
+#   oc-profile pick <id>                    stop active profile, clean its Play
+#                                           layer, start idle profile session
+#   oc-profile launch <source> <game>       nsenter profile namespaces, drop to
+#                                           uid 1000, run launch.sh with timeout
+#   oc-profile stop [--timeout <s>]         graceful Steam shutdown via nsenter
+#                                           + uid 1000 script, then kill after
+#                                           timeout and confirm nothing survives
+#   oc-profile status --json                JSON status
+#
+# Exit codes: 0 ok, 2 usage or state, 3 profile not mounted, 4 setup failed,
+# 5 stray state. Errors go to stderr as one clear line. pick/launch/stop are
+# serialized by a bounded flock inside the container.
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+CTL=/run/oc-ctl
+LIB=/usr/local/lib/oc-profile
+SESSION_MNT=$CTL/session.mnt
+SESSION_PIDNS=$CTL/session.pidns
+PROFILE_MNT=$CTL/profile.mnt
+PROFILE_PIDNS=$CTL/profile.pidns
+PID_HELPER=$LIB/oc-pid
+LOCK_WAIT=${OC_LOCK_WAIT:-30}
+
+log() { printf '[oc-profile] %s\n' "$*"; }
+die() { printf '[oc-profile] %s\n' "$*" >&2; exit "${2:-1}"; }
+usage() {
+    die "usage: oc-profile pick <id> | launch <source> <game> | stop [--timeout <s>] | status --json" 2
+}
+
+proc_state() {
+    awk '/^State:/{print $2; exit}' "/proc/$1/status" 2>/dev/null || true
+}
+proc_starttime() {
+    sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'
+}
+proc_alive() { # exists and not a zombie
+    local st
+    st=$(proc_state "$1")
+    [ -n "$st" ] && [ "$st" != Z ]
+}
+proc_alive_identity() { # pid, starttime
+    local st
+    st=$(proc_state "$1")
+    [ -n "$st" ] && [ "$st" != Z ] || return 1
+    [ "$(proc_starttime "$1")" = "$2" ]
+}
+pid_signal() { # SIG pid starttime
+    "$PID_HELPER" signal "$1" "$2" "$3" 2>/dev/null
+}
+is_nested_pid() {
+    awk '/^NSpid:/{n=NF} END{exit !(n>=3)}' "/proc/$1/status" 2>/dev/null
+}
+proc_ppid() {
+    sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $2}'
+}
+ancestor_has() { # pid, ancestor pid (outer R pid namespace chain)
+    local pid=$1 root=$2 depth=0 ppid
+    while [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null; do
+        [ "$pid" = "$root" ] && return 0
+        [ "$depth" -gt 64 ] && return 1
+        ppid=$(proc_ppid "$pid")
+        [ -z "$ppid" ] && return 1
+        [ "$ppid" = "$pid" ] && return 1
+        pid=$ppid
+        depth=$((depth + 1))
+    done
+    [ "$pid" = "$root" ]
+}
+session_outer_pid() {
+    local sp
+    sp=$(cat "$CTL/session.pid" 2>/dev/null || true)
+    case "$sp" in ''|*[!0-9]*) echo "" ;; *) echo "$sp" ;; esac
+}
+# Nested pid-namespace processes that do NOT belong to the session tree.
+# WebKit/Steam sandboxes inside the session descend from the session PID 1, so
+# ancestry (not NSpid depth alone) keeps them out of stray detection.
+nested_pids_outside_session() {
+    local sp p pid
+    sp=$(session_outer_pid)
+    for p in /proc/[0-9]*; do
+        pid=${p#/proc/}
+        proc_alive "$pid" || continue
+        is_nested_pid "$pid" || continue
+        if [ -n "$sp" ] && ancestor_has "$pid" "$sp"; then continue; fi
+        echo "$pid"
+    done
+}
+# Live processes descended from the active profile's PID 1 (reaper).
+active_tree_pids() {
+    local init=$1 p pid
+    for p in /proc/[0-9]*; do
+        pid=${p#/proc/}
+        proc_alive "$pid" || continue
+        is_nested_pid "$pid" || continue
+        if [ "$pid" = "$init" ] || ancestor_has "$pid" "$init"; then
+            echo "$pid"
+        fi
+    done
+}
+
+path_has_symlink() {
+    [ -L "$1" ] && return 0
+    local cur="" rest=${1#/} part
+    case "$1" in /*) ;; *) return 0 ;; esac
+    while [ -n "$rest" ]; do
+        part=${rest%%/*}
+        if [ "$part" = "$rest" ]; then rest=""; else rest=${rest#*/}; fi
+        cur="$cur/$part"
+        [ -L "$cur" ] && return 0
+    done
+    return 1
+}
+
+check_no_symlink_path() { # die rc 4 on any symlink component (profile store)
+    case "$1" in /run/oc-profiles/*) ;; *) die "internal path outside profile store: $1" 4 ;; esac
+    if path_has_symlink "$1"; then
+        die "refusing symlink component in profile layer: $1" 4
+    fi
+    return 0
+}
+
+clear_opaque() {
+    local p=$1
+    [ -e "$p" ] || [ -L "$p" ] || [ -c "$p" ] || return 0
+    [ -L "$p" ] && die "refusing symlink component in profile layer: $p" 4
+    [ -d "$p" ] || return 0
+    setfattr -h -x user.overlay.opaque "$p" 2>/dev/null || true
+    setfattr -h -x trusted.overlay.opaque "$p" 2>/dev/null || true
+}
+
+# Remove stale appmanifest copies/whiteouts/symlinks/FIFOs, and clear
+# whiteout/opaque markers that hide PC library directories the Play view needs
+# (common, compatdata, shadercache, tool dirs). Never deletes saves.
+clean_profile_layer() {
+    local P=$1
+    check_no_symlink_path "$P/lib-upper"
+    check_no_symlink_path "$P/lib-work"
+    [ -d "$P/lib-upper" ] || die "profile lib-upper is missing" 4
+    [ -d "$P/lib-work" ] || die "profile lib-work is missing" 4
+    clear_opaque "$P/lib-upper"
+    local name q
+    for name in common compatdata shadercache; do
+        q="$P/lib-upper/$name"
+        check_no_symlink_path "$q"
+        if [ -e "$q" ] || [ -L "$q" ] || [ -c "$q" ]; then
+            if [ -L "$q" ]; then die "refusing symlink component in profile layer: $q" 4; fi
+            if [ -d "$q" ]; then
+                clear_opaque "$q"
+            else
+                rm -f -- "$q" || die "cannot remove whiteout/marker $q" 4
+            fi
+        fi
+    done
+    if [ -d "$P/lib-upper/common" ]; then
+        local e wh d
+        for e in "$P/lib-upper/common"/*; do
+            [ -e "$e" ] || [ -L "$e" ] || [ -c "$e" ] || continue
+            check_no_symlink_path "$e"
+            if [ -L "$e" ]; then die "refusing symlink component in profile layer: $e" 4; fi
+            if [ ! -d "$e" ]; then
+                rm -f -- "$e" || die "cannot remove whiteout/marker $e" 4
+                continue
+            fi
+            clear_opaque "$e"
+            # Whiteouts inside tool upper dirs hide PC tool files; they never
+            # hold saves, so remove only character-device whiteouts and clear
+            # opaque markers on directories (never following symlinks).
+            while IFS= read -r -d '' wh; do
+                [ -n "$wh" ] || continue
+                rm -f -- "$wh" || die "cannot remove whiteout $wh" 4
+            done < <(find "$e" -xdev -type c -print0 2>/dev/null)
+            while IFS= read -r -d '' d; do
+                [ -n "$d" ] || continue
+                [ "$d" = "$e" ] && continue
+                [ -L "$d" ] && die "refusing symlink component in profile layer: $d" 4
+                setfattr -h -x user.overlay.opaque "$d" 2>/dev/null || true
+                setfattr -h -x trusted.overlay.opaque "$d" 2>/dev/null || true
+            done < <(find "$e" -xdev -type d -print0 2>/dev/null)
+        done
+    fi
+    local f
+    for f in "$P/lib-upper"/appmanifest_*.acf; do
+        [ -e "$f" ] || [ -L "$f" ] || [ -c "$f" ] || continue
+        check_no_symlink_path "$P/lib-upper"
+        if [ -d "$f" ] && [ ! -L "$f" ]; then
+            die "unexpected directory named appmanifest_*.acf: $f" 4
+        fi
+        rm -f -- "$f" || die "cannot remove stale appmanifest $f" 4
+    done
+}
+
+lock_ops() {
+    case "$LOCK_WAIT" in ''|*[!0-9]*) die "invalid OC_LOCK_WAIT '$LOCK_WAIT'" 2 ;; esac
+    local stripped
+    stripped=$(printf '%s' "$LOCK_WAIT" | sed 's/^0*//')
+    [ -n "$stripped" ] || stripped=0
+    if [ "${#stripped}" -gt 3 ]; then die "OC_LOCK_WAIT out of range (0..300)" 2; fi
+    LOCK_WAIT=$((10#$stripped))
+    [ "$LOCK_WAIT" -le 300 ] || die "OC_LOCK_WAIT out of range (0..300)" 2
+    exec 9>>"$CTL/lock" || die "cannot open helper lock" 2
+    if ! flock -w "$LOCK_WAIT" 9; then
+        die "timed out waiting for the helper lock after ${LOCK_WAIT}s" 2
+    fi
+}
+
+setup_failed() { # name rc
+    local last
+    last=$(grep -v '^[[:space:]]*$' "$CTL/profile.log" 2>/dev/null | tail -n 1 | tr '\n\r' '  ')
+    if [ -n "$last" ]; then
+        die "profile '$1' setup failed (rc $2): $last" 4
+    fi
+    die "profile '$1' setup failed (rc $2); no profile process started" 4
+}
+
+cleanup_profile_pins() {
+    local f rc=0
+    for f in "$PROFILE_MNT" "$PROFILE_PIDNS"; do
+        if awk -v p="$f" '$5==p' /proc/self/mountinfo 2>/dev/null | grep -q .; then
+            if ! umount "$f" 2>/dev/null; then
+                umount -l "$f" 2>/dev/null || rc=1
+            fi
+        fi
+        if awk -v p="$f" '$5==p' /proc/self/mountinfo 2>/dev/null | grep -q .; then
+            rc=1
+        fi
+        rm -f -- "$f" 2>/dev/null || rc=1
+    done
+    return "$rc"
+}
+
+write_pending() { # name [uns ustart init istart]
+    local name=$1 uns=${2:-0} ustart=${3:-0} init=${4:-0} istart=${5:-0}
+    printf '%s %s %s %s %s\n' "$name" "$uns" "$ustart" "$init" "$istart" > "$CTL/pending.tmp" \
+        || die "cannot write pending pick state" 2
+    chmod 0600 "$CTL/pending.tmp" 2>/dev/null || true
+    mv -f "$CTL/pending.tmp" "$CTL/pending" || die "cannot install pending pick state" 2
+}
+
+pending_profile_name() {
+    [ -f "$CTL/pending" ] || return 1
+    local p rest
+    read -r p rest < "$CTL/pending" || return 1
+    [[ "$p" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || return 1
+    printf '%s\n' "$p"
+}
+
+pending_setup_pids() { # profile name
+    local pname=$1 p pid cmd
+    [ -n "$pname" ] || return 0
+    for p in /proc/[0-9]*; do
+        pid=${p#/proc/}
+        proc_alive "$pid" || continue
+        cmd=$(tr '\000' ' ' < "$p/cmdline" 2>/dev/null || true)
+        case "$cmd" in
+            *"$LIB/setup-a.sh $pname"*) echo "$pid" ;;
+        esac
+    done
+}
+
+clean_pending() {
+    [ -f "$CTL/pending" ] || return 0
+    local pname uns ustart init istart p st leftovers deadline
+    read -r pname uns ustart init istart < "$CTL/pending" || pname=""
+    if [[ ! "${pname:-}" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then pname=""; fi
+    log "cleaning pending pick${pname:+ for profile $pname}"
+    if [[ "${uns:-0}" =~ ^[0-9]+$ && "${ustart:-0}" =~ ^[0-9]+$ && "${ustart:-0}" != 0 ]]; then
+        pid_signal KILL "$uns" "$ustart" || true
+    fi
+    if [[ "${init:-0}" =~ ^[0-9]+$ && "${istart:-0}" =~ ^[0-9]+$ && "${istart:-0}" != 0 ]]; then
+        pid_signal KILL "$init" "$istart" || true
+    fi
+    for p in $(pending_setup_pids "$pname"); do
+        st=$(proc_starttime "$p")
+        [ -n "$st" ] && pid_signal KILL "$p" "$st" || true
+    done
+    for p in $(nested_pids_outside_session); do
+        st=$(proc_starttime "$p")
+        [ -n "$st" ] && pid_signal KILL "$p" "$st" || true
+    done
+    deadline=$(( $(date +%s) + 5 ))
+    while :; do
+        leftovers=$(pending_setup_pids "$pname")
+        leftovers="$leftovers $(nested_pids_outside_session)"
+        leftovers=$(echo $leftovers)
+        [ -z "$leftovers" ] && break
+        [ "$(date +%s)" -ge "$deadline" ] && break
+        sleep 0.05
+    done
+    leftovers=$(pending_setup_pids "$pname")
+    leftovers="$leftovers $(nested_pids_outside_session)"
+    leftovers=$(echo $leftovers)
+    if [ -n "$leftovers" ]; then
+        die "pending pick${pname:+ for '$pname'} left processes alive: $leftovers" 5
+    fi
+    if ! cleanup_profile_pins; then
+        die "cannot remove profile namespace pins of pending pick${pname:+ for '$pname'}" 5
+    fi
+    if [ -e "$PROFILE_MNT" ] || [ -e "$PROFILE_PIDNS" ] \
+        || awk -v p="$PROFILE_MNT" '$5==p' /proc/self/mountinfo 2>/dev/null | grep -q . \
+        || awk -v p="$PROFILE_PIDNS" '$5==p' /proc/self/mountinfo 2>/dev/null | grep -q .; then
+        die "profile namespace pins of pending pick still present" 5
+    fi
+    rm -f "$CTL/pending" "$CTL/ready" "$CTL/pinned" 2>/dev/null || true
+    log "pending pick${pname:+ for profile $pname} cleaned"
+    return 0
+}
+
+kill_failed() { # uns init starttime
+    local uns=${1:-} init=${2:-} istart=${3:-} p
+    [ -n "$uns" ] && kill -KILL "$uns" 2>/dev/null || true
+    if [ -n "$init" ] && [ -n "$istart" ]; then
+        pid_signal KILL "$init" "$istart" || true
+    fi
+    for p in $(nested_pids_outside_session); do
+        kill -KILL "$p" 2>/dev/null || true
+    done
+    for _ in $(seq 50); do
+        [ -z "$(nested_pids_outside_session)" ] || { sleep 0.05; continue; }
+        if [ -z "$uns" ] || ! proc_alive "$uns"; then break; fi
+        sleep 0.05
+    done
+    cleanup_profile_pins
+    rm -f "$CTL/pinned" "$CTL/ready" "$CTL/pending" 2>/dev/null || true
+}
+
+assert_clean() {
+    local pids n
+    if [ -e "$PROFILE_MNT" ] || [ -e "$PROFILE_PIDNS" ]; then
+        die "stale profile namespace pins; refusing" 5
+    fi
+    pids=$(nested_pids_outside_session)
+    [ -z "$pids" ] || die "untracked profile processes alive: $(echo $pids); refusing" 5
+    n=$(nsenter --mount="$SESSION_MNT" --pid="$SESSION_PIDNS" -- \
+        awk '$5=="/home/player" || $5=="/library/steamapps"' /proc/self/mountinfo | wc -l)
+    [ "$n" = 1 ] || die "session namespace has $n mounts on /home/player + /library/steamapps (expected only the neutral HOME); refusing" 5
+}
+
+# Run a script inside the active profile's namespaces, dropped to uid/gid 1000
+# with the profile groups, no capabilities, no-new-privs, clean env and no
+# inherited root fds; timeout bounds the whole call.
+run_in_profile() { # timeout_s name script args...
+    local t=$1 name=$2 script=$3
+    shift 3
+    local groups
+    groups=$(cat "$CTL/groups") || die "cannot read profile groups" 2
+    [ -e "$PROFILE_MNT" ] && [ -e "$PROFILE_PIDNS" ] \
+        || die "profile namespaces are not pinned" 2
+    timeout --kill-after=2 "$t" \
+        nsenter --mount="$PROFILE_MNT" --pid="$PROFILE_PIDNS" -- \
+        setpriv --reuid=1000 --regid=1000 $groups --inh-caps=-all \
+            --bounding-set=-all --no-new-privs -- \
+        env -i HOME=/home/player USER=player LOGNAME=player \
+            PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 \
+            DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/tmp/xdg-player \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/xdg-player/bus \
+            PRESSURE_VESSEL_VARIABLE_DIR=/home/player/.local/share/open-console/pressure-vessel \
+            OC_PROFILE="$name" \
+            "$LIB/$script" "$@" </dev/null 9>&-
+}
+
+stop_profile() { # timeout seconds
+    local timeout=$1
+    if [ -f "$CTL/pending" ]; then
+        if [ -f "$CTL/active" ]; then
+            # The pick completed and wrote active before it could remove pending.
+            rm -f "$CTL/pending" 2>/dev/null || true
+        else
+            clean_pending
+            return 0
+        fi
+    fi
+    if [ ! -f "$CTL/active" ]; then
+        log "no active profile"
+        return 0
+    fi
+    local name init istart uns ustart
+    read -r name init istart uns ustart < "$CTL/active" || die "active profile state is corrupt" 2
+    if ! [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ && "$init" =~ ^[0-9]+$ && "$istart" =~ ^[0-9]+$ ]]; then
+        die "active profile state is corrupt" 2
+    fi
+    if ! proc_alive_identity "$init" "$istart"; then
+        local surv
+        surv=$(nested_pids_outside_session)
+        [ -z "$surv" ] || die "profile '$name' has surviving processes: $(echo $surv)" 5
+        cleanup_profile_pins || die "cannot remove profile namespace pins" 5
+        rm -f "$CTL/active" "$CTL/pending" "$CTL/pinned" "$CTL/ready"
+        log "profile $name was not running; cleared"
+        return 0
+    fi
+    log "stopping profile $name"
+    local deadline=$(( $(date +%s) + timeout ))
+    local graceful_rc=0 out
+    if [ "$timeout" -gt 0 ]; then
+        out=$(run_in_profile "$timeout" "$name" stop.sh 2>&1) || graceful_rc=$?
+    else
+        graceful_rc=124
+    fi
+    if [ "$graceful_rc" != 0 ]; then
+        log "profile $name did not stop within ${timeout}s; killing"
+    else
+        # Graceful Steam shutdown finished; ask the profile session to exit.
+        pid_signal TERM "$init" "$istart" || true
+        while [ "$(date +%s)" -lt "$deadline" ]; do
+            [ -z "$(active_tree_pids "$init")" ] && ! proc_alive_identity "$init" "$istart" && ! proc_alive "$uns" && break
+            sleep 0.1
+        done
+    fi
+    if [ -n "$(active_tree_pids "$init")" ] || proc_alive_identity "$init" "$istart" || proc_alive "$uns"; then
+        pid_signal KILL "$init" "$istart" || true
+        for _ in $(seq 50); do
+            [ -z "$(active_tree_pids "$init")" ] && ! proc_alive_identity "$init" "$istart" && ! proc_alive "$uns" && break
+            sleep 0.1
+        done
+    fi
+    local survivors
+    survivors=$(nested_pids_outside_session)
+    if [ -n "$survivors" ] || proc_alive_identity "$init" "$istart" || proc_alive "$uns"; then
+        die "profile '$name' still alive after stop (pids: ${survivors:-init=$init unshare=$uns})" 5
+    fi
+    cleanup_profile_pins || die "cannot remove profile namespace pins" 5
+    rm -f "$CTL/active" "$CTL/pending" "$CTL/pinned" "$CTL/ready"
+    log "profile $name stopped"
+    return 0
+}
+
+start_profile() {
+    local name=$1 uns init istart ustart rc
+    rm -f "$CTL/ready" "$CTL/pinned" "$CTL/active" 2>/dev/null || true
+    cleanup_profile_pins || die "cannot clear stale profile namespace pins" 4
+    # Record the pending pick before anything is pinned or started, so a hard
+    # kill of the helper is visible in status and can be cleaned by stop.
+    write_pending "$name" 0 0 0 0
+    : > "$CTL/profile.log"
+    chmod 0600 "$CTL/profile.log"
+    setsid unshare --mount --propagation slave --pid --fork -- \
+        "$LIB/setup-a.sh" "$name" >>"$CTL/profile.log" 2>&1 </dev/null 9>&- &
+    uns=$!
+    ustart=$(proc_starttime "$uns")
+    [ -n "$ustart" ] || ustart=0
+    write_pending "$name" "$uns" "$ustart" 0 0
+    for _ in $(seq 200); do
+        [ -e "$CTL/ready" ] && break
+        if ! proc_alive "$uns"; then
+            wait "$uns" 2>/dev/null; rc=$?
+            kill_failed "$uns" "" ""
+            setup_failed "$name" "$rc"
+        fi
+        sleep 0.05
+    done
+    [ -e "$CTL/ready" ] || { kill_failed "$uns" "" ""; die "profile '$name' setup timed out" 4; }
+    init=$(pgrep -P "$uns" 2>/dev/null | head -n 1 || true)
+    [ -n "$init" ] || { kill_failed "$uns" "" ""; die "profile '$name' setup process missing" 4; }
+    istart=$(proc_starttime "$init")
+    [ -n "$istart" ] || { kill_failed "$uns" "" ""; die "cannot read profile init identity" 4; }
+    write_pending "$name" "$uns" "$ustart" "$init" "$istart"
+    : > "$PROFILE_MNT"
+    if ! mount --bind "/proc/$init/ns/mnt" "$PROFILE_MNT"; then
+        cleanup_profile_pins
+        kill_failed "$uns" "$init" "$istart"
+        die "cannot pin profile mount namespace" 4
+    fi
+    : > "$PROFILE_PIDNS"
+    if ! mount --bind "/proc/$init/ns/pid" "$PROFILE_PIDNS"; then
+        cleanup_profile_pins
+        kill_failed "$uns" "$init" "$istart"
+        die "cannot pin profile pid namespace" 4
+    fi
+    touch "$CTL/pinned"
+    local dropped=0
+    for _ in $(seq 100); do
+        if proc_alive_identity "$init" "$istart" \
+            && grep -q '^Uid:\s*1000\s' "/proc/$init/status" 2>/dev/null \
+            && grep -q '^NoNewPrivs:\s*1' "/proc/$init/status" 2>/dev/null \
+            && grep -q '^CapBnd:\s*0*$' "/proc/$init/status" 2>/dev/null; then
+            dropped=1
+            break
+        fi
+        proc_alive_identity "$init" "$istart" || break
+        sleep 0.05
+    done
+    if [ "$dropped" != 1 ]; then
+        cleanup_profile_pins
+        kill_failed "$uns" "$init" "$istart"
+        die "profile '$name' did not reach uid 1000 / no_new_privs / empty bounding set; killed" 4
+    fi
+    printf '%s %s %s %s %s\n' "$name" "$init" "$istart" "$uns" "$ustart" > "$CTL/active.tmp" \
+        && mv -f "$CTL/active.tmp" "$CTL/active"
+    rm -f "$CTL/pending" 2>/dev/null || true
+    log "profile $name running: init pid $init"
+}
+
+pick() {
+    local name=$1
+    local P=/run/oc-profiles/$name
+    if path_has_symlink "$P" || path_has_symlink "$P/home" \
+        || path_has_symlink "$P/lib-upper" || path_has_symlink "$P/lib-work"; then
+        die "refusing symlink component in profile layer for '$name'" 4
+    fi
+    [ -d "$P/home" ] && [ -d "$P/lib-upper" ] && [ -d "$P/lib-work" ] \
+        || die "profile '$name' not mounted: missing home/, lib-upper/ or lib-work/ in the profile store" 3
+    stop_profile 20
+    assert_clean
+    clean_profile_layer "$P"
+    start_profile "$name"
+}
+
+launch() {
+    local source=$1 game=$2
+    [ -f "$CTL/active" ] || die "no active profile mounted" 3
+    local name init istart uns ustart
+    read -r name init istart uns ustart < "$CTL/active" || die "active profile state is corrupt" 2
+    if ! [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ && "$init" =~ ^[0-9]+$ && "$istart" =~ ^[0-9]+$ ]]; then
+        die "active profile state is corrupt" 2
+    fi
+    if ! proc_alive_identity "$init" "$istart"; then
+        die "active profile '$name' is not running" 2
+    fi
+    [ -e "$PROFILE_MNT" ] && [ -e "$PROFILE_PIDNS" ] || die "profile namespaces are not pinned" 2
+    local rc=0 out msg
+    out=$(run_in_profile 15 "$name" launch.sh "$source" "$game" 2>&1) || rc=$?
+    if [ "$rc" != 0 ]; then
+        if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+            msg="timed out after 15s"
+        else
+            msg=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1 | tr '\n\r' '  ')
+            [ -n "$msg" ] || msg="launcher exited $rc"
+        fi
+        die "launch $source $game in profile '$name' failed: $msg" 4
+    fi
+    log "launch $source $game in profile $name"
+}
+
+lock_is_busy() {
+    [ -e "$CTL/lock" ] || return 1
+    exec 8>>"$CTL/lock" || return 1
+    if flock -n 8; then
+        flock -u 8 2>/dev/null || true
+        exec 8>&-
+        return 1
+    fi
+    exec 8>&-
+    return 0
+}
+
+status_json() {
+    local name="" running=false ready=false busy=false have_active=0
+    if [ -f "$CTL/active" ]; then
+        local init istart uns ustart
+        if read -r name init istart uns ustart < "$CTL/active" \
+            && [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ && "$init" =~ ^[0-9]+$ && "$istart" =~ ^[0-9]+$ ]]; then
+            have_active=1
+            if proc_alive_identity "$init" "$istart"; then running=true; fi
+        else
+            name=""
+        fi
+    fi
+    if [ "$have_active" = 0 ] && [ -f "$CTL/pending" ]; then
+        local pp
+        if pp=$(pending_profile_name); then
+            name=$pp
+            running=false
+        fi
+    fi
+    if [ -s "$CTL/session.ready" ] && [ -e "$CTL/session.pinned" ]; then
+        local sp
+        sp=$(session_outer_pid)
+        if [ -n "$sp" ] && proc_alive "$sp"; then ready=true; fi
+    fi
+    if lock_is_busy; then busy=true; fi
+    if [ -n "$name" ]; then
+        printf '{"profile":"%s","running":%s,"session_ready":%s,"busy":%s}\n' "$name" "$running" "$ready" "$busy"
+    else
+        printf '{"profile":null,"running":false,"session_ready":%s,"busy":%s}\n' "$ready" "$busy"
+    fi
+}
+
+parse_stop() {
+    local timeout=20
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --timeout)
+                [ $# -ge 2 ] || usage
+                timeout=$2
+                shift 2
+                ;;
+            *) usage ;;
+        esac
+    done
+    case "$timeout" in ''|*[!0-9]*) die "timeout must be decimal seconds (0..3600)" 2 ;; esac
+    local stripped
+    stripped=$(printf '%s' "$timeout" | sed 's/^0*//')
+    [ -n "$stripped" ] || stripped=0
+    if [ "${#stripped}" -gt 4 ]; then die "timeout out of range (0..3600 seconds)" 2; fi
+    timeout=$((10#$stripped))
+    [ "$timeout" -le 3600 ] || die "timeout out of range (0..3600 seconds)" 2
+    STOP_TIMEOUT=$timeout
+}
+
+case "${1:-}" in
+    pick|launch|stop|status) ;;
+    *) usage ;;
+esac
+cmd=$1
+shift
+
+PROFILE_NAME=""
+LAUNCH_SOURCE=""
+LAUNCH_GAME=""
+STOP_TIMEOUT=20
+case "$cmd" in
+    pick)
+        [ $# -eq 1 ] || usage
+        PROFILE_NAME=$1
+        [[ "$PROFILE_NAME" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || die "bad profile id '$PROFILE_NAME'" 2
+        ;;
+    launch)
+        [ $# -eq 2 ] || usage
+        LAUNCH_SOURCE=$1
+        LAUNCH_GAME=$2
+        case "$LAUNCH_SOURCE" in
+            steam)
+                [[ "$LAUNCH_GAME" =~ ^[0-9]+$ ]] || die "invalid Steam appid '$LAUNCH_GAME' (must be numeric)" 2
+                ;;
+            *)
+                die "unknown launch source '$LAUNCH_SOURCE' (supported: steam)" 2
+                ;;
+        esac
+        ;;
+    stop)
+        parse_stop "$@"
+        ;;
+    status)
+        [ $# -eq 1 ] && [ "$1" = "--json" ] || die "usage: oc-profile status --json" 2
+        ;;
+esac
+
+[ "$(id -u)" = 0 ] || die "must run as root of the slot user namespace" 2
+[ -e "$CTL/session.pinned" ] || die "slot session not started" 2
+
+case "$cmd" in
+    pick)
+        lock_ops
+        pick "$PROFILE_NAME"
+        ;;
+    launch)
+        lock_ops
+        launch "$LAUNCH_SOURCE" "$LAUNCH_GAME"
+        ;;
+    stop)
+        lock_ops
+        stop_profile "$STOP_TIMEOUT"
+        ;;
+    status)
+        status_json
+        ;;
+esac

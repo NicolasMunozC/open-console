@@ -1,0 +1,77 @@
+# Open Console product console image (phase 1, T5d1).
+# One slot container: headless labwc + Xwayland, private PipeWire, Sunshine,
+# Steam and the Steam 32-bit deps, plus the in-container profile helper,
+# library Play overlays, input broker/devtag and per-console state.
+# Build from the repo root with:
+#   podman build -t localhost/open-console:dev images/console
+
+FROM docker.io/library/archlinux:latest AS build
+RUN pacman -Sy --noconfirm --needed gcc linux-api-headers && pacman -Scc --noconfirm
+COPY oc-devtag.c reaper.c oc-socket-bind.c oc-pid.c /src/
+RUN gcc -O2 -Wall -Wextra -shared -fPIC -o /out-oc-devtag.so /src/oc-devtag.c -ldl \
+    && gcc -O2 -Wall -Wextra -o /out-oc-reaper /src/reaper.c \
+    && gcc -O2 -Wall -Wextra -o /out-oc-socket-bind /src/oc-socket-bind.c \
+    && gcc -O2 -Wall -Wextra -o /out-oc-pid /src/oc-pid.c
+
+FROM docker.io/library/archlinux:latest
+
+ARG SUNSHINE_PKG=https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/sunshine-2026.914.233613-1-x86_64.pkg.tar.zst
+
+# Multilib is needed for Steam and Proton; the host NVIDIA 64-bit userspace
+# comes through CDI and the 32-bit libs are bind-mounted read-only by ocd, so
+# no driver package is installed in the image.
+RUN printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf \
+    && pacman -Syu --noconfirm --needed \
+        --assume-installed vulkan-driver \
+        --assume-installed lib32-vulkan-driver \
+        labwc wlr-randr \
+        pipewire wireplumber pipewire-pulse dbus \
+        procps-ng iproute2 openssl-3 util-linux findutils gawk \
+        steam lib32-libglvnd lib32-vulkan-icd-loader lib32-pipewire \
+        ttf-dejavu xorg-xwayland \
+    && curl -fsSL -o /tmp/sunshine.pkg.tar.zst "$SUNSHINE_PKG" \
+    && pacman -U --noconfirm /tmp/sunshine.pkg.tar.zst \
+    && rm /tmp/sunshine.pkg.tar.zst \
+    && ! ldd /usr/sbin/sunshine | grep 'not found' \
+    && pacman -Scc --noconfirm
+
+# Rootless containers cannot grant file capabilities: exec of a binary with
+# file caps fails with EPERM. labwc and sunshine carried capabilities in the
+# packages, proven necessary by spikes 01/02.
+RUN setcap -r /usr/sbin/labwc 2>/dev/null || true; \
+    setcap -r /usr/sbin/sunshine 2>/dev/null || true; \
+    if getcap /usr/sbin/labwc /usr/sbin/sunshine 2>/dev/null | grep -q cap_; then \
+        echo "capabilities left on labwc/sunshine" >&2; exit 1; \
+    fi
+
+# Player uid 1000 maps to the host user with --userns=keep-id.
+RUN useradd -m -u 1000 -G input,video,audio player \
+    && mkdir -p /library/steamapps /run/oc-profiles /run/oc-library /run/oc-host-dev \
+        /var/lib/oc-slot /usr/local/lib/oc-profile /var/lib/dbus \
+    && touch /etc/machine-id \
+    && ln -sfn /etc/machine-id /var/lib/dbus/machine-id \
+    && sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen \
+    && locale-gen
+
+COPY --from=build /out-oc-devtag.so /usr/local/lib/oc-devtag.so
+COPY --from=build /out-oc-reaper /usr/local/bin/oc-reaper
+COPY --from=build /out-oc-socket-bind /usr/local/lib/oc-profile/oc-socket-bind
+COPY --from=build /out-oc-pid /usr/local/lib/oc-profile/oc-pid
+COPY root-entrypoint.sh /usr/local/bin/oc-slot-root
+COPY session.sh /usr/local/bin/oc-slot-session
+COPY input-broker.sh /usr/local/bin/oc-input-broker
+COPY oc-profile /usr/local/bin/oc-profile
+COPY setup-a.sh /usr/local/lib/oc-profile/setup-a.sh
+COPY tool-dirs.sh /usr/local/lib/oc-profile/tool-dirs.sh
+COPY profile-session.sh /usr/local/bin/oc-profile-session
+COPY launch.sh /usr/local/lib/oc-profile/launch.sh
+COPY stop.sh /usr/local/lib/oc-profile/stop.sh
+RUN chmod 0755 /usr/local/bin/oc-slot-root /usr/local/bin/oc-slot-session \
+        /usr/local/bin/oc-input-broker /usr/local/bin/oc-profile \
+        /usr/local/lib/oc-profile/setup-a.sh /usr/local/lib/oc-profile/tool-dirs.sh \
+        /usr/local/lib/oc-profile/oc-socket-bind /usr/local/lib/oc-profile/oc-pid \
+        /usr/local/lib/oc-profile/launch.sh /usr/local/lib/oc-profile/stop.sh \
+        /usr/local/bin/oc-profile-session /usr/local/bin/oc-reaper
+
+WORKDIR /
+ENTRYPOINT ["/usr/local/bin/oc-slot-root"]

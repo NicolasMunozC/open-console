@@ -1,0 +1,92 @@
+# Open Console product host udev rule for console input devices.
+#
+# Each console's Sunshine runs with /usr/local/lib/oc-devtag.so, so every
+# virtual input device it creates for console n carries "@oc-console-<n>" at
+# the end of its phys (uinput) or HID_PHYS (uhid parent, inherited by its
+# hidraw and event nodes). This file:
+#   1. keeps those devices off the desktop: LIBINPUT_IGNORE_DEVICE=1,
+#      non-seat0 ID_SEAT, no logind uaccess ACL;
+#   2. gives each console's devices only to that console: OWNER root,
+#      GROUP oc-console-<n>, MODE 0660. The desktop user and the other
+#      consoles are not in that group.
+#   3. catches any tagged device with an unknown/malformed @oc-* tag and gives
+#      it to root only, still off the desktop.
+#
+# Fixed pool: consoles 1..8 use container gid 2011..2018, which map through
+# /etc/subgid 100000:65536 (and keep-id) to host gids 102010..102017:
+#   oc-console-1 -> 102010    oc-console-5 -> 102014
+#   oc-console-2 -> 102011    oc-console-6 -> 102015
+#   oc-console-3 -> 102012    oc-console-7 -> 102016
+#   oc-console-4 -> 102013    oc-console-8 -> 102017
+# See host/README.md for the exact one-time commands.
+#
+# Coexistence with the phase-0 spike rule file
+# /etc/udev/rules.d/72-open-console-slot-input.rules:
+# this file is named 72-open-console-console-input.rules, which sorts before
+# 72-open-console-slot-input.rules. It repeats the spike tag assignments and
+# uses final := values, so our catch-all cannot steal a spike slot's device
+# and the later spike rule is a harmless no-op for the same tags. Do not
+# delete the spike rule file to install this one.
+#
+# Order matters: 72 sorts after 70-uaccess.rules (which tags joysticks for the
+# desktop user) and after 71-podstage-input-owner.rules, and before
+# 73-seat-late.rules. Final OWNER/GROUP/MODE stop later files from changing
+# the owner or exposing the device.
+
+# HID_PHYS lives on the hid parent; copy it down to input, event and hidraw.
+SUBSYSTEM=="input", KERNEL=="input*", SUBSYSTEMS=="hid", IMPORT{parent}="HID_PHYS"
+SUBSYSTEM=="input", KERNEL=="event*", IMPORT{parent}="HID_PHYS"
+SUBSYSTEM=="hidraw", IMPORT{parent}="HID_PHYS"
+
+# Product console pool: oc-console-1 .. oc-console-8.
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-console-1", ENV{OC_SLOT}="oc-console-1"
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-console-2", ENV{OC_SLOT}="oc-console-2"
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-console-3", ENV{OC_SLOT}="oc-console-3"
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-console-4", ENV{OC_SLOT}="oc-console-4"
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-console-5", ENV{OC_SLOT}="oc-console-5"
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-console-6", ENV{OC_SLOT}="oc-console-6"
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-console-7", ENV{OC_SLOT}="oc-console-7"
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-console-8", ENV{OC_SLOT}="oc-console-8"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-console-1", ENV{OC_SLOT}="oc-console-1"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-console-2", ENV{OC_SLOT}="oc-console-2"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-console-3", ENV{OC_SLOT}="oc-console-3"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-console-4", ENV{OC_SLOT}="oc-console-4"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-console-5", ENV{OC_SLOT}="oc-console-5"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-console-6", ENV{OC_SLOT}="oc-console-6"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-console-7", ENV{OC_SLOT}="oc-console-7"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-console-8", ENV{OC_SLOT}="oc-console-8"
+
+# Existing spike tags (same values as the spike rule) so the earlier catch-all
+# below cannot change them before the spike rule file runs.
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-steam-a", ENV{OC_SLOT}="oc-steam-a"
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-steam-b", ENV{OC_SLOT}="oc-steam-b"
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-probe-p", ENV{OC_SLOT}="oc-probe-p"
+SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-probe-q", ENV{OC_SLOT}="oc-probe-q"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-steam-a", ENV{OC_SLOT}="oc-steam-a"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-steam-b", ENV{OC_SLOT}="oc-steam-b"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-probe-p", ENV{OC_SLOT}="oc-probe-p"
+SUBSYSTEM=="input", ATTRS{phys}=="*@oc-probe-q", ENV{OC_SLOT}="oc-probe-q"
+
+# 1. Never the desktop.
+ENV{OC_SLOT}=="?*", ENV{LIBINPUT_IGNORE_DEVICE}="1", ENV{ID_SEAT}="seat_opencon", TAG-="uaccess"
+
+# 2. Only its console.
+ENV{OC_SLOT}=="oc-console-1", OWNER:="root", GROUP:="oc-console-1", MODE:="0660"
+ENV{OC_SLOT}=="oc-console-2", OWNER:="root", GROUP:="oc-console-2", MODE:="0660"
+ENV{OC_SLOT}=="oc-console-3", OWNER:="root", GROUP:="oc-console-3", MODE:="0660"
+ENV{OC_SLOT}=="oc-console-4", OWNER:="root", GROUP:="oc-console-4", MODE:="0660"
+ENV{OC_SLOT}=="oc-console-5", OWNER:="root", GROUP:="oc-console-5", MODE:="0660"
+ENV{OC_SLOT}=="oc-console-6", OWNER:="root", GROUP:="oc-console-6", MODE:="0660"
+ENV{OC_SLOT}=="oc-console-7", OWNER:="root", GROUP:="oc-console-7", MODE:="0660"
+ENV{OC_SLOT}=="oc-console-8", OWNER:="root", GROUP:="oc-console-8", MODE:="0660"
+
+# Spike slot groups (kept for coexistence on the spike PC).
+ENV{OC_SLOT}=="oc-steam-a", OWNER:="root", GROUP:="oc-slot-a", MODE:="0660"
+ENV{OC_SLOT}=="oc-steam-b", OWNER:="root", GROUP:="oc-slot-b", MODE:="0660"
+ENV{OC_SLOT}=="oc-probe-p", OWNER:="root", GROUP:="oc-probe-p", MODE:="0660"
+ENV{OC_SLOT}=="oc-probe-q", OWNER:="root", GROUP:="oc-probe-q", MODE:="0660"
+
+# Catch-all: a tagged device whose slot is unknown or malformed gets root only
+# and stays away from the desktop (uhid: HID_PHYS; uinput: phys).
+ENV{OC_SLOT}=="", SUBSYSTEM=="input|hidraw", ENV{HID_PHYS}=="*@oc-*", OWNER:="root", GROUP:="root", MODE:="0600", ENV{LIBINPUT_IGNORE_DEVICE}="1", ENV{ID_SEAT}="seat_opencon", TAG-="uaccess"
+ENV{OC_SLOT}=="", SUBSYSTEM=="input", ATTRS{phys}=="*@oc-*", OWNER:="root", GROUP:="root", MODE:="0600", ENV{LIBINPUT_IGNORE_DEVICE}="1", ENV{ID_SEAT}="seat_opencon", TAG-="uaccess"

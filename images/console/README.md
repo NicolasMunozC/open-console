@@ -1,0 +1,158 @@
+# Open Console console image
+
+Product image for one remote console slot (T5d1, L16/L20/L22). It contains
+the in-slot session, the profile mount helper and the Steam library Play view;
+the `ocd` daemon outside the container owns profile registration, reservations
+and container lifecycle.
+
+Covered specs: **S3** (one isolated session; picking a profile builds its
+mount/pid sandbox inside the same session without restarting Sunshine),
+**S5** (the PC library is the source; profiles only write their own layer; Play
+mode freezes game files), **S8** (desktop untouched; the PC Steam library is
+only a read-only overlay lower, never written). Update/consolidate is deferred
+to T5h.
+
+## Build
+
+From the repository root:
+
+```sh
+podman build -t localhost/open-console:dev images/console
+```
+
+The image uses the same pinned Sunshine `v2026.914.233613` as the spikes and
+installs Steam with its 32-bit libraries, labwc, Xwayland, PipeWire/WirePlumber,
+D-Bus and the input broker/devtag. It installs no GPU driver: 64-bit NVIDIA
+userspace comes via CDI and 32-bit NVIDIA libraries are bind-mounted read-only
+by `ocd`. `labwc` and `sunshine` file capabilities are stripped because
+rootless containers cannot grant them.
+
+## Container contract (L16/L20)
+
+- Container name `open-console-<n>`, labels `open-console.console=<n>` and
+  `open-console.version`.
+- Environment: `OC_CONSOLE=<n>`, `OC_PORT=<base port>` (console n =
+  `49289 + 100*(n-1)`), `OC_NAME=<Sunshine display name>`,
+  `OC_SLOT_TAG=oc-console-<n>`, `OC_SLOT_GID=<2010 + n>`.
+- Mounts:
+  - `/var/lib/oc-slot` (read-write console state, split below)
+  - `/run/oc-profiles` with `<id>/home`, `<id>/lib-upper`, `<id>/lib-work`
+    (the registered profile HOME stays where the host registered it; profiles
+    added later appear after the console restarts)
+  - `/run/oc-library` (the PC's `steamapps`, read-only)
+  - `/run/oc-host-dev` (host `/dev`, read-only; broker only)
+- Runtime expectations (from the spikes): `--init --userns=keep-id --user 0
+  --security-opt no-new-privileges --cap-add SYS_ADMIN --device /dev/uhid
+  --device nvidia.com/gpu=all --network=pasta --shm-size=1g --ulimit host`,
+  plus the published Sunshine ports and the 32-bit NVIDIA library binds.
+  The Sunshine web UI port (base+1) must be published on **127.0.0.1 only**
+  (never the LAN); profiles share the network namespace with their own
+  console session by accepted design, but the LAN firewall helper leaves the
+  web UI closed.
+- Console state layout inside `/var/lib/oc-slot` (host:
+  `$XDG_DATA_HOME/open-console/consoles/<n>/`):
+  - `root/machine-id`: generated once per console, bind-mounted over
+    `/etc/machine-id`, never baked into the image and never visible to the
+    session.
+  - `session/`: Sunshine identity/config, logs and
+    `session/sunshine-web-password` — a random 48-hex-character password
+    generated once, mode `0600`, owned by the host user (container uid 1000),
+    never printed in logs. `ocd` reads it as the host user for the web UI;
+    web UI username is `slot`. Profiles never see `session/`; the session never
+    sees `root/`.
+  - The entrypoint never chowns or chmods the `/var/lib/oc-slot` mount root
+    itself: it stays owned by the host user (mode unchanged, so `ocd` can
+    chmod it or start the console again). Only `root/` and `session/` are
+    restricted, created safely and refusing symlinks/non-directories. A state
+    directory left by 5e2f6f2 starts without migration.
+- The session runs in its own mount, PID and `/proc` namespace with only
+  `session/` visible as HOME; `oc-reaper` is PID 1 of that namespace and reaps
+  orphaned children. The root entrypoint keeps `root/` and the
+  profile/library/host-dev views out of it; profile processes see neither
+  console state directory.
+
+## Helper (`oc-profile`, run as root via `podman exec -u 0`)
+
+Profile ids are exactly `[a-z0-9][a-z0-9_-]{0,31}` (the helper revalidates the
+id inside the container).
+
+| Command | Behaviour |
+| --- | --- |
+| `oc-profile pick <id>` | Stop the active profile (if any), clean its Play layer, create the profile's fresh mount+PID namespace and private runtime dir, self-check the view, drop to uid 1000 (`no_new_privs`, empty bounding set) and start the idle profile session (own D-Bus session + reaper, no Steam). |
+| `oc-profile launch <source> <game>` | Refuse with no active profile; first source `steam <appid>` (numeric appid). Root `nsenter`s the profile's pinned mount+PID namespaces, executes `launch.sh` as uid 1000 with the profile groups, clean env, no caps and no inherited root fds, under a timeout. That script seeds `libraryfolders.vdf` with `/library`, sets `PRESSURE_VESSEL_VARIABLE_DIR` under the profile HOME, starts Steam detached if needed, and requests the game. A new source adds one validation branch and one launch-script case. |
+| `oc-profile stop [--timeout <s>]` | `--timeout` is decimal seconds (leading zeros like `09` work), range 0..3600, validated before locking or changing state. Ask Steam to shut down via the same nsenter+uid-1000 path (`stop.sh`), wait up to `<s>` (default 20), then kill the profile PID namespace and confirm nothing survives. A survivor fails closed (rc 5) and the profile stays active. |
+| `oc-profile status --json` | Valid JSON with required keys: `{"profile":<id|null>,"running":<bool>,"session_ready":<bool>,"busy":<bool>}`. `busy` is true while another `pick`/`launch`/`stop` holds the helper lock; status tries the lock without waiting, never blocks and never makes a concurrent operation fail. While a `pick` is in flight or after the helper was killed mid-pick before `active` was written, the pending profile is reported as `profile=<id>`, `running=false` and `busy=false` when the lock is free; `stop` cleans its processes, mounts and pins so the next `pick` works. |
+
+Exit codes: `0` ok, `2` usage or state, `3` profile not mounted, `4` setup
+failed, `5` stray state (untracked profile process, stale pins or surviving
+stop). Errors are one clear line on stderr. `pick`, `launch` and `stop` are
+serialized by a bounded `flock` inside the container; a lock timeout is a
+one-line error. There is no file channel between root and a profile. Profile
+processes run as uid 1000 with `NoNewPrivs=1` and `CapBnd=0`; zombies are not
+counted as alive, and stray detection uses session/profile PID-namespace
+ancestry so session children (including nested sandbox namespaces) are not
+mistaken for profile leftovers.
+
+### Library Play mode
+
+`/library/steamapps` is an overlay whose only lower is `/run/oc-library` (the
+PC's `steamapps`) and whose upper is the profile's `lib-upper` (compatdata
+prefixes with saves, shadercache, small Steam metadata). `common/` is a
+read-only bind of the PC library's `common`, except each Steam tool directory
+listed by `tool-dirs.sh` (Proton, Steam Linux Runtime, Steamworks Shared),
+which gets a small writable overlay into the profile layer. Game file writes
+fail with `EROFS`; the real library stays byte-identical.
+
+On `pick`, stale `appmanifest_*.acf` copies, symlinks, FIFOs and overlay
+whiteouts in the profile layer are removed so the PC's real manifests are
+never hidden. Overlay whiteout/opaque markers hiding `common/`, `compatdata/`,
+`shadercache/` or tool directories are cleared; saves are never deleted.
+Layer traversal and `tool-dirs.sh` use NUL-delimited paths so file names with
+newlines cannot redirect cleanup or tool mounts outside the layer.
+Symlinks in any component that setup would create, chown or mount under
+`lib-upper`/`lib-work` are refused fail-closed (rc 4). Root never opens,
+creates, chmods, chowns or mounts through a path uid 1000 can alter while a
+profile can still be running: socket binds use `openat2` without symlink
+following and require a real Unix socket; launch/stop run after dropping to
+uid 1000 in the profile namespaces.
+
+## Host input setup
+
+Once per host, the human installs the groups `oc-console-1..8` and the udev
+rule; see [`host/README.md`](host/README.md). No agent runs `sudo`.
+
+## Test
+
+```sh
+images/console/test.sh
+```
+
+The test needs rootless Podman and `python3` on the host, and no GPU, Steam
+client, Moonlight or host `/dev/uhid`. It always rebuilds
+`localhost/open-console:dev`, then builds a tiny test image over it that
+replaces only the console session and `/usr/bin/steam` with stand-ins; every
+product script is exercised for real in rootless Podman containers. It uses
+`mktemp -d` for fake profiles and a fake library, unique container names, and
+removes its containers, test image and temp data on exit. Coverage includes:
+all exit codes; isolation (mounts, uid, caps, no-new-privs, other profiles,
+host `/dev`, console state); session PID stability across switches; library
+Play (EROFS, byte-identical snapshot covering contents/files/dirs/symlinks/
+modes, tool-dir detection for Proton, Steam Linux Runtime and Steamworks
+Shared, stale appmanifests/whiteouts/opaque/symlinks/FIFOs, saves kept);
+graceful stop and timeout kill; stray/surviving state fail-closed; concurrent
+pick serialization; `status --json` including `busy` during a slow lock,
+after success/failure/killed client; underscore profile ids; machine-id
+persistence/difference between consoles; a real-session pixman run that
+checks the generated Sunshine password is stored 0600 under `session/`, not
+logged, accepted by Sunshine and that `slot/slot` is rejected; L27 P1 state
+mount root ownership/chmod/second start/legacy state; P2 helper kills at
+pending/ready/pinned; P3 session reaper orphan reaping and prompt container
+stop; and P4 newline-path whiteout cleanup staying inside the layer.
+
+## What stays unproven until a human runs it
+
+- Real Steam launching a game, pressure-vessel/Proton inside the profile
+  namespace, and Steam's own `-shutdown` behaviour with a game running.
+- Real Sunshine/NVENC streaming with a physical GPU, audio and the Moonlight
+  on-screen gamepad after the host udev rule and groups are installed.
+- The host udev rule and groups (not installed by this task).
