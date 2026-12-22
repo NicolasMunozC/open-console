@@ -1,7 +1,11 @@
 #!/bin/bash
 # Test stand-in for /usr/bin/steam (replaces only the Steam binary).
-#   steam -gamepadui            daemon: logs invocation/env and stays alive
-#   steam steam://rungameid/N   logs launch, writes a profile-view report
+#   steam -gamepadui            daemon: logs invocation/env, creates
+#                               .steam/steam.pipe when ready (unless a test
+#                               marker changes it) and stays alive
+#   steam steam://rungameid/N   logs launch, writes a profile-view report;
+#                               test markers can make it fail, hang or kill the
+#                               daemon
 #   steam -shutdown             graceful shutdown request; stops the daemon
 #                               unless $HOME/.oc-test-stubborn exists
 # If $HOME/.oc-hook exists it is executed once inside the profile on the first
@@ -50,9 +54,16 @@ write_report() {
         printf '=== mounts ===\n'
         cat /proc/self/mountinfo
         printf '=== detached dirs ===\n'
-        for d in /run/oc-profiles /run/oc-library /run/oc-host-dev /run/oc-session /var/lib/oc-slot; do
+        for d in /run/oc-profiles /run/oc-library /run/oc-host-dev /run/oc-session /var/lib/oc-slot /run/oc-api; do
             printf '%s: [%s]\n' "$d" "$(ls -A "$d" 2>&1 | tr '\n' ' ')"
         done
+        printf 'api_exists: %s\n' "$(test -e /run/oc-api/ocd.sock && echo yes || echo no)"
+        printf 'api_list=[%s]\n' "$(ls -A /run/oc-api 2>/dev/null | tr '\n' ' ')"
+        if python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("/run/oc-api/ocd.sock")' >/dev/null 2>&1; then
+            printf 'api_connect: yes\n'
+        else
+            printf 'api_connect: no\n'
+        fi
         printf '=== ctl ===\n'
         ctl_out=$(ls -A /run/oc-ctl 2>&1); ctl_rc=$?
         printf 'ctl_rc=%s\n' "$ctl_rc"
@@ -112,7 +123,14 @@ for arg in "$@"; do
         -gamepadui)
             env_log
             printf '%s\n' "$$" > "$HOME/.oc-test/daemon.pid"
-            trap 'exit 0' TERM
+            if [ ! -f "$HOME/.oc-test-no-ready" ] && [ ! -f "$HOME/.oc-test-steam-exit" ]; then
+                if [ -f "$HOME/.oc-test-slow-ready" ]; then sleep 0.5; fi
+                mkdir -p "$HOME/.steam"
+                rm -f -- "$HOME/.steam/steam.pipe" 2>/dev/null || true
+                mkfifo "$HOME/.steam/steam.pipe" 2>/dev/null || true
+            fi
+            trap 'rm -f -- "$HOME/.steam/steam.pipe" 2>/dev/null || true; exit 0' TERM
+            if [ -f "$HOME/.oc-test-steam-exit" ]; then sleep 0.2; exit 3; fi
             while :; do sleep 1; done
             ;;
         -shutdown)
@@ -130,6 +148,25 @@ for arg in "$@"; do
             ;;
         steam://rungameid/*)
             env_log
+            if [ -p "$HOME/.steam/steam.pipe" ]; then
+                printf 'pipe_present yes\n' >> "$LOG"
+            else
+                printf 'pipe_present no\n' >> "$LOG"
+            fi
+            if [ -f "$HOME/.oc-test-request-fail" ]; then
+                printf 'request failed\n' >> "$LOG"
+                exit 7
+            fi
+            if [ -f "$HOME/.oc-test-request-hang" ]; then
+                sleep 30
+                exit 0
+            fi
+            if [ -f "$HOME/.oc-test-steam-dies-on-request" ]; then
+                dpid=$(cat "$HOME/.oc-test/daemon.pid" 2>/dev/null || true)
+                if [ -n "$dpid" ]; then kill -TERM "$dpid" 2>/dev/null || true; fi
+                sleep 0.2
+                exit 0
+            fi
             write_report
             exit 0
             ;;

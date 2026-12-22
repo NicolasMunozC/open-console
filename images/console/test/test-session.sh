@@ -34,7 +34,12 @@ try:
     os.write(3, b"ready\n")
 except OSError:
     pass
-time.sleep(86400)
+marker = os.path.join(os.environ.get("HOME", "/var/lib/oc-slot"), "crash-session")
+deadline = time.time() + 86400
+while time.time() < deadline:
+    if os.path.exists(marker):
+        os._exit(7)
+    time.sleep(0.1)
 PY
 sockpid=$!
 
@@ -48,4 +53,10 @@ unshare --user --map-root-user --pid --fork sleep 3600 >/dev/null 2>&1 &
 nested=$! || true
 printf '%s %s %s\n' "$sockpid" "$child" "${nested:-0}" > "$XDG_RUNTIME_DIR/session-pids"
 
-wait "$child" || true
+# A crashed-session test drops this marker in session state; the socket
+# process exits 7 and the session must propagate that failure out of the
+# container. No extra short-lived child is spawned inside the session
+# namespace, so stray-process checks stay deterministic.
+rc=0
+wait -n "$sockpid" "$child" || rc=$?
+exit "$rc"

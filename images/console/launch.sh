@@ -13,6 +13,9 @@ RUNTIME="${XDG_RUNTIME_DIR:-/tmp/xdg-player}"
 LOGDIR="$HOME/.local/state/open-console"
 STEAMDIR="$HOME/.local/share/Steam"
 PIDFILE="$RUNTIME/steam.pid"
+STEAM_PIPE="$HOME/.steam/steam.pipe"
+READY_TIMEOUT=10
+REQUEST_TIMEOUT=5
 
 die() { printf '[profile-launch] %s\n' "$*" >&2; exit 1; }
 
@@ -104,6 +107,7 @@ fi
 
 if [ -z "$steam_pid" ]; then
     rm -f -- "$PIDFILE" 2>/dev/null || true
+    rm -f -- "$STEAM_PIPE" 2>/dev/null || true
     command -v steam >/dev/null 2>&1 || die "steam binary not found"
     seed_libraryfolders || die "cannot seed libraryfolders.vdf"
     safe_log "$LOGDIR/steam.log"
@@ -120,8 +124,60 @@ if [ -z "$steam_pid" ]; then
         || die "cannot write Steam pidfile"
 fi
 
+# Wait (bounded) for the running Steam instance to accept Steam URLs. Steam
+# creates ~/.steam/steam.pipe once its IPC is ready; do not hand the URL to a
+# half-started daemon. Fail if Steam exits meanwhile.
+deadline=$(( $(date +%s) + READY_TIMEOUT ))
+while ! { [ -p "$STEAM_PIPE" ] && [ ! -L "$STEAM_PIPE" ]; }; do
+    if ! alive_identity "$steam_pid" "$steam_start"; then
+        die "Steam exited before accepting URLs"
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+        die "Steam did not accept URLs within ${READY_TIMEOUT}s"
+    fi
+    sleep 0.1
+done
+if ! alive_identity "$steam_pid" "$steam_start"; then
+    die "Steam exited before handling the launch request"
+fi
+
 # Launch path for source "steam". A new source (non-Steam launcher, L13) adds
-# a validation branch here and in oc-profile launch.
+# a validation branch here and in oc-profile launch. Success means the request
+# was handed to Steam, not that the game started: the request process must
+# exit 0 and Steam must still be alive throughout.
 safe_log "$LOGDIR/steam.log"
 setsid steam "steam://rungameid/$game" >>"$LOGDIR/steam.log" 2>&1 </dev/null &
+req_pid=$!
+req_rc=0
+req_deadline=$(( $(date +%s) + REQUEST_TIMEOUT ))
+while :; do
+    state=$(awk '/^State:/{print $2; exit}' "/proc/$req_pid/status" 2>/dev/null || true)
+    if [ -z "$state" ] || [ "$state" = Z ]; then
+        wait "$req_pid" || req_rc=$?
+        break
+    fi
+    if ! alive_identity "$steam_pid" "$steam_start"; then
+        kill -TERM "$req_pid" 2>/dev/null || true
+        for _ in $(seq 1 20); do
+            state=$(awk '/^State:/{print $2; exit}' "/proc/$req_pid/status" 2>/dev/null || true)
+            [ -z "$state" ] || [ "$state" = Z ] && break
+            sleep 0.05
+        done
+        kill -KILL "$req_pid" 2>/dev/null || true
+        wait "$req_pid" 2>/dev/null || true
+        die "Steam exited while handling the launch request for $game"
+    fi
+    if [ "$(date +%s)" -ge "$req_deadline" ]; then
+        kill -KILL "$req_pid" 2>/dev/null || true
+        wait "$req_pid" 2>/dev/null || true
+        die "Steam launch request for $game timed out"
+    fi
+    sleep 0.05
+done
+if [ "$req_rc" != 0 ]; then
+    die "Steam launch request for $game failed (rc $req_rc)"
+fi
+if ! alive_identity "$steam_pid" "$steam_start"; then
+    die "Steam exited after the launch request for $game"
+fi
 exit 0

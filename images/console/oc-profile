@@ -522,11 +522,11 @@ launch() {
         die "active profile '$name' is not running" 2
     fi
     [ -e "$PROFILE_MNT" ] && [ -e "$PROFILE_PIDNS" ] || die "profile namespaces are not pinned" 2
-    local rc=0 out msg
-    out=$(run_in_profile 15 "$name" launch.sh "$source" "$game" 2>&1) || rc=$?
+    local rc=0 out msg timeout=25
+    out=$(run_in_profile "$timeout" "$name" launch.sh "$source" "$game" 2>&1) || rc=$?
     if [ "$rc" != 0 ]; then
         if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
-            msg="timed out after 15s"
+            msg="timed out after ${timeout}s"
         else
             msg=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1 | tr '\n\r' '  ')
             [ -n "$msg" ] || msg="launcher exited $rc"

@@ -35,6 +35,27 @@ declare -A bound=()   # /dev path -> "major:minor"
 
 log() { printf '[broker] %s\n' "$*"; }
 
+# A previous broker run may have left binds in shared /dev (killed or crashed).
+# The restart starts with an empty map, so detach every broker-shaped bind and
+# remove the placeholder files before publishing this run's devices.
+cleanup_stale_binds() {
+    local dst
+    while IFS= read -r dst; do
+        [ -n "$dst" ] || continue
+        if umount -l "$dst" 2>/dev/null; then
+            log "- stale $dst"
+        fi
+    done < <(awk '$5 ~ "^/dev/(input/event|hidraw)" {print $5}' \
+        /proc/self/mountinfo 2>/dev/null | sort -u)
+    for dst in /dev/input/event* /dev/hidraw*; do
+        [ -e "$dst" ] || [ -L "$dst" ] || continue
+        if [ -f "$dst" ] && [ ! -L "$dst" ]; then
+            rm -f -- "$dst" 2>/dev/null || true
+        fi
+    done
+}
+cleanup_stale_binds
+
 hid_phys() { # $1 = sysfs device dir; prints HID_PHYS of the nearest hid ancestor
     local d; d=$(readlink -f "$1")
     while [ "$d" != / ] && [ -n "$d" ]; do

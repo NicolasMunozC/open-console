@@ -10,9 +10,11 @@
 //   - uhid:   on UHID_CREATE2 / UHID_CREATE writes.
 // Names, vendor/product ids and report descriptors are left untouched.
 //
-// Fail closed (T6): when the tagged phys does not fit (uhid phys is a fixed
-// 64-byte field; uinput phys is limited to PHYS_MAX here) the shim refuses
-// the call with ENAMETOOLONG and logs it, instead of truncating the tag away.
+// Fail closed (T6): when the tagged phys does not fit the field (the uhid
+// limits come from the installed linux/uhid.h: legacy UHID_CREATE and
+// UHID_CREATE2 have separate phys fields; uinput phys is limited to PHYS_MAX
+// here) the shim refuses the call with ENAMETOOLONG and logs it, instead of
+// truncating the tag away.
 // Per-fd "phys already set" state is cleared when the fd is closed (close,
 // close_range, dup2/dup3 onto it), so a reused fd number never inherits it.
 // Closes that bypass the PLT (e.g. inside fclose) are not seen; the stale
@@ -35,7 +37,17 @@
 #define UHID_MINOR 239
 #define MAX_FD 4096
 #define PHYS_MAX 128            // uinput phys buffer, including the NUL
-#define UHID_PHYS_LEN 64        // sizeof(uhid_create2_req.phys)
+// Field widths from linux/uhid.h: UHID_CREATE2 is 64 bytes and the legacy
+// UHID_CREATE phys has its own width (128 bytes in kernels with the enlarged
+// legacy field; older UAPI headers still declare 64), so derive both instead
+// of using one shared limit.
+#define UHID_CREATE2_PHYS_LEN sizeof(((struct uhid_create2_req *)0)->phys)
+#define UHID_CREATE_PHYS_LEN  sizeof(((struct uhid_create_req *)0)->phys)
+#define UHID_PHYS_MAX (UHID_CREATE2_PHYS_LEN > UHID_CREATE_PHYS_LEN \
+                      ? UHID_CREATE2_PHYS_LEN : UHID_CREATE_PHYS_LEN)
+_Static_assert(UHID_CREATE2_PHYS_LEN == 64, "uhid_create2_req.phys must be 64 bytes");
+_Static_assert(UHID_CREATE_PHYS_LEN == 64 || UHID_CREATE_PHYS_LEN == 128,
+               "unexpected uhid_create_req.phys size");
 #define UINPUT_PHYS_SCAN 1024   // the kernel's own strndup_user limit
 
 static char phys_set[MAX_FD];
@@ -121,13 +133,14 @@ ssize_t write(int fd, const void *buf, size_t n) {
             // the rest; do the same so a short or long write is still tagged.
             size_t len = n < sizeof(struct uhid_event) ? n : sizeof(struct uhid_event);
             struct uhid_event ev; memset(&ev, 0, sizeof ev); memcpy(&ev, buf, len);
+            size_t limit = type == UHID_CREATE2 ? UHID_CREATE2_PHYS_LEN : UHID_CREATE_PHYS_LEN;
             char *phys = type == UHID_CREATE2 ? (char *)ev.u.create2.phys : (char *)ev.u.create.phys;
-            size_t olen = strnlen(phys, UHID_PHYS_LEN);   // the field may lack a NUL
-            char orig[UHID_PHYS_LEN]; memcpy(orig, phys, olen);
-            char out[UHID_PHYS_LEN];
-            if (tagged(out, sizeof out, orig, olen) < 0)
-                return refuse("uhid CREATE", orig, olen, sizeof out);
-            memset(phys, 0, UHID_PHYS_LEN);
+            size_t olen = strnlen(phys, limit);   // the field may lack a NUL
+            char orig[UHID_PHYS_MAX]; memcpy(orig, phys, olen);
+            char out[UHID_PHYS_MAX];
+            if (tagged(out, limit, orig, olen) < 0)
+                return refuse("uhid CREATE", orig, olen, limit);
+            memset(phys, 0, limit);
             memcpy(phys, out, strlen(out));
             note("uhid CREATE", phys);
             ssize_t r = real(fd, &ev, len);

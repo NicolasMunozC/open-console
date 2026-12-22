@@ -138,15 +138,20 @@ mount -t tmpfs -o mode=1777,nosuid,nodev,size=1g oc-profile-shm /dev/shm \
     || fail "tmpfs /dev/shm failed"
 
 # Detach privileged views and hide the session runtime dir; /etc/machine-id is
-# a bind of the root-only per-console id file and survives.
+# a bind of the root-only per-console id file and survives. /run/oc-api is
+# optional (only when the host mounted the slot API) and is for the session
+# only, so profiles never see or connect to it (L32).
 for m in /run/oc-profiles /run/oc-library /run/oc-host-dev /var/lib/oc-slot; do
     umount -l "$m" || fail "cannot detach $m"
 done
+if awk '$5 == "/run/oc-api"' /proc/self/mountinfo 2>/dev/null | grep -q .; then
+    umount -l /run/oc-api || fail "cannot detach /run/oc-api"
+fi
 mount -t tmpfs -o mode=0755,size=4k oc-profile-empty /run/oc-session \
     || fail "cannot hide /run/oc-session"
-grep -qE " /run/oc-(profiles|library|host-dev) | /var/lib/oc-slot " /proc/self/mountinfo \
+grep -qE " /run/oc-(profiles|library|host-dev|api) | /var/lib/oc-slot " /proc/self/mountinfo \
     && fail "a privileged view is still mounted"
-for d in /run/oc-profiles /run/oc-library /run/oc-host-dev /var/lib/oc-slot /run/oc-session; do
+for d in /run/oc-profiles /run/oc-library /run/oc-host-dev /var/lib/oc-slot /run/oc-session /run/oc-api; do
     [ -z "$(ls -A "$d" 2>/dev/null)" ] || fail "$d still has content"
 done
 [ ! -e /run/oc-session/run ] || fail "session runtime dir still visible"

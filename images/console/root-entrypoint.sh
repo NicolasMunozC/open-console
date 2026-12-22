@@ -29,14 +29,14 @@ case "$OC_CONSOLE" in ''|*[!0-9]*) die "OC_CONSOLE must be numeric" ;; esac
 case "$OC_PORT" in ''|*[!0-9]*) die "OC_PORT must be numeric" ;; esac
 case "$OC_SLOT_GID" in ''|*[!0-9]*) die "OC_SLOT_GID must be numeric" ;; esac
 
-# Refresh the loader cache if ocd bind-mounted the host's 32-bit NVIDIA libs.
-ldconfig 2>/dev/null || true
-
 install -d -m 0700 /run/oc-ctl
 for m in session.mnt session.pidns profile.mnt profile.pidns; do
     umount "/run/oc-ctl/$m" 2>/dev/null || true
 done
 rm -f /run/oc-ctl/* 2>/dev/null || true
+
+# Refresh the loader cache if ocd bind-mounted the host's 32-bit NVIDIA libs.
+ldconfig 2>/dev/null || true
 
 for m in /run/oc-host-dev /run/oc-profiles /run/oc-library /var/lib/oc-slot; do
     mountpoint -q "$m" || die "$m is not mounted"
@@ -106,11 +106,37 @@ umount /home/player 2>/dev/null || true
 mount -t tmpfs -o mode=0755,uid=1000,gid=1000,size=1m oc-neutral-home /home/player \
     || die "cannot mount neutral /home/player"
 
+LOG_MAX_BYTES="${OC_LOG_MAX_BYTES:-1048576}"
+case "$LOG_MAX_BYTES" in ''|*[!0-9]*) LOG_MAX_BYTES=1048576 ;; esac
+[ "$LOG_MAX_BYTES" -ge 64 ] || LOG_MAX_BYTES=1048576
+
+session_outer=""
+session_pid1=""
+broker_supervisor=""
+stop_requested=0
+stop_console() {
+    stop_requested=1
+    if [ -n "$session_pid1" ]; then kill -TERM "$session_pid1" 2>/dev/null || true; fi
+    if [ -n "$session_outer" ]; then kill -TERM "$session_outer" 2>/dev/null || true; fi
+    if [ -n "$broker_supervisor" ]; then kill -TERM "$broker_supervisor" 2>/dev/null || true; fi
+}
+cleanup_exit() {
+    if [ -n "$broker_supervisor" ]; then kill -TERM "$broker_supervisor" 2>/dev/null || true; fi
+}
+trap stop_console TERM INT
+trap cleanup_exit EXIT
+
 # Input broker: binds this console's tagged nodes into shared /dev, which
-# propagates to the session and every profile namespace (slaves of R).
+# propagates to the session and every profile namespace (slaves of R). The
+# broker is supervised with backoff (its log is root-only and capped) and
+# cleans stale binds when it starts.
 mount --make-shared /dev || die "cannot make /dev shared"
-/usr/local/bin/oc-input-broker &
-log "broker pid $!"
+: > /run/oc-ctl/broker.log
+chmod 0600 /run/oc-ctl/broker.log
+/usr/local/lib/oc-supervise.sh --log /run/oc-ctl/broker.log \
+    --max-bytes "$LOG_MAX_BYTES" -- /usr/local/bin/oc-input-broker &
+broker_supervisor=$!
+log "input broker supervisor pid $broker_supervisor"
 
 # Root-only session readiness marker; the session gets a write fd to it before
 # it drops privileges, so root never opens a session-writable path.
@@ -153,8 +179,6 @@ unshare --mount --propagation slave --pid --fork -- /bin/sh -euc '
         /usr/local/bin/oc-reaper /usr/local/bin/oc-slot-session "$@"
 ' sh "$@" &
 session_outer=$!
-session_pid1=""
-trap 'if [ -n "${session_pid1:-}" ]; then kill -TERM "$session_pid1" 2>/dev/null || true; fi; kill -TERM "$session_outer" 2>/dev/null || true' TERM INT
 
 spid=""
 for _ in $(seq 200); do
@@ -178,4 +202,21 @@ printf '%s\n' "$spid" > /run/oc-ctl/session.pid
 touch /run/oc-ctl/session.pinned
 log "session pid $spid, namespaces pinned at /run/oc-ctl/session.{mnt,pidns}"
 
-wait "$session_outer" || true
+set +e
+wait "$session_outer"
+session_rc=$?
+if [ "$stop_requested" = 1 ]; then
+    wait "$session_outer" 2>/dev/null || true
+    log "stop requested; console exiting 0"
+    exit 0
+fi
+if kill -0 "$session_outer" 2>/dev/null; then
+    wait "$session_outer"
+    session_rc=$?
+fi
+if [ "$session_rc" = 0 ]; then
+    log "session exited cleanly"
+    exit 0
+fi
+log "session exited with status $session_rc"
+exit "$session_rc"

@@ -1,9 +1,9 @@
 # Open Console console image
 
-Product image for one remote console slot (T5d1, L16/L20/L22). It contains
-the in-slot session, the profile mount helper and the Steam library Play view;
-the `ocd` daemon outside the container owns profile registration, reservations
-and container lifecycle.
+Product image for one remote console slot (T5d1/T5e1, L16/L20/L22/L32). It
+contains the in-slot session, the profile mount helper, the Steam library Play
+view and the optional slot API mount; the `ocd` daemon outside the container
+owns profile registration, reservations and container lifecycle.
 
 Covered specs: **S3** (one isolated session; picking a profile builds its
 mount/pid sandbox inside the same session without restarting Sunshine),
@@ -41,6 +41,12 @@ rootless containers cannot grant them.
     added later appear after the console restarts)
   - `/run/oc-library` (the PC's `steamapps`, read-only)
   - `/run/oc-host-dev` (host `/dev`, read-only; broker only)
+  - `/run/oc-api` (optional; the host's slot-scoped `ocd` socket directory,
+    mounted read-only as a directory). When present it is visible and
+    connectable to the session, including a socket recreated on the host
+    after the console started, and never to profiles (each profile namespace
+    detaches it and its self-check proves the path is empty). A console
+    started without this mount still works.
 - Runtime expectations (from the spikes): `--init --userns=keep-id --user 0
   --security-opt no-new-privileges --cap-add SYS_ADMIN --device /dev/uhid
   --device nvidia.com/gpu=all --network=pasta --shm-size=1g --ulimit host`,
@@ -70,6 +76,21 @@ rootless containers cannot grant them.
   orphaned children. The root entrypoint keeps `root/` and the
   profile/library/host-dev views out of it; profile processes see neither
   console state directory.
+- Exit status: a crashed session makes the console exit with the session's
+  non-zero status; a requested stop (TERM or INT) exits 0.
+- Supervision and bounded logs: PipeWire/WirePlumber/pulse and the input
+  broker restart with exponential backoff (1 s doubling to 30 s) through
+  `oc-supervise.sh`. Each supervised log is capped (default 1 MiB, rotating
+  to its newest half), and long-running labwc/Sunshine output is capped by
+  `oc-log-cap.sh`; total log storage per console is bounded. The broker log is
+  root-only at `/run/oc-ctl/broker.log`. On restart the broker detaches stale
+  binds from `/dev/input/event*` and `/dev/hidraw*` left by the previous run
+  and removes their placeholders before publishing this run's devices; it
+  still refuses any `HOST_DEV` that is not `devtmpfs`.
+- Stream supervision: readiness is reported only after labwc is up (Wayland
+  socket and live process) and Sunshine has started. If labwc or Sunshine
+  exits, the session ends with a non-zero status and the console exits
+  non-zero so `ocd` sees it gone instead of a frozen stream.
 
 ## Helper (`oc-profile`, run as root via `podman exec -u 0`)
 
@@ -79,7 +100,7 @@ id inside the container).
 | Command | Behaviour |
 | --- | --- |
 | `oc-profile pick <id>` | Stop the active profile (if any), clean its Play layer, create the profile's fresh mount+PID namespace and private runtime dir, self-check the view, drop to uid 1000 (`no_new_privs`, empty bounding set) and start the idle profile session (own D-Bus session + reaper, no Steam). |
-| `oc-profile launch <source> <game>` | Refuse with no active profile; first source `steam <appid>` (numeric appid). Root `nsenter`s the profile's pinned mount+PID namespaces, executes `launch.sh` as uid 1000 with the profile groups, clean env, no caps and no inherited root fds, under a timeout. That script seeds `libraryfolders.vdf` with `/library`, sets `PRESSURE_VESSEL_VARIABLE_DIR` under the profile HOME, starts Steam detached if needed, and requests the game. A new source adds one validation branch and one launch-script case. |
+| `oc-profile launch <source> <game>` | Refuse with no active profile; first source `steam <appid>` (numeric appid). Root `nsenter`s the profile's pinned mount+PID namespaces, executes `launch.sh` as uid 1000 with the profile groups, clean env, no caps and no inherited root fds, under a timeout. That script seeds `libraryfolders.vdf` with `/library`, sets `PRESSURE_VESSEL_VARIABLE_DIR` under the profile HOME, starts Steam detached if needed, waits (bounded, 10 s) for the running instance to accept Steam URLs (`~/.steam/steam.pipe`), then runs the `steam://rungameid/<appid>` request to completion (bounded, 5 s). It fails if Steam exits, the request process fails, or the request hangs. Success means the request was **handed to Steam**, not that the game started. A new source adds one validation branch and one launch-script case. |
 | `oc-profile stop [--timeout <s>]` | `--timeout` is decimal seconds (leading zeros like `09` work), range 0..3600, validated before locking or changing state. Ask Steam to shut down via the same nsenter+uid-1000 path (`stop.sh`), wait up to `<s>` (default 20), then kill the profile PID namespace and confirm nothing survives. A survivor fails closed (rc 5) and the profile stays active. |
 | `oc-profile status --json` | Valid JSON with required keys: `{"profile":<id|null>,"running":<bool>,"session_ready":<bool>,"busy":<bool>}`. `busy` is true while another `pick`/`launch`/`stop` holds the helper lock; status tries the lock without waiting, never blocks and never makes a concurrent operation fail. While a `pick` is in flight or after the helper was killed mid-pick before `active` was written, the pending profile is reported as `profile=<id>`, `running=false` and `busy=false` when the lock is free; `stop` cleans its processes, mounts and pins so the next `pick` works. |
 
@@ -147,12 +168,29 @@ checks the generated Sunshine password is stored 0600 under `session/`, not
 logged, accepted by Sunshine and that `slot/slot` is rejected; L27 P1 state
 mount root ownership/chmod/second start/legacy state; P2 helper kills at
 pending/ready/pinned; P3 session reaper orphan reaping and prompt container
-stop; and P4 newline-path whiteout cleanup staying inside the layer.
+stop; P4 newline-path whiteout cleanup staying inside the layer; T5e1
+slot-API visibility/read-only/connectivity to the session, hiding from
+profiles and host socket recreation; launch readiness wait, request failure,
+Steam exit and bounded timeout errors; supervised restart backoff and log
+caps; broker refusal of non-devtmpfs and broker supervision; crashed-session
+non-zero exit versus TERM/INT exit 0; and labwc/Sunshine death ending the real
+session with a non-zero console exit.
 
 ## What stays unproven until a human runs it
 
-- Real Steam launching a game, pressure-vessel/Proton inside the profile
-  namespace, and Steam's own `-shutdown` behaviour with a game running.
+- Real Steam creating `~/.steam/steam.pipe` before `rungameid` and its
+  URL-request exit status (the stand-in models both); real Steam launching a
+  game, pressure-vessel/Proton inside the profile namespace, and Steam's own
+  `-shutdown` behaviour with a game running.
+- Real `ocd` talking on `/run/oc-api` (the tests use a host Unix-socket
+  server) and real Podman slot-API mount/lifecycle behavior.
+- Broker stale-bind cleanup and supervised restarts against a real
+  `devtmpfs` host `/dev` with real `uhid` devices; the tests only cover refusal
+  of a non-devtmpfs device view and the supervisor/backoff/log-cap loop.
+- Legacy `UHID_CREATE` phys width: this environment's `linux/uhid.h` still
+  declares both legacy and `UHID_CREATE2` phys fields as 64 bytes; the shim
+  derives each field's limit from that header and asserts the expected sizes
+  (it will use 128 for legacy where the header defines that field width).
 - Real Sunshine/NVENC streaming with a physical GPU, audio and the Moonlight
   on-screen gamepad after the host udev rule and groups are installed.
 - The host udev rule and groups (not installed by this task).

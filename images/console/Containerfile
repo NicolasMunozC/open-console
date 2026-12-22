@@ -47,7 +47,7 @@ RUN setcap -r /usr/sbin/labwc 2>/dev/null || true; \
 # Player uid 1000 maps to the host user with --userns=keep-id.
 RUN useradd -m -u 1000 -G input,video,audio player \
     && mkdir -p /library/steamapps /run/oc-profiles /run/oc-library /run/oc-host-dev \
-        /var/lib/oc-slot /usr/local/lib/oc-profile /var/lib/dbus \
+        /run/oc-api /var/lib/oc-slot /usr/local/lib/oc-profile /var/lib/dbus \
     && touch /etc/machine-id \
     && ln -sfn /etc/machine-id /var/lib/dbus/machine-id \
     && sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen \
@@ -66,11 +66,14 @@ COPY tool-dirs.sh /usr/local/lib/oc-profile/tool-dirs.sh
 COPY profile-session.sh /usr/local/bin/oc-profile-session
 COPY launch.sh /usr/local/lib/oc-profile/launch.sh
 COPY stop.sh /usr/local/lib/oc-profile/stop.sh
+COPY oc-supervise.sh /usr/local/lib/oc-supervise.sh
+COPY oc-log-cap.sh /usr/local/lib/oc-log-cap.sh
 RUN chmod 0755 /usr/local/bin/oc-slot-root /usr/local/bin/oc-slot-session \
         /usr/local/bin/oc-input-broker /usr/local/bin/oc-profile \
         /usr/local/lib/oc-profile/setup-a.sh /usr/local/lib/oc-profile/tool-dirs.sh \
         /usr/local/lib/oc-profile/oc-socket-bind /usr/local/lib/oc-profile/oc-pid \
         /usr/local/lib/oc-profile/launch.sh /usr/local/lib/oc-profile/stop.sh \
+        /usr/local/lib/oc-supervise.sh /usr/local/lib/oc-log-cap.sh \
         /usr/local/bin/oc-profile-session /usr/local/bin/oc-reaper
 
 WORKDIR /

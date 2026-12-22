@@ -12,10 +12,14 @@ PREFIX="oc-test-$$-${RANDOM}"
 TEST_IMAGE="localhost/open-console-test:${PREFIX}"
 TMP=$(mktemp -d)
 CONTAINERS=()
+EXTRA_PIDS=()
 
 cleanup() {
     set +e
-    local c
+    local c p
+    if [ "${#EXTRA_PIDS[@]}" -gt 0 ]; then
+        for p in "${EXTRA_PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+    fi
     if [ "${#CONTAINERS[@]}" -gt 0 ]; then
         for c in "${CONTAINERS[@]}"; do podman rm -f "$c" >/dev/null 2>&1 || true; done
         for c in "${CONTAINERS[@]}"; do
@@ -95,7 +99,8 @@ wait_session() {
     for _ in $(seq 1 150); do
         if podman exec -u 0 "$c" test -s /run/oc-ctl/session.ready 2>/dev/null \
             && podman exec -u 0 "$c" test -e /run/oc-ctl/session.pinned 2>/dev/null \
-            && podman exec -u 0 "$c" test -e /run/oc-ctl/session.pidns 2>/dev/null; then
+            && podman exec -u 0 "$c" test -e /run/oc-ctl/session.pidns 2>/dev/null \
+            && podman exec -u 0 "$c" sh -c 'p=$(cat /run/oc-ctl/session.pid 2>/dev/null || true); [ -n "$p" ] && kill -0 "$p" 2>/dev/null' 2>/dev/null; then
             return 0
         fi
         running=$(podman inspect -f '{{.State.Running}}' "$c" 2>/dev/null || echo false)
@@ -109,9 +114,11 @@ wait_session() {
     fail "session did not become ready in $c"
 }
 
-start_console() { # name state profiles library hostdev console_num port
-    local name=$1 state=$2 profiles=$3 library=$4 hostdev=$5 num=$6 port=$7
+start_console() { # name state profiles library hostdev console_num port [api_dir]
+    local name=$1 state=$2 profiles=$3 library=$4 hostdev=$5 num=$6 port=$7 api=${8:-}
     CONTAINERS+=("$name")
+    local mount_api=()
+    [ -n "$api" ] && mount_api=(-v "$api:/run/oc-api:ro")
     podman run -d --name "$name" \
         --userns=keep-id --user 0 --security-opt no-new-privileges \
         --cap-add SYS_ADMIN --init --network=none \
@@ -121,6 +128,7 @@ start_console() { # name state profiles library hostdev console_num port
         -v "$profiles:/run/oc-profiles" \
         -v "$library:/run/oc-library:ro" \
         -v "$hostdev:/run/oc-host-dev:ro" \
+        "${mount_api[@]}" \
         "$TEST_IMAGE" >/dev/null
     wait_session "$name"
 }
@@ -247,7 +255,58 @@ gen_file() { # path pattern size
     yes "$2" 2>/dev/null | head -c "$3" > "$1" || true
 }
 
+in_session() { # container shell-command
+    local c=$1 cmd=$2
+    podman exec -u 0 "$c" sh -c '
+        cmd=$1
+        if [ -e /run/oc-ctl/session.pidns ]; then
+            exec nsenter --mount=/run/oc-ctl/session.mnt --pid=/run/oc-ctl/session.pidns -- \
+                setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- sh -c "$cmd"
+        else
+            exec nsenter --mount=/run/oc-ctl/session.mnt -- \
+                setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- sh -c "$cmd"
+        fi
+    ' sh "$cmd"
+}
+
+API_PID=""
+start_api_server() { # socket reply
+    local sock=$1 reply=$2
+    rm -f -- "$sock"
+    python3 "$TMP/api-server.py" "$sock" "$reply" >/dev/null 2>&1 &
+    API_PID=$!
+    EXTRA_PIDS+=("$API_PID")
+    for _ in $(seq 1 80); do [ -S "$sock" ] && return 0; sleep 0.05; done
+    fail "API test server did not create $sock"
+}
+stop_api_server() { # socket
+    if [ -n "${API_PID:-}" ]; then
+        kill "$API_PID" 2>/dev/null || true
+        wait "$API_PID" 2>/dev/null || true
+        API_PID=""
+    fi
+    rm -f -- "$1"
+}
+
 # --- fixture: fake library, fake profiles, fake host /dev ------------------
+cat > "$TMP/api-server.py" <<'PY'
+import os, socket, sys
+path, reply = sys.argv[1], sys.argv[2].encode()
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(path)
+os.chmod(path, 0o666)
+s.listen(16)
+while True:
+    c, _ = s.accept()
+    try:
+        c.sendall(reply)
+    finally:
+        c.close()
+PY
 STATE1="$TMP/state1"
 STATE2="$TMP/state2"
 PROFILES="$TMP/profiles"
@@ -400,6 +459,59 @@ podman exec -u 0 "$C1" nsenter --mount=/run/oc-ctl/session.mnt -- sh -euc '
     test -z "$(ls -A /home/player)"
 ' || fail "session namespace still sees privileged views"
 pass "session namespace is blind to profiles, library lower and host /dev"
+in_session "$C1" 'test ! -e /run/oc-api/ocd.sock' \
+    || fail "console without a slot API mount unexpectedly sees a socket"
+pass "console without /run/oc-api still starts and works"
+
+# Supervise loops: restarts use backoff and cap the log file.
+run_ok "$C1" sh -euc '
+    d=/tmp/oc-supv-$$
+    mkdir -p "$d"
+    /usr/local/lib/oc-supervise.sh --log "$d/back.log" --max-bytes 2048 \
+        --initial-delay 0.05 --max-delay 0.2 -- \
+        sh -c "echo run; exit 7" &
+    p=$!
+    sleep 0.7
+    kill -TERM "$p"
+    wait "$p"
+    grep -q "restarting in 0.05s" "$d/back.log"
+    grep -q "restarting in 0.2s" "$d/back.log"
+    /usr/local/lib/oc-supervise.sh --log "$d/cap.log" --max-bytes 256 \
+        --initial-delay 0.05 --max-delay 0.2 -- \
+        sh -c "yes x | head -c 2000; exit 7" &
+    p=$!
+    sleep 0.3
+    kill -TERM "$p"
+    wait "$p"
+    size=$(stat -c %s "$d/cap.log")
+    [ "$size" -le 256 ]
+    grep -q "command exited (rc 7)" "$d/cap.log"
+    rm -rf "$d"
+'
+pass "supervise loop restarts with backoff and caps its log"
+
+# Broker refuses a HOST_DEV that is not devtmpfs with one clear line.
+broker_rc=0
+broker_err=$(podman exec -u 0 -e HOST_DEV=/tmp "$C1" timeout 3 \
+    /usr/local/bin/oc-input-broker 2>&1) || broker_rc=$?
+assert_eq "$broker_rc" "1" "broker must refuse non-devtmpfs HOST_DEV"
+assert_grep "$broker_err" 'not devtmpfs' "broker refusal message"
+[ "$(printf '%s\n' "$broker_err" | grep -c .)" = 1 ] \
+    || fail "broker refusal must be one line: $broker_err"
+pass "broker refuses HOST_DEV that is not devtmpfs"
+
+# The root broker supervisor restarts the refusing broker with backoff and
+# keeps its log capped under /run/oc-ctl.
+for _ in $(seq 1 80); do
+    podman exec -u 0 "$C1" sh -c 'grep -q "restarting in" /run/oc-ctl/broker.log' 2>/dev/null && break
+    sleep 0.1
+done
+run_ok "$C1" sh -euc '
+    grep -q "not devtmpfs" /run/oc-ctl/broker.log
+    grep -q "restarting in" /run/oc-ctl/broker.log
+    [ "$(stat -c %s /run/oc-ctl/broker.log)" -le 1048576 ]
+'
+pass "input broker is supervised with backoff and a capped root log"
 
 SESSION_PID=$(run_ok "$C1" cat /run/oc-ctl/session.pid; printf '%s' "$LAST_OUT")
 SESSION_CHILD=$(run_ok "$C1" cat /run/oc-session/run/session-child.pid; printf '%s' "$LAST_OUT")
@@ -560,6 +672,40 @@ assert_eq "$S_RUNNING" "false" "running after graceful stop"
 no_profile_pids "$C1" && fail "profile processes survived graceful stop"
 pass "stop requested Steam shutdown gracefully and left nothing behind"
 
+# --- launch readiness and failure semantics (L30/R4-003) -------------------
+run_ok "$C1" oc-profile pick a
+touch "$PROFILES/a/home/.oc-test-slow-ready"
+rm -f "$PROFILES/a/home/.oc-test/report.txt" "$PROFILES/a/home/fake-steam.log"
+run_ok "$C1" oc-profile launch steam 100
+wait_report "$PROFILES/a/home/.oc-test/report.txt" "slow-ready launch report missing"
+assert_grep "$(cat "$PROFILES/a/home/fake-steam.log")" '^pipe_present yes$' \
+    "launch sent rungameid before Steam accepted URLs"
+rm -f "$PROFILES/a/home/.oc-test-slow-ready"
+
+touch "$PROFILES/a/home/.oc-test-request-fail"
+expect_rc 4 "$C1" oc-profile launch steam 100
+assert_grep "$LAST_ERR" 'failed' "launch request failure not reported"
+rm -f "$PROFILES/a/home/.oc-test-request-fail"
+run_ok "$C1" oc-profile stop --timeout 10
+
+run_ok "$C1" oc-profile pick a
+touch "$PROFILES/a/home/.oc-test-steam-exit"
+expect_rc 4 "$C1" oc-profile launch steam 100
+assert_grep "$LAST_ERR" 'Steam exited' "Steam exit during readiness not reported"
+rm -f "$PROFILES/a/home/.oc-test-steam-exit"
+run_ok "$C1" oc-profile stop --timeout 5
+
+run_ok "$C1" oc-profile pick a
+touch "$PROFILES/a/home/.oc-test-no-ready"
+t0=$(date +%s)
+expect_rc 4 "$C1" oc-profile launch steam 100
+t1=$(date +%s)
+assert_grep "$LAST_ERR" 'did not accept URLs' "readiness timeout error missing"
+[ $((t1 - t0)) -le 15 ] || fail "Steam readiness wait was not bounded (${t0}-${t1}s)"
+rm -f "$PROFILES/a/home/.oc-test-no-ready"
+run_ok "$C1" oc-profile stop --timeout 5
+pass "launch waits for Steam URL readiness and reports request/exit/timeout errors"
+
 # --- stray state fails closed on pick (rc 5) -------------------------------
 spawn_stray_pidns "$C1"
 expect_rc 5 "$C1" oc-profile pick b
@@ -667,28 +813,51 @@ assert_eq "$(stat -c '%u:%g %a' "$STATE1")" "$STATE1_META" "P1: console state mo
 pass "machine-id persistent across container restart"
 
 C2="${PREFIX}-c2"
-start_console "$C2" "$STATE2" "$PROFILES" "$LIB" "$HOSTDEV" 2 49592
+APIDIR="$TMP/oc-api"
+mkdir -p "$APIDIR"
+chmod 0755 "$APIDIR"
+start_api_server "$APIDIR/ocd.sock" "pong-a"
+start_console "$C2" "$STATE2" "$PROFILES" "$LIB" "$HOSTDEV" 2 49592 "$APIDIR"
 ID2=$(run_ok "$C2" cat /etc/machine-id; printf '%s' "$LAST_OUT")
 [ "$ID2" != "$ID1" ] || fail "two consoles share the same machine-id"
 assert_eq "$(podman exec -u 0 "$C2" cat /var/lib/oc-slot/root/machine-id)" "$ID2" "console 2 state machine-id"
 assert_eq "$(stat -c '%u:%g %a' "$STATE2")" "$STATE2_META" "P1: console 2 state mount root owner/mode changed on start"
 pass "machine-id differs between two consoles"
 
+# L32: /run/oc-api is visible, read-only as a directory but connectable to
+# the session; a socket recreated on the host is reachable; profiles never
+# see or connect to it.
+in_session "$C2" 'test -d /run/oc-api && test -r /run/oc-api && test -x /run/oc-api && ls -A /run/oc-api | grep -qx ocd.sock' \
+    || fail "session cannot see /run/oc-api/ocd.sock"
+if in_session "$C2" 'touch /run/oc-api/.oc-write-probe 2>/dev/null'; then
+    fail "slot API directory is writable in the session"
+fi
+api_reply=$(in_session "$C2" 'python3 -c "import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"/run/oc-api/ocd.sock\"); print(s.recv(16).decode(), end=\"\")"') \
+    || fail "session cannot connect to /run/oc-api/ocd.sock"
+assert_eq "$api_reply" "pong-a" "session got wrong slot API reply"
+stop_api_server "$APIDIR/ocd.sock"
+start_api_server "$APIDIR/ocd.sock" "pong-b"
+api_reply=$(in_session "$C2" 'python3 -c "import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"/run/oc-api/ocd.sock\"); print(s.recv(16).decode(), end=\"\")"') \
+    || fail "session cannot connect to recreated /run/oc-api/ocd.sock"
+assert_eq "$api_reply" "pong-b" "recreated host socket was not reachable"
+pass "slot API visible read-only and connectable to session; host socket recreation works"
+
+rm -f "$PROFILES/a/home/.oc-test/report.txt"
+run_ok "$C2" oc-profile pick a
+run_ok "$C2" oc-profile launch steam 100
+wait_report "$PROFILES/a/home/.oc-test/report.txt" "API profile report missing"
+API_REPORT=$(cat "$PROFILES/a/home/.oc-test/report.txt")
+assert_grep "$API_REPORT" '^api_exists: no$' "profile sees /run/oc-api/ocd.sock"
+assert_grep "$API_REPORT" '^api_connect: no$' "profile connects to /run/oc-api/ocd.sock"
+assert_grep "$API_REPORT" '^/run/oc-api: \[\]$' "profile sees /run/oc-api content"
+assert_not_grep "$API_REPORT" ' /run/oc-api ' \
+    "profile mount namespace still mounts /run/oc-api"
+run_ok "$C2" oc-profile stop --timeout 10
+stop_api_server "$APIDIR/ocd.sock"
+pass "slot API is hidden from profile processes"
+
 
 # ======================= security attacks (L20 D1-D9) =======================
-in_session() { # container shell-command
-    local c=$1 cmd=$2
-    podman exec -u 0 "$c" sh -c '
-        cmd=$1
-        if [ -e /run/oc-ctl/session.pidns ]; then
-            exec nsenter --mount=/run/oc-ctl/session.mnt --pid=/run/oc-ctl/session.pidns -- \
-                setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- sh -c "$cmd"
-        else
-            exec nsenter --mount=/run/oc-ctl/session.mnt -- \
-                setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- sh -c "$cmd"
-        fi
-    ' sh "$cmd"
-}
 
 clear_hook() { # profile host dir
     rm -f "$1/.oc-hook" "$1/.oc-hook.done"
@@ -1036,7 +1205,26 @@ t0=$(date +%s)
 timeout 8 podman stop -t 4 "$C2" >/dev/null || fail "P3: container stop failed or timed out"
 t1=$(date +%s)
 [ $((t1 - t0)) -le 5 ] || fail "P3: container stop was not prompt"
-pass "P3: container stop ends promptly"
+C2_STOP_RC=$(podman inspect -f '{{.State.ExitCode}}' "$C2")
+assert_eq "$C2_STOP_RC" "0" "requested TERM stop must exit 0"
+pass "P3: container stop ends promptly and exits 0"
+
+# L30/R4: a crashed session makes the console exit non-zero.
+CRASH_C="${PREFIX}-crash"
+CRASH_STATE="$TMP/crashstate"
+mkdir -p "$CRASH_STATE"
+start_console "$CRASH_C" "$CRASH_STATE" "$PROFILES" "$LIB" "$HOSTDEV" 4 49889
+printf 'crash\n' > "$CRASH_STATE/session/crash-session"
+crash_running=true
+for _ in $(seq 1 100); do
+    crash_running=$(podman inspect -f '{{.State.Running}}' "$CRASH_C" 2>/dev/null || echo false)
+    [ "$crash_running" = false ] && break
+    sleep 0.1
+done
+assert_eq "$crash_running" "false" "crashed session did not end the console"
+crash_rc=$(podman inspect -f '{{.State.ExitCode}}' "$CRASH_C")
+assert_eq "$crash_rc" "7" "crashed session status was not propagated"
+pass "crashed session exits the console with the session status ($crash_rc)"
 
 # D2: the real session script generates a random Sunshine web UI password,
 # stores it 0600 under session/, never logs it, and Sunshine accepts it and
@@ -1133,8 +1321,43 @@ done
 [ -r "$PASSFILE" ] || fail "P1 legacy state: host cannot read password"
 [ "$(cat "$PASSFILE")" = "$PASS" ] || fail "P1 legacy state: password changed"
 assert_eq "$(run_ok "$REAL_C" cat /etc/machine-id; printf '%s' "$LAST_OUT")" "$REAL_ID1" "P1 legacy state: machine-id changed"
-podman stop -t 5 "$REAL_C" >/dev/null 2>&1 || true
 pass "P1: legacy 5e2f6f2 state dir starts without migration"
 pass "D2: random Sunshine password accepted, slot/slot rejected, not logged"
+
+# R4-001/R4-002: labwc or Sunshine dying ends the session with an error so
+# the console (and ocd) sees it gone instead of a frozen stream.
+wait_real_stopped() { # container
+    local c=$1 running=true
+    for _ in $(seq 1 120); do
+        running=$(podman inspect -f '{{.State.Running}}' "$c" 2>/dev/null || echo false)
+        [ "$running" = false ] && return 0
+        sleep 0.1
+    done
+    return 1
+}
+run_ok "$REAL_C" pgrep -x labwc
+podman exec -u 0 "$REAL_C" pkill -TERM -x labwc >/dev/null 2>&1 || fail "cannot signal labwc"
+wait_real_stopped "$REAL_C" || fail "console kept running after labwc died"
+labwc_rc=$(podman inspect -f '{{.State.ExitCode}}' "$REAL_C")
+[ "$labwc_rc" != 0 ] || fail "labwc death exited 0"
+assert_grep "$(podman logs "$REAL_C" 2>&1 || true)" 'labwc exited' "labwc death was silent"
+pass "labwc death ends the session and console non-zero (exit $labwc_rc)"
+
+podman start "$REAL_C" >/dev/null
+wait_session "$REAL_C"
+run_ok "$REAL_C" pgrep -x sunshine
+podman exec -u 0 "$REAL_C" pkill -TERM -x sunshine >/dev/null 2>&1 || fail "cannot signal sunshine"
+wait_real_stopped "$REAL_C" || fail "console kept running after Sunshine died"
+sun_rc=$(podman inspect -f '{{.State.ExitCode}}' "$REAL_C")
+[ "$sun_rc" != 0 ] || fail "Sunshine death exited 0"
+assert_grep "$(podman logs "$REAL_C" 2>&1 || true)" 'sunshine exited' "Sunshine death was silent"
+pass "Sunshine death ends the session and console non-zero (exit $sun_rc)"
+
+# Requested INT stop exits 0 (TERM is covered by the P3 stop above).
+podman kill --signal INT "$C1" >/dev/null
+wait_real_stopped "$C1" || fail "console did not stop on INT"
+int_rc=$(podman inspect -f '{{.State.ExitCode}}' "$C1")
+assert_eq "$int_rc" "0" "requested INT stop must exit 0"
+pass "requested INT stop exits 0"
 
 printf '[test] all checks passed\n'
