@@ -1,0 +1,1098 @@
+//! Orchestration between the session registry, the Podman runtime and the
+//! library change detector. Blocking API for now; T5e wraps it in the socket
+//! daemon.
+
+use crate::config::Config;
+use crate::library::{LibrarySnapshot, LibraryWarning};
+use crate::registry::{
+    LibraryAccess, ObservedSession, RebuildConflict, RegistryError, RegistrySnapshot,
+    SessionRegistry, SessionState,
+};
+use crate::runtime::{
+    ConsoleStatus, PodmanRuntime, RuntimeError, DEFAULT_PROFILE_STOP_TIMEOUT_SECS,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+/// Launch sources are a platform type, not a Steam-only string: adding a
+/// non-Steam launcher (L13) means adding a variant here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameSource {
+    Steam,
+}
+
+impl GameSource {
+    pub fn container_arg(self) -> &'static str {
+        match self {
+            Self::Steam => "steam",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrchestratorError {
+    Registry(RegistryError),
+    Runtime(RuntimeError),
+    UpdateNotAvailable,
+    NotRebuilt,
+    RebuildAlreadyDone,
+    UnknownConsole { console: u32 },
+    ConsoleNotRunning { console: u32 },
+    ConsoleAlreadyRunning { console: u32 },
+    ConsoleHasSession { console: u32 },
+    ConsoleNotUnknown { console: u32 },
+    ConsolePending { console: u32 },
+    ContractMismatch { console: u32 },
+    LaunchRequiresActive { console: u32 },
+    ProfileHomeMissing { profile: String, path: PathBuf },
+    ProfileNotMounted { console: u32, profile: String },
+}
+
+impl fmt::Display for OrchestratorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Registry(err) => write!(f, "{err}"),
+            Self::Runtime(err) => write!(f, "{err}"),
+            Self::UpdateNotAvailable => write!(
+                f,
+                "Update is not available yet; only Play is supported in this version"
+            ),
+            Self::NotRebuilt => write!(
+                f,
+                "orchestrator has not rebuilt from running containers yet; call rebuild before serving requests"
+            ),
+            Self::RebuildAlreadyDone => {
+                write!(f, "rebuild already succeeded; it cannot be run again")
+            }
+            Self::UnknownConsole { console } => write!(f, "console {console} does not exist"),
+            Self::ConsoleNotRunning { console } => {
+                write!(f, "console {console} is not running; start it first")
+            }
+            Self::ConsoleAlreadyRunning { console } => {
+                write!(f, "console {console} is already running")
+            }
+            Self::ConsoleHasSession { console } => {
+                write!(
+                    f,
+                    "console {console} already has a session; release it first"
+                )
+            }
+            Self::ConsoleNotUnknown { console } => {
+                write!(f, "console {console} is not in an unknown state")
+            }
+            Self::ConsolePending { console } => write!(
+                f,
+                "console {console} has a pending container start after a timeout; stop it before starting again"
+            ),
+            Self::ContractMismatch { console } => write!(
+                f,
+                "console {console} runs an incompatible container contract version; restart the console to pick profiles again"
+            ),
+            Self::LaunchRequiresActive { console } => {
+                write!(f, "console {console} has no active profile; pick one first")
+            }
+            Self::ProfileHomeMissing { profile, path } => write!(
+                f,
+                "profile '{profile}' home does not exist or is not a directory: '{}'",
+                path.display()
+            ),
+            Self::ProfileNotMounted { console, profile } => write!(
+                f,
+                "profile '{profile}' is not mounted in console {console}; restart the console and try again"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OrchestratorError {}
+
+impl From<RegistryError> for OrchestratorError {
+    fn from(err: RegistryError) -> Self {
+        Self::Registry(err)
+    }
+}
+
+impl From<RuntimeError> for OrchestratorError {
+    fn from(err: RuntimeError) -> Self {
+        Self::Runtime(err)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RebuildReport {
+    pub conflicts: Vec<RebuildConflict>,
+    pub vanished: Vec<u32>,
+    pub unreadable: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecheckOutcome {
+    Idle,
+    Active { profile: String },
+    StartFailed { profile: String },
+    Unknown,
+    Vanished,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RunningConsole {
+    instance: String,
+    mounted_profiles: BTreeSet<String>,
+    contract_compatible: bool,
+    stopped: bool,
+    pending: bool,
+    conflict: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    running: BTreeMap<u32, RunningConsole>,
+    /// Present while the console holds a profile/library mount; `None` means
+    /// the library could not be read for the baseline.
+    snapshots: BTreeMap<u32, Option<LibrarySnapshot>>,
+    rebuilt: bool,
+}
+
+enum StatusClass {
+    Idle,
+    Observed(String),
+    StartFailed(String),
+    Unknown,
+}
+
+fn classify_status(status: &ConsoleStatus) -> StatusClass {
+    if status.busy {
+        return StatusClass::Unknown;
+    }
+    match &status.profile {
+        Some(profile) if status.running => StatusClass::Observed(profile.clone()),
+        Some(profile) => StatusClass::StartFailed(profile.clone()),
+        None if status.running => StatusClass::Unknown,
+        None => StatusClass::Idle,
+    }
+}
+
+pub struct Orchestrator {
+    config: Config,
+    registry: SessionRegistry,
+    runtime: PodmanRuntime,
+    state: Mutex<State>,
+    console_locks: Mutex<BTreeMap<u32, Arc<Mutex<()>>>>,
+    rebuild_lock: RwLock<()>,
+}
+
+impl Orchestrator {
+    pub fn new(config: Config, runtime: PodmanRuntime) -> Self {
+        let registry = SessionRegistry::new(&config);
+        Self {
+            config,
+            registry,
+            runtime,
+            state: Mutex::new(State::default()),
+            console_locks: Mutex::new(BTreeMap::new()),
+            rebuild_lock: RwLock::new(()),
+        }
+    }
+
+    pub fn snapshot(&self) -> RegistrySnapshot {
+        self.registry.snapshot()
+    }
+
+    pub fn running_consoles(&self) -> Vec<u32> {
+        self.lock_state().running.keys().copied().collect()
+    }
+
+    fn ensure_rebuilt(&self) -> Result<(), OrchestratorError> {
+        if self.lock_state().rebuilt {
+            Ok(())
+        } else {
+            Err(OrchestratorError::NotRebuilt)
+        }
+    }
+
+    fn begin_operation(&self) -> Result<(), OrchestratorError> {
+        self.ensure_rebuilt()
+    }
+
+    pub fn start_console(&self, console: u32) -> Result<(), OrchestratorError> {
+        let _op = self
+            .rebuild_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.begin_operation()?;
+        let lock = self.console_lock(console);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let console_config = self
+            .config
+            .consoles
+            .iter()
+            .find(|entry| entry.index == console)
+            .cloned()
+            .ok_or(OrchestratorError::UnknownConsole { console })?;
+        let existing_entry = self.lock_state().running.get(&console).cloned();
+        if let Some(entry) = existing_entry {
+            if let Some(detail) = entry.conflict {
+                return Err(OrchestratorError::Runtime(
+                    RuntimeError::ContainerConflict {
+                        console,
+                        name: self.runtime.container_name(console),
+                        detail,
+                    },
+                ));
+            }
+            if entry.pending {
+                return Err(OrchestratorError::ConsolePending { console });
+            }
+            if entry.stopped && !entry.instance.is_empty() {
+                self.runtime.stop(console, &entry.instance)?;
+                self.lock_state().running.remove(&console);
+                self.remove_snapshot(console);
+            } else if entry.instance.is_empty() {
+                match self.adopt_running_console(console)? {
+                    Some(adopted) if adopted.stopped => {
+                        self.runtime.stop(console, &adopted.instance)?;
+                        self.lock_state().running.remove(&console);
+                        self.remove_snapshot(console);
+                    }
+                    Some(_) => return Err(OrchestratorError::ConsoleAlreadyRunning { console }),
+                    None => {
+                        self.lock_state().running.remove(&console);
+                    }
+                }
+            } else {
+                return Err(OrchestratorError::ConsoleAlreadyRunning { console });
+            }
+        }
+        let snapshot = self.registry.snapshot();
+        if let Some(session) = snapshot.sessions.iter().find(|s| s.console == console) {
+            if !matches!(session.state, SessionState::Idle) {
+                return Err(OrchestratorError::ConsoleHasSession { console });
+            }
+        }
+        match self.runtime.start(&console_config, &self.config.profiles) {
+            Ok(started) => {
+                self.lock_state().running.insert(
+                    console,
+                    RunningConsole {
+                        instance: started.instance,
+                        mounted_profiles: started.mounted_profiles.into_iter().collect(),
+                        contract_compatible: true,
+                        stopped: false,
+                        pending: false,
+                        conflict: None,
+                    },
+                );
+                Ok(())
+            }
+            Err(err) => {
+                match &err {
+                    RuntimeError::ContainerNotRemoved {
+                        instance,
+                        mounted_profiles,
+                        ..
+                    } => {
+                        self.lock_state().running.insert(
+                            console,
+                            RunningConsole {
+                                instance: instance.clone(),
+                                mounted_profiles: mounted_profiles.iter().cloned().collect(),
+                                contract_compatible: true,
+                                stopped: false,
+                                pending: false,
+                                conflict: None,
+                            },
+                        );
+                    }
+                    RuntimeError::RunPending {
+                        instance,
+                        mounted_profiles,
+                        ..
+                    } => {
+                        self.lock_state().running.insert(
+                            console,
+                            RunningConsole {
+                                instance: instance.clone(),
+                                mounted_profiles: mounted_profiles.iter().cloned().collect(),
+                                contract_compatible: true,
+                                stopped: false,
+                                pending: true,
+                                conflict: None,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+                Err(OrchestratorError::Runtime(err))
+            }
+        }
+    }
+
+    /// Alias for [`start_console`](Self::start_console).
+    pub fn start(&self, console: u32) -> Result<(), OrchestratorError> {
+        self.start_console(console)
+    }
+
+    pub fn stop_console(&self, console: u32) -> Result<(), OrchestratorError> {
+        let _op = self
+            .rebuild_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.begin_operation()?;
+        let config_known = self
+            .config
+            .consoles
+            .iter()
+            .any(|entry| entry.index == console);
+        let lock = self.console_lock(console);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot = self.registry.snapshot();
+        let state = snapshot
+            .sessions
+            .iter()
+            .find(|session| session.console == console)
+            .map(|session| session.state.clone())
+            .unwrap_or(SessionState::Idle);
+        let raw_entry = self.lock_state().running.get(&console).cloned();
+        if raw_entry.is_none() && !config_known {
+            return Err(OrchestratorError::UnknownConsole { console });
+        }
+        let entry = match raw_entry {
+            Some(entry) => {
+                if let Some(detail) = entry.conflict {
+                    return Err(OrchestratorError::Runtime(
+                        RuntimeError::ContainerConflict {
+                            console,
+                            name: self.runtime.container_name(console),
+                            detail,
+                        },
+                    ));
+                }
+                if entry.instance.is_empty() {
+                    self.adopt_running_console(console)?
+                } else {
+                    Some(entry)
+                }
+            }
+            None => None,
+        };
+        if matches!(state, SessionState::Idle) {
+            let Some(entry) = entry else {
+                return Ok(());
+            };
+            match self.runtime.stop(console, &entry.instance) {
+                Ok(()) => {
+                    self.lock_state().running.remove(&console);
+                    self.remove_snapshot(console);
+                    Ok(())
+                }
+                Err(err) => Err(OrchestratorError::Runtime(err)),
+            }
+        } else {
+            let Some(entry) = entry else {
+                return Err(OrchestratorError::Runtime(
+                    RuntimeError::ContainerConflict {
+                        console,
+                        name: self.runtime.container_name(console),
+                        detail: "no recorded container instance; refusing to stop by name"
+                            .to_string(),
+                    },
+                ));
+            };
+            let ticket = self.registry.begin_release(console)?;
+            match self.runtime.stop(console, &entry.instance) {
+                Ok(()) => {
+                    ticket.confirm_success()?;
+                    self.lock_state().running.remove(&console);
+                    self.remove_snapshot(console);
+                    Ok(())
+                }
+                Err(err) => {
+                    drop(ticket);
+                    Err(OrchestratorError::Runtime(err))
+                }
+            }
+        }
+    }
+
+    /// Alias for [`stop_console`](Self::stop_console).
+    pub fn stop(&self, console: u32) -> Result<(), OrchestratorError> {
+        self.stop_console(console)
+    }
+
+    pub fn pick(
+        &self,
+        console: u32,
+        profile: &str,
+        access: LibraryAccess,
+    ) -> Result<(), OrchestratorError> {
+        let _op = self
+            .rebuild_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.begin_operation()?;
+        if access == LibraryAccess::Update {
+            return Err(OrchestratorError::UpdateNotAvailable);
+        }
+        let lock = self.console_lock(console);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = self
+            .resolve_running_entry(console)?
+            .ok_or(OrchestratorError::ConsoleNotRunning { console })?;
+        self.ensure_contract_compatible(console, &entry)?;
+        self.check_profile_mounted_and_home(console, profile, &entry)?;
+        let ticket = self.registry.begin_pick(console, profile, access)?;
+        self.capture_library_snapshot(console);
+        match self.runtime.exec_pick(console, &entry.instance, profile) {
+            Ok(()) => {
+                ticket.confirm_success()?;
+                Ok(())
+            }
+            Err(err) => {
+                let exists = self.container_exists_for_reconcile(console);
+                if err.is_confirmed_cleanup_helper() {
+                    ticket.confirm_failure()?;
+                    self.remove_snapshot(console);
+                    if exists == Some(false) {
+                        self.lock_state().running.remove(&console);
+                    }
+                    Err(OrchestratorError::Runtime(err))
+                } else if exists == Some(false) {
+                    ticket.confirm_failure()?;
+                    self.remove_snapshot(console);
+                    self.lock_state().running.remove(&console);
+                    Err(OrchestratorError::Runtime(err))
+                } else {
+                    drop(ticket);
+                    Err(OrchestratorError::Runtime(err))
+                }
+            }
+        }
+    }
+
+    pub fn switch(
+        &self,
+        console: u32,
+        profile: &str,
+        access: LibraryAccess,
+    ) -> Result<(), OrchestratorError> {
+        let _op = self
+            .rebuild_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.begin_operation()?;
+        if access == LibraryAccess::Update {
+            return Err(OrchestratorError::UpdateNotAvailable);
+        }
+        let lock = self.console_lock(console);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = self
+            .resolve_running_entry(console)?
+            .ok_or(OrchestratorError::ConsoleNotRunning { console })?;
+        self.ensure_contract_compatible(console, &entry)?;
+        self.check_profile_mounted_and_home(console, profile, &entry)?;
+        let switch_ticket = self.registry.begin_switch(console, profile, access)?;
+        self.ensure_library_baseline(console);
+        match self
+            .runtime
+            .exec_stop(console, &entry.instance, DEFAULT_PROFILE_STOP_TIMEOUT_SECS)
+        {
+            Ok(()) => {
+                let start_ticket = switch_ticket.confirm_old_stopped()?;
+                match self.runtime.exec_pick(console, &entry.instance, profile) {
+                    Ok(()) => {
+                        start_ticket.confirm_success()?;
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let exists = self.container_exists_for_reconcile(console);
+                        if err.is_confirmed_cleanup_helper() || exists == Some(false) {
+                            start_ticket.confirm_failure()?;
+                            self.remove_snapshot(console);
+                            if exists == Some(false) {
+                                self.lock_state().running.remove(&console);
+                            }
+                            Err(OrchestratorError::Runtime(err))
+                        } else {
+                            drop(start_ticket);
+                            Err(OrchestratorError::Runtime(err))
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let exists = self.container_exists_for_reconcile(console);
+                if exists == Some(false) {
+                    let start_ticket = switch_ticket.confirm_old_stopped()?;
+                    start_ticket.confirm_failure()?;
+                    self.remove_snapshot(console);
+                    self.lock_state().running.remove(&console);
+                } else {
+                    drop(switch_ticket);
+                }
+                Err(OrchestratorError::Runtime(err))
+            }
+        }
+    }
+
+    pub fn release(&self, console: u32) -> Result<(), OrchestratorError> {
+        let _op = self
+            .rebuild_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.begin_operation()?;
+        let lock = self.console_lock(console);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let running_entry = self.resolve_running_entry_strict(console)?;
+        let ticket = self.registry.begin_release(console)?;
+        let Some(entry) = running_entry else {
+            drop(ticket);
+            return Err(OrchestratorError::ConsoleNotRunning { console });
+        };
+        match self
+            .runtime
+            .exec_stop(console, &entry.instance, DEFAULT_PROFILE_STOP_TIMEOUT_SECS)
+        {
+            Ok(()) => {
+                ticket.confirm_success()?;
+                self.remove_snapshot(console);
+                Ok(())
+            }
+            Err(err) => {
+                let exists = self.container_exists_for_reconcile(console);
+                if exists == Some(false) {
+                    ticket.confirm_success()?;
+                    self.remove_snapshot(console);
+                    self.lock_state().running.remove(&console);
+                    Ok(())
+                } else {
+                    drop(ticket);
+                    Err(OrchestratorError::Runtime(err))
+                }
+            }
+        }
+    }
+
+    pub fn launch(
+        &self,
+        console: u32,
+        source: GameSource,
+        id: &str,
+    ) -> Result<(), OrchestratorError> {
+        let _op = self
+            .rebuild_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.begin_operation()?;
+        if !self
+            .config
+            .consoles
+            .iter()
+            .any(|entry| entry.index == console)
+        {
+            return Err(OrchestratorError::UnknownConsole { console });
+        }
+        let lock = self.console_lock(console);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = self
+            .resolve_running_entry(console)?
+            .ok_or(OrchestratorError::ConsoleNotRunning { console })?;
+        let snapshot = self.registry.snapshot();
+        let active = snapshot
+            .sessions
+            .iter()
+            .find(|session| session.console == console)
+            .map(|session| matches!(session.state, SessionState::Active(_)))
+            .unwrap_or(false);
+        if !active {
+            return Err(OrchestratorError::LaunchRequiresActive { console });
+        }
+        match self
+            .runtime
+            .exec_launch(console, &entry.instance, source.container_arg(), id)
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let exists = self.container_exists_for_reconcile(console);
+                if exists == Some(false) {
+                    let ticket = self.registry.begin_release(console)?;
+                    ticket.confirm_success()?;
+                    self.remove_snapshot(console);
+                    self.lock_state().running.remove(&console);
+                }
+                Err(OrchestratorError::Runtime(err))
+            }
+        }
+    }
+
+    /// Re-examine an `Unknown` console or an `Active` console whose profile
+    /// session may have died, resolving it once status is conclusive.
+    pub fn recheck_console(&self, console: u32) -> Result<RecheckOutcome, OrchestratorError> {
+        let _op = self
+            .rebuild_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.begin_operation()?;
+        let lock = self.console_lock(console);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot = self.registry.snapshot();
+        let state = snapshot
+            .sessions
+            .iter()
+            .find(|session| session.console == console)
+            .map(|session| session.state.clone())
+            .unwrap_or(SessionState::Idle);
+        let was_active = matches!(state, SessionState::Active(_));
+        if !matches!(state, SessionState::Unknown) && !was_active {
+            return Err(OrchestratorError::ConsoleNotUnknown { console });
+        }
+        let entry = match self.reinspect_running_console(console)? {
+            Some(entry) => entry,
+            None => {
+                if was_active {
+                    let ticket = self.registry.begin_release(console)?;
+                    ticket.confirm_success()?;
+                } else {
+                    self.registry
+                        .resolve_unknown(console, None, LibraryAccess::Play)?;
+                }
+                self.remove_snapshot(console);
+                return Ok(RecheckOutcome::Vanished);
+            }
+        };
+        match self.runtime.status(console, &entry.instance) {
+            Ok(status) => match classify_status(&status) {
+                StatusClass::Unknown => Ok(RecheckOutcome::Unknown),
+                StatusClass::Idle => {
+                    if was_active {
+                        // Fail closed: an Active console reporting no profile
+                        // stays reserved until release.
+                        Ok(RecheckOutcome::Unknown)
+                    } else {
+                        self.registry
+                            .resolve_unknown(console, None, LibraryAccess::Play)?;
+                        self.remove_snapshot(console);
+                        Ok(RecheckOutcome::Idle)
+                    }
+                }
+                StatusClass::Observed(profile) => {
+                    if was_active {
+                        let same_profile = matches!(
+                            &state,
+                            SessionState::Active(held) if held.profile == profile
+                        );
+                        if same_profile {
+                            return Ok(RecheckOutcome::Active { profile });
+                        }
+                        return Ok(RecheckOutcome::Unknown);
+                    }
+                    if !entry.mounted_profiles.contains(&profile) {
+                        return Ok(RecheckOutcome::Unknown);
+                    }
+                    self.registry
+                        .resolve_unknown(console, Some(&profile), LibraryAccess::Play)?;
+                    self.capture_library_snapshot(console);
+                    Ok(RecheckOutcome::Active { profile })
+                }
+                StatusClass::StartFailed(profile) => {
+                    self.registry
+                        .apply_interrupted_pick(console, &profile, LibraryAccess::Play)?;
+                    self.ensure_library_baseline(console);
+                    Ok(RecheckOutcome::StartFailed { profile })
+                }
+            },
+            Err(_) => match self.runtime.container_exists(console) {
+                Ok(false) => {
+                    if was_active {
+                        let ticket = self.registry.begin_release(console)?;
+                        ticket.confirm_success()?;
+                    } else {
+                        self.registry
+                            .resolve_unknown(console, None, LibraryAccess::Play)?;
+                    }
+                    self.remove_snapshot(console);
+                    self.lock_state().running.remove(&console);
+                    Ok(RecheckOutcome::Vanished)
+                }
+                Ok(true) | Err(_) => Ok(RecheckOutcome::Unknown),
+            },
+        }
+    }
+
+    /// Rebuild runtime state from the containers observed after a daemon
+    /// restart. Call this once at startup before serving requests (L17/L25).
+    pub fn rebuild(&self) -> Result<RebuildReport, OrchestratorError> {
+        if self.lock_state().rebuilt {
+            return Err(OrchestratorError::RebuildAlreadyDone);
+        }
+        let _exclusive = self
+            .rebuild_lock
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.lock_state().rebuilt {
+            return Err(OrchestratorError::RebuildAlreadyDone);
+        }
+        let listed = self.runtime.list_running_consoles_report()?;
+        let mut conflicts: Vec<RebuildConflict> = listed
+            .invalid_labels
+            .into_iter()
+            .map(|label| RebuildConflict::InvalidLabel { label })
+            .collect();
+        let mut observed = Vec::new();
+        let mut start_failed = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut vanished = Vec::new();
+        let mut running: BTreeMap<u32, RunningConsole> = BTreeMap::new();
+
+        for console in listed.consoles {
+            match self.runtime.inspect(console) {
+                Ok(None) => vanished.push(console),
+                Err(_) => {
+                    running.insert(console, RunningConsole::default());
+                    unreadable.push(console);
+                }
+                Ok(Some(info)) => {
+                    let parsed_profiles = info.mounted_profiles();
+                    let labels_ok = info.console == Some(console)
+                        && info.instance.is_some()
+                        && parsed_profiles.is_some();
+                    let instance = info.instance.clone().unwrap_or_default();
+                    let mounted_profiles = parsed_profiles.clone().unwrap_or_default();
+                    if !labels_ok {
+                        let mut detail = String::new();
+                        if info.console != Some(console) {
+                            detail.push_str("console label missing or wrong; ");
+                        }
+                        if info.instance.is_none() {
+                            detail.push_str("instance label missing; ");
+                        }
+                        if parsed_profiles.is_none() {
+                            detail.push_str("profiles label missing or invalid; ");
+                        }
+                        let detail = detail.trim_end_matches("; ").to_string();
+                        conflicts.push(RebuildConflict::InvalidContainerLabels {
+                            console,
+                            detail: detail.clone(),
+                        });
+                        running.insert(
+                            console,
+                            RunningConsole {
+                                instance,
+                                mounted_profiles: mounted_profiles.into_iter().collect(),
+                                contract_compatible: info.contract_compatible(),
+                                stopped: !info.running,
+                                pending: false,
+                                conflict: Some(detail),
+                            },
+                        );
+                        unreadable.push(console);
+                        continue;
+                    }
+                    let entry = RunningConsole {
+                        instance: instance.clone(),
+                        mounted_profiles: mounted_profiles.iter().cloned().collect(),
+                        contract_compatible: info.contract_compatible(),
+                        stopped: !info.running,
+                        pending: false,
+                        conflict: None,
+                    };
+                    running.insert(console, entry);
+                    if !info.running {
+                        // Leftover stopped container: listed so start/stop can
+                        // remove it by id; no profile session is observed.
+                        continue;
+                    }
+                    match self.runtime.status(console, &instance) {
+                        Ok(status) => match classify_status(&status) {
+                            StatusClass::Idle => {}
+                            StatusClass::Observed(profile) => {
+                                if mounted_profiles.contains(&profile) {
+                                    observed.push(ObservedSession {
+                                        console,
+                                        profile,
+                                        access: LibraryAccess::Play,
+                                    });
+                                } else {
+                                    conflicts.push(RebuildConflict::InvalidContainerLabels {
+                                        console,
+                                        detail: format!(
+                                            "active profile '{profile}' is not in the mounted profiles label"
+                                        ),
+                                    });
+                                    unreadable.push(console);
+                                }
+                            }
+                            StatusClass::StartFailed(profile) => {
+                                start_failed.push(ObservedSession {
+                                    console,
+                                    profile,
+                                    access: LibraryAccess::Play,
+                                });
+                            }
+                            StatusClass::Unknown => unreadable.push(console),
+                        },
+                        Err(_) => match self.runtime.container_exists(console) {
+                            Ok(false) => {
+                                vanished.push(console);
+                                running.remove(&console);
+                            }
+                            Ok(true) | Err(_) => unreadable.push(console),
+                        },
+                    }
+                }
+            }
+        }
+        vanished.sort_unstable();
+        vanished.dedup();
+        unreadable.sort_unstable();
+        unreadable.dedup();
+        conflicts.extend(self.registry.rebuild_with_start_failed(
+            observed.clone(),
+            start_failed.clone(),
+            unreadable.clone(),
+        ));
+        conflicts.sort();
+        conflicts.dedup();
+        let running_for_capture: Vec<u32> = running.keys().copied().collect();
+        {
+            let mut state = self.lock_state();
+            state.running = running;
+            state.snapshots.clear();
+            state.rebuilt = true;
+        }
+        let registry_snapshot = self.registry.snapshot();
+        for console in running_for_capture {
+            let non_idle = registry_snapshot
+                .sessions
+                .iter()
+                .find(|session| session.console == console)
+                .map(|session| !matches!(session.state, SessionState::Idle))
+                .unwrap_or(false);
+            if non_idle {
+                self.capture_library_snapshot(console);
+            }
+        }
+        Ok(RebuildReport {
+            conflicts,
+            vanished,
+            unreadable,
+        })
+    }
+
+    /// Warn about apps whose build or state changed in the PC library while
+    /// any console has the library mounted. Warnings never block.
+    pub fn check_library_changes(&self) -> Vec<LibraryWarning> {
+        let snapshots = {
+            let state = self.lock_state();
+            state.snapshots.clone()
+        };
+        if snapshots.is_empty() {
+            return Vec::new();
+        }
+        let library_path = self.runtime.library_steamapps().to_path_buf();
+        let mut warnings = Vec::new();
+        match LibrarySnapshot::capture(&library_path) {
+            Err(err) => {
+                for console in snapshots.keys().copied() {
+                    warnings.push(LibraryWarning::Unreadable {
+                        console,
+                        path: library_path.clone(),
+                        message: err.to_string(),
+                    });
+                }
+            }
+            Ok(current) => {
+                for (console, baseline) in snapshots {
+                    match baseline {
+                        Some(snapshot) => {
+                            warnings.extend(
+                                snapshot
+                                    .compare(console, &current)
+                                    .into_iter()
+                                    .map(LibraryWarning::Changed),
+                            );
+                        }
+                        None => warnings.push(LibraryWarning::Unreadable {
+                            console,
+                            path: library_path.clone(),
+                            message:
+                                "library baseline could not be read when the profile was picked"
+                                    .to_string(),
+                        }),
+                    }
+                }
+            }
+        }
+        warnings.sort_by_key(|warning| match warning {
+            LibraryWarning::Changed(change) => change.console,
+            LibraryWarning::Unreadable { console, .. } => *console,
+        });
+        warnings
+    }
+
+    fn adopt_running_console(
+        &self,
+        console: u32,
+    ) -> Result<Option<RunningConsole>, OrchestratorError> {
+        let info = match self.runtime.inspect(console) {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                self.lock_state().running.remove(&console);
+                return Ok(None);
+            }
+            Err(err) => return Err(OrchestratorError::Runtime(err)),
+        };
+        let name = self.runtime.container_name(console);
+        if info.console != Some(console) {
+            return Err(OrchestratorError::Runtime(
+                RuntimeError::ContainerConflict {
+                    console,
+                    name,
+                    detail: "console label missing or different".to_string(),
+                },
+            ));
+        }
+        let Some(instance) = info.instance.clone().filter(|value| !value.is_empty()) else {
+            return Err(OrchestratorError::Runtime(
+                RuntimeError::ContainerConflict {
+                    console,
+                    name,
+                    detail: "instance label missing or empty".to_string(),
+                },
+            ));
+        };
+        let entry = RunningConsole {
+            instance,
+            mounted_profiles: info
+                .mounted_profiles()
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            contract_compatible: info.contract_compatible(),
+            stopped: !info.running,
+            pending: false,
+            conflict: None,
+        };
+        self.lock_state().running.insert(console, entry.clone());
+        Ok(Some(entry))
+    }
+
+    fn resolve_running_entry(
+        &self,
+        console: u32,
+    ) -> Result<Option<RunningConsole>, OrchestratorError> {
+        let raw = self.lock_state().running.get(&console).cloned();
+        match raw {
+            None => Ok(None),
+            Some(entry) => {
+                if let Some(detail) = entry.conflict {
+                    return Err(OrchestratorError::Runtime(
+                        RuntimeError::ContainerConflict {
+                            console,
+                            name: self.runtime.container_name(console),
+                            detail,
+                        },
+                    ));
+                }
+                if entry.instance.is_empty() {
+                    self.adopt_running_console(console)
+                } else {
+                    Ok(Some(entry))
+                }
+            }
+        }
+    }
+
+    fn resolve_running_entry_strict(
+        &self,
+        console: u32,
+    ) -> Result<Option<RunningConsole>, OrchestratorError> {
+        self.resolve_running_entry(console)
+    }
+
+    fn reinspect_running_console(
+        &self,
+        console: u32,
+    ) -> Result<Option<RunningConsole>, OrchestratorError> {
+        self.adopt_running_console(console)
+    }
+
+    fn ensure_contract_compatible(
+        &self,
+        console: u32,
+        entry: &RunningConsole,
+    ) -> Result<(), OrchestratorError> {
+        if entry.contract_compatible {
+            Ok(())
+        } else {
+            Err(OrchestratorError::ContractMismatch { console })
+        }
+    }
+
+    fn check_profile_mounted_and_home(
+        &self,
+        console: u32,
+        profile: &str,
+        entry: &RunningConsole,
+    ) -> Result<(), OrchestratorError> {
+        let Some(profile_config) = self.config.profiles.iter().find(|p| p.id == profile) else {
+            return Ok(());
+        };
+        if !entry.mounted_profiles.contains(profile) {
+            return Err(OrchestratorError::ProfileNotMounted {
+                console,
+                profile: profile.to_string(),
+            });
+        }
+        let exists = fs::metadata(&profile_config.home)
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false);
+        if !exists {
+            return Err(OrchestratorError::ProfileHomeMissing {
+                profile: profile.to_string(),
+                path: profile_config.home.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn container_exists_for_reconcile(&self, console: u32) -> Option<bool> {
+        self.runtime.container_exists(console).ok()
+    }
+
+    fn console_lock(&self, console: u32) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .console_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            locks
+                .entry(console)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn capture_library_snapshot(&self, console: u32) {
+        let baseline = LibrarySnapshot::capture(self.runtime.library_steamapps()).ok();
+        self.lock_state().snapshots.insert(console, baseline);
+    }
+
+    fn ensure_library_baseline(&self, console: u32) {
+        let present = self.lock_state().snapshots.contains_key(&console);
+        if !present {
+            self.capture_library_snapshot(console);
+        }
+    }
+
+    fn remove_snapshot(&self, console: u32) {
+        self.lock_state().snapshots.remove(&console);
+    }
+}

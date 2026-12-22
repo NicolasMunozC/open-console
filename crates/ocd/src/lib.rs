@@ -5,6 +5,7 @@ mod config;
 mod console;
 mod error;
 mod library;
+mod orchestrator;
 mod profile;
 mod registry;
 mod runtime;
@@ -23,6 +24,9 @@ pub use console::{
 };
 pub use error::OcdError;
 pub use library::{LibraryChangeWarning, LibrarySnapshot, LibraryWarning};
+pub use orchestrator::{
+    GameSource, Orchestrator, OrchestratorError, RebuildReport, RecheckOutcome,
+};
 pub use profile::{add_profile, AddedProfile};
 pub use registry::{
     HeldProfile, LibraryAccess, ObservedSession, PickTicket, ProfileSnapshot, ProfileState,
