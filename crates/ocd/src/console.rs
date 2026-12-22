@@ -1,7 +1,9 @@
 use crate::config::Console;
 use crate::error::OcdError;
 use crate::store::update_config;
+#[cfg(not(target_os = "linux"))]
 use std::io;
+#[cfg(not(target_os = "linux"))]
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::Path;
 
@@ -64,17 +66,78 @@ impl PortProbe for SystemPortProbe {
                 "port block for base {base} does not fit in ports 1..=65535"
             ))
         })?;
-        for port in low..=high {
-            if system_port_busy(port)
-                .map_err(|err| OcdError::failure(format!("cannot probe port {port}: {err}")))?
-            {
-                return Ok(Some(port));
-            }
+        #[cfg(target_os = "linux")]
+        {
+            let busy = proc_ports::bound_ports().map_err(|err| {
+                OcdError::failure(format!("cannot probe ports for base {base}: {err}"))
+            })?;
+            Ok((low..=high).find(|port| busy.contains(port)))
         }
-        Ok(None)
+        #[cfg(not(target_os = "linux"))]
+        {
+            for port in low..=high {
+                if system_port_busy(port)
+                    .map_err(|err| OcdError::failure(format!("cannot probe port {port}: {err}")))?
+                {
+                    return Ok(Some(port));
+                }
+            }
+            Ok(None)
+        }
     }
 }
 
+/// Translate the kernel socket tables: only listening TCP sockets and bound
+/// UDP sockets count as busy. An outbound TCP connection that happens to use
+/// an ephemeral port inside the block is not a service conflict.
+#[cfg(target_os = "linux")]
+mod proc_ports {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::io;
+
+    pub fn bound_ports() -> io::Result<BTreeSet<u16>> {
+        let mut ports = BTreeSet::new();
+        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            collect(path, &mut ports, |state| state.eq_ignore_ascii_case("0A"))?;
+        }
+        for path in ["/proc/net/udp", "/proc/net/udp6"] {
+            collect(path, &mut ports, |_| true)?;
+        }
+        Ok(ports)
+    }
+
+    fn collect(
+        path: &str,
+        ports: &mut BTreeSet<u16>,
+        include: impl Fn(&str) -> bool,
+    ) -> io::Result<()> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(io::Error::new(err.kind(), format!("{path}: {err}"))),
+        };
+        for line in text.lines().skip(1) {
+            let mut fields = line.split_whitespace();
+            let _slot = fields.next();
+            let local = fields.next().unwrap_or("");
+            let _remote = fields.next();
+            let state = fields.next().unwrap_or("");
+            if !include(state) {
+                continue;
+            }
+            let Some((_, port_hex)) = local.rsplit_once(':') else {
+                continue;
+            };
+            if let Ok(port) = u16::from_str_radix(port_hex, 16) {
+                ports.insert(port);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn system_port_busy(port: u16) -> io::Result<bool> {
     let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     if try_tcp(v4, false)? {
@@ -93,6 +156,7 @@ fn system_port_busy(port: u16) -> io::Result<bool> {
     Ok(false)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn try_tcp(addr: SocketAddr, ipv6: bool) -> io::Result<bool> {
     match TcpListener::bind(addr) {
         Ok(listener) => {
@@ -105,6 +169,7 @@ fn try_tcp(addr: SocketAddr, ipv6: bool) -> io::Result<bool> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn try_udp(addr: SocketAddr, ipv6: bool) -> io::Result<bool> {
     match UdpSocket::bind(addr) {
         Ok(socket) => {
@@ -117,6 +182,7 @@ fn try_udp(addr: SocketAddr, ipv6: bool) -> io::Result<bool> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn ipv6_unavailable(err: &io::Error) -> bool {
     matches!(
         err.kind(),

@@ -1,7 +1,7 @@
-use crate::console::{port_block_fits, MAX_CONSOLE_INDEX};
+use crate::console::{block_for_base, port_block_fits, MAX_CONSOLE_INDEX};
 use crate::error::OcdError;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,8 +14,6 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<Profile>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -41,7 +39,7 @@ pub struct Console {
 impl Config {
     pub fn validate(&self) -> Result<(), String> {
         let mut ids: HashSet<&str> = HashSet::new();
-        let mut homes: HashMap<PathBuf, &str> = HashMap::new();
+        let mut homes: Vec<(&str, PathBuf)> = Vec::new();
         for profile in &self.profiles {
             validate_profile_id(&profile.id)?;
             validate_profile_name(&profile.id, &profile.name)?;
@@ -58,32 +56,30 @@ impl Config {
             if !ids.insert(profile.id.as_str()) {
                 return Err(format!("duplicate profile id '{}'", profile.id));
             }
-            let key = fs::canonicalize(&profile.home).unwrap_or_else(|_| profile.home.clone());
-            if let Some(other) = homes.insert(key, profile.id.as_str()) {
+            let key = resolved_home(&profile.home);
+            if let Some((other, _)) = homes.iter().find(|(_, existing)| *existing == key) {
                 return Err(format!(
                     "profiles '{other}' and '{}' use the same home",
                     profile.id
                 ));
             }
-        }
-
-        match &self.owner {
-            Some(owner) => {
-                if !ids.contains(owner.as_str()) {
-                    return Err(format!(
-                        "library owner '{owner}' is not an existing profile"
-                    ));
-                }
+            if let Some((other, other_key)) = homes
+                .iter()
+                .find(|(_, existing)| homes_nested(existing, &key))
+            {
+                return Err(format!(
+                    "profiles '{other}' and '{}' have nested homes: '{}' and '{}'",
+                    profile.id,
+                    other_key.display(),
+                    key.display()
+                ));
             }
-            None => {
-                if !self.profiles.is_empty() {
-                    return Err("library owner is not set".to_string());
-                }
-            }
+            homes.push((profile.id.as_str(), key));
         }
 
         let mut indexes: HashSet<u32> = HashSet::new();
         let mut ports: HashSet<u16> = HashSet::new();
+        let mut blocks: Vec<(u32, u16, u16, u16)> = Vec::new();
         for console in &self.consoles {
             if console.index == 0 || console.index > MAX_CONSOLE_INDEX {
                 return Err(format!(
@@ -104,9 +100,37 @@ impl Config {
                     console.index, console.port
                 ));
             }
+            let (low, high) = block_for_base(console.port).expect("port block fits");
+            if let Some((other_index, other_port, other_low, other_high)) = blocks
+                .iter()
+                .find(|(_, _, other_low, other_high)| low <= *other_high && *other_low <= high)
+            {
+                return Err(format!(
+                    "console {} port {} block {}..={} overlaps console {} port {} block {}..={}",
+                    console.index,
+                    console.port,
+                    low,
+                    high,
+                    other_index,
+                    other_port,
+                    other_low,
+                    other_high
+                ));
+            }
+            blocks.push((console.index, console.port, low, high));
         }
         Ok(())
     }
+}
+
+pub(crate) fn resolved_home(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// True when one path is strictly inside the other. Equal paths are handled
+/// separately so the existing "same home" message is preserved.
+pub(crate) fn homes_nested(a: &Path, b: &Path) -> bool {
+    a != b && (a.starts_with(b) || b.starts_with(a))
 }
 
 pub fn validate_profile_id(id: &str) -> Result<(), String> {
@@ -150,8 +174,9 @@ fn validate_named(kind: &str, label: &str, name: &str) -> Result<(), String> {
 
 pub fn config_dir_from_env() -> Result<PathBuf, OcdError> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Ok(PathBuf::from(xdg).join(CONFIG_DIR_NAME));
+        let path = PathBuf::from(&xdg);
+        if !xdg.is_empty() && path.is_absolute() {
+            return Ok(path.join(CONFIG_DIR_NAME));
         }
     }
     if let Some(home) = std::env::var_os("HOME") {

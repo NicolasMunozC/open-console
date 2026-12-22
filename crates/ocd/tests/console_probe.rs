@@ -169,3 +169,114 @@ fn add_console_exhaustion_leaves_existing_config_byte_identical() {
     );
     assert_eq!(fs::read(env.config_path()).unwrap(), before);
 }
+
+#[cfg(target_os = "linux")]
+mod outbound {
+    use std::net::Ipv4Addr;
+    use std::os::fd::RawFd;
+
+    const AF_INET: i32 = 2;
+    const SOCK_STREAM: i32 = 1;
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: u32,
+        sin_zero: [u8; 8],
+    }
+
+    extern "C" {
+        fn socket(domain: i32, ty: i32, protocol: i32) -> RawFd;
+        fn bind(fd: RawFd, addr: *const SockAddrIn, len: u32) -> i32;
+        fn connect(fd: RawFd, addr: *const SockAddrIn, len: u32) -> i32;
+        fn close(fd: RawFd) -> i32;
+    }
+
+    fn addr(port: u16) -> SockAddrIn {
+        SockAddrIn {
+            sin_family: AF_INET as u16,
+            sin_port: port.to_be(),
+            sin_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+            sin_zero: [0; 8],
+        }
+    }
+
+    /// An outbound TCP connection whose local port is `local_port`.
+    pub struct OutboundTcp {
+        fd: RawFd,
+    }
+
+    impl OutboundTcp {
+        pub fn connect_from(local_port: u16, remote_port: u16) -> Self {
+            let fd = unsafe { socket(AF_INET, SOCK_STREAM, 0) };
+            assert!(fd >= 0, "socket failed");
+            let local = addr(local_port);
+            let rc = unsafe { bind(fd, &local, std::mem::size_of::<SockAddrIn>() as u32) };
+            assert_eq!(rc, 0, "bind to local port {local_port} failed");
+            let remote = addr(remote_port);
+            let rc = unsafe { connect(fd, &remote, std::mem::size_of::<SockAddrIn>() as u32) };
+            assert_eq!(rc, 0, "connect to port {remote_port} failed");
+            Self { fd }
+        }
+    }
+
+    impl Drop for OutboundTcp {
+        fn drop(&mut self) {
+            unsafe {
+                close(self.fd);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_port_probe_ignores_outbound_tcp_but_detects_listeners_and_udp() {
+    use ocd::{base_port, SystemPortProbe, MAX_CONSOLE_INDEX};
+    use std::net::{TcpListener, UdpSocket};
+
+    let probe = SystemPortProbe;
+    let base = (1..=MAX_CONSOLE_INDEX)
+        .rev()
+        .filter_map(base_port)
+        .find(|base| probe.first_busy_port(*base).expect("probe").is_none())
+        .expect("a free console port block");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral listener");
+    let remote_port = listener.local_addr().expect("addr").port();
+    let outbound = outbound::OutboundTcp::connect_from(base, remote_port);
+    assert_eq!(
+        probe.first_busy_port(base).expect("probe"),
+        None,
+        "an outbound TCP connection on port {base} must not mark the block busy"
+    );
+    drop(outbound);
+    drop(listener);
+
+    let base = (1..=MAX_CONSOLE_INDEX)
+        .rev()
+        .filter_map(base_port)
+        .find(|base| probe.first_busy_port(*base).expect("probe").is_none())
+        .expect("a free console port block");
+    let tcp = TcpListener::bind(("127.0.0.1", base)).expect("bind TCP listener");
+    assert_eq!(
+        probe.first_busy_port(base).expect("probe"),
+        Some(base),
+        "a TCP listener must mark its port busy"
+    );
+    drop(tcp);
+
+    let base = (1..=MAX_CONSOLE_INDEX)
+        .rev()
+        .filter_map(base_port)
+        .find(|base| probe.first_busy_port(*base).expect("probe").is_none())
+        .expect("a free console port block");
+    let udp = UdpSocket::bind(("127.0.0.1", base)).expect("bind UDP socket");
+    assert_eq!(
+        probe.first_busy_port(base).expect("probe"),
+        Some(base),
+        "a bound UDP socket must mark its port busy"
+    );
+    drop(udp);
+}

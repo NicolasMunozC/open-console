@@ -1,4 +1,6 @@
-use crate::config::{validate_profile_id, validate_profile_name, Profile};
+use crate::config::{
+    homes_nested, resolved_home, validate_profile_id, validate_profile_name, Profile,
+};
 use crate::error::OcdError;
 use crate::store::update_config;
 use std::fs;
@@ -7,12 +9,10 @@ use std::path::Path;
 
 pub struct AddedProfile {
     pub profile: Profile,
-    pub became_owner: bool,
 }
 
 /// Register an existing directory as a profile, in place. Never copies,
-/// moves or writes to the home directory. The first profile becomes the
-/// library owner and stays the owner.
+/// moves or writes to the home directory.
 pub fn add_profile(
     config_path: &Path,
     id: &str,
@@ -60,7 +60,7 @@ pub fn add_profile(
             return Err(OcdError::failure(format!("profile '{id}' already exists")));
         }
         for profile in &config.profiles {
-            let existing = fs::canonicalize(&profile.home).unwrap_or_else(|_| profile.home.clone());
+            let existing = resolved_home(&profile.home);
             if existing == canonical {
                 return Err(OcdError::failure(format!(
                     "profile home '{}' is already used by profile '{}'",
@@ -68,20 +68,21 @@ pub fn add_profile(
                     profile.id
                 )));
             }
+            if homes_nested(&existing, &canonical) {
+                return Err(OcdError::failure(format!(
+                    "profile home '{}' is nested with profile '{}' home '{}'",
+                    home.display(),
+                    profile.id,
+                    profile.home.display()
+                )));
+            }
         }
-        let became_owner = config.profiles.is_empty();
         let profile = Profile {
             id: id.to_string(),
             name: name.to_string(),
             home: home.to_path_buf(),
         };
         config.profiles.push(profile.clone());
-        if became_owner {
-            config.owner = Some(id.to_string());
-        }
-        Ok(AddedProfile {
-            profile,
-            became_owner,
-        })
+        Ok(AddedProfile { profile })
     })
 }

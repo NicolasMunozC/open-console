@@ -60,16 +60,10 @@ fn run_profile(args: &[String]) -> Result<(), OcdError> {
             let path = config_path_from_env()?;
             let config = load_config(&path)?;
             for profile in &config.profiles {
-                let mark = if config.owner.as_deref() == Some(profile.id.as_str()) {
-                    "*"
-                } else {
-                    "-"
-                };
                 println!(
-                    "{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}",
                     profile.id,
                     profile.name,
-                    mark,
                     profile.home.display()
                 );
             }
@@ -124,11 +118,7 @@ fn profile_add(args: &[String]) -> Result<(), OcdError> {
     let home = home.ok_or_else(|| OcdError::usage("missing required option '--home'"))?;
     let config_path = config_path_from_env()?;
     let added = add_profile(&config_path, &id, &name, Path::new(&home))?;
-    if added.became_owner {
-        println!("added profile '{}' (library owner)", added.profile.id);
-    } else {
-        println!("added profile '{}'", added.profile.id);
-    }
+    println!("added profile '{}'", added.profile.id);
     Ok(())
 }
 
@@ -140,7 +130,8 @@ fn run_console(args: &[String]) -> Result<(), OcdError> {
                 return Err(OcdError::usage("console list takes no arguments"));
             }
             let path = config_path_from_env()?;
-            let config = load_config(&path)?;
+            let mut config = load_config(&path)?;
+            config.consoles.sort_by_key(|console| console.index);
             for console in &config.consoles {
                 println!("{}\t{}\t{}", console.index, console.name, console.port);
             }

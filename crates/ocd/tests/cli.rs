@@ -54,7 +54,7 @@ fn help_prints_usage_without_error() {
 }
 
 #[test]
-fn profile_add_registers_in_place_and_first_is_owner() {
+fn profile_add_registers_in_place() {
     let env = TestEnv::new();
     let home_a = env.profile_home("a");
     let home_b = env.profile_home("b");
@@ -69,7 +69,7 @@ fn profile_add_registers_in_place_and_first_is_owner() {
         arg(&home_a),
     ]);
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(stdout(&out), "added profile 'a' (library owner)\n");
+    assert_eq!(stdout(&out), "added profile 'a'\n");
     assert!(out.stderr.is_empty());
 
     assert_eq!(
@@ -88,10 +88,7 @@ fn profile_add_registers_in_place_and_first_is_owner() {
 
     let out = env.ocd(&["profile", "list"]);
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(
-        stdout(&out),
-        format!("a\tCuenta A\t*\t{}\n", home_a.display())
-    );
+    assert_eq!(stdout(&out), format!("a\tCuenta A\t{}\n", home_a.display()));
     assert!(out.stderr.is_empty());
 
     let out = env.ocd(&[
@@ -113,7 +110,7 @@ fn profile_add_registers_in_place_and_first_is_owner() {
     assert_eq!(
         stdout(&out),
         format!(
-            "a\tCuenta A\t*\t{}\nb\tCuenta B\t-\t{}\n",
+            "a\tCuenta A\t{}\nb\tCuenta B\t{}\n",
             home_a.display(),
             home_b.display()
         )
@@ -262,7 +259,7 @@ fn config_falls_back_to_home_when_xdg_is_unset() {
         arg(&home),
     ]);
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(stdout(&out), "added profile 'a' (library owner)\n");
+    assert_eq!(stdout(&out), "added profile 'a'\n");
     assert!(out.stderr.is_empty());
 
     let expected = env
@@ -289,8 +286,6 @@ fn config_falls_back_to_home_when_xdg_is_unset() {
 fn profile_list_rejects_invalid_config_without_modifying_it() {
     let env = TestEnv::new();
     let config = "\
-owner = \"a\"
-
 [[profiles]]
 id = \"a\"
 name = \"A\"
@@ -316,16 +311,10 @@ home = \"/home/example/b\"
 }
 
 #[test]
-fn config_validation_covers_unknown_fields_owner_values_and_consoles() {
+fn config_validation_covers_unknown_fields_profiles_and_consoles() {
     let env = TestEnv::new();
     let unknown = "\
-owner = \"a\"
 mystery = 1
-
-[[profiles]]
-id = \"a\"
-name = \"A\"
-home = \"/home/example/a\"
 ";
     write_config(&env, unknown);
     let out = env.ocd(&["profile", "list"]);
@@ -342,49 +331,42 @@ home = \"/home/example/a\"
     assert!(err.contains("unknown field"), "{err}");
     assert_eq!(fs::read_to_string(env.config_path()).unwrap(), unknown);
 
-    let owner_missing = "\
-[[profiles]]
-id = \"a\"
-name = \"A\"
-home = \"/home/example/a\"
-";
-    write_config(&env, owner_missing);
-    let out = env.ocd(&["profile", "list"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(
-        stderr(&out),
-        format!(
-            "ocd: invalid config {}: library owner is not set\n",
-            env.config_path().display()
-        )
-    );
-    assert_eq!(
-        fs::read_to_string(env.config_path()).unwrap(),
-        owner_missing
-    );
-
-    let bad_owner = "\
-owner = \"z\"
-
-[[profiles]]
-id = \"a\"
-name = \"A\"
-home = \"/home/example/a\"
-";
-    write_config(&env, bad_owner);
-    let out = env.ocd(&["profile", "list"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(
-        stderr(&out),
-        format!(
-            "ocd: invalid config {}: library owner 'z' is not an existing profile\n",
-            env.config_path().display()
-        )
-    );
-
-    let relative_home = "\
+    let owner_field = "\
 owner = \"a\"
 
+[[profiles]]
+id = \"a\"
+name = \"A\"
+home = \"/home/example/a\"
+";
+    write_config(&env, owner_field);
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = stderr(&out);
+    assert!(
+        err.starts_with(&format!(
+            "ocd: invalid config {}: ",
+            env.config_path().display()
+        )),
+        "{err}"
+    );
+    assert!(err.contains("unknown field"), "{err}");
+    assert_eq!(fs::read_to_string(env.config_path()).unwrap(), owner_field);
+
+    let profiles_without_owner = "\
+[[profiles]]
+id = \"a\"
+name = \"A\"
+home = \"/home/example/a\"
+";
+    write_config(&env, profiles_without_owner);
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "a\tA\t/home/example/a\n");
+    assert!(out.stderr.is_empty());
+
+    let relative_home = "\
 [[profiles]]
 id = \"a\"
 name = \"A\"
@@ -466,7 +448,7 @@ port = 65520
 #[test]
 fn failed_add_never_overwrites_invalid_config() {
     let env = TestEnv::new();
-    let invalid = "owner = \"a\"\nmystery = 1\n";
+    let invalid = "mystery = 1\n";
     write_config(&env, invalid);
     let home = env.profile_home("a");
     let out = env.ocd(&["profile", "add", "a", "--name", "A", "--home", arg(&home)]);
@@ -621,5 +603,231 @@ fn usage_errors_exit_2() {
             "args: {args:?} stderr: {err:?}"
         );
         assert!(err.contains("usage: ocd"), "args: {args:?} stderr: {err:?}");
+    }
+}
+
+#[test]
+fn config_rejects_overlapping_console_port_blocks_and_nested_profile_homes() {
+    let env = TestEnv::new();
+    let overlap = "\
+[[consoles]]
+index = 1
+name = \"One\"
+port = 49289
+
+[[consoles]]
+index = 2
+name = \"Two\"
+port = 49300
+";
+    write_config(&env, overlap);
+    let out = env.ocd(&["console", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: invalid config {}: console 2 port 49300 block 49295..=49321 overlaps console 1 port 49289 block 49284..=49310\n",
+            env.config_path().display()
+        )
+    );
+    assert_eq!(fs::read_to_string(env.config_path()).unwrap(), overlap);
+
+    let home_a = env.profile_home("a");
+    let home_b = home_a.join("inner");
+    fs::create_dir_all(&home_b).unwrap();
+    let nested = format!(
+        "[[profiles]]\nid = \"a\"\nname = \"A\"\nhome = \"{}\"\n\n[[profiles]]\nid = \"b\"\nname = \"B\"\nhome = \"{}\"\n",
+        home_a.display(),
+        home_b.display()
+    );
+    write_config(&env, &nested);
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: invalid config {}: profiles 'a' and 'b' have nested homes: '{}' and '{}'\n",
+            env.config_path().display(),
+            home_a.display(),
+            home_b.display()
+        )
+    );
+    assert_eq!(fs::read_to_string(env.config_path()).unwrap(), nested);
+}
+
+#[test]
+fn profile_add_rejects_nested_homes_in_both_directions() {
+    let env = TestEnv::new();
+    let home_a = env.profile_home("a");
+    let out = env.ocd(&[
+        "profile",
+        "add",
+        "a",
+        "--name",
+        "Profile A",
+        "--home",
+        arg(&home_a),
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let before = fs::read(env.config_path()).unwrap();
+
+    let nested = env.profile_home("a/inner");
+    let out = env.ocd(&[
+        "profile",
+        "add",
+        "b",
+        "--name",
+        "Profile B",
+        "--home",
+        arg(&nested),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: profile home '{}' is nested with profile 'a' home '{}'\n",
+            nested.display(),
+            home_a.display()
+        )
+    );
+    assert_eq!(fs::read(env.config_path()).unwrap(), before);
+
+    let parent = env.temp.path().join("profiles");
+    let out = env.ocd(&[
+        "profile",
+        "add",
+        "c",
+        "--name",
+        "Profile C",
+        "--home",
+        arg(&parent),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: profile home '{}' is nested with profile 'a' home '{}'\n",
+            parent.display(),
+            home_a.display()
+        )
+    );
+    assert_eq!(fs::read(env.config_path()).unwrap(), before);
+}
+
+#[test]
+fn console_list_is_ordered_by_index() {
+    let env = TestEnv::new();
+    let config = "\
+[[consoles]]
+index = 3
+name = \"Three\"
+port = 49589
+
+[[consoles]]
+index = 1
+name = \"One\"
+port = 49289
+
+[[consoles]]
+index = 2
+name = \"Two\"
+port = 49389
+";
+    write_config(&env, config);
+    let out = env.ocd(&["console", "list"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        stdout(&out),
+        "1\tOne\t49289\n2\tTwo\t49389\n3\tThree\t49589\n"
+    );
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn relative_xdg_config_home_is_ignored_and_falls_back_to_home() {
+    let env = TestEnv::new();
+    let home = env.profile_home("a");
+    let out = Command::new(env!("CARGO_BIN_EXE_ocd"))
+        .args([
+            "profile",
+            "add",
+            "a",
+            "--name",
+            "Profile A",
+            "--home",
+            arg(&home),
+        ])
+        .current_dir(env.temp.path())
+        .env("HOME", &env.home)
+        .env("XDG_CONFIG_HOME", "relative-xdg")
+        .output()
+        .expect("run ocd");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "added profile 'a'\n");
+    assert!(out.stderr.is_empty());
+
+    let expected = env
+        .home
+        .join(".config")
+        .join("open-console")
+        .join("config.toml");
+    assert!(expected.is_file());
+    assert!(!env
+        .temp
+        .path()
+        .join("relative-xdg")
+        .join("open-console")
+        .join("config.toml")
+        .exists());
+}
+
+#[test]
+fn concurrent_profile_add_processes_lose_no_updates() {
+    let env = TestEnv::new();
+    let count = 12usize;
+    let homes: Vec<_> = (0..count)
+        .map(|n| env.profile_home(&format!("p{n}")))
+        .collect();
+    let mut children = Vec::new();
+    for (n, home) in homes.iter().enumerate() {
+        let id = format!("p{n}");
+        let name = format!("Profile {n}");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ocd"));
+        command
+            .args(["profile", "add", &id, "--name", &name, "--home", arg(home)])
+            .env("HOME", &env.home)
+            .env("XDG_CONFIG_HOME", &env.xdg_config_home);
+        children.push(command.spawn().expect("spawn ocd"));
+    }
+    for (n, child) in children.into_iter().enumerate() {
+        let out = child.wait_with_output().expect("wait ocd");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "writer {n} stderr: {}",
+            stderr(&out)
+        );
+    }
+
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let listed = stdout(&out);
+    let lines: Vec<&str> = listed.lines().collect();
+    assert_eq!(lines.len(), count, "listed profiles:\n{listed}");
+    let mut ids: Vec<&str> = lines
+        .iter()
+        .map(|line| line.split('\t').next().expect("id field"))
+        .collect();
+    ids.sort_unstable();
+    let mut expected: Vec<String> = (0..count).map(|n| format!("p{n}")).collect();
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+    for line in &lines {
+        assert_eq!(line.split('\t').count(), 3, "profile line: {line}");
+        assert!(!line.contains('*'), "no owner mark expected: {line}");
     }
 }

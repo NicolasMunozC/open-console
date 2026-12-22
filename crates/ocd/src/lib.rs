@@ -5,6 +5,7 @@ mod config;
 mod console;
 mod error;
 mod profile;
+mod registry;
 mod store;
 
 pub use cli::{run_cli, USAGE};
@@ -19,4 +20,9 @@ pub use console::{
 };
 pub use error::OcdError;
 pub use profile::{add_profile, AddedProfile};
+pub use registry::{
+    HeldProfile, LibraryAccess, ObservedSession, PickTicket, ProfileSnapshot, ProfileState,
+    RebuildConflict, RegistryError, RegistrySnapshot, ReleaseTicket, SessionRegistry,
+    SessionSnapshot, SessionState, StartTicket, SwitchTicket,
+};
 pub use store::{update_config, write_config_atomic};

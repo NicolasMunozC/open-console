@@ -26,7 +26,7 @@ Tested on CachyOS with an NVIDIA RTX 4060.
 Configuration lives in `$XDG_CONFIG_HOME/open-console/config.toml` (default `~/.config/open-console/config.toml`); see `docs/CONFIG.md` for the format, validation rules and port allocation.
 
 ```bash
-# Register an existing directory in place as a profile; the first becomes the library owner.
+# Register an existing directory in place as a profile.
 ocd profile add <id> --name <name> --home <abs dir>
 ocd profile list
 
