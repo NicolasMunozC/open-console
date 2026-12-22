@@ -1100,6 +1100,297 @@ fn rebuild_unknown_console_session_can_be_released() {
 }
 
 #[test]
+fn stale_tickets_cannot_change_rebuilt_state() {
+    let reg = SessionRegistry::new(&test_config(&["a", "b", "c"], &[1]));
+
+    let stale = reg.begin_pick(1, "a", LibraryAccess::Play).expect("pick");
+    assert!(reg.rebuild(Vec::new()).is_empty());
+    assert_eq!(session_state(&reg, 1), SessionState::Idle);
+    let fresh = reg.begin_pick(1, "b", LibraryAccess::Play).expect("pick");
+    let before = reg.snapshot();
+    assert_eq!(
+        stale.confirm_success(),
+        Err(RegistryError::StaleOperation { console: 1 })
+    );
+    assert_eq!(reg.snapshot(), before);
+    fresh.confirm_failure().expect("cleanup");
+
+    let stale = reg.begin_pick(1, "a", LibraryAccess::Play).expect("pick");
+    assert!(reg.rebuild(Vec::new()).is_empty());
+    let fresh = reg.begin_pick(1, "b", LibraryAccess::Play).expect("pick");
+    let before = reg.snapshot();
+    drop(stale);
+    assert_eq!(reg.snapshot(), before);
+    fresh.confirm_failure().expect("cleanup");
+
+    reg.begin_pick(1, "a", LibraryAccess::Play)
+        .expect("pick")
+        .confirm_success()
+        .expect("confirm");
+    let stale = reg
+        .begin_switch(1, "b", LibraryAccess::Play)
+        .expect("switch");
+    assert!(reg.rebuild(Vec::new()).is_empty());
+    let fresh = reg.begin_pick(1, "c", LibraryAccess::Play).expect("pick");
+    let before = reg.snapshot();
+    let err = stale
+        .confirm_old_stopped()
+        .err()
+        .expect("stale switch result");
+    assert_eq!(err, RegistryError::StaleOperation { console: 1 });
+    assert_eq!(reg.snapshot(), before);
+    fresh.confirm_failure().expect("cleanup");
+
+    reg.begin_pick(1, "a", LibraryAccess::Play)
+        .expect("pick")
+        .confirm_success()
+        .expect("confirm");
+    let stale = reg
+        .begin_switch(1, "b", LibraryAccess::Play)
+        .expect("switch");
+    assert!(reg.rebuild(Vec::new()).is_empty());
+    let fresh = reg.begin_pick(1, "c", LibraryAccess::Play).expect("pick");
+    let before = reg.snapshot();
+    assert_eq!(
+        stale.confirm_stop_failed(),
+        Err(RegistryError::StaleOperation { console: 1 })
+    );
+    assert_eq!(reg.snapshot(), before);
+    fresh.confirm_failure().expect("cleanup");
+
+    reg.begin_pick(1, "a", LibraryAccess::Play)
+        .expect("pick")
+        .confirm_success()
+        .expect("confirm");
+    let stale = reg
+        .begin_switch(1, "b", LibraryAccess::Play)
+        .expect("switch");
+    assert!(reg.rebuild(Vec::new()).is_empty());
+    let fresh = reg.begin_pick(1, "c", LibraryAccess::Play).expect("pick");
+    let before = reg.snapshot();
+    drop(stale);
+    assert_eq!(reg.snapshot(), before);
+    fresh.confirm_failure().expect("cleanup");
+
+    reg.begin_pick(1, "a", LibraryAccess::Play)
+        .expect("pick")
+        .confirm_success()
+        .expect("confirm");
+    let stale = reg
+        .begin_switch(1, "b", LibraryAccess::Play)
+        .expect("switch")
+        .confirm_old_stopped()
+        .expect("old stopped");
+    assert!(reg.rebuild(Vec::new()).is_empty());
+    let fresh = reg.begin_pick(1, "c", LibraryAccess::Play).expect("pick");
+    let before = reg.snapshot();
+    assert_eq!(
+        stale.confirm_success(),
+        Err(RegistryError::StaleOperation { console: 1 })
+    );
+    assert_eq!(reg.snapshot(), before);
+    fresh.confirm_failure().expect("cleanup");
+
+    reg.begin_pick(1, "a", LibraryAccess::Play)
+        .expect("pick")
+        .confirm_success()
+        .expect("confirm");
+    let stale = reg
+        .begin_switch(1, "b", LibraryAccess::Play)
+        .expect("switch")
+        .confirm_old_stopped()
+        .expect("old stopped");
+    assert!(reg.rebuild(Vec::new()).is_empty());
+    let fresh = reg.begin_pick(1, "c", LibraryAccess::Play).expect("pick");
+    let before = reg.snapshot();
+    drop(stale);
+    assert_eq!(reg.snapshot(), before);
+    fresh.confirm_failure().expect("cleanup");
+
+    reg.begin_pick(1, "a", LibraryAccess::Play)
+        .expect("pick")
+        .confirm_success()
+        .expect("confirm");
+    let stale = reg.begin_release(1).expect("release");
+    assert!(reg.rebuild(Vec::new()).is_empty());
+    let fresh = reg.begin_pick(1, "b", LibraryAccess::Play).expect("pick");
+    let before = reg.snapshot();
+    assert_eq!(
+        stale.confirm_success(),
+        Err(RegistryError::StaleOperation { console: 1 })
+    );
+    assert_eq!(reg.snapshot(), before);
+    fresh.confirm_failure().expect("cleanup");
+
+    reg.begin_pick(1, "a", LibraryAccess::Play)
+        .expect("pick")
+        .confirm_success()
+        .expect("confirm");
+    let stale = reg.begin_release(1).expect("release");
+    assert!(reg.rebuild(Vec::new()).is_empty());
+    let fresh = reg.begin_pick(1, "b", LibraryAccess::Play).expect("pick");
+    let before = reg.snapshot();
+    assert_eq!(
+        stale.confirm_failure(),
+        Err(RegistryError::StaleOperation { console: 1 })
+    );
+    assert_eq!(reg.snapshot(), before);
+    fresh.confirm_failure().expect("cleanup");
+
+    reg.begin_pick(1, "a", LibraryAccess::Play)
+        .expect("pick")
+        .confirm_success()
+        .expect("confirm");
+    let stale = reg.begin_release(1).expect("release");
+    assert!(reg.rebuild(Vec::new()).is_empty());
+    let fresh = reg.begin_pick(1, "b", LibraryAccess::Play).expect("pick");
+    let before = reg.snapshot();
+    drop(stale);
+    assert_eq!(reg.snapshot(), before);
+    fresh.confirm_failure().expect("cleanup");
+}
+
+#[test]
+fn concurrent_switches_race_for_the_same_profile() {
+    let profiles = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "shared"];
+    let consoles: Vec<u32> = (1..=8).collect();
+    for round in 0..200 {
+        let reg = SessionRegistry::new(&test_config(&profiles, &consoles));
+        for console in 1..=8u32 {
+            let profile = profiles[(console - 1) as usize];
+            reg.begin_pick(console, profile, LibraryAccess::Play)
+                .expect("setup pick")
+                .confirm_success()
+                .expect("setup confirm");
+        }
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for console in 1..=8u32 {
+            let reg = reg.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                let result = reg.begin_switch(console, "shared", LibraryAccess::Play);
+                (console, result)
+            }));
+        }
+        let mut winners = Vec::new();
+        for handle in handles {
+            let (console, result) = handle.join().expect("thread");
+            match result {
+                Ok(ticket) => winners.push((console, ticket)),
+                Err(err) => assert!(
+                    matches!(&err, RegistryError::ProfileInUse { profile, .. } if profile == "shared"),
+                    "round {round}: unexpected error {err}"
+                ),
+            }
+        }
+        assert_eq!(
+            winners.len(),
+            1,
+            "round {round}: winning consoles {:?}",
+            winners
+                .iter()
+                .map(|(console, _)| *console)
+                .collect::<Vec<_>>()
+        );
+        let (winner_console, ticket) = winners.remove(0);
+        assert_eq!(
+            session_state(&reg, winner_console),
+            SessionState::Switching {
+                old: held(profiles[(winner_console - 1) as usize], LibraryAccess::Play),
+                new: held("shared", LibraryAccess::Play),
+            },
+            "round {round}"
+        );
+        assert_eq!(
+            profile_state(&reg, "shared"),
+            ProfileState::InUse {
+                console: winner_console
+            },
+            "round {round}"
+        );
+        let snap = reg.snapshot();
+        assert!(
+            snap.profiles
+                .iter()
+                .all(|entry| !matches!(entry.state, ProfileState::Conflict { .. })),
+            "round {round}: profile conflict in snapshot: {:?}",
+            snap.profiles
+        );
+        drop(ticket);
+    }
+}
+
+#[test]
+fn rebuild_duplicate_update_never_lists_own_console() {
+    let reg = SessionRegistry::new(&test_config(&["a", "b"], &[1, 2]));
+    let conflicts = reg.rebuild(vec![
+        ObservedSession {
+            console: 1,
+            profile: "a".to_string(),
+            access: LibraryAccess::Update,
+        },
+        ObservedSession {
+            console: 1,
+            profile: "a".to_string(),
+            access: LibraryAccess::Update,
+        },
+    ]);
+    assert_eq!(
+        conflicts,
+        vec![RebuildConflict::DuplicateConsole { console: 1 }]
+    );
+    assert_eq!(
+        session_state(&reg, 1),
+        SessionState::Blocked {
+            held: vec![held("a", LibraryAccess::Update)]
+        }
+    );
+
+    let conflicts = reg.rebuild(vec![
+        ObservedSession {
+            console: 1,
+            profile: "a".to_string(),
+            access: LibraryAccess::Update,
+        },
+        ObservedSession {
+            console: 1,
+            profile: "a".to_string(),
+            access: LibraryAccess::Update,
+        },
+        ObservedSession {
+            console: 2,
+            profile: "b".to_string(),
+            access: LibraryAccess::Play,
+        },
+    ]);
+    assert_eq!(
+        conflicts,
+        vec![
+            RebuildConflict::DuplicateConsole { console: 1 },
+            RebuildConflict::UpdateAlongsideOthers {
+                console: 1,
+                profile: "a".to_string(),
+                others: vec![2],
+            },
+        ]
+    );
+    assert_eq!(
+        session_state(&reg, 1),
+        SessionState::Blocked {
+            held: vec![held("a", LibraryAccess::Update)]
+        }
+    );
+    assert_eq!(
+        session_state(&reg, 2),
+        SessionState::Blocked {
+            held: vec![held("b", LibraryAccess::Play)]
+        }
+    );
+}
+
+#[test]
 fn errors_have_clear_messages() {
     assert_eq!(
         RegistryError::ProfileInUse {

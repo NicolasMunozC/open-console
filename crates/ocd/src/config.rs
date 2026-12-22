@@ -123,8 +123,28 @@ impl Config {
     }
 }
 
+/// Resolve as much of `path` as exists (following symlinks) and append the
+/// remaining components, so a not-yet-existing home under a symlink still
+/// compares equal to its resolved location.
 pub(crate) fn resolved_home(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let mut missing = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(&current) {
+            let mut resolved = canonical;
+            for part in missing.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_os_string());
+                current = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 /// True when one path is strictly inside the other. Equal paths are handled

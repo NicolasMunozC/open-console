@@ -433,6 +433,10 @@ impl SessionRegistry {
     /// involved console is put in a `Blocked` state that holds its profiles
     /// (and library access) so no conflicting pick can succeed. Returns the
     /// conflicts in deterministic order.
+    ///
+    /// Call this before serving requests (at daemon startup): it discards all
+    /// in-flight reservations, and any ticket issued before the call becomes
+    /// stale (`StaleOperation`).
     pub fn rebuild(&self, observed: Vec<ObservedSession>) -> Vec<RebuildConflict> {
         let mut inner = self.lock();
         let mut observed = observed;
@@ -502,7 +506,7 @@ impl SessionRegistry {
                 }
                 let mut others = BTreeSet::new();
                 for (other_index, other) in observed.iter().enumerate() {
-                    if other_index != index {
+                    if other_index != index && other.console != obs.console {
                         others.insert(other.console);
                     }
                 }

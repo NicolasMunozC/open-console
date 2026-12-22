@@ -39,14 +39,18 @@ fn parent_dir(path: &Path) -> Result<&Path, OcdError> {
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), OcdError> {
-    if dir.is_dir() {
-        return Ok(());
-    }
-    if dir.exists() {
-        return Err(OcdError::failure(format!(
-            "config path {} is not a directory",
-            dir.display()
-        )));
+    let not_a_directory =
+        || OcdError::failure(format!("config path {} is not a directory", dir.display()));
+    match fs::metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => return Err(not_a_directory()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(OcdError::failure(format!(
+                "cannot access config path {}: {err}",
+                dir.display()
+            )))
+        }
     }
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -55,12 +59,20 @@ fn ensure_private_dir(dir: &Path) -> Result<(), OcdError> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(dir).map_err(|err| {
-        OcdError::failure(format!(
-            "cannot create config directory {}: {err}",
-            dir.display()
-        ))
-    })?;
+    if let Err(err) = builder.create(dir) {
+        // Another process may have created the directory (or a file) after
+        // the metadata check above; re-check instead of trusting the error.
+        match fs::metadata(dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(not_a_directory()),
+            Err(_) => {
+                return Err(OcdError::failure(format!(
+                    "cannot create config directory {}: {err}",
+                    dir.display()
+                )))
+            }
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

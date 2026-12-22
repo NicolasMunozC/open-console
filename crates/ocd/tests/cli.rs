@@ -658,6 +658,66 @@ port = 49300
 }
 
 #[test]
+fn config_rejects_nested_home_under_symlink_when_missing() {
+    let env = TestEnv::new();
+    let real = env.temp.path().join("real");
+    fs::create_dir_all(&real).unwrap();
+    let link = env.temp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let missing = link.join("missing");
+    let config = format!(
+        "[[profiles]]\nid = \"a\"\nname = \"A\"\nhome = \"{}\"\n\n[[profiles]]\nid = \"b\"\nname = \"B\"\nhome = \"{}\"\n",
+        real.display(),
+        missing.display()
+    );
+    write_config(&env, &config);
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let canonical_real = fs::canonicalize(&real).unwrap();
+    let expected_missing = canonical_real.join("missing");
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: invalid config {}: profiles 'a' and 'b' have nested homes: '{}' and '{}'\n",
+            env.config_path().display(),
+            canonical_real.display(),
+            expected_missing.display()
+        )
+    );
+    assert_eq!(fs::read_to_string(env.config_path()).unwrap(), config);
+}
+
+#[test]
+fn config_path_that_is_not_a_directory_is_a_clear_error() {
+    let env = TestEnv::new();
+    let home = env.profile_home("a");
+    fs::write(env.config_dir(), "not a directory").unwrap();
+    let out = env.ocd(&[
+        "profile",
+        "add",
+        "a",
+        "--name",
+        "Profile A",
+        "--home",
+        arg(&home),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: config path {} is not a directory\n",
+            env.config_dir().display()
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(env.config_dir()).unwrap(),
+        "not a directory"
+    );
+}
+
+#[test]
 fn profile_add_rejects_nested_homes_in_both_directions() {
     let env = TestEnv::new();
     let home_a = env.profile_home("a");
@@ -788,6 +848,11 @@ fn relative_xdg_config_home_is_ignored_and_falls_back_to_home() {
 #[test]
 fn concurrent_profile_add_processes_lose_no_updates() {
     let env = TestEnv::new();
+    assert!(
+        !env.config_dir().exists(),
+        "concurrent writers must start with no config directory"
+    );
+    assert!(!env.config_path().exists());
     let count = 12usize;
     let homes: Vec<_> = (0..count)
         .map(|n| env.profile_home(&format!("p{n}")))
