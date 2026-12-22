@@ -4,8 +4,10 @@
 // instant. Each read(2) result is written immediately (no line buffering), so
 // live lines appear at once and the last line survives EOF. When the cap would
 // be exceeded the file is trimmed to about half the cap, starting at a line
-// start, before the new bytes are appended. Write errors are recorded and the
-// process keeps draining stdin so the writer never blocks or gets SIGPIPE.
+// start when possible (otherwise the newest bytes are kept), before the new
+// bytes are appended. Write errors do not disable logging: the process keeps
+// draining stdin and retries on later data so the writer never blocks or gets
+// SIGPIPE.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -140,6 +142,18 @@ static int move_suffix(int fd, off_t from, off_t len) {
     return 0;
 }
 
+static void keep_newest(uint64_t want, uint64_t total, size_t n,
+                        uint64_t *old_keep, size_t *new_skip) {
+    if (want > total) want = total;
+    if (want <= (uint64_t)n) {
+        *old_keep = 0;
+        *new_skip = (size_t)((uint64_t)n - want);
+    } else {
+        *old_keep = want - (uint64_t)n;
+        *new_skip = 0;
+    }
+}
+
 static int append_chunk(int wfd, int rfd, uint64_t cap,
                         const char *buf, size_t n) {
     if (n == 0) return 0;
@@ -193,17 +207,15 @@ static int append_chunk(int wfd, int rfd, uint64_t cap,
                 }
             }
             if (!found) {
-                old_keep = 0;
-                new_skip = n;
+                keep_newest(keep_target, total, n, &old_keep, &new_skip);
             }
         }
     }
 
     uint64_t new_keep = (uint64_t)n - (uint64_t)new_skip;
     if (old_keep + new_keep > cap) {
-        old_keep = 0;
-        new_skip = n;
-        new_keep = 0;
+        keep_newest(keep_target, total, n, &old_keep, &new_skip);
+        new_keep = (uint64_t)n - (uint64_t)new_skip;
     }
     if (old_keep > 0) {
         uint64_t old_start = sz - old_keep;
@@ -268,7 +280,6 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    int write_failed = 0;
     for (;;) {
         ssize_t n = read(STDIN_FILENO, buf, bufsz);
         if (n < 0) {
@@ -276,8 +287,9 @@ int main(int argc, char **argv) {
             break;
         }
         if (n == 0) break;
-        if (write_failed) continue;
-        if (append_chunk(wfd, rfd, cap, buf, (size_t)n) < 0) write_failed = 1;
+        // A failed write (for example a full disk) must not disable logging
+        // for good; keep draining and retry on the next data.
+        (void)append_chunk(wfd, rfd, cap, buf, (size_t)n);
     }
     free(buf);
     close(rfd);

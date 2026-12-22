@@ -624,6 +624,54 @@ run_ok "$C1" sh -euc '
 '
 pass "log cap CPU use for 20 KB/s is negligible"
 
+# C log helper: a full-disk write error does not disable logging for good;
+# later data is written once space is available again.
+run_ok "$C1" sh -euc '
+    d=/tmp/oc-cap-full-$$
+    mkdir -p "$d/fs"
+    mount -t tmpfs -o size=16k,mode=0700 tmpfs "$d/fs"
+    mkfifo "$d/fs/report.fifo"
+    : > "$d/fs/log"
+    /usr/local/lib/oc-log-cap "$d/fs/log" 8192 < "$d/fs/report.fifo" &
+    p=$!
+    exec 8>"$d/fs/report.fifo"
+    ( dd if=/dev/zero bs=4096 count=1 status=none | tr "\0" a ) >&8
+    for _ in $(seq 1 100); do [ "$(stat -c %s "$d/fs/log")" = 4096 ] && break; sleep 0.01; done
+    [ "$(stat -c %s "$d/fs/log")" = 4096 ] || { echo "initial page not full"; exit 1; }
+    dd if=/dev/zero of="$d/fs/fill" bs=4096 status=none 2>/dev/null || true
+    printf "during-full\n" >&8
+    sleep 0.2
+    kill -0 "$p" 2>/dev/null || { echo "helper exited on full disk"; exit 1; }
+    rm -f "$d/fs/fill"
+    printf "after-free\n" >&8
+    ok=0
+    for _ in $(seq 1 200); do
+        if grep -q "after-free" "$d/fs/log" 2>/dev/null; then ok=1; break; fi
+        sleep 0.01
+    done
+    exec 8>&-
+    wait "$p"
+    umount "$d/fs"
+    [ "$ok" = 1 ] || { echo "log stayed disabled after full disk"; exit 1; }
+    rm -rf "$d"
+'
+pass "log cap retries writes after a full-disk error"
+
+# C log helper: with no newline in the retained data, keep the newest bytes
+# instead of dropping the whole log.
+run_ok "$C1" sh -euc '
+    d=/tmp/oc-cap-nonl-$$
+    mkdir -p "$d"
+    python3 -c "import os; os.write(1, b\"a\" * 1500 + b\"TAILMARK\")" \
+        | /usr/local/lib/oc-log-cap "$d/nonl.log" 1024
+    s=$(stat -c %s "$d/nonl.log")
+    [ "$s" -le 1024 ] && [ "$s" -gt 0 ] || { echo "newline-free log wrong size: $s"; exit 1; }
+    [ "$(tail -c 8 "$d/nonl.log")" = "TAILMARK" ] \
+        || { echo "newest bytes lost: $(tail -c 16 "$d/nonl.log")"; exit 1; }
+    rm -rf "$d"
+'
+pass "log cap keeps newest bytes when retained data has no newline"
+
 # Broker refuses a HOST_DEV that is not devtmpfs with one clear line.
 broker_rc=0
 broker_err=$(podman exec -u 0 -e HOST_DEV=/tmp "$C1" timeout 3 \
@@ -1578,12 +1626,35 @@ wait_log_grep "$PROFILES/a/home/fake-steam.log" 'invoke steam://rungameid/100' \
 podman exec -d -u 0 "$STOP_C" sh -c 'exec flock /run/oc-ctl/lock sleep 30' >/dev/null 2>&1
 sleep 0.3
 t0=$(date +%s)
-timeout 15 podman stop -t 12 "$STOP_C" >/dev/null \
+timeout 25 podman stop -t 20 "$STOP_C" >/dev/null \
     || fail "podman stop with held lock failed or timed out"
 t1=$(date +%s)
-[ $((t1 - t0)) -le 10 ] || fail "stop with held lock exceeded bound (${t0}-${t1}s)"
+[ $((t1 - t0)) -le 20 ] || fail "stop with held lock exceeded bound (${t0}-${t1}s)"
 assert_eq "$(podman inspect -f '{{.State.ExitCode}}' "$STOP_C")" "0" "locked stop did not exit 0"
 pass "podman stop with held helper lock ends 0 within bound (${t0}-${t1}s)"
+
+# Stop during an in-flight launch: the stop helper waits for the launch lock
+# instead of skipping the Steam shutdown.
+podman start "$STOP_C" >/dev/null
+wait_session "$STOP_C"
+run_ok "$STOP_C" oc-profile pick a
+rm -f "$PROFILES/a/home/.oc-test-stubborn"
+touch "$PROFILES/a/home/.oc-test-request-hang"
+: > "$PROFILES/a/home/fake-steam.log"
+podman exec -u 0 "$STOP_C" oc-profile launch steam 100 >"$TMP/launch-stop.out" 2>"$TMP/launch-stop.err" &
+launch_client=$!
+wait_log_grep "$PROFILES/a/home/fake-steam.log" 'invoke steam://rungameid/100' \
+    "launch during stop did not reach the Steam request"
+t0=$(date +%s)
+timeout 45 podman stop -t 40 "$STOP_C" >/dev/null \
+    || fail "podman stop during launch failed or timed out"
+t1=$(date +%s)
+wait "$launch_client" 2>/dev/null || true
+rm -f "$PROFILES/a/home/.oc-test-request-hang"
+assert_grep "$(cat "$PROFILES/a/home/fake-steam.log" 2>/dev/null || true)" 'invoke -shutdown' \
+    "stop during launch skipped Steam shutdown"
+assert_eq "$(podman inspect -f '{{.State.ExitCode}}' "$STOP_C")" "0" "stop during launch did not exit 0"
+pass "podman stop during launch outwaits the lock and shuts Steam down (${t0}-${t1}s)"
 
 # Requested INT stop exits 0 (TERM is covered by the P3 stop above).
 podman kill --signal INT "$C1" >/dev/null
