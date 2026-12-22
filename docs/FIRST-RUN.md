@@ -1,0 +1,440 @@
+# First run on the PC (T5f)
+
+The first real run of the Open Console product on the PC, done by its owner
+(Nicolas). It installs `ocd` as a systemd user service, starts one remote
+console from the console image, streams it with Moonlight, picks profile A or B
+(the two Steam accounts signed in during phase 0), launches a game from the
+terminal, switches profile and stops everything.
+
+What this test proves (specs covered: **S1**, **S2** partially, **S6**, **S8**,
+**S9**):
+
+- the daemon runs as a systemd user service, survives a restart without killing
+  consoles, and rebuilds its state from the running container;
+- a console is an isolated session (video, audio, gamepads) that the desktop
+  does not notice: no window, no input, no audio on the PC desktop;
+- profiles A and B from phase 0 are registered in place and can play a game
+  inside the console, each with its own account, saves and Steam layer;
+- the real Steam library is **never written** by a console: it is mounted
+  read-only into the console and the game files are read-only inside profiles.
+
+What this test does **not** cover yet: the in-console launcher (T6, so games are
+launched from the terminal here), the automatic firewall/mDNS helper (T8, so the
+ufw rules and the manual IP in Moonlight are step d/e), and the one-hour TV run
+(T7). Nothing here writes to the real Steam library
+(`~/.local/share/Steam/steamapps`) and nothing runs the host's `steam`.
+
+Commands are run from the repository root unless said otherwise. `ocd` is
+`~/.local/bin/ocd` after step b (if your `PATH` does not include
+`~/.local/bin`, use the full path).
+
+## a. Host preparation (once, needs sudo)
+
+This creates the eight console input groups and installs the udev rule that
+keeps each console's virtual gamepad off the desktop. Agents never run this:
+you do.
+
+Check rootless Podman's subgid range first (expected: `<user>:100000:65536`):
+
+```sh
+grep "^$USER:" /etc/subgid
+```
+
+Run from the repository root:
+
+```sh
+sudo groupadd -r -g 102010 oc-console-1
+sudo groupadd -r -g 102011 oc-console-2
+sudo groupadd -r -g 102012 oc-console-3
+sudo groupadd -r -g 102013 oc-console-4
+sudo groupadd -r -g 102014 oc-console-5
+sudo groupadd -r -g 102015 oc-console-6
+sudo groupadd -r -g 102016 oc-console-7
+sudo groupadd -r -g 102017 oc-console-8
+
+sudo install -m 644 images/console/host/72-open-console-console-input.rules /etc/udev/rules.d/
+sudo udevadm control --reload
+```
+
+The udev file name must sort **before** the phase-0 spike rule
+(`72-open-console-slot-input.rules`); keep it as is. The spike rule file is not
+replaced or removed.
+
+Check:
+
+```sh
+getent group oc-console-1 oc-console-2 oc-console-3 oc-console-4 \
+    oc-console-5 oc-console-6 oc-console-7 oc-console-8
+cmp images/console/host/72-open-console-console-input.rules \
+    /etc/udev/rules.d/72-open-console-console-input.rules
+test -f /etc/udev/rules.d/72-open-console-slot-input.rules && echo "spike rule kept"
+```
+
+Expected: eight `oc-console-N:x:102010..102017:` lines, `cmp` silent (identical)
+and `spike rule kept`. If `groupadd` says the group exists, check with
+`getent group oc-console-1` that its gid is the one above before continuing
+(`gid` mismatch makes `ocd console start 1` fail with a mapping error).
+
+To undo this later (the spike rule file stays):
+
+```sh
+sudo rm /etc/udev/rules.d/72-open-console-console-input.rules
+sudo udevadm control --reload
+sudo groupdel oc-console-1
+sudo groupdel oc-console-2
+sudo groupdel oc-console-3
+sudo groupdel oc-console-4
+sudo groupdel oc-console-5
+sudo groupdel oc-console-6
+sudo groupdel oc-console-7
+sudo groupdel oc-console-8
+```
+
+## b. Build the image and `ocd`, install the binary and the service
+
+```sh
+podman build -t localhost/open-console:dev images/console
+cargo build --release -p ocd
+install -Dm755 target/release/ocd ~/.local/bin/ocd
+install -Dm644 packaging/systemd/ocd.service ~/.config/systemd/user/ocd.service
+systemctl --user daemon-reload
+systemd-analyze --user verify ~/.config/systemd/user/ocd.service   # silent if fine
+systemctl --user enable --now ocd.service
+```
+
+Check:
+
+```sh
+~/.local/bin/ocd --version          # ocd 0.1.0
+systemctl --user is-active ocd.service   # active
+~/.local/bin/ocd status
+```
+
+Expected `status` output (no profiles or consoles yet):
+
+```text
+ready	yes
+version	0.1.0
+```
+
+If it fails:
+
+- `~/.local/bin/ocd: No such file or directory`: step `cargo build --release -p ocd`
+  was not run or failed; `install` needs the file `target/release/ocd`.
+- `systemd-analyze` complains about an unknown directive: your systemd is too
+  old for `RestartSteps`/`RestartMaxDelaySec` (needs 254+); report it.
+- `systemctl --user is-active` is `failed`: `systemctl --user status ocd.service`
+  and `journalctl --user -u ocd.service -n 50 --no-pager`. A common cause is
+  another `ocd serve` already running for this user
+  (`ocd: another ocd daemon is already running for this user`); stop it and
+  `systemctl --user start ocd.service`.
+
+The unit uses `KillMode=process` on purpose: stopping or restarting the daemon
+must not take running consoles down (the container's `conmon` process lives in
+the service's cgroup). You will check that in step f.
+
+## c. Register profiles A and B in place, create console 1
+
+The two phase-0 profiles are the Steam homes under `spikes/.state`. They hold
+the signed-in accounts: `ocd` registers them **in place** (never copies, moves
+or writes to them), and they must not be deleted or shared.
+
+Before registering, make sure no phase-0 spike slot is still running with those
+homes:
+
+```sh
+podman ps -a --format '{{.Names}}' | grep -E 'oc-(probe|slot-spike|moonlight-probe|lib-owner)' || echo "no spike containers"
+```
+
+Expected: `no spike containers`. If something is listed, stop that spike first
+from its own `spikes/0X-…` directory (`./run.sh down p`/`q`, see its README).
+
+Register both profiles (absolute paths; `$PWD` is the repository root):
+
+```sh
+ocd profile add a --name "Profile A" --home "$PWD/spikes/.state/steam-a/home"
+ocd profile add b --name "Profile B" --home "$PWD/spikes/.state/steam-b/home"
+ocd profile list
+```
+
+Expected:
+
+```text
+added profile 'a'
+added profile 'b'
+a	Profile A	<repo>/spikes/.state/steam-a/home
+b	Profile B	<repo>/spikes/.state/steam-b/home
+```
+
+Then create the first console. Its Sunshine base port is fixed at creation
+(`28989 + 100*(n-1)`) and never changes:
+
+```sh
+ocd console add
+ocd console list
+ocd status
+```
+
+Expected:
+
+```text
+added console 1 (port 28989): Open Console 1
+1	Open Console 1	28989
+```
+
+Use `ocd console add --name "TV comedor"` if you want a different display name:
+it is the Sunshine host name in Moonlight and the `en uso en <nombre>` text
+when the profile is in use elsewhere. The port does not depend on the name.
+
+If it fails:
+
+- `ocd: profile 'a' home does not exist or is not a directory: …`: run the
+  command from the repository root, or use the real absolute path.
+- `ocd: invalid config …`: the home overlaps `$HOME`, the library, the config
+  or the data directory; report the message.
+- `console 1 skipped: port … is busy`: another process holds a port of the
+  block 28984–29010. Find it with `ss -ltnup | grep -E '2898|2899|2900|2901'`
+  and stop that process (or report it).
+
+## d. Firewall with ufw (until T8)
+
+`ufw` is active on this host and must allow the console's ports from your local
+subnet only. The console publishes (base 28989, see
+`crates/ocd/src/runtime.rs`) exactly:
+
+| Port | Protocol | Purpose |
+| --- | --- | --- |
+| 28984 | TCP | Sunshine HTTPS pairing (`base-5`) |
+| 28989 | TCP | Sunshine HTTP, the port Moonlight connects to (`base`) |
+| 29010 | TCP | Sunshine RTSP (`base+21`) |
+| 28998, 28999, 29000, 29002 | UDP | Sunshine video/control/audio (`base+9`, `+10`, `+11`, `+13`) |
+
+`28990` (Sunshine web UI, `base+1`) is published on `127.0.0.1` only and must
+**never** be opened in the firewall.
+
+Find your local subnet (for example `192.168.1.0/24`) from:
+
+```sh
+ip -4 -o addr show scope global
+```
+
+Then, replacing `192.168.1.0/24` with your subnet:
+
+```sh
+LAN=192.168.1.0/24
+for p in 28984 28989 29010; do
+    sudo ufw allow from "$LAN" to any port "$p" proto tcp comment 'open-console console 1'
+done
+for p in 28998 28999 29000 29002; do
+    sudo ufw allow from "$LAN" to any port "$p" proto udp comment 'open-console console 1'
+done
+sudo ufw status numbered
+```
+
+Expected: seven new `ALLOW IN` rules from your subnet with the comment
+`open-console console 1` (three `tcp`, four `udp`), and no rule for 28990.
+T8 will replace these manual rules with the `oc-firewall` helper.
+
+To remove them (repeat `status numbered` after each delete, numbers shift):
+
+```sh
+sudo ufw status numbered
+sudo ufw delete <number>
+```
+
+Also remove the old spike rule still open for the phase-0 base port 49289
+(block 49284–49310, TCP and UDP, for your subnet):
+
+```sh
+sudo ufw status numbered | grep -E '4928[0-9]|4929[0-9]|4930[0-9]|49310'
+```
+
+Delete each matching line by its number with `sudo ufw delete <number>`. The
+product no longer uses those ports; leaving them open is unnecessary exposure.
+
+## e. Start the console, open the Sunshine web UI, pair Moonlight
+
+```sh
+ocd console start 1
+ocd status
+podman ps --filter label=open-console.console=1 --format '{{.Names}} {{.Status}}'
+```
+
+Expected: `started console 1` (up to ~30 s), then `ocd status` shows
+
+```text
+console	1	Open Console 1	28989	running	idle
+```
+
+and Podman lists `open-console-1 Up …`.
+
+If it fails, the message names the cause:
+
+- `host group 'oc-console-1' for console 1 not found in '/etc/group'; run the one-time host setup in images/console/host/README.md`
+  → step a;
+- `host group 'oc-console-1' … cannot be mapped for user … through '/etc/subgid'`
+  → check step a's `grep "^$USER:" /etc/subgid`;
+- `container image 'localhost/open-console:dev' not found; build it with: podman build -t localhost/open-console:dev images/console`
+  → step b;
+- `console 1 cannot start: port … is busy on the host` → see step c;
+- `uhid device missing: '/dev/uhid'` → the host kernel has no `uhid` module;
+  report it.
+
+Read the console's generated Sunshine web UI password (username is `slot`; the
+password is a random 48-hex string, stored `0600`, never printed in logs, never
+share it):
+
+```sh
+cat "${XDG_DATA_HOME:-$HOME/.local/share}/open-console/consoles/1/session/sunshine-web-password"
+```
+
+Open the web UI in a browser on the PC at **`https://127.0.0.1:28990/`**
+(not `https://localhost:28990/`: `localhost` resolves to IPv6 and the console's
+network forwards IPv4 only). Accept the self-signed certificate warning and log
+in as `slot` with that password.
+
+Pair Moonlight (phone or other client on the same LAN):
+
+1. Add the PC manually as `<PC LAN IP>:28989` (the base port; not 28990).
+2. Moonlight shows a 4-digit PIN.
+3. On the PC, open **`https://127.0.0.1:28990/pin`** and enter the PIN. Open
+   the PIN page *before* asking Moonlight for the PIN; if Moonlight closes on
+   tap (known Android quirk), force-stop Moonlight, delete the PC entry, restart
+   the stream and try again.
+4. Moonlight now lists the host (`Open Console 1`) with the app
+   `Open Console`.
+
+Connect to the app. Expected: a stream of the console session — an empty dark
+desktop for now, because the in-session launcher is T6. The console has no mDNS
+until T8, so it will not appear automatically in Moonlight; adding it by IP and
+port is the documented path. `Failed to create client: Daemon not running` in
+the Sunshine log (no Avahi inside the console) is expected and harmless.
+
+Keep the stream connected for the next step.
+
+## f. Pick a profile, launch a game, check, switch, release, stop
+
+List the installed games (read from the PC's library, read-only):
+
+```sh
+ocd games
+```
+
+Each line is `source`, `id` (Steam appid) and `name`, for example
+`steam	332310	LEGO Worlds`.
+
+Pick profile A in console 1 and launch a game that account owns:
+
+```sh
+ocd session pick 1 a
+ocd session launch 1 steam 332310
+ocd status
+```
+
+Expected: `picked profile 'a' for console 1`, then
+`launched steam:332310 in console 1`; `ocd status` shows the profile `in_use`
+and the console session `active`. In the stream, Steam starts in the console
+(Big Picture, already signed in as the phase-0 account of profile A) and then
+the game starts. `session launch` succeeding means the request was handed to
+Steam, not that the game already rendered; give it a minute.
+
+Check:
+
+- **Gamepad:** connect the Moonlight on-screen gamepad (or a controller on the
+  client) and use it in Steam and in the game. The PC desktop must not react:
+  no movement, no clicks, no controller input.
+- **Sound:** game audio must come out on the Moonlight client, not on the PC.
+  Audio playing on the PC desktop must keep playing on the PC.
+- **Desktop untouched:** no window appears on the PC desktop, the PC screen,
+  keyboard, mouse and audio stay as they were. The real library is mounted
+  read-only into the console, so no file in `~/.local/share/Steam/steamapps`
+  changes.
+
+Daemon restart (the unit property):
+
+```sh
+systemctl --user restart ocd.service
+podman ps --filter label=open-console.console=1 --format '{{.Names}} {{.Status}}'
+ocd status
+```
+
+Expected: the stream keeps playing, `open-console-1` is still `Up`, and after
+the restart `ocd status` shows console 1 still running with the same session.
+(A restarted daemon rebuilds its state from the running container; the console
+is never killed with the unit.)
+
+Switch profile (release, then pick; the stream and Sunshine stay up):
+
+```sh
+ocd session release 1
+ocd session pick 1 b
+ocd session launch 1 steam 332310
+```
+
+Expected: `released console 1` (Steam is asked to shut down, up to 20 s),
+`picked profile 'b' for console 1`, then the launch line. In the stream Steam
+from profile A disappears and profile B's Steam appears when launched. Picking
+while another profile is still active fails with
+`ocd: console 1 already has a session; release it first`: release first (the
+in-console switch is T6). If profile B does not own the game, Steam will not
+launch it (licences are per account); launch a game B owns.
+
+Stop:
+
+```sh
+ocd session release 1
+ocd console stop 1
+podman ps --filter label=open-console.console=1
+```
+
+Expected: `released console 1`, `stopped console 1`, and Podman lists nothing:
+the container `open-console-1` is removed. `ocd status` shows console 1
+`stopped`.
+
+## g. What to report back
+
+Send back, in your own words (results, not files):
+
+1. Step a: `getent group oc-console-1 … oc-console-8` and `cmp` result; whether
+   the spike rule was kept.
+2. Step b: `ocd --version`; `systemctl --user status ocd.service` state;
+   `ocd status` output after enabling the unit.
+3. Step c: output of `ocd profile list` and `ocd console list`; any message from
+   `profile add` or `console add`.
+4. Step d: the `ufw status numbered` lines for the seven new rules and whether
+   an old 49289 rule was found and removed (no screenshots with your IP).
+5. Step e: `ocd console start 1` result; web UI login worked? pairing worked?
+   stream video worked (and its quality/latency impression)?
+6. Step f: which game and which profile (A and B); gamepad worked in Steam and
+   in the game? sound on the client and PC desktop audio untouched? desktop
+   unaffected? daemon restart kept the stream? profile switch worked? stop
+   removed the container?
+7. Anything that looked wrong, with the exact command and the exact message.
+
+Never send: the Sunshine web password, the pairing PIN, your LAN IP or device
+names, SteamIDs or account names, or your `config.toml`.
+
+When something fails, run these and send only what is needed (redact first):
+
+```sh
+ocd status
+ocd console recheck 1
+systemctl --user status ocd.service --no-pager
+journalctl --user -u ocd.service -n 100 --no-pager
+podman ps -a --filter label=open-console.console=1
+podman logs --tail 80 open-console-1
+ls -l "${XDG_DATA_HOME:-$HOME/.local/share}/open-console/consoles/1/session/logs/"
+tail -n 60 "${XDG_DATA_HOME:-$HOME/.local/share}/open-console/consoles/1/session/logs/sunshine.log"
+podman exec -u 0 open-console-1 cat /run/oc-ctl/profile.log
+```
+
+- `podman logs` shows the console's own startup/session lines and the profile
+  helper's lines; it is lost when the container is removed, so capture it
+  before `ocd console stop 1`.
+- The session logs (`sunshine.log`, `labwc.log`, `pipewire*.log`) are under
+  `session/logs/` in the console's state directory.
+- Steam logs inside a profile home (`…/home/.local/state/open-console/steam.log`
+  and `…/home/.local/share/Steam/logs/`) can contain your SteamID and account
+  name: read them on the PC, but redact those and any IP before sharing.
+- Never print or paste the contents of
+  `consoles/1/session/sunshine-web-password`.

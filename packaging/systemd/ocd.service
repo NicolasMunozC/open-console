@@ -1,0 +1,59 @@
+# Open Console daemon (`ocd serve`) as a systemd user service (T5f, S9).
+#
+# Install and first run: docs/FIRST-RUN.md. The unit expects the release
+# binary at ~/.local/bin/ocd, the console image localhost/open-console:dev and
+# the config at ~/.config/open-console/config.toml (see docs/CONFIG.md).
+
+[Unit]
+Description=Open Console daemon (ocd serve)
+After=default.target
+
+# Sane start limits: if the daemon keeps failing right after start (podman not
+# answering, invalid config, another daemon for this user), stop retrying after
+# 5 attempts in 2 minutes and leave the unit failed instead of looping forever.
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# `ocd` shells out to `podman` and `id`; do not depend on the login shell PATH.
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=%h/.local/bin/ocd serve
+
+# A console must survive a restart or a stop of the daemon: `ocd serve` starts
+# consoles with `podman run -d`, and a restarted daemon rebuilds its state from
+# the still-running containers (docs/API.md). The default KillMode=control-group
+# sends SIGTERM/SIGKILL to every process in this service's cgroup, and the
+# conmon/monitor processes of the started containers can still be in it, so
+# stopping the unit could take the consoles down. KillMode=process signals only
+# the main process (`ocd serve`); conmon and the containers keep running.
+# KillMode=mixed is not enough: after TimeoutStopSec it still signals the whole
+# cgroup. `ocd serve` stops cleanly on SIGTERM and removes its sockets; its
+# `podman events` child dies with it.
+KillMode=process
+TimeoutStopSec=15
+
+# Restart on failure with exponential backoff (2 s, 6 s, 18 s, capped at 30 s),
+# bounded by the start limits above.
+Restart=on-failure
+RestartSec=2
+RestartSteps=3
+RestartMaxDelaySec=30
+
+# No sandboxing directives on purpose: rootless podman cannot work inside them.
+# Do not add any of these:
+#   NoNewPrivileges=yes        -> setuid newuidmap/newgidmap cannot gain caps;
+#                                 keep-id and /etc/subgid mapping fail
+#   RestrictNamespaces=yes     -> podman cannot create user/mount namespaces
+#   PrivateUsers=yes           -> nested rootless user namespace setup breaks
+#   ProtectHome=yes / ProtectSystem=strict
+#                              -> no access to ~/.local/share/containers,
+#                                 ~/.local/share/open-console or profile homes
+#   ProtectControlGroups=yes / ProtectKernelTunables=yes
+#                              -> cgroup and namespace setup fails
+#   MemoryDenyWriteExecute=yes / SystemCallFilter=...
+#                              -> crun/runc and pressure-vessel break
+#   PrivateTmp=yes             -> hides /tmp sockets some GPU/CDI paths use
+
+[Install]
+WantedBy=default.target
