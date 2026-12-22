@@ -87,15 +87,18 @@ Before the first successful rebuild, additions are accepted and removals or chan
 
 `XDG_RUNTIME_DIR` itself must exist as a directory owned by the current user with mode `0700` (not accessible by group or others); `ocd` refuses it otherwise. A second daemon for the same runtime directory fails with `another ocd daemon is already running for this user`. At a socket path only an existing socket owned by the current user that is dead (`ECONNREFUSED`) is replaced after taking the lock; a regular file, symlink, directory, foreign socket or live socket is an error and is left untouched. `SIGTERM`/`SIGINT` stop the daemon cleanly and leave console containers running.
 
-The daemon runs at most one operation per console at a time (admin, slot and background recheck): a concurrent request gets `409 console_busy`, background recheck skips busy consoles, the blocking thread pool is bounded to `32` threads, and read routes never wait on an operation. WebSocket messages and frames are limited to `1024` bytes; larger sends close the client. Events are published when a reservation is taken and when it ends, whatever the outcome; a slot receives library warnings only for its own console.
+The daemon runs at most one operation per console at a time (admin, slot and background recheck), with priority: admin start/stop/release wait behind the one running operation (bounded by that operation's timeouts) and block new slot/recheck requests while pending; a slot can delay admin by at most its one running operation; background rechecks give each inspect/status command a 5 s timeout and abort between steps when a user operation is pending. Other busy requests get `409 console_busy`, the blocking thread pool is bounded to `32` threads, and read routes never wait on an operation. Concurrent requests per slot socket are bounded to `8` (excess waits asynchronously); the game-list scan is single-flight, cached (revalidated at most every 2 s by stat of the library directories and `libraryfolders.vdf`, maximum age 30 s), and waiting never occupies a blocking thread. WebSocket messages and frames are limited to `1024` bytes; larger sends close the client. Events are published when a reservation is taken and when it ends, whatever the outcome; a slot receives library warnings only for its own console.
 
-Container death/stop detection is event-driven through one long-lived `podman events --format json --filter label=open-console.console` child, which is restarted with backoff if it ends and killed with the daemon (including `SIGKILL` through a parent-death signal). The periodic safety pass runs every 30 s for `Active` and running idle consoles; `Unknown` consoles use a faster backoff from 2 s up to 30 s. Library change checks read manifests only, at the 30 s pass and after a pick.
+Container death/stop detection is event-driven through one long-lived `podman events --format json --filter label=open-console.console` child, which is restarted with backoff if it ends and killed with the daemon (including `SIGKILL` through a parent-death signal). Promised cleanup/state podman clients (`podman stop`, `rm -f`, `run`, `exec pick/stop`) deliberately survive daemon death and finish on their own (bounded by `-t` or the helper timeout, never looping) so a stop is not left stuck in `stopping`; short reads, `exec status`, `exec launch` and the events stream are killed with the daemon. The periodic safety pass runs every 30 s for `Active` and running idle consoles; `Unknown` consoles use a faster backoff from 2 s up to 30 s. Library change checks read manifests only, at the 30 s pass and after a pick.
 
 The following test/development overrides are honored only in debug builds (`cargo test`/`cargo build`); release binaries ignore every `OCD_*` variable and use the defaults:
 
 | Variable | Meaning (debug/test builds only) |
 | --- | --- |
 | `OCD_RECHECK_INTERVAL_MS` | Slow safety recheck interval in ms (default `30000`, minimum `10`; a short value also shortens the first `Unknown` retry) |
+| `OCD_BACKGROUND_TIMEOUT_MS` | Background recheck inspect/status command timeout in ms (default `5000`, minimum `20`) |
+| `OCD_GAMES_CACHE_TTL_MS` | Games library cache validation interval in ms (default `2000`, minimum `10`) |
+| `OCD_GAMES_CACHE_MAX_AGE_MS` | Maximum games cache age in ms before a rescan (default `30000`, minimum `10`) |
 | `OCD_EVENTS_BACKOFF_MS` | Initial `podman events` restart backoff in ms (default `250`, minimum `10`) |
 | `OCD_REBUILD_BACKOFF_MS` | Initial rebuild retry backoff in ms (default `100`, minimum `10`) |
 | `OCD_READ_TIMEOUT_MS` | Request read timeout in ms (default `5000`, minimum `20`) |
@@ -107,6 +110,7 @@ The following test/development overrides are honored only in debug builds (`carg
 | `OCD_LIB32_BINDS` | Colon-separated 32-bit library binds (`""` disables discovery) |
 | `OCD_INSTANCE_ID`, `OCD_PORT_PROBE=free` | Deterministic instance id / port probe for tests |
 | `OCD_IP_LOCAL_PORT_RANGE_FILE` | Override path of `/proc/sys/net/ipv4/ip_local_port_range` for tests |
+| `OCD_TEST_LIBRARY_SCAN_DELAY_MS` | Artificial delay in the game-list scan for single-flight/flood tests |
 
 ## Commands
 

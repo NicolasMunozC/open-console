@@ -7,6 +7,7 @@ mod config;
 mod console;
 mod daemon;
 mod error;
+mod games;
 mod library;
 mod orchestrator;
 mod profile;
@@ -30,6 +31,7 @@ pub use console::{
 };
 pub use daemon::run_serve;
 pub use error::OcdError;
+pub use games::GamesCache;
 pub use library::{LibraryChangeWarning, LibrarySnapshot, LibraryWarning};
 pub use orchestrator::{
     GameSource, Orchestrator, OrchestratorError, RebuildReport, RecheckOutcome,

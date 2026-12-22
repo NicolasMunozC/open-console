@@ -507,6 +507,20 @@ impl TestDaemon {
             .unwrap_or(0)
     }
 
+    fn cpu_ticks(&self) -> u64 {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", self.pid())).unwrap();
+        let rest = &stat[stat.rfind(')').unwrap() + 2..];
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        (11..=14)
+            .map(|index| fields[index].parse::<u64>().unwrap())
+            .sum()
+    }
+
+    fn cpu_time(&self) -> Duration {
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
+        Duration::from_secs_f64(self.cpu_ticks() as f64 / hz as f64)
+    }
+
     fn rss_kb(&self) -> usize {
         let status = fs::read_to_string(format!("/proc/{}/status", self.pid())).unwrap();
         status
@@ -651,9 +665,21 @@ impl TestDaemon {
     fn kill(&mut self) {
         if let Some(mut child) = self.child.take() {
             let pid = child.id();
+            let tracked = child_pids_of(pid);
             kill_process_tree(pid, libc::SIGKILL);
             let _ = child.kill();
             let _ = child.wait();
+            for _ in 0..100 {
+                if tracked.iter().all(|p| TestDaemon::dead_pid(*p)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for p in &tracked {
+                unsafe {
+                    libc::kill(*p as i32, libc::SIGKILL);
+                }
+            }
         }
         self.cleanup_orphans();
     }
@@ -2590,5 +2616,376 @@ fn killed_daemon_ends_gated_fake_podman_child() {
         TestDaemon::dead_pid(events_pid)
             && tracked.iter().all(|child| TestDaemon::dead_pid(*child))
             && processes_with_cmdline_containing(&needle).is_empty()
+    });
+}
+
+#[test]
+fn admin_stop_waits_for_slot_operation_and_slot_gets_busy_while_pending() {
+    let mut f = TestDaemon::new();
+    f.start();
+    f.start_console(1);
+    f.pick(1, "a");
+    f.fake.set("oc-profile.launch.gate", "1");
+    let slot_socket = f.world.slot_socket(1);
+    let launch_handle = thread::spawn(move || {
+        unix_request(
+            &slot_socket,
+            "POST",
+            "/session/launch",
+            Some(r#"{"source":"steam","id":"100"}"#),
+        )
+        .expect("slot launch")
+    });
+    wait_for_path(&f.fake.control.join("oc-profile.launch.started"));
+
+    let admin_socket = f.world.admin_socket();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stop_handle = thread::spawn(move || {
+        let response = unix_request(&admin_socket, "POST", "/consoles/1/stop", None);
+        tx.send(response).unwrap();
+    });
+    match rx.recv_timeout(Duration::from_millis(250)) {
+        Ok(response) => panic!(
+            "admin stop did not wait for the running operation: {:?}",
+            response.map(|r| (r.status, r.body))
+        ),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        Err(other) => panic!("stop thread failed: {other:?}"),
+    }
+    let response = unix_request_timeout(
+        &f.world.slot_socket(1),
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"steam","id":"100"}"#),
+        Duration::from_secs(2),
+    )
+    .expect("slot request while admin pending");
+    assert_error(&response, 409, "console_busy");
+    let response = unix_request_timeout(
+        &f.world.admin_socket(),
+        "POST",
+        "/consoles/1/recheck",
+        None,
+        Duration::from_secs(2),
+    )
+    .expect("recheck while admin pending");
+    assert_error(&response, 409, "console_busy");
+
+    f.fake.clear("oc-profile.launch.gate");
+    let launch_response = launch_handle.join().unwrap();
+    assert_eq!(launch_response.status, 200, "{}", launch_response.body);
+    let stop_response = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("admin stop completion")
+        .expect("admin stop request");
+    assert_eq!(stop_response.status, 200, "{}", stop_response.body);
+    stop_handle.join().unwrap();
+    assert_eq!(
+        f.admin("GET", "/consoles", None).json()["consoles"][0]["running"],
+        false
+    );
+}
+
+#[test]
+fn admin_release_waits_for_slot_operation() {
+    let mut f = TestDaemon::new();
+    f.start();
+    f.start_console(1);
+    f.pick(1, "a");
+    f.fake.set("oc-profile.launch.gate", "1");
+    let slot_socket = f.world.slot_socket(1);
+    let launch_handle = thread::spawn(move || {
+        unix_request(
+            &slot_socket,
+            "POST",
+            "/session/launch",
+            Some(r#"{"source":"steam","id":"100"}"#),
+        )
+        .expect("slot launch")
+    });
+    wait_for_path(&f.fake.control.join("oc-profile.launch.started"));
+    let admin_socket = f.world.admin_socket();
+    let release_handle = thread::spawn(move || {
+        unix_request(&admin_socket, "DELETE", "/consoles/1/profile", None).expect("admin release")
+    });
+    let opened = Instant::now();
+    while opened.elapsed() < Duration::from_millis(150) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f.fake.clear("oc-profile.launch.gate");
+    let launch_response = launch_handle.join().unwrap();
+    assert_eq!(launch_response.status, 200, "{}", launch_response.body);
+    let release_response = release_handle.join().unwrap();
+    assert_eq!(release_response.status, 200, "{}", release_response.body);
+    assert_eq!(f.session_state(1)["state"], "idle");
+}
+
+#[test]
+fn admin_stop_overtakes_hung_background_recheck_after_short_timeout() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "50");
+        cmd.env("OCD_BACKGROUND_TIMEOUT_MS", "250");
+    });
+    f.start_console(1);
+    f.pick(1, "a");
+    f.fake.set("oc-profile.status.gate", "1");
+    wait_for_path(&f.fake.control.join("oc-profile.status.started"));
+    let response = unix_request_timeout(
+        &f.world.admin_socket(),
+        "POST",
+        "/consoles/1/stop",
+        None,
+        Duration::from_secs(5),
+    )
+    .expect("admin stop");
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        f.admin("GET", "/consoles", None).json()["consoles"][0]["running"],
+        false
+    );
+}
+
+#[test]
+fn games_cache_invalidates_cheaply_and_flood_keeps_other_console_pick_fast() {
+    let mut f = TestDaemon::new();
+    for appid in 300..900 {
+        write_manifest(&f.library, appid, &format!("Game {appid}"), 1, 4);
+    }
+    f.start_with(|cmd| {
+        cmd.env("OCD_GAMES_CACHE_TTL_MS", "120");
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+        cmd.env("OCD_TEST_LIBRARY_SCAN_DELAY_MS", "300");
+    });
+    f.start_console(1);
+    f.start_console(2);
+
+    let first = f.slot(1, "GET", "/games", None);
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.json()["games"].as_array().unwrap().len(), 602);
+
+    write_manifest(&f.library, 9001, "Late Game", 1, 4);
+    let immediate = f.slot(1, "GET", "/games", None);
+    assert_eq!(immediate.status, 200, "{}", immediate.body);
+    assert!(
+        !immediate.body.contains("\"9001\""),
+        "games cache should serve the cached list within its TTL: {}",
+        immediate.body
+    );
+    wait_until("games cache invalidates after TTL", || {
+        let response = f.slot(1, "GET", "/games", None);
+        response.status == 200 && response.body.contains("\"9001\"")
+    });
+
+    // Force a slow single-flight scan for the next flood.
+    write_manifest(&f.library, 9002, "Flood Game", 1, 4);
+    let elapsed = Instant::now();
+    while elapsed.elapsed() < Duration::from_millis(160) {
+        std::thread::yield_now();
+    }
+    let cpu_before = f.cpu_time();
+    let barrier = Arc::new(std::sync::Barrier::new(46));
+    let socket = f.world.slot_socket(1);
+    let mut handles = Vec::new();
+    for _ in 0..45 {
+        let barrier = barrier.clone();
+        let socket = socket.clone();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            unix_request_timeout(&socket, "GET", "/games", None, Duration::from_secs(10))
+                .expect("flood games request")
+        }));
+    }
+    barrier.wait();
+    let pick_started = Instant::now();
+    f.pick(2, "b");
+    let pick_elapsed = pick_started.elapsed();
+    let responses: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for response in responses {
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(response.json()["games"].as_array().unwrap().len(), 604);
+    }
+    let cpu_used = f.cpu_time().checked_sub(cpu_before).unwrap_or_default();
+    assert!(
+        pick_elapsed < Duration::from_millis(500),
+        "pick on console 2 was delayed by games flood: {pick_elapsed:?}"
+    );
+    assert!(
+        cpu_used < Duration::from_millis(800),
+        "games flood used too much daemon CPU: {cpu_used:?}"
+    );
+}
+
+#[test]
+fn disconnected_games_waiter_drops_its_wait_without_blocking_others() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_GAMES_CACHE_TTL_MS", "120");
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+        cmd.env("OCD_TEST_LIBRARY_SCAN_DELAY_MS", "200");
+    });
+    let mut stream = UnixStream::connect(f.world.slot_socket(1)).unwrap();
+    stream
+        .write_all(
+            b"GET /games HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+    drop(stream);
+    let response = unix_request_timeout(
+        &f.world.slot_socket(1),
+        "GET",
+        "/games",
+        None,
+        Duration::from_secs(5),
+    )
+    .expect("games after disconnected waiter");
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["games"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn slot_read_route_flood_keeps_other_console_pick_fast() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    f.start_console(2);
+    let mut events = Vec::new();
+    for _ in 0..4 {
+        let mut ws = WsClient::connect(&f.world.slot_socket(1), "/events");
+        let _ = ws.read_json().expect("slot snapshot");
+        events.push(ws);
+    }
+    let cpu_before = f.cpu_time();
+    let barrier = Arc::new(std::sync::Barrier::new(13));
+    let mut handles = Vec::new();
+    for worker in 0..12 {
+        let barrier = barrier.clone();
+        let socket = f.world.slot_socket(1);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            for round in 0..5 {
+                let target = match (worker + round) % 3 {
+                    0 => "/profiles",
+                    1 => "/session",
+                    _ => "/games",
+                };
+                let response =
+                    unix_request_timeout(&socket, "GET", target, None, Duration::from_secs(10))
+                        .expect("slot read request");
+                assert_eq!(response.status, 200, "{target}: {}", response.body);
+            }
+        }));
+    }
+    barrier.wait();
+    let pick_started = Instant::now();
+    f.pick(2, "b");
+    let pick_elapsed = pick_started.elapsed();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    for mut ws in events.drain(..) {
+        let _ = ws.read_json();
+    }
+    let cpu_used = f.cpu_time().checked_sub(cpu_before).unwrap_or_default();
+    assert!(
+        pick_elapsed < Duration::from_millis(700),
+        "pick delayed by slot read flood: {pick_elapsed:?}"
+    );
+    assert!(
+        cpu_used < Duration::from_millis(1000),
+        "read flood used too much CPU: {cpu_used:?}"
+    );
+}
+
+#[test]
+fn killed_daemon_leaves_gated_podman_stop_to_finish_and_new_daemon_handles_it() {
+    let mut f = TestDaemon::new();
+    f.start();
+    f.start_console(1);
+    f.pick(1, "a");
+    f.fake.status_file(
+        "open-console-1",
+        r#"{"profile":"a","running":true,"session_ready":true,"busy":false}"#,
+    );
+    f.fake.set("ps.out", "1\n");
+    f.fake.set("stop.gate", "1");
+    let admin_socket = f.world.admin_socket();
+    let stop_handle = thread::spawn(move || {
+        let _ = unix_request(&admin_socket, "POST", "/consoles/1/stop", None);
+    });
+    wait_for_path(&f.fake.control.join("stop.started"));
+    let stop_pid = fs::read_to_string(f.fake.control.join("stop.pid"))
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    let events_pid = f.events_pid();
+    let daemon_pid = f.pid();
+    f.kill_daemon_only();
+    let _ = stop_handle.join();
+
+    // The events stream must die with the daemon, but `podman stop` must
+    // survive so the container is not left stuck in `stopping`.
+    wait_until("events child died with daemon", || {
+        TestDaemon::dead_pid(events_pid)
+    });
+    assert!(
+        !TestDaemon::dead_pid(stop_pid),
+        "podman stop was killed with the daemon instead of finishing on its own"
+    );
+    assert!(f.fake.control.join("containers/open-console-1").exists());
+
+    // A new daemon started while the stop is still in progress adopts the
+    // running container and its active profile from the labels/status.
+    f.start();
+    let consoles = f.admin("GET", "/consoles", None).json();
+    assert_eq!(consoles["consoles"][0]["running"], true);
+    assert_eq!(consoles["consoles"][0]["session"]["state"], "active");
+    assert_eq!(consoles["consoles"][0]["session"]["profile"], "a");
+    assert!(TestDaemon::dead_pid(daemon_pid));
+
+    // Opening the gate lets the old stop finish by itself and remove the
+    // container; the new daemon's recheck notices the vanished container.
+    fs::remove_file(f.fake.control.join("stop.gate")).unwrap();
+    wait_until("surviving podman stop finished", || {
+        TestDaemon::dead_pid(stop_pid)
+    });
+    wait_until("container removed by surviving stop", || {
+        !f.fake.control.join("containers/open-console-1").exists()
+    });
+    wait_until("new daemon sees vanished console", || {
+        f.admin("GET", "/consoles", None).json()["consoles"][0]["running"] == false
+    });
+    f.start_console(1);
+    assert_eq!(
+        f.admin("GET", "/consoles", None).json()["consoles"][0]["running"],
+        true
+    );
+}
+
+#[test]
+fn games_cache_max_age_sees_in_place_manifest_edit() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_GAMES_CACHE_TTL_MS", "20");
+        cmd.env("OCD_GAMES_CACHE_MAX_AGE_MS", "150");
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    let first = f.slot(1, "GET", "/games", None);
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert!(first.body.contains("Fake Game"), "{}", first.body);
+    write_manifest(&f.library, 100, "Fake Game Renamed", 10, 4);
+    let cached = f.slot(1, "GET", "/games", None);
+    assert_eq!(cached.status, 200, "{}", cached.body);
+    assert!(
+        !cached.body.contains("Renamed"),
+        "in-place edit should stay cached until max age: {}",
+        cached.body
+    );
+    wait_until("max age sees in-place manifest edit", || {
+        let response = f.slot(1, "GET", "/games", None);
+        response.status == 200 && response.body.contains("Fake Game Renamed")
     });
 }

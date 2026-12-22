@@ -59,7 +59,6 @@ maybe_gate() {
     gate_tries=0
     while [ -f "$control/$1.gate" ]; do
       [ -d "$control" ] || exit 1
-      kill -0 "$original_parent" 2>/dev/null || exit 1
       gate_tries=$((gate_tries+1))
       if [ "$gate_tries" -ge 600 ]; then
         printf 'fake podman: gate %s timed out\n' "$1" >&2
@@ -191,6 +190,7 @@ case "$cmd" in
     exit 0
     ;;
   stop)
+    printf '%s\n' "$$" > "$control/stop.pid"
     maybe_gate "stop"
     maybe_sleep "stop"
     arg=""

@@ -38,6 +38,12 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        for _ in 0..20 {
+            if fs::remove_dir_all(&self.path).is_ok() || !self.path.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let _ = fs::remove_dir_all(&self.path);
     }
 }

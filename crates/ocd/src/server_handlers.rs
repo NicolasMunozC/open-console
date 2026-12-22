@@ -7,7 +7,8 @@ use crate::console::{
     remove_console_from_config,
 };
 use crate::daemon::{
-    console_name, read_timeout, DaemonState, EventScope, EventSubscription, MAX_BODY_BYTES,
+    background_command_timeout, console_name, read_timeout, DaemonState, EventScope,
+    EventSubscription, RequestPriority, MAX_BODY_BYTES,
 };
 use crate::error::OcdError;
 use crate::orchestrator::{GameSource, Orchestrator, OrchestratorError, RecheckOutcome};
@@ -187,6 +188,10 @@ pub fn build_slot_router(daemon: Arc<DaemonState>, console: u32) -> Router {
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn(buffer_body))
+        .layer(middleware::from_fn_with_state(
+            ctx.clone(),
+            limit_slot_requests,
+        ))
         .with_state(ctx)
 }
 
@@ -294,6 +299,7 @@ async fn run_orchestrator<T, F>(
     daemon: &Arc<DaemonState>,
     console: u32,
     slot: bool,
+    priority: RequestPriority,
     operation: F,
 ) -> Result<T, ApiError>
 where
@@ -301,7 +307,7 @@ where
     F: FnOnce(Arc<Orchestrator>) -> Result<T, OrchestratorError> + Send + 'static,
 {
     let guard = daemon
-        .acquire_user_console_op(console)
+        .acquire_console_op(console, priority)
         .await
         .ok_or_else(|| {
             ApiError::new(
@@ -344,10 +350,16 @@ async fn admin_start(
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
     let console = parse_console(&n)?;
-    run_orchestrator(&ctx.daemon, console, false, move |orch| {
-        orch.start_console(console)?;
-        Ok(())
-    })
+    run_orchestrator(
+        &ctx.daemon,
+        console,
+        false,
+        RequestPriority::AdminLifecycle,
+        move |orch| {
+            orch.start_console(console)?;
+            Ok(())
+        },
+    )
     .await?;
     Ok(Json(json!({"console": console, "running": true})))
 }
@@ -358,10 +370,16 @@ async fn admin_stop(
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
     let console = parse_console(&n)?;
-    run_orchestrator(&ctx.daemon, console, false, move |orch| {
-        orch.stop_console(console)?;
-        Ok(())
-    })
+    run_orchestrator(
+        &ctx.daemon,
+        console,
+        false,
+        RequestPriority::AdminLifecycle,
+        move |orch| {
+            orch.stop_console(console)?;
+            Ok(())
+        },
+    )
     .await?;
     Ok(Json(json!({"console": console, "running": false})))
 }
@@ -386,10 +404,32 @@ async fn admin_recheck(
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
     let console = parse_console(&n)?;
-    let outcome = run_orchestrator(&ctx.daemon, console, false, move |orch| {
-        orch.recheck_console(console)
+    let guard = ctx.daemon.try_begin_background_op(console).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "console_busy",
+            format!("console {console} is busy with another operation"),
+        )
+    })?;
+    let daemon = ctx.daemon.clone();
+    let publish_daemon = daemon.clone();
+    let orchestrator = daemon.orchestrator.clone();
+    let timeout = background_command_timeout();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let abort = || daemon.has_pending_priority_op(console);
+        orchestrator.recheck_console_background(console, timeout, &abort)
     })
-    .await?;
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "operation task failed",
+        )
+    })?;
+    publish_daemon.publish_state();
+    let outcome = outcome?;
     Ok(Json(recheck_json(console, outcome)))
 }
 
@@ -405,9 +445,13 @@ async fn admin_pick(
         return Err(ApiError::bad_request("profile id must not be empty"));
     }
     let profile = request.profile.clone();
-    let result = run_orchestrator(&ctx.daemon, console, false, move |orch| {
-        orch.pick(console, &profile, crate::registry::LibraryAccess::Play)
-    })
+    let result = run_orchestrator(
+        &ctx.daemon,
+        console,
+        false,
+        RequestPriority::User,
+        move |orch| orch.pick(console, &profile, crate::registry::LibraryAccess::Play),
+    )
     .await;
     ctx.daemon.spawn_library_check();
     result?;
@@ -424,9 +468,13 @@ async fn admin_release(
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
     let console = parse_console(&n)?;
-    run_orchestrator(&ctx.daemon, console, false, move |orch| {
-        orch.release(console)
-    })
+    run_orchestrator(
+        &ctx.daemon,
+        console,
+        false,
+        RequestPriority::AdminLifecycle,
+        move |orch| orch.release(console),
+    )
     .await?;
     Ok(Json(
         json!({"console": console, "profile": null, "state": "idle"}),
@@ -446,9 +494,13 @@ async fn admin_launch(
         return Err(ApiError::bad_request("game id must not be empty"));
     }
     let id = request.id.clone();
-    run_orchestrator(&ctx.daemon, console, false, move |orch| {
-        orch.launch(console, source, &id)
-    })
+    run_orchestrator(
+        &ctx.daemon,
+        console,
+        false,
+        RequestPriority::User,
+        move |orch| orch.launch(console, source, &id),
+    )
     .await?;
     Ok(Json(json!({
         "console": console,
@@ -466,9 +518,13 @@ async fn slot_pick(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, A
         return Err(ApiError::bad_request("profile id must not be empty"));
     }
     let profile = request.profile.clone();
-    let result = run_orchestrator(&ctx.daemon, console, true, move |orch| {
-        orch.pick(console, &profile, crate::registry::LibraryAccess::Play)
-    })
+    let result = run_orchestrator(
+        &ctx.daemon,
+        console,
+        true,
+        RequestPriority::User,
+        move |orch| orch.pick(console, &profile, crate::registry::LibraryAccess::Play),
+    )
     .await;
     ctx.daemon.spawn_library_check();
     result?;
@@ -480,9 +536,13 @@ async fn slot_release(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
     let EventScope::Slot(console) = ctx.scope else {
         return Err(ApiError::not_found("route not found"));
     };
-    run_orchestrator(&ctx.daemon, console, true, move |orch| {
-        orch.release(console)
-    })
+    run_orchestrator(
+        &ctx.daemon,
+        console,
+        true,
+        RequestPriority::User,
+        move |orch| orch.release(console),
+    )
     .await?;
     Ok(Json(json!({"profile": null, "state": "idle"})))
 }
@@ -498,9 +558,13 @@ async fn slot_launch(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>,
         return Err(ApiError::bad_request("game id must not be empty"));
     }
     let id = request.id.clone();
-    run_orchestrator(&ctx.daemon, console, true, move |orch| {
-        orch.launch(console, source, &id)
-    })
+    run_orchestrator(
+        &ctx.daemon,
+        console,
+        true,
+        RequestPriority::User,
+        move |orch| orch.launch(console, source, &id),
+    )
     .await?;
     Ok(Json(json!({
         "launched": {"source": request.source, "id": request.id}
@@ -509,54 +573,40 @@ async fn slot_launch(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>,
 
 async fn games(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
-    let orchestrator = ctx.daemon.orchestrator.clone();
     let slot = matches!(ctx.scope, EventScope::Slot(_));
-    let result = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
-        let config = orchestrator.config_snapshot();
-        let path = config.steamapps_path().map_err(|err| {
+    let games = ctx
+        .daemon
+        .games_cache
+        .get(ctx.daemon.orchestrator.clone())
+        .await
+        .map_err(|message| {
             ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "library_unavailable",
                 if slot {
                     "Steam library is not available".to_string()
                 } else {
-                    err.to_string()
+                    message
                 },
             )
         })?;
-        let listing = oc_steam::scan(&path).map_err(|err| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "library_unavailable",
-                if slot {
-                    "Steam library is not available".to_string()
-                } else {
-                    err.to_string()
-                },
-            )
-        })?;
-        Ok(listing
-            .games
-            .into_iter()
-            .map(|game| {
-                json!({
-                    "source": "steam",
-                    "id": game.appid.to_string(),
-                    "name": game.name,
-                    "fully_installed": game.fully_installed,
-                })
-            })
-            .collect())
-    })
-    .await
-    .map_err(|_| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "games task failed",
+    Ok(Json(json!({"games": (*games).clone()})))
+}
+
+async fn limit_slot_requests(State(ctx): State<Ctx>, request: Request, next: Next) -> Response {
+    let EventScope::Slot(console) = ctx.scope else {
+        return next.run(request).await;
+    };
+    let semaphore = ctx.daemon.slot_request_semaphore(console);
+    let Ok(_permit) = semaphore.acquire_owned().await else {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "daemon_not_ready",
+            "slot request limiter is closed",
         )
-    })?;
-    Ok(Json(json!({"games": result?})))
+        .into_response();
+    };
+    next.run(request).await
 }
 
 async fn run_config_task<T, F>(daemon: &Arc<DaemonState>, operation: F) -> Result<T, ApiError>

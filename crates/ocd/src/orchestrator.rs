@@ -17,6 +17,7 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::Duration;
 
 /// Launch sources are a platform type, not a Steam-only string: adding a
 /// non-Steam launcher (L13) means adding a variant here.
@@ -178,6 +179,12 @@ fn classify_status(status: &ConsoleStatus) -> StatusClass {
         None if status.running => StatusClass::Unknown,
         None => StatusClass::Idle,
     }
+}
+
+fn recheck_aborted() -> OrchestratorError {
+    OrchestratorError::ConfigReload(
+        "recheck aborted because a higher-priority operation is pending".to_string(),
+    )
 }
 
 fn config_is_additions_only(current: &Config, candidate: &Config) -> bool {
@@ -874,9 +881,33 @@ impl Orchestrator {
     /// Re-examine an `Unknown`, `Active` or running idle console, resolving
     /// it once status is conclusive.
     pub fn recheck_console(&self, console: u32) -> Result<RecheckOutcome, OrchestratorError> {
+        self.recheck_console_inner(console, None, &|| false)
+    }
+
+    /// Background variant: each podman inspect/status command is bounded by
+    /// its own short timeout, and `abort` is checked between commands so a
+    /// pending admin/slot operation can skip ahead immediately.
+    pub fn recheck_console_background(
+        &self,
+        console: u32,
+        command_timeout: Duration,
+        abort: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<RecheckOutcome, OrchestratorError> {
+        self.recheck_console_inner(console, Some(command_timeout), abort)
+    }
+
+    fn recheck_console_inner(
+        &self,
+        console: u32,
+        command_timeout: Option<Duration>,
+        abort: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<RecheckOutcome, OrchestratorError> {
         self.begin_operation()?;
         let lock = self.console_lock(console);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if abort() {
+            return Err(recheck_aborted());
+        }
         let snapshot = self.registry.snapshot();
         let state = snapshot
             .sessions
@@ -891,7 +922,7 @@ impl Orchestrator {
         if !was_unknown && !was_active && !was_idle_running {
             return Err(OrchestratorError::ConsoleNotUnknown { console });
         }
-        let entry = match self.reinspect_running_console(console)? {
+        let entry = match self.reinspect_running_console_with(console, command_timeout, abort)? {
             Some(entry) => entry,
             None => {
                 if was_active {
@@ -912,7 +943,16 @@ impl Orchestrator {
             // helper is not running, so avoid the extra helpers/exec calls.
             return Ok(RecheckOutcome::Idle);
         }
-        match self.runtime().status(console, &entry.instance) {
+        if abort() {
+            return Err(recheck_aborted());
+        }
+        let status_result = match command_timeout {
+            Some(timeout) => self
+                .runtime()
+                .status_with_timeout(console, &entry.instance, timeout),
+            None => self.runtime().status(console, &entry.instance),
+        };
+        match status_result {
             Ok(status) => match classify_status(&status) {
                 StatusClass::Unknown => Ok(RecheckOutcome::Unknown),
                 StatusClass::Idle => {
@@ -961,22 +1001,33 @@ impl Orchestrator {
                     Ok(RecheckOutcome::StartFailed { profile })
                 }
             },
-            Err(_) => match self.runtime().container_exists(console) {
-                Ok(false) => {
-                    if was_active {
-                        let ticket = self.registry.begin_release(console)?;
-                        self.notify_state_observer();
-                        ticket.confirm_success()?;
-                    } else if was_unknown {
-                        self.registry
-                            .resolve_unknown(console, None, LibraryAccess::Play)?;
-                    }
-                    self.remove_snapshot(console);
-                    self.lock_state().running.remove(&console);
-                    Ok(RecheckOutcome::Vanished)
+            Err(_) => {
+                if abort() {
+                    return Err(recheck_aborted());
                 }
-                Ok(true) | Err(_) => Ok(RecheckOutcome::Unknown),
-            },
+                let exists = match command_timeout {
+                    Some(timeout) => self
+                        .runtime()
+                        .container_exists_with_timeout(console, timeout),
+                    None => self.runtime().container_exists(console),
+                };
+                match exists {
+                    Ok(false) => {
+                        if was_active {
+                            let ticket = self.registry.begin_release(console)?;
+                            self.notify_state_observer();
+                            ticket.confirm_success()?;
+                        } else if was_unknown {
+                            self.registry
+                                .resolve_unknown(console, None, LibraryAccess::Play)?;
+                        }
+                        self.remove_snapshot(console);
+                        self.lock_state().running.remove(&console);
+                        Ok(RecheckOutcome::Vanished)
+                    }
+                    Ok(true) | Err(_) => Ok(RecheckOutcome::Unknown),
+                }
+            }
         }
     }
 
@@ -1195,7 +1246,23 @@ impl Orchestrator {
         &self,
         console: u32,
     ) -> Result<Option<RunningConsole>, OrchestratorError> {
-        let info = match self.runtime().inspect(console) {
+        self.adopt_running_console_with(console, None, &|| false)
+    }
+
+    fn adopt_running_console_with(
+        &self,
+        console: u32,
+        command_timeout: Option<Duration>,
+        abort: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Option<RunningConsole>, OrchestratorError> {
+        if abort() {
+            return Err(recheck_aborted());
+        }
+        let inspect = match command_timeout {
+            Some(timeout) => self.runtime().inspect_with_timeout(console, timeout),
+            None => self.runtime().inspect(console),
+        };
+        let info = match inspect {
             Ok(Some(info)) => info,
             Ok(None) => {
                 self.lock_state().running.remove(&console);
@@ -1271,11 +1338,13 @@ impl Orchestrator {
         self.resolve_running_entry(console)
     }
 
-    fn reinspect_running_console(
+    fn reinspect_running_console_with(
         &self,
         console: u32,
+        command_timeout: Option<Duration>,
+        abort: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<Option<RunningConsole>, OrchestratorError> {
-        self.adopt_running_console(console)
+        self.adopt_running_console_with(console, command_timeout, abort)
     }
 
     fn ensure_contract_compatible(

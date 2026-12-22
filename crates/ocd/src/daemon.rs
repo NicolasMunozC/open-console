@@ -4,6 +4,7 @@
 use crate::api::ApiError;
 use crate::config::{config_path_from_env, load_config, runtime_dir_from_env, Config};
 use crate::error::OcdError;
+use crate::games::GamesCache;
 use crate::library::LibraryWarning;
 use crate::orchestrator::Orchestrator;
 use crate::registry::{ProfileState, RegistrySnapshot, SessionState};
@@ -13,7 +14,7 @@ use axum::Router;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -24,12 +25,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tower::ServiceExt;
 
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_BLOCKING_THREADS: usize = 32;
+pub const MAX_CONCURRENT_SLOT_REQUESTS: usize = 8;
 
 /// Debug-only pause used by tests to kill a daemon between the atomic config
 /// write and the in-memory apply. Compiled out of release builds.
@@ -70,8 +72,54 @@ pub fn event_queue_capacity() -> usize {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpKind {
+    AdminLifecycle,
     User,
     Background,
+}
+
+/// Request priority for an operation on one console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestPriority {
+    AdminLifecycle,
+    User,
+}
+
+struct GateEntry {
+    id: u64,
+    kind: OpKind,
+    tx: oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct ConsoleGate {
+    active: Option<(OpKind, u64)>,
+    pending_high: VecDeque<GateEntry>,
+    pending_user: Option<GateEntry>,
+    next_id: u64,
+}
+
+impl ConsoleGate {
+    fn next_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn is_empty(&self) -> bool {
+        self.active.is_none() && self.pending_high.is_empty() && self.pending_user.is_none()
+    }
+
+    fn advance(&mut self) {
+        if self.active.is_some() {
+            return;
+        }
+        if let Some(entry) = self.pending_high.pop_front() {
+            self.active = Some((entry.kind, entry.id));
+            let _ = entry.tx.send(());
+        } else if let Some(entry) = self.pending_user.take() {
+            self.active = Some((entry.kind, entry.id));
+            let _ = entry.tx.send(());
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,8 +152,9 @@ pub struct DaemonState {
     listeners: tokio::sync::Mutex<HashMap<u32, JoinHandle<()>>>,
     pub reload_lock: tokio::sync::Mutex<()>,
     last_warnings: Mutex<Option<String>>,
-    console_ops: Mutex<HashMap<u32, OpKind>>,
-    console_ops_version: watch::Sender<u64>,
+    console_ops: Mutex<HashMap<u32, ConsoleGate>>,
+    pub games_cache: Arc<GamesCache>,
+    slot_request_limits: Vec<Arc<Semaphore>>,
     library_check_inflight: AtomicBool,
     recheck_wake: Notify,
     pub shutdown: watch::Receiver<bool>,
@@ -114,18 +163,31 @@ pub struct DaemonState {
 pub struct ConsoleOpGuard {
     daemon: Arc<DaemonState>,
     console: u32,
+    kind: OpKind,
+    id: u64,
 }
 
 impl Drop for ConsoleOpGuard {
     fn drop(&mut self) {
         self.daemon
-            .console_ops
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.console);
-        self.daemon.console_ops_version.send_modify(|value| {
-            *value = value.wrapping_add(1);
-        });
+            .finish_console_op(self.console, self.kind, self.id);
+    }
+}
+
+struct PendingWaiter {
+    daemon: Arc<DaemonState>,
+    console: u32,
+    kind: OpKind,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for PendingWaiter {
+    fn drop(&mut self) {
+        if self.armed {
+            self.daemon
+                .cancel_console_waiter(self.console, self.kind, self.id);
+        }
     }
 }
 
@@ -154,7 +216,10 @@ impl DaemonState {
             reload_lock: tokio::sync::Mutex::new(()),
             last_warnings: Mutex::new(None),
             console_ops: Mutex::new(HashMap::new()),
-            console_ops_version: watch::channel(0u64).0,
+            games_cache: GamesCache::new(),
+            slot_request_limits: (0..=crate::console::MAX_CONSOLE_INDEX)
+                .map(|_| Arc::new(Semaphore::new(MAX_CONCURRENT_SLOT_REQUESTS)))
+                .collect(),
             library_check_inflight: AtomicBool::new(false),
             recheck_wake: Notify::new(),
             shutdown,
@@ -492,50 +557,198 @@ impl DaemonState {
         }
     }
 
-    /// Take the single operation slot for `console` for a user request. A
-    /// background recheck is allowed to finish first; another user operation
-    /// in flight makes this return `None` (409 console_busy).
-    pub async fn acquire_user_console_op(self: &Arc<Self>, console: u32) -> Option<ConsoleOpGuard> {
-        let mut version = self.console_ops_version.subscribe();
-        loop {
-            {
-                let mut ops = self
-                    .console_ops
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match ops.get(&console) {
-                    None => {
-                        ops.insert(console, OpKind::User);
-                        return Some(ConsoleOpGuard {
-                            daemon: Arc::clone(self),
-                            console,
-                        });
-                    }
-                    Some(OpKind::User) => return None,
-                    Some(OpKind::Background) => {}
-                }
+    fn finish_console_op(&self, console: u32, kind: OpKind, id: u64) {
+        let mut ops = self
+            .console_ops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut remove = false;
+        if let Some(gate) = ops.get_mut(&console) {
+            if gate.active == Some((kind, id)) {
+                gate.active = None;
+                gate.advance();
+                remove = gate.is_empty();
             }
-            match tokio::time::timeout(Duration::from_millis(500), version.changed()).await {
-                Ok(Ok(())) => {}
-                _ => return None,
-            }
+        }
+        if remove {
+            ops.remove(&console);
         }
     }
 
-    /// Take the operation slot for a background recheck. Any operation in
-    /// flight makes the recheck skip this console.
+    fn cancel_console_waiter(&self, console: u32, kind: OpKind, id: u64) {
+        let mut ops = self
+            .console_ops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut remove = false;
+        if let Some(gate) = ops.get_mut(&console) {
+            if gate.active == Some((kind, id)) {
+                gate.active = None;
+                gate.advance();
+            } else if kind == OpKind::AdminLifecycle {
+                gate.pending_high.retain(|entry| entry.id != id);
+            } else if gate
+                .pending_user
+                .as_ref()
+                .is_some_and(|entry| entry.id == id)
+            {
+                gate.pending_user = None;
+            }
+            remove = gate.is_empty();
+        }
+        if remove {
+            ops.remove(&console);
+        }
+    }
+
+    /// True while an admin-lifecycle or user operation is queued for this
+    /// console; background rechecks abort before their next step.
+    pub fn has_pending_priority_op(&self, console: u32) -> bool {
+        let ops = self
+            .console_ops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ops.get(&console)
+            .is_some_and(|gate| !gate.pending_high.is_empty() || gate.pending_user.is_some())
+    }
+
+    async fn wait_for_grant(
+        self: &Arc<Self>,
+        console: u32,
+        kind: OpKind,
+        id: u64,
+        rx: oneshot::Receiver<()>,
+    ) -> Option<ConsoleOpGuard> {
+        let mut waiter = PendingWaiter {
+            daemon: Arc::clone(self),
+            console,
+            kind,
+            id,
+            armed: true,
+        };
+        if rx.await.is_err() {
+            return None;
+        }
+        waiter.armed = false;
+        Some(ConsoleOpGuard {
+            daemon: Arc::clone(self),
+            console,
+            kind,
+            id,
+        })
+    }
+
+    /// Acquire the single operation slot for `console`.
+    ///
+    /// `AdminLifecycle` requests (admin start/stop/release) wait behind the
+    /// one running operation, ahead of any pending slot request; while one is
+    /// pending, new slot requests and rechecks see the console busy.
+    /// `User` requests (slot operations, admin pick/launch) take an idle slot,
+    /// wait only for an in-flight background recheck, and otherwise return
+    /// `None` (409 console_busy). `Recheck` never waits.
+    pub async fn acquire_console_op(
+        self: &Arc<Self>,
+        console: u32,
+        priority: RequestPriority,
+    ) -> Option<ConsoleOpGuard> {
+        match priority {
+            RequestPriority::AdminLifecycle => self.acquire_admin_lifecycle(console).await,
+            RequestPriority::User => self.acquire_user(console).await,
+        }
+    }
+
+    async fn acquire_admin_lifecycle(self: &Arc<Self>, console: u32) -> Option<ConsoleOpGuard> {
+        let (id, rx) = {
+            let mut ops = self
+                .console_ops
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let gate = ops.entry(console).or_default();
+            if gate.is_empty() {
+                let id = gate.next_id();
+                gate.active = Some((OpKind::AdminLifecycle, id));
+                return Some(ConsoleOpGuard {
+                    daemon: Arc::clone(self),
+                    console,
+                    kind: OpKind::AdminLifecycle,
+                    id,
+                });
+            }
+            // An admin lifecycle request skips ahead of a pending slot
+            // request; the slot waiter gets console_busy.
+            gate.pending_user = None;
+            let id = gate.next_id();
+            let (tx, rx) = oneshot::channel();
+            gate.pending_high.push_back(GateEntry {
+                id,
+                kind: OpKind::AdminLifecycle,
+                tx,
+            });
+            if gate.active.is_none() {
+                gate.advance();
+            }
+            (id, rx)
+        };
+        self.wait_for_grant(console, OpKind::AdminLifecycle, id, rx)
+            .await
+    }
+
+    async fn acquire_user(self: &Arc<Self>, console: u32) -> Option<ConsoleOpGuard> {
+        let (id, rx) = {
+            let mut ops = self
+                .console_ops
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let gate = ops.entry(console).or_default();
+            if gate.is_empty() {
+                let id = gate.next_id();
+                gate.active = Some((OpKind::User, id));
+                return Some(ConsoleOpGuard {
+                    daemon: Arc::clone(self),
+                    console,
+                    kind: OpKind::User,
+                    id,
+                });
+            }
+            let active_background = matches!(gate.active, Some((OpKind::Background, _)));
+            if active_background && gate.pending_high.is_empty() && gate.pending_user.is_none() {
+                let id = gate.next_id();
+                let (tx, rx) = oneshot::channel();
+                gate.pending_user = Some(GateEntry {
+                    id,
+                    kind: OpKind::User,
+                    tx,
+                });
+                (id, rx)
+            } else {
+                return None;
+            }
+        };
+        self.wait_for_grant(console, OpKind::User, id, rx).await
+    }
+
+    /// Take the operation slot for a background/recheck operation. Any
+    /// active or pending operation makes it return `None`.
+    pub fn slot_request_semaphore(&self, console: u32) -> Arc<Semaphore> {
+        Arc::clone(&self.slot_request_limits[console as usize])
+    }
+
     pub fn try_begin_background_op(self: &Arc<Self>, console: u32) -> Option<ConsoleOpGuard> {
         let mut ops = self
             .console_ops
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if ops.contains_key(&console) {
+        let gate = ops.entry(console).or_default();
+        if !gate.is_empty() {
             return None;
         }
-        ops.insert(console, OpKind::Background);
+        let id = gate.next_id();
+        gate.active = Some((OpKind::Background, id));
         Some(ConsoleOpGuard {
             daemon: Arc::clone(self),
             console,
+            kind: OpKind::Background,
+            id,
         })
     }
 }
@@ -710,6 +923,16 @@ fn recheck_override() -> Option<Duration> {
 
 pub fn recheck_interval() -> Duration {
     recheck_override().unwrap_or(Duration::from_secs(30))
+}
+
+/// Background/automatic recheck inspect and status commands use their own
+/// short timeout so they cannot hold a console for the normal command budget.
+pub fn background_command_timeout() -> Duration {
+    crate::test_overrides::var("OCD_BACKGROUND_TIMEOUT_MS")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| *ms >= 20)
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(5))
 }
 
 fn unknown_recheck_initial() -> Duration {
@@ -1139,10 +1362,13 @@ pub(crate) fn spawn_console_recheck(state: &Arc<DaemonState>, console: u32) {
     };
     let daemon = state.clone();
     let orchestrator = state.orchestrator.clone();
+    let timeout = background_command_timeout();
+    let abort_state = state.clone();
     tokio::spawn(async move {
         let _ = tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            orchestrator.recheck_console(console)
+            let abort = || abort_state.has_pending_priority_op(console);
+            orchestrator.recheck_console_background(console, timeout, &abort)
         })
         .await;
         daemon.publish_state();
@@ -1158,18 +1384,12 @@ pub(crate) fn parse_event_console(line: &str, container_name_prefix: &str) -> Op
             return None;
         }
     }
-    let status = value
-        .get("Status")
-        .and_then(Value::as_str)?
-        .to_ascii_lowercase();
-    let relevant = status.contains("die")
-        || status.contains("stop")
-        || status.contains("kill")
-        || status.contains("exit")
-        || status.contains("remove")
-        || status.contains("oom")
-        || status.contains("cleanup");
-    if !relevant {
+    let status = value.get("Status").and_then(Value::as_str)?;
+    // Exact Podman container statuses observed with a harmless container:
+    // create, init, start, attach, exec, exec_died, died, remove, cleanup.
+    // Only container-down transitions wake a recheck; in particular
+    // `exec_died` must not match `died`.
+    if !matches!(status, "died" | "stop" | "stopped" | "remove" | "cleanup") {
         return None;
     }
     let attributes = value
@@ -1211,6 +1431,8 @@ async fn events_loop(state: Arc<DaemonState>, mut shutdown: watch::Receiver<bool
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+        // The events consumer is long-lived; parent-death SIGKILL ensures a
+        // killed ocd never leaves an orphaned `podman events` streaming.
         #[cfg(target_os = "linux")]
         unsafe {
             cmd.pre_exec(|| {
@@ -1363,5 +1585,52 @@ async fn recheck_loop(state: Arc<DaemonState>, mut shutdown: watch::Receiver<boo
         if normal_due {
             state.spawn_library_check();
         }
+    }
+}
+
+#[cfg(test)]
+mod event_parser_tests {
+    use super::parse_event_console;
+
+    fn event(name: &str, status: &str) -> String {
+        serde_json::json!({
+            "Name": name,
+            "Status": status,
+            "Type": "container",
+            "Attributes": {"open-console.console": "1"}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn parser_matches_only_real_container_down_statuses() {
+        for status in [
+            "create",
+            "init",
+            "start",
+            "attach",
+            "exec",
+            "exec_died",
+            "kill",
+            "mounted",
+        ] {
+            assert_eq!(
+                parse_event_console(&event("open-console-1", status), "open-console-"),
+                None,
+                "status {status} must not wake a recheck"
+            );
+        }
+        for status in ["died", "stop", "stopped", "remove", "cleanup"] {
+            assert_eq!(
+                parse_event_console(&event("open-console-1", status), "open-console-"),
+                Some(1),
+                "status {status} should wake console 1"
+            );
+        }
+        assert_eq!(
+            parse_event_console(&event("foreign", "died"), "open-console-"),
+            None
+        );
+        assert_eq!(parse_event_console("not json", "open-console-"), None);
     }
 }

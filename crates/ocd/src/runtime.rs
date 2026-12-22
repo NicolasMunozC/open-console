@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -791,7 +791,10 @@ impl PodmanRuntime {
             &instance,
             &mounted_profiles,
         );
-        let run_result = match self.run_podman(&args) {
+        // `podman run` is a committed start step: if ocd dies while it runs,
+        // let podman finish creating/starting the labelled container so the
+        // next daemon rebuild can adopt it. `-d` returns once started.
+        let run_result = match self.run_podman_surviving(&args) {
             Ok(result) => result,
             Err(err) => {
                 return Err(self.fail_run_after_run(
@@ -1078,7 +1081,11 @@ impl PodmanRuntime {
             info.id.clone(),
         ];
         let mut failures: Vec<String> = Vec::new();
-        let stop_ok = match self.run_podman(&args) {
+        // Stop is a promised graceful step (the image stops Steam and the
+        // session inside `podman stop -t 45`); if ocd dies, the client must
+        // survive so the container does not stay stuck in `stopping`. It is
+        // bounded by `-t` and never loops.
+        let stop_ok = match self.run_podman_surviving(&args) {
             Ok(result) if result.code == Some(0) => true,
             Ok(result) => {
                 let command = display_command(&self.config.podman, &args);
@@ -1119,9 +1126,17 @@ impl PodmanRuntime {
     }
 
     pub fn container_exists(&self, console: u32) -> Result<bool, RuntimeError> {
+        self.container_exists_with_timeout(console, self.config.command_timeout)
+    }
+
+    pub(crate) fn container_exists_with_timeout(
+        &self,
+        console: u32,
+        timeout: Duration,
+    ) -> Result<bool, RuntimeError> {
         let name = self.container_name(console);
         let args = vec!["container".to_string(), "exists".to_string(), name];
-        let result = self.run_podman(&args)?;
+        let result = self.run_podman_with_timeout(&args, timeout)?;
         match result.code {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
@@ -1181,13 +1196,21 @@ impl PodmanRuntime {
     }
 
     pub(crate) fn inspect(&self, console: u32) -> Result<Option<ContainerInfo>, RuntimeError> {
+        self.inspect_with_timeout(console, self.config.command_timeout)
+    }
+
+    pub(crate) fn inspect_with_timeout(
+        &self,
+        console: u32,
+        timeout: Duration,
+    ) -> Result<Option<ContainerInfo>, RuntimeError> {
         let name = self.container_name(console);
         let args = vec!["container".to_string(), "inspect".to_string(), name.clone()];
-        let result = self.run_podman(&args)?;
+        let result = self.run_podman_with_timeout(&args, timeout)?;
         if result.code != Some(0) {
             // Absence is confirmed only when `podman container exists`
             // returns exactly 1; never infer it from inspect error text.
-            if !self.container_exists(console)? {
+            if !self.container_exists_with_timeout(console, timeout)? {
                 return Ok(None);
             }
             let command = display_command(&self.config.podman, &args);
@@ -1256,7 +1279,16 @@ impl PodmanRuntime {
         console: u32,
         expected_instance: &str,
     ) -> Result<Option<ContainerInfo>, RuntimeError> {
-        let Some(info) = self.inspect(console)? else {
+        self.inspect_owned_with_timeout(console, expected_instance, self.config.command_timeout)
+    }
+
+    fn inspect_owned_with_timeout(
+        &self,
+        console: u32,
+        expected_instance: &str,
+        timeout: Duration,
+    ) -> Result<Option<ContainerInfo>, RuntimeError> {
+        let Some(info) = self.inspect_with_timeout(console, timeout)? else {
             return Ok(None);
         };
         let name = self.container_name(console);
@@ -1275,10 +1307,23 @@ impl PodmanRuntime {
         console: u32,
         expected_instance: &str,
     ) -> Result<ConsoleStatus, RuntimeError> {
-        let result = self.exec_profile(
+        self.status_with_timeout(console, expected_instance, self.config.command_timeout)
+    }
+
+    pub(crate) fn status_with_timeout(
+        &self,
+        console: u32,
+        expected_instance: &str,
+        timeout: Duration,
+    ) -> Result<ConsoleStatus, RuntimeError> {
+        // `oc-profile status --json` is a read-only probe; kill it with the
+        // daemon so background/status checks cannot linger.
+        let result = self.exec_profile_with_timeout(
             console,
             expected_instance,
             &["status".to_string(), "--json".to_string()],
+            timeout,
+            ParentDeathPolicy::KillWithParent,
         )?;
         let output = result.stdout.trim().to_string();
         let status: ConsoleStatus =
@@ -1296,7 +1341,10 @@ impl PodmanRuntime {
         expected_instance: &str,
         profile: &str,
     ) -> Result<(), RuntimeError> {
-        self.exec_profile(
+        // Pick changes the mounted profile/session (a promised container
+        // state). If ocd dies mid-pick, let the helper finish so the next
+        // daemon rebuild observes a consistent active or idle profile.
+        self.exec_profile_surviving(
             console,
             expected_instance,
             &["pick".to_string(), profile.to_string()],
@@ -1311,6 +1359,10 @@ impl PodmanRuntime {
         source: &str,
         game: &str,
     ) -> Result<(), RuntimeError> {
+        // Launch is an in-flight request to the profile helper/Steam, not a
+        // cleanup or durable state step: if ocd dies the caller has already
+        // lost the reply, and the next rebuild observes actual status. Kill
+        // it with the daemon so it cannot launch a game after ocd is gone.
         self.exec_profile(
             console,
             expected_instance,
@@ -1325,7 +1377,10 @@ impl PodmanRuntime {
         expected_instance: &str,
         timeout_secs: u64,
     ) -> Result<(), RuntimeError> {
-        self.exec_profile(
+        // Profile stop is the graceful Steam shutdown used by switch/release;
+        // like `podman stop`, it must survive daemon death and is bounded by
+        // the helper `--timeout` argument (never loops).
+        self.exec_profile_surviving(
             console,
             expected_instance,
             &[
@@ -1385,7 +1440,9 @@ impl PodmanRuntime {
 
     fn remove_container_by_id(&self, id: &str) -> Result<(), RuntimeError> {
         let args = vec!["rm".to_string(), "-f".to_string(), id.to_string()];
-        let result = self.run_podman(&args)?;
+        // `rm -f` is a promised cleanup step and finishes promptly; keep it
+        // alive across daemon death so the container is actually removed.
+        let result = self.run_podman_surviving(&args)?;
         if result.code != Some(0) {
             let command = display_command(&self.config.podman, &args);
             return Err(RuntimeError::PodmanFailed {
@@ -1403,7 +1460,39 @@ impl PodmanRuntime {
         expected_instance: &str,
         helper_args: &[String],
     ) -> Result<CommandResult, RuntimeError> {
-        let info = match self.inspect_owned(console, expected_instance)? {
+        self.exec_profile_with_timeout(
+            console,
+            expected_instance,
+            helper_args,
+            self.config.command_timeout,
+            ParentDeathPolicy::KillWithParent,
+        )
+    }
+
+    fn exec_profile_surviving(
+        &self,
+        console: u32,
+        expected_instance: &str,
+        helper_args: &[String],
+    ) -> Result<CommandResult, RuntimeError> {
+        self.exec_profile_with_timeout(
+            console,
+            expected_instance,
+            helper_args,
+            self.config.command_timeout,
+            ParentDeathPolicy::SurviveParent,
+        )
+    }
+
+    fn exec_profile_with_timeout(
+        &self,
+        console: u32,
+        expected_instance: &str,
+        helper_args: &[String],
+        timeout: Duration,
+        policy: ParentDeathPolicy,
+    ) -> Result<CommandResult, RuntimeError> {
+        let info = match self.inspect_owned_with_timeout(console, expected_instance, timeout)? {
             Some(info) => info,
             None => {
                 let inspect_args = vec![
@@ -1426,7 +1515,7 @@ impl PodmanRuntime {
             "oc-profile".to_string(),
         ];
         args.extend(helper_args.iter().cloned());
-        let result = self.run_podman(&args)?;
+        let result = self.run_podman_with_policy(&args, timeout, policy)?;
         match result.code {
             Some(0) => Ok(result),
             Some(code) => {
@@ -1799,7 +1888,36 @@ impl PodmanRuntime {
     }
 
     fn run_podman(&self, args: &[String]) -> Result<CommandResult, RuntimeError> {
-        run_timed(&self.config.podman, args, self.config.command_timeout)
+        self.run_podman_with_policy(
+            args,
+            self.config.command_timeout,
+            ParentDeathPolicy::KillWithParent,
+        )
+    }
+
+    fn run_podman_surviving(&self, args: &[String]) -> Result<CommandResult, RuntimeError> {
+        self.run_podman_with_policy(
+            args,
+            self.config.command_timeout,
+            ParentDeathPolicy::SurviveParent,
+        )
+    }
+
+    fn run_podman_with_timeout(
+        &self,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<CommandResult, RuntimeError> {
+        self.run_podman_with_policy(args, timeout, ParentDeathPolicy::KillWithParent)
+    }
+
+    fn run_podman_with_policy(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        policy: ParentDeathPolicy,
+    ) -> Result<CommandResult, RuntimeError> {
+        run_timed_with_policy(&self.config.podman, args, timeout, policy)
     }
 }
 
@@ -1983,52 +2101,144 @@ struct CommandResult {
     stderr: String,
 }
 
+/// Whether this child should be killed when the daemon dies.
+///
+/// Decisions by command category:
+/// - SurviveParent (no `PR_SET_PDEATHSIG`): `podman stop` (graceful container
+///   stop `-t 45`; killing it would leave the container stuck in `stopping`),
+///   `podman rm -f` (promised cleanup), `podman run` (committed start step;
+///   next daemon rebuild adopts the labelled container), and `exec
+///   pick/stop` (committed mounted-profile / graceful Steam-stop steps,
+///   bounded by helper timeouts or `--timeout` and never looping). These get
+///   unlinked-file stdio so daemon death cannot cause SIGPIPE.
+/// - KillWithParent (`PR_SET_PDEATHSIG(SIGKILL)`): short-lived reads
+///   (`image exists`, `inspect`, `exists`, `ps`, `logs`, `id`, `pacman`),
+///   `exec status`, `exec launch` (in-flight request, kill so it cannot start
+///   a game after daemon death), and the long-lived `podman events` stream
+///   (which has the same signal set in `daemon.rs`). If ocd dies these must
+///   not linger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParentDeathPolicy {
+    KillWithParent,
+    SurviveParent,
+}
+
+fn capture_file() -> Result<fs::File, RuntimeError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    static CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir();
+    for _ in 0..100 {
+        let sequence = CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".ocd-capture-{}-{}", std::process::id(), sequence));
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => {
+                // Unlink immediately: the child keeps the fd across daemon
+                // death and the file disappears when both sides close it.
+                let _ = fs::remove_file(&path);
+                return Ok(file);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(RuntimeError::Io {
+                    context: "cannot create command output capture".to_string(),
+                    message: err.to_string(),
+                })
+            }
+        }
+    }
+    Err(RuntimeError::Io {
+        context: "cannot create command output capture".to_string(),
+        message: "no unique temporary file name".to_string(),
+    })
+}
+
 fn run_timed(
     program: &Path,
     args: &[String],
     timeout: Duration,
 ) -> Result<CommandResult, RuntimeError> {
+    run_timed_with_policy(program, args, timeout, ParentDeathPolicy::KillWithParent)
+}
+
+fn run_timed_with_policy(
+    program: &Path,
+    args: &[String],
+    timeout: Duration,
+    policy: ParentDeathPolicy,
+) -> Result<CommandResult, RuntimeError> {
     let display = display_command(program, args);
     let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(args).stdin(Stdio::null());
+    let (mut stdout_file, mut stderr_file) = match policy {
+        ParentDeathPolicy::KillWithParent => {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            (None, None)
+        }
+        ParentDeathPolicy::SurviveParent => {
+            let stdout = capture_file()?;
+            let stderr = capture_file()?;
+            command
+                .stdout(Stdio::from(stdout.try_clone().map_err(|err| {
+                    RuntimeError::Io {
+                        context: "cannot capture command stdout".to_string(),
+                        message: err.to_string(),
+                    }
+                })?))
+                .stderr(Stdio::from(stderr.try_clone().map_err(|err| {
+                    RuntimeError::Io {
+                        context: "cannot capture command stderr".to_string(),
+                        message: err.to_string(),
+                    }
+                })?));
+            (Some(stdout), Some(stderr))
+        }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    #[cfg(target_os = "linux")]
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        command.pre_exec(|| {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    if policy == ParentDeathPolicy::KillWithParent {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     let mut child = command.spawn().map_err(|err| RuntimeError::Spawn {
         command: display.clone(),
         message: err.to_string(),
     })?;
     let child_pid = child.id();
-    let mut stdout_pipe = child.stdout.take().expect("stdout pipe");
-    let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
-    let (stdout_tx, stdout_rx) = mpsc::channel();
-    let (stderr_tx, stderr_rx) = mpsc::channel();
-    let _stdout_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        let _ = stdout_tx.send(buf);
-    });
-    let _stderr_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        let _ = stderr_tx.send(buf);
-    });
+    let mut readers = None;
+    if stdout_file.is_none() {
+        let mut stdout_pipe = child.stdout.take().expect("stdout pipe");
+        let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
+        let (stdout_tx, stdout_rx) = mpsc::channel();
+        let (stderr_tx, stderr_rx) = mpsc::channel();
+        let stdout_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            let _ = stdout_tx.send(buf);
+        });
+        let stderr_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            let _ = stderr_tx.send(buf);
+        });
+        readers = Some((stdout_rx, stderr_rx, stdout_reader, stderr_reader));
+    }
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -2057,30 +2267,54 @@ fn run_timed(
         }
     };
 
-    let stdout = if timed_out {
-        Vec::new()
-    } else {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match stdout_rx.recv_timeout(remaining) {
-            Ok(buf) => buf,
-            Err(_) => {
-                timed_out = true;
+    let (stdout, stderr) =
+        if let Some((stdout_rx, stderr_rx, stdout_reader, stderr_reader)) = readers {
+            let stdout = if timed_out {
                 Vec::new()
-            }
-        }
-    };
-    let stderr = if timed_out {
-        Vec::new()
-    } else {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match stderr_rx.recv_timeout(remaining) {
-            Ok(buf) => buf,
-            Err(_) => {
-                timed_out = true;
+            } else {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match stdout_rx.recv_timeout(remaining) {
+                    Ok(buf) => buf,
+                    Err(_) => {
+                        timed_out = true;
+                        Vec::new()
+                    }
+                }
+            };
+            let stderr = if timed_out {
                 Vec::new()
-            }
-        }
-    };
+            } else {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match stderr_rx.recv_timeout(remaining) {
+                    Ok(buf) => buf,
+                    Err(_) => {
+                        timed_out = true;
+                        Vec::new()
+                    }
+                }
+            };
+            // Do not join: a command may leak an orphan holding the pipe
+            // open in another session; timeout must return at the deadline.
+            drop(stdout_reader);
+            drop(stderr_reader);
+            (stdout, stderr)
+        } else if timed_out {
+            (Vec::new(), Vec::new())
+        } else {
+            let read_capture = |file: &mut Option<fs::File>| -> Vec<u8> {
+                let Some(file) = file.as_mut() else {
+                    return Vec::new();
+                };
+                let _ = file.seek(SeekFrom::Start(0));
+                let mut buf = Vec::new();
+                let _ = file.read_to_end(&mut buf);
+                buf
+            };
+            (
+                read_capture(&mut stdout_file),
+                read_capture(&mut stderr_file),
+            )
+        };
     if timed_out {
         kill_process_group(child_pid);
         return Err(RuntimeError::Timeout {
