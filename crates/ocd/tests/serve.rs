@@ -233,8 +233,8 @@ impl TestDaemon {
             format!(
                 "[[profiles]]\nid = \"a\"\nname = \"Profile A\"\nhome = \"{}\"\n\
                  [[profiles]]\nid = \"b\"\nname = \"Profile B\"\nhome = \"{}\"\n\
-                 [[consoles]]\nindex = 1\nname = \"TV comedor\"\nport = 49289\n\
-                 [[consoles]]\nindex = 2\nname = \"Sala\"\nport = 49389\n\
+                 [[consoles]]\nindex = 1\nname = \"TV comedor\"\nport = 28989\n\
+                 [[consoles]]\nindex = 2\nname = \"Sala\"\nport = 29089\n\
                  [library]\nsteamapps = \"{}\"\n",
                 home_a.display(),
                 home_b.display(),
@@ -1088,12 +1088,12 @@ fn config_reload_is_validated_atomically_and_applies_added_entries() {
     // Add profile c and console 3, remove idle console 2, rename console 3.
     let home_c = f.world.profile_home("c");
     let extra = format!(
-        "[[profiles]]\nid = \"c\"\nname = \"Profile C\"\nhome = \"{}\"\n[[consoles]]\nindex = 3\nname = \"Cocina\"\nport = 49489\n",
+        "[[profiles]]\nid = \"c\"\nname = \"Profile C\"\nhome = \"{}\"\n[[consoles]]\nindex = 3\nname = \"Cocina\"\nport = 29189\n",
         home_c.display()
     );
     let without_two = base.lines().collect::<Vec<_>>().join("\n");
     let without_two = without_two.replace(
-        "[[consoles]]\nindex = 2\nname = \"Sala\"\nport = 49389\n",
+        "[[consoles]]\nindex = 2\nname = \"Sala\"\nport = 29089\n",
         "",
     );
     let candidate = f.with_before_library(&without_two, &extra);
@@ -1171,7 +1171,7 @@ fn reload_refuses_changes_in_use_and_cli_reports_refusal() {
 
     // Removing or changing a console in use is refused.
     let without_one = base.replace(
-        "[[consoles]]\nindex = 1\nname = \"TV comedor\"\nport = 49289\n",
+        "[[consoles]]\nindex = 1\nname = \"TV comedor\"\nport = 28989\n",
         "",
     );
     f.write_config(&without_one);
@@ -1456,4 +1456,33 @@ fn runtime_errors_are_mapped_and_slot_errors_do_not_leak_paths_or_podman_output(
     let response = f.slot(1, "GET", "/games", None);
     assert_error(&response, 503, "library_unavailable");
     assert!(!response.body.contains("/tmp/"), "{}", response.body);
+}
+
+#[test]
+fn busy_port_start_error_reports_ephemeral_range_and_reserved_ports_remedy() {
+    use std::net::TcpListener;
+    let mut f = TestDaemon::new();
+    let listener = (28984..=29010)
+        .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
+        .expect("bind a port inside console 1 block");
+    let busy_port = listener.local_addr().unwrap().port();
+    let range_file = f.world.temp.path().join("ip_local_port_range");
+    fs::write(&range_file, "28984 29010\n").unwrap();
+    f.start_with(|cmd| {
+        cmd.env("OCD_IP_LOCAL_PORT_RANGE_FILE", &range_file);
+        cmd.env("OCD_PORT_PROBE", "");
+    });
+    let response = f.admin("POST", "/consoles/1/start", None);
+    assert_error(&response, 409, "port_busy");
+    let message = response.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        message.contains(&format!("port {busy_port} is busy")),
+        "{message}"
+    );
+    assert!(message.contains("ip_local_port_range"), "{message}");
+    assert!(message.contains("ip_local_reserved_ports"), "{message}");
+    drop(listener);
 }

@@ -47,7 +47,7 @@ fn add_console_assigns_lowest_index_and_stores_port() {
     })
     .expect("add first console");
     assert_eq!(first.index, 1);
-    assert_eq!(first.port, 49289);
+    assert_eq!(first.port, 28989);
     assert_eq!(first.name, "Open Console 1");
     assert!(skipped.is_empty());
 
@@ -59,7 +59,7 @@ fn add_console_assigns_lowest_index_and_stores_port() {
     )
     .expect("add second console");
     assert_eq!(second.index, 2);
-    assert_eq!(second.port, 49389);
+    assert_eq!(second.port, 29089);
     assert_eq!(second.name, "Living room");
 
     let config = load_config(&env.config_path()).expect("load config");
@@ -69,23 +69,23 @@ fn add_console_assigns_lowest_index_and_stores_port() {
 #[test]
 fn add_console_skips_busy_blocks_and_reports_index_and_port() {
     let env = TestEnv::new();
-    let probe = FakeProbe::busy(&[(49289, 49294), (49389, 49390)]);
+    let probe = FakeProbe::busy(&[(28989, 28994), (29089, 29090)]);
     let mut skipped = Vec::new();
     let console =
         add_console(&env.config_path(), None, &probe, |s| skipped.push(s)).expect("add console");
     assert_eq!(console.index, 3);
-    assert_eq!(console.port, 49489);
+    assert_eq!(console.port, 29189);
     assert_eq!(console.name, "Open Console 3");
     assert_eq!(
         skipped,
         vec![
             SkippedBlock {
                 index: 1,
-                port: 49294
+                port: 28994
             },
             SkippedBlock {
                 index: 2,
-                port: 49390
+                port: 29090
             },
         ]
     );
@@ -100,14 +100,14 @@ fn add_console_reuses_lowest_index_missing_from_config() {
     fs::create_dir_all(env.config_dir()).unwrap();
     fs::write(
         env.config_path(),
-        "[[consoles]]\nindex = 2\nname = \"TV\"\nport = 49389\n",
+        "[[consoles]]\nindex = 2\nname = \"TV\"\nport = 29089\n",
     )
     .unwrap();
 
     let console =
         add_console(&env.config_path(), None, &FakeProbe::free(), |_| {}).expect("add console");
     assert_eq!(console.index, 1);
-    assert_eq!(console.port, 49289);
+    assert_eq!(console.port, 28989);
     assert_eq!(console.name, "Open Console 1");
 }
 
@@ -129,14 +129,14 @@ fn add_console_exhaustion_reports_all_busy_blocks_and_does_not_write_config() {
         skipped.first(),
         Some(&SkippedBlock {
             index: 1,
-            port: 49289
+            port: 28989
         })
     );
     assert_eq!(
         skipped.last(),
         Some(&SkippedBlock {
             index: 8,
-            port: 49989
+            port: 29689
         })
     );
     assert!(!env.config_path().exists());
@@ -164,7 +164,7 @@ fn add_console_exhaustion_leaves_existing_config_byte_identical() {
         skipped.first(),
         Some(&SkippedBlock {
             index: 2,
-            port: 49389
+            port: 29089
         })
     );
     assert_eq!(fs::read(env.config_path()).unwrap(), before);
@@ -279,4 +279,22 @@ fn system_port_probe_ignores_outbound_tcp_but_detects_listeners_and_udp() {
         "a bound UDP socket must mark its port busy"
     );
     drop(udp);
+}
+
+#[test]
+fn console_pool_lives_below_the_default_ephemeral_range() {
+    use ocd::{base_port, block_for_base, FIRST_BASE_PORT, MAX_CONSOLE_INDEX};
+    assert_eq!(FIRST_BASE_PORT, 28989);
+    assert_eq!(base_port(1), Some(28989));
+    assert_eq!(base_port(8), Some(29689));
+    assert_eq!(block_for_base(28989), Some((28984, 29010)));
+    assert_eq!(block_for_base(29689), Some((29684, 29710)));
+    for index in 1..=MAX_CONSOLE_INDEX {
+        let base = base_port(index).unwrap();
+        let (low, high) = block_for_base(base).unwrap();
+        assert!(
+            high < 32768,
+            "console {index} block {low}..={high} reaches ephemeral range"
+        );
+    }
 }

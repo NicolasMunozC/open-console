@@ -7,7 +7,10 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::Path;
 
-pub const FIRST_BASE_PORT: u32 = 49289;
+/// First console base port. The pool 28984..=29710 (8 consoles, blocks
+/// base-5..=base+21) stays below the default Linux ephemeral range
+/// (32768..=60999) so outbound sockets cannot take a console port (L33).
+pub const FIRST_BASE_PORT: u32 = 28989;
 pub const PORT_STEP: u32 = 100;
 pub const BLOCK_LOW_OFFSET: u32 = 5;
 pub const BLOCK_HIGH_OFFSET: u32 = 21;
@@ -39,6 +42,57 @@ pub fn block_for_base(base: u16) -> Option<(u16, u16)> {
 
 pub fn port_block_fits(base: u16) -> bool {
     block_for_base(base).is_some()
+}
+
+const IP_LOCAL_PORT_RANGE_FILE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
+
+fn ip_local_port_range_path() -> std::path::PathBuf {
+    std::env::var_os("OCD_IP_LOCAL_PORT_RANGE_FILE")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(IP_LOCAL_PORT_RANGE_FILE))
+}
+
+fn parse_port_range(text: &str) -> Option<(u16, u16)> {
+    let mut parts = text.split_whitespace();
+    let low = parts.next()?.parse::<u16>().ok()?;
+    let high = parts.next()?.parse::<u16>().ok()?;
+    let _ = parts.next();
+    if low <= high {
+        Some((low, high))
+    } else {
+        None
+    }
+}
+
+/// Read the host's `ip_local_port_range` (`low high`), or `None` if it is not
+/// available. `OCD_IP_LOCAL_PORT_RANGE_FILE` overrides the proc path for tests.
+pub fn read_ip_local_port_range() -> Option<(u16, u16)> {
+    let text = std::fs::read_to_string(ip_local_port_range_path()).ok()?;
+    parse_port_range(&text)
+}
+
+/// Note appended to busy-port errors when the host's ephemeral range overlaps
+/// the console block `block_low..=block_high`.
+pub fn ephemeral_range_note_for_block(block_low: u16, block_high: u16) -> Option<String> {
+    let (low, high) = read_ip_local_port_range()?;
+    if low > block_high || high < block_low {
+        return None;
+    }
+    Some(format!(
+        "; host ip_local_port_range {low}-{high} overlaps console port block {block_low}-{block_high}; add the block to net.ipv4.ip_local_reserved_ports (for example net.ipv4.ip_local_reserved_ports = {block_low}-{block_high}) so ephemeral sockets do not take it"
+    ))
+}
+
+/// Fallback note when only the busy port is known.
+pub fn ephemeral_range_note_for_port(port: u16) -> Option<String> {
+    let (low, high) = read_ip_local_port_range()?;
+    if port < low || port > high {
+        return None;
+    }
+    Some(format!(
+        "; host ip_local_port_range {low}-{high} includes port {port}; add the console port block to net.ipv4.ip_local_reserved_ports so ephemeral sockets do not take it"
+    ))
 }
 
 /// A console block skipped at creation because a host port was busy.
@@ -90,8 +144,9 @@ impl PortProbe for SystemPortProbe {
 }
 
 /// Translate the kernel socket tables: only listening TCP sockets and bound
-/// UDP sockets count as busy. An outbound TCP connection that happens to use
-/// an ephemeral port inside the block is not a service conflict.
+/// UDP sockets count as busy. The console pool sits below the default Linux
+/// ephemeral range; if the host configures a wider range, busy-port errors
+/// mention it and recommend `ip_local_reserved_ports`.
 #[cfg(target_os = "linux")]
 mod proc_ports {
     use std::collections::BTreeSet;

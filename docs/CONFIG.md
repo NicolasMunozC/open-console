@@ -23,12 +23,12 @@ home = "/home/example/profiles/b"
 [[consoles]]
 index = 1
 name = "Open Console 1"
-port = 49289
+port = 28989
 
 [[consoles]]
 index = 2
 name = "Living room"
-port = 49389
+port = 29089
 
 [library]
 steamapps = "/home/example/.local/share/Steam/steamapps"
@@ -50,12 +50,14 @@ Unknown fields, duplicate profile ids, duplicate console indexes, duplicate or o
 
 ## Port allocation
 
-Console `n` uses base port `49289 + 100 * (n - 1)` (49289, 49389, …). One Sunshine uses a block around its base, so creating a console checks the whole block `base-5..=base+21` (TCP and UDP, IPv4 and IPv6 where available). Stored blocks that overlap each other are rejected on load.
+Console `n` uses base port `28989 + 100 * (n - 1)` (28989, 29089, …). One Sunshine uses a block around its base, so creating a console checks the whole block `base-5..=base+21` (TCP and UDP, IPv4 and IPv6 where available). Stored blocks that overlap each other are rejected on load.
 
+- The fixed pool of 8 consoles uses bases 28989–29689 and blocks 28984–29710, below the default Linux ephemeral port range (`32768–60999`). Outbound sockets (for example a browser using QUIC/UDP) therefore cannot take a console port between starts and make the console refuse to start at random (L33). The old 49289-based scheme was inside the ephemeral range and is no longer assigned to new consoles; loaded configs still use their stored port.
 - Creation picks the lowest index not already in the config whose block is free on the host. A busy block is skipped and its index and busy port are reported on stderr.
-- A port counts as busy when a TCP listener or a bound UDP socket uses it. On Linux this is read from `/proc/net/tcp`, `/proc/net/tcp6`, `/proc/net/udp` and `/proc/net/udp6`; an unrelated outbound TCP connection that happens to use an ephemeral port inside the block does not mark the block busy.
+- A port counts as busy when a TCP listener or a bound UDP socket uses it. On Linux this is read from `/proc/net/tcp`, `/proc/net/tcp6`, `/proc/net/udp` and `/proc/net/udp6`. The pool deliberately avoids the ephemeral range instead of treating ephemeral collisions as normal.
+- If the host's `/proc/sys/net/ipv4/ip_local_port_range` covers or overlaps a console block, the busy-port error (both `console add` skips and `console start` failures) says so and names `net.ipv4.ip_local_reserved_ports` as the remedy: reserve the block there (for example `net.ipv4.ip_local_reserved_ports = 28984-29010`).
 - The config lock is held during the host port probe, so the probe and the config update are one serialized step.
-- Consoles are limited to the fixed pool of 8 (indexes 1–8, bases 49289–49989; the highest block ends at 50010, well within 65535). When no index is left the command fails with a clear error. Starting a console also rechecks its whole block on the host and names the busy port if it cannot start.
+- When no index is left the command fails with a clear error. Starting a console also rechecks its whole block on the host and names the busy port if it cannot start.
 - Stored ports are trusted on load; the formula is only used when creating a new console. Reusing a deleted console's index is harmless because each console later keeps its own Sunshine identity.
 - The Sunshine web UI port (`base+1/tcp`) is published on `127.0.0.1` only; the other published ports use the console block as before.
 - Console containers carry labels for the console index, a random instance id, the profiles mounted at start and a separate container-contract version (`open-console.contract`, currently `2`). The package version label is informational. A contract mismatch only refuses new picks with a "restart the console" error; stop, release and recheck still work after an `ocd` upgrade. A stopped leftover container with our labels is removed by id on start or stop; a foreign container with the same name is refused untouched.
@@ -95,6 +97,7 @@ Environment variables for the daemon (the test/development overrides are also us
 | `OCD_GROUP_FILE`, `OCD_SUBGID_FILE`, `OCD_PASSWD_FILE`, `OCD_USER`, `OCD_ID_COMMAND` | Host identity resolution overrides |
 | `OCD_LIB32_BINDS` | Colon-separated 32-bit library binds (`""` disables discovery) |
 | `OCD_INSTANCE_ID`, `OCD_PORT_PROBE=free` | Deterministic instance id / port probe for tests |
+| `OCD_IP_LOCAL_PORT_RANGE_FILE` | Override path of `/proc/sys/net/ipv4/ip_local_port_range` for tests |
 
 ## Commands
 

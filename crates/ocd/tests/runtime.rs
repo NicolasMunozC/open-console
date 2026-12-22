@@ -78,7 +78,7 @@ fn fixture(env: &TestEnv) -> (RuntimeConfig, FakePodman, Console, Vec<Profile>) 
     let console = Console {
         index: 1,
         name: "Open Console 1".to_string(),
-        port: 49289,
+        port: 28989,
     };
     let profiles = vec![
         Profile {
@@ -182,28 +182,28 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         uhid.display().to_string(),
         "--network=pasta".into(),
         "-p".into(),
-        "49284:49284/tcp".into(),
+        "28984:28984/tcp".into(),
         "-p".into(),
-        "49289:49289/tcp".into(),
+        "28989:28989/tcp".into(),
         "-p".into(),
-        "127.0.0.1:49290:49290".into(),
+        "127.0.0.1:28990:28990".into(),
         "-p".into(),
-        "49310:49310/tcp".into(),
+        "29010:29010/tcp".into(),
         "-p".into(),
-        "49298:49298/udp".into(),
+        "28998:28998/udp".into(),
         "-p".into(),
-        "49299:49299/udp".into(),
+        "28999:28999/udp".into(),
         "-p".into(),
-        "49300:49300/udp".into(),
+        "29000:29000/udp".into(),
         "-p".into(),
-        "49302:49302/udp".into(),
+        "29002:29002/udp".into(),
         "--shm-size=1g".into(),
         "--ulimit".into(),
         "host".into(),
         "-e".into(),
         "OC_CONSOLE=1".into(),
         "-e".into(),
-        "OC_PORT=49289".into(),
+        "OC_PORT=28989".into(),
         "-e".into(),
         "OC_NAME=Open Console 1".into(),
         "-e".into(),
@@ -314,7 +314,7 @@ fn container_gid_accumulates_offsets_over_all_subgid_ranges_and_numeric_uid() {
     let mut console2 = console.clone();
     console2.index = 2;
     console2.name = "Open Console 2".to_string();
-    console2.port = 49389;
+    console2.port = 29089;
     fake.clear_log();
     rt.start(&console2, &profiles).expect("start console 2");
     let run = fake
@@ -368,16 +368,16 @@ fn local_preconditions_refuse_before_any_podman_command() {
     let env = TestEnv::new();
     let (base, fake, console, profiles) = fixture(&env);
 
-    let rt = PodmanRuntime::new(base.clone(), Box::new(BusyProbe(49294)));
+    let rt = PodmanRuntime::new(base.clone(), Box::new(BusyProbe(28994)));
     let err = rt.start(&console, &profiles).expect_err("busy port");
     assert_eq!(
         err,
         RuntimeError::PortBusy {
             console: 1,
-            port: 49294
+            port: 28994
         }
     );
-    assert!(err.to_string().contains("49294"), "{err}");
+    assert!(err.to_string().contains("28994"), "{err}");
     assert!(fake.invocations().is_empty());
 
     let rt = runtime(base.clone());

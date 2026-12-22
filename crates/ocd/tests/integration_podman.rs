@@ -11,9 +11,9 @@
 //! containers it did not create; everything it creates is removed on exit.
 
 use ocd::{
-    Config, Console, GameSource, LibraryAccess, LibraryConfig, Orchestrator, PodmanRuntime,
-    PortProbe, Profile, ProfileState, RuntimeConfig, SessionState, SystemPortProbe,
-    CONTAINER_CONTRACT_VERSION, CONTAINER_VERSION,
+    Config, Console, GameSource, LibraryAccess, LibraryConfig, Orchestrator, OrchestratorError,
+    PodmanRuntime, PortProbe, Profile, ProfileState, RuntimeConfig, RuntimeError, SessionState,
+    SystemPortProbe, CONTAINER_CONTRACT_VERSION, CONTAINER_VERSION,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -28,6 +28,22 @@ struct Cleanup {
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "integration test failed; container log tail for {}:",
+                self.container
+            );
+            match Command::new("podman")
+                .args(["logs", "--tail", "50", &self.container])
+                .output()
+            {
+                Ok(output) => {
+                    eprint!("{}", String::from_utf8_lossy(&output.stdout));
+                    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+                }
+                Err(err) => eprintln!("cannot read container logs: {err}"),
+            }
+        }
         let _ = Command::new("podman")
             .args(["rm", "-f", &self.container])
             .output();
@@ -39,6 +55,16 @@ impl Drop for Cleanup {
             .arg(&self.temp)
             .output();
         let _ = fs::remove_dir_all(&self.temp);
+    }
+}
+
+fn start_console_or_report(orch: &Orchestrator, console: u32, container: &str, what: &str) {
+    if let Err(err) = orch.start_console(console) {
+        eprintln!("{what} failed for console {console} (container {container}): {err}");
+        if let OrchestratorError::Runtime(RuntimeError::PortBusy { port, .. }) = &err {
+            eprintln!("busy port: {port}");
+        }
+        panic!("{what} failed for console {console}: {err}");
     }
 }
 
@@ -73,13 +99,29 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
 
     // Pick a console index whose port block is free on this host.
     let probe = SystemPortProbe;
-    let console_index = (1..=8u32)
-        .find(|&index| {
-            let base = ocd::base_port(index).expect("index within limit");
-            probe.first_busy_port(base).expect("probe ports").is_none()
-        })
-        .expect("a free console port block among consoles 1..=8");
-    let base = ocd::base_port(console_index).expect("base port");
+    let mut busy_blocks = Vec::new();
+    let mut selected = None;
+    for index in 1..=8u32 {
+        let base = ocd::base_port(index).expect("index within limit");
+        match probe.first_busy_port(base) {
+            Ok(None) => {
+                selected = Some((index, base));
+                break;
+            }
+            Ok(Some(port)) => {
+                eprintln!(
+                    "console block {index} (base {base}, block {}..={}) busy at port {port}",
+                    base - 5,
+                    base + 21
+                );
+                busy_blocks.push((index, base, port));
+            }
+            Err(err) => panic!("probe ports for console {index} base {base}: {err}"),
+        }
+    }
+    let (console_index, base) = selected.unwrap_or_else(|| {
+        panic!("a free console port block among consoles 1..=8 (busy ports: {busy_blocks:?})")
+    });
     let container_name = format!("{name_prefix}{console_index}");
     let _cleanup = Cleanup {
         container: container_name.clone(),
@@ -220,8 +262,12 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
     );
 
     orch.rebuild().expect("rebuild before serving");
-    orch.start_console(console_index)
-        .expect("start real console container removing stopped leftover");
+    start_console_or_report(
+        &orch,
+        console_index,
+        &container_name,
+        "start real console container removing stopped leftover",
+    );
     assert_eq!(orch.running_consoles(), vec![console_index]);
 
     orch.pick(console_index, "a", LibraryAccess::Play)
@@ -265,8 +311,12 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
     assert!(orch.running_consoles().is_empty());
 
     // Start the same console again and pick again.
-    orch.start_console(console_index)
-        .expect("start real console container a second time");
+    start_console_or_report(
+        &orch,
+        console_index,
+        &container_name,
+        "start real console container a second time",
+    );
     orch.pick(console_index, "a", LibraryAccess::Play)
         .expect("pick profile a after second start");
     orch.release(console_index)
@@ -277,8 +327,12 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
 
     // Interrupted pick: kill -9 oc-profile mid-pick, then a fresh
     // orchestrator rebuild must restore StartFailed holding the profile.
-    orch.start_console(console_index)
-        .expect("start real console container a third time");
+    start_console_or_report(
+        &orch,
+        console_index,
+        &container_name,
+        "start real console container a third time",
+    );
     let watcher_script = r#"i=0; while [ $i -lt 300000 ]; do if [ -f /run/oc-ctl/pending ] && [ ! -f /run/oc-ctl/active ]; then p=$(pgrep -f '^(/bin/bash )?/usr/local/bin/oc-profile pick' | head -n1); if [ -n "$p" ]; then kill -KILL "$p"; echo "$p" > /run/oc-ctl/kill-result; exit 0; fi; fi; [ -f /run/oc-ctl/stop-watch ] && exit 1; i=$((i+1)); done; exit 1"#;
     let mut killed = false;
     for _ in 0..3 {

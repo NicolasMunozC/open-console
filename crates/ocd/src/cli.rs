@@ -1,6 +1,9 @@
 use crate::client::{admin_call, notify_config_changed};
 use crate::config::{config_path_from_env, load_config};
-use crate::console::{add_console, remove_console, SystemPortProbe};
+use crate::console::{
+    add_console, base_port, block_for_base, ephemeral_range_note_for_block, remove_console,
+    SystemPortProbe,
+};
 use crate::daemon::run_serve;
 use crate::error::OcdError;
 use crate::profile::add_profile;
@@ -254,9 +257,13 @@ fn console_add(args: &[String]) -> Result<(), OcdError> {
     let previous = load_config(&path).ok();
     let probe = SystemPortProbe;
     let console = add_console(&path, name.as_deref(), &probe, |skip| {
+        let note = base_port(skip.index)
+            .and_then(block_for_base)
+            .and_then(|(low, high)| ephemeral_range_note_for_block(low, high))
+            .unwrap_or_default();
         eprintln!(
-            "ocd: console {} skipped: port {} is busy",
-            skip.index, skip.port
+            "ocd: console {} skipped: port {} is busy{}",
+            skip.index, skip.port, note
         );
     })?;
     if let Err(err) = notify_config_changed() {

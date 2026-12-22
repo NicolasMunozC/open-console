@@ -10,7 +10,10 @@ use crate::config::{
     config_dir_from_env, paths_overlap, resolved_home, validate_profile_id, Config, Console,
     Profile,
 };
-use crate::console::{block_for_base, PortProbe, MAX_CONSOLE_INDEX};
+use crate::console::{
+    base_port, block_for_base, ephemeral_range_note_for_block, ephemeral_range_note_for_port,
+    PortProbe, MAX_CONSOLE_INDEX,
+};
 use crate::error::OcdError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -244,10 +247,18 @@ impl fmt::Display for RuntimeError {
                 f,
                 "console {console} port {port} has no valid Sunshine port block"
             ),
-            Self::PortBusy { console, port } => write!(
-                f,
-                "console {console} cannot start: port {port} is busy on the host"
-            ),
+            Self::PortBusy { console, port } => {
+                let note = base_port(*console)
+                    .and_then(block_for_base)
+                    .filter(|(low, high)| (*low..=*high).contains(port))
+                    .and_then(|(low, high)| ephemeral_range_note_for_block(low, high))
+                    .or_else(|| ephemeral_range_note_for_port(*port))
+                    .unwrap_or_default();
+                write!(
+                    f,
+                    "console {console} cannot start: port {port} is busy on the host{note}"
+                )
+            }
             Self::PortProbe { message } => write!(f, "cannot probe console ports: {message}"),
             Self::InvalidMountPath { path } => write!(
                 f,

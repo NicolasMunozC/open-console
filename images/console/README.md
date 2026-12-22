@@ -32,7 +32,7 @@ rootless containers cannot grant them.
 - Container name `open-console-<n>`, labels `open-console.console=<n>` and
   `open-console.version`.
 - Environment: `OC_CONSOLE=<n>`, `OC_PORT=<base port>` (console n =
-  `49289 + 100*(n-1)`), `OC_NAME=<Sunshine display name>`,
+  `28989 + 100*(n-1)` (below the default Linux ephemeral range)), `OC_NAME=<Sunshine display name>`,
   `OC_SLOT_TAG=oc-console-<n>`, `OC_SLOT_GID=<2010 + n>`.
 - Mounts:
   - `/var/lib/oc-slot` (read-write console state, split below)

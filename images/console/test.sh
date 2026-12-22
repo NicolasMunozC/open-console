@@ -441,7 +441,7 @@ fi
 pass "test image built (session + Steam stand-ins only)"
 
 C1="${PREFIX}-c1"
-start_console "$C1" "$STATE1" "$PROFILES" "$LIB" "$HOSTDEV" 1 49589
+start_console "$C1" "$STATE1" "$PROFILES" "$LIB" "$HOSTDEV" 1 29289
 ID1=$(run_ok "$C1" cat /etc/machine-id; printf '%s' "$LAST_OUT")
 printf '%s\n' "$ID1" | grep -qE '^[0-9a-f]{32}$' || fail "machine-id is not a 32-hex id: '$ID1'"
 assert_eq "$(podman exec -u 0 "$C1" cat /var/lib/oc-slot/root/machine-id)" "$ID1" "machine-id file in state root/"
@@ -817,7 +817,7 @@ APIDIR="$TMP/oc-api"
 mkdir -p "$APIDIR"
 chmod 0755 "$APIDIR"
 start_api_server "$APIDIR/ocd.sock" "pong-a"
-start_console "$C2" "$STATE2" "$PROFILES" "$LIB" "$HOSTDEV" 2 49592 "$APIDIR"
+start_console "$C2" "$STATE2" "$PROFILES" "$LIB" "$HOSTDEV" 2 29292 "$APIDIR"
 ID2=$(run_ok "$C2" cat /etc/machine-id; printf '%s' "$LAST_OUT")
 [ "$ID2" != "$ID1" ] || fail "two consoles share the same machine-id"
 assert_eq "$(podman exec -u 0 "$C2" cat /var/lib/oc-slot/root/machine-id)" "$ID2" "console 2 state machine-id"
@@ -1213,7 +1213,7 @@ pass "P3: container stop ends promptly and exits 0"
 CRASH_C="${PREFIX}-crash"
 CRASH_STATE="$TMP/crashstate"
 mkdir -p "$CRASH_STATE"
-start_console "$CRASH_C" "$CRASH_STATE" "$PROFILES" "$LIB" "$HOSTDEV" 4 49889
+start_console "$CRASH_C" "$CRASH_STATE" "$PROFILES" "$LIB" "$HOSTDEV" 4 29589
 printf 'crash\n' > "$CRASH_STATE/session/crash-session"
 crash_running=true
 for _ in $(seq 1 100); do
@@ -1238,7 +1238,7 @@ CONTAINERS+=("$REAL_C")
 podman run -d --name "$REAL_C" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
     --cap-add SYS_ADMIN --init --network=none \
-    -e OC_CONSOLE=3 -e OC_PORT=49689 -e OC_NAME="Real Password Test" \
+    -e OC_CONSOLE=3 -e OC_PORT=29389 -e OC_NAME="Real Password Test" \
     -e OC_SLOT_TAG=oc-console-3 -e OC_SLOT_GID=2013 -e WLR_RENDERER=pixman \
     -v "$REAL_STATE:/var/lib/oc-slot" \
     -v "$REAL_REALPROFILES:/run/oc-profiles" \
@@ -1266,7 +1266,7 @@ fi
 web_ready=0
 code=""
 for _ in $(seq 1 100); do
-    code=$(podman exec -u 0 "$REAL_C" curl -sk --max-time 2 -o /dev/null -w '%{http_code}' "https://127.0.0.1:49690/" 2>/dev/null || true)
+    code=$(podman exec -u 0 "$REAL_C" curl -sk --max-time 2 -o /dev/null -w '%{http_code}' "https://127.0.0.1:29390/" 2>/dev/null || true)
     case "$code" in
         [1-9][0-9][0-9]) web_ready=1; break ;;
     esac
@@ -1278,8 +1278,8 @@ done
 ' >&2 2>/dev/null || true
     fail "D2: Sunshine web UI did not come up (last HTTP code '$code')"
 }
-good_code=$(podman exec -u 0 "$REAL_C" curl -sk --max-time 3 -o /dev/null -w '%{http_code}' -u "slot:$PASS" "https://127.0.0.1:49690/" 2>/dev/null || true)
-bad_code=$(podman exec -u 0 "$REAL_C" curl -sk --max-time 3 -o /dev/null -w '%{http_code}' -u "slot:slot" "https://127.0.0.1:49690/" 2>/dev/null || true)
+good_code=$(podman exec -u 0 "$REAL_C" curl -sk --max-time 3 -o /dev/null -w '%{http_code}' -u "slot:$PASS" "https://127.0.0.1:29390/" 2>/dev/null || true)
+bad_code=$(podman exec -u 0 "$REAL_C" curl -sk --max-time 3 -o /dev/null -w '%{http_code}' -u "slot:slot" "https://127.0.0.1:29390/" 2>/dev/null || true)
 case "$good_code" in
     401|000|"") fail "D2: Sunshine rejected the generated password (HTTP $good_code)" ;;
 esac

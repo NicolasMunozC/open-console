@@ -34,7 +34,7 @@ ocd status
 ocd profile add <id> --name <name> --home <abs dir>
 ocd profile list
 
-# Consoles get a fixed Sunshine base port, 49289 + 100*(n-1), stored at creation.
+# Consoles get a fixed Sunshine base port, 28989 + 100*(n-1), stored at creation.
 # Creation takes the lowest index whose whole port block is free on the host.
 ocd console add [--name <name>]
 ocd console list

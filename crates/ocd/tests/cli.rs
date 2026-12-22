@@ -387,12 +387,12 @@ home = \"relative/home\"
 [[consoles]]
 index = 1
 name = \"One\"
-port = 49289
+port = 28989
 
 [[consoles]]
 index = 1
 name = \"Again\"
-port = 49389
+port = 29089
 ";
     write_config(&env, duplicate_index);
     let out = env.ocd(&["console", "list"]);
@@ -409,12 +409,12 @@ port = 49389
 [[consoles]]
 index = 1
 name = \"One\"
-port = 49289
+port = 28989
 
 [[consoles]]
 index = 2
 name = \"Two\"
-port = 49289
+port = 28989
 ";
     write_config(&env, duplicate_port);
     let out = env.ocd(&["console", "list"]);
@@ -422,7 +422,7 @@ port = 49289
     assert_eq!(
         stderr(&out),
         format!(
-            "ocd: invalid config {}: duplicate console port 49289\n",
+            "ocd: invalid config {}: duplicate console port 28989\n",
             env.config_path().display()
         )
     );
@@ -469,17 +469,17 @@ fn console_list_uses_stored_ports_and_remove_preserves_others() {
 [[consoles]]
 index = 2
 name = \"Living room\"
-port = 49777
+port = 29477
 
 [[consoles]]
 index = 5
 name = \"Phone\"
-port = 49977
+port = 29677
 ";
     write_config(&env, config);
     let out = env.ocd(&["console", "list"]);
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(stdout(&out), "2\tLiving room\t49777\n5\tPhone\t49977\n");
+    assert_eq!(stdout(&out), "2\tLiving room\t29477\n5\tPhone\t29677\n");
     assert!(out.stderr.is_empty());
 
     let out = env.ocd(&["console", "remove", "2"]);
@@ -489,7 +489,7 @@ port = 49977
 
     let out = env.ocd(&["console", "list"]);
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(stdout(&out), "5\tPhone\t49977\n");
+    assert_eq!(stdout(&out), "5\tPhone\t29677\n");
 
     let before = fs::read(env.config_path()).unwrap();
     let out = env.ocd(&["console", "remove", "2"]);
@@ -511,7 +511,7 @@ fn parse_added_console(out: &std::process::Output) -> (u32, u16, String) {
     let index: u32 = index.parse().expect("index");
     let port: u16 = port.parse().expect("port");
     assert!((1..=8).contains(&index), "index out of range: {index}");
-    assert_eq!(port as u32, 49289 + 100 * (index - 1));
+    assert_eq!(port as u32, 28989 + 100 * (index - 1));
     assert!(text.ends_with('\n'));
     for skip_line in stderr(out).lines() {
         let rest = skip_line
@@ -523,7 +523,7 @@ fn parse_added_console(out: &std::process::Output) -> (u32, u16, String) {
         let skip_index: u32 = skip_index.parse().expect("skip index");
         let skip_port: u16 = skip_port.parse().expect("skip port");
         assert!(skip_index < index);
-        let base = (49289 + 100 * (skip_index - 1)) as u16;
+        let base = (28989 + 100 * (skip_index - 1)) as u16;
         assert!((base - 5..=base + 21).contains(&skip_port));
     }
     (index, port, rest.to_string())
@@ -545,7 +545,7 @@ fn console_add_uses_first_free_index_and_default_or_given_name() {
     assert_eq!(name2, format!("Open Console {index2}"));
     assert_ne!(index2, index);
     assert_ne!(port2, port);
-    assert_eq!(port2 as u32, 49289 + 100 * (index2 - 1));
+    assert_eq!(port2 as u32, 28989 + 100 * (index2 - 1));
 }
 
 #[test]
@@ -553,7 +553,7 @@ fn console_add_exhaustion_is_clear_and_leaves_config_unchanged() {
     let env = TestEnv::new();
     let mut config = String::new();
     for index in 1..=8u32 {
-        let port = 49289 + 100 * (index - 1);
+        let port = 28989 + 100 * (index - 1);
         config.push_str(&format!(
             "[[consoles]]\nindex = {index}\nname = \"Open Console {index}\"\nport = {port}\n\n"
         ));
@@ -613,12 +613,12 @@ fn config_rejects_overlapping_console_port_blocks_and_nested_profile_homes() {
 [[consoles]]
 index = 1
 name = \"One\"
-port = 49289
+port = 28989
 
 [[consoles]]
 index = 2
 name = \"Two\"
-port = 49300
+port = 29000
 ";
     write_config(&env, overlap);
     let out = env.ocd(&["console", "list"]);
@@ -627,7 +627,7 @@ port = 49300
     assert_eq!(
         stderr(&out),
         format!(
-            "ocd: invalid config {}: console 2 port 49300 block 49295..=49321 overlaps console 1 port 49289 block 49284..=49310\n",
+            "ocd: invalid config {}: console 2 port 29000 block 28995..=29021 overlaps console 1 port 28989 block 28984..=29010\n",
             env.config_path().display()
         )
     );
@@ -785,24 +785,24 @@ fn console_list_is_ordered_by_index() {
 [[consoles]]
 index = 3
 name = \"Three\"
-port = 49589
+port = 29289
 
 [[consoles]]
 index = 1
 name = \"One\"
-port = 49289
+port = 28989
 
 [[consoles]]
 index = 2
 name = \"Two\"
-port = 49389
+port = 29089
 ";
     write_config(&env, config);
     let out = env.ocd(&["console", "list"]);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         stdout(&out),
-        "1\tOne\t49289\n2\tTwo\t49389\n3\tThree\t49589\n"
+        "1\tOne\t28989\n2\tTwo\t29089\n3\tThree\t29289\n"
     );
     assert!(out.stderr.is_empty());
 }
@@ -895,4 +895,39 @@ fn concurrent_profile_add_processes_lose_no_updates() {
         assert_eq!(line.split('\t').count(), 3, "profile line: {line}");
         assert!(!line.contains('*'), "no owner mark expected: {line}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn busy_port_skip_reports_ephemeral_range_and_reserved_ports_remedy() {
+    use std::net::TcpListener;
+    let network_env = TestEnv::new();
+    let listener = (28984..=29010)
+        .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
+        .expect("bind a port inside console 1 block");
+    let busy_port = listener.local_addr().unwrap().port();
+    let range_file = network_env.temp.path().join("ip_local_port_range");
+    fs::write(&range_file, "28984 29010\n").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocd"));
+    cmd.args(["console", "add"])
+        .env("HOME", &network_env.home)
+        .env("XDG_CONFIG_HOME", &network_env.xdg_config_home)
+        .env("XDG_RUNTIME_DIR", &network_env.xdg_runtime_dir)
+        .env("OCD_IP_LOCAL_PORT_RANGE_FILE", &range_file);
+    let out = cmd.output().expect("run ocd console add");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let err = stderr(&out);
+    let line = err.lines().next().unwrap_or("");
+    assert!(
+        line.starts_with(&format!("ocd: console 1 skipped: port {busy_port} is busy")),
+        "{err}"
+    );
+    assert!(line.contains("ip_local_port_range"), "{err}");
+    assert!(line.contains("ip_local_reserved_ports"), "{err}");
+    assert!(
+        stdout(&out).contains("added console 2 (port 29089)"),
+        "{}",
+        stdout(&out)
+    );
+    drop(listener);
 }

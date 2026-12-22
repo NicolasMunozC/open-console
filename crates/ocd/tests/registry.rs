@@ -21,7 +21,7 @@ fn test_config(profiles: &[&str], consoles: &[u32]) -> Config {
             .map(|&index| Console {
                 index,
                 name: format!("Console {index}"),
-                port: (49289 + 100 * (index - 1)) as u16,
+                port: (28989 + 100 * (index - 1)) as u16,
             })
             .collect(),
         library: Default::default(),

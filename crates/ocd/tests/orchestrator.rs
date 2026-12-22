@@ -71,17 +71,17 @@ fn fixture(env: &TestEnv, command_timeout: Duration) -> Fixture {
         Console {
             index: 1,
             name: "Open Console 1".to_string(),
-            port: 49289,
+            port: 28989,
         },
         Console {
             index: 2,
             name: "Open Console 2".to_string(),
-            port: 49389,
+            port: 29089,
         },
         Console {
             index: 3,
             name: "Open Console 3".to_string(),
-            port: 49489,
+            port: 29189,
         },
     ];
     let config = Config {
@@ -889,12 +889,12 @@ fn registry_unknown_state_is_fail_closed_for_library_and_releasable() {
             Console {
                 index: 1,
                 name: "One".to_string(),
-                port: 49289,
+                port: 28989,
             },
             Console {
                 index: 2,
                 name: "Two".to_string(),
-                port: 49389,
+                port: 29089,
             },
         ],
         library: LibraryConfig::default(),

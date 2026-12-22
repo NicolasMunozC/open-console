@@ -79,7 +79,7 @@ Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `Orche
 - Console:
 
 ```json
-{"index":1,"name":"TV comedor","port":49289,"running":true,
+{"index":1,"name":"TV comedor","port":28989,"running":true,
  "session":{"state":"active","profile":"a","access":"play"}}
 ```
 
