@@ -80,17 +80,23 @@ rootless containers cannot grant them.
   non-zero status; a requested stop (TERM or INT) exits 0.
 - Supervision and bounded logs: PipeWire/WirePlumber/pulse and the input
   broker restart with exponential backoff (1 s doubling to 30 s) through
-  `oc-supervise.sh`. Each supervised log is capped (default 1 MiB, rotating
-  to its newest half), and long-running labwc/Sunshine output is capped by
-  `oc-log-cap.sh`; total log storage per console is bounded. The broker log is
-  root-only at `/run/oc-ctl/broker.log`. On restart the broker detaches stale
-  binds from `/dev/input/event*` and `/dev/hidraw*` left by the previous run
-  and removes their placeholders before publishing this run's devices; it
-  still refuses any `HOST_DEV` that is not `devtmpfs`.
+  `oc-supervise.sh`. While a service runs, its output streams through a FIFO
+  into `oc-log-cap.sh`, which keeps the log at or below the cap in real time
+  (default 1 MiB, dropping the oldest data); if the logger dies the supervisor
+  switches to a drain so the service never blocks or gets SIGPIPE, keeps the
+  child's exit status, and reaps the logger/service groups without orphans.
+  Long-running labwc/Sunshine output is capped the same way; total log storage
+  per console is bounded. The broker log is root-only at
+  `/run/oc-ctl/broker.log`. On restart the broker detaches stale binds from
+  `/dev/input/event*` and `/dev/hidraw*` left by the previous run and removes
+  their placeholders before publishing this run's devices; it still refuses
+  any `HOST_DEV` that is not `devtmpfs`.
 - Stream supervision: readiness is reported only after labwc is up (Wayland
-  socket and live process) and Sunshine has started. If labwc or Sunshine
-  exits, the session ends with a non-zero status and the console exits
-  non-zero so `ocd` sees it gone instead of a frozen stream.
+  socket and live process) and Sunshine has started. Labwc and Sunshine are
+  checked throughout startup and monitored for the whole session; if either
+  exits at any point, the session ends with a non-zero status. Every end-path
+  wait is bounded and followed by SIGKILL, so the console exits non-zero
+  promptly and `ocd` sees it gone instead of a frozen stream.
 
 ## Helper (`oc-profile`, run as root via `podman exec -u 0`)
 
@@ -171,10 +177,12 @@ pending/ready/pinned; P3 session reaper orphan reaping and prompt container
 stop; P4 newline-path whiteout cleanup staying inside the layer; T5e1
 slot-API visibility/read-only/connectivity to the session, hiding from
 profiles and host socket recreation; launch readiness wait, request failure,
-Steam exit and bounded timeout errors; supervised restart backoff and log
-caps; broker refusal of non-devtmpfs and broker supervision; crashed-session
-non-zero exit versus TERM/INT exit 0; and labwc/Sunshine death ending the real
-session with a non-zero console exit.
+Steam exit and bounded timeout errors; supervised restart backoff, strict
+live log cap under a noisy service and logger-death drain/no-orphan checks;
+broker refusal of non-devtmpfs and broker supervision; crashed-session
+non-zero exit versus TERM/INT exit 0; and repeated real-pixman kills of labwc
+and Sunshine before ready, right after ready and later ending the console
+non-zero within bounds, plus requested stop exiting 0.
 
 ## What stays unproven until a human runs it
 

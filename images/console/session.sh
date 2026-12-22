@@ -24,24 +24,80 @@ case "$LOG_MAX_BYTES" in ''|*[!0-9]*) LOG_MAX_BYTES=1048576 ;; esac
 SUPERVISE=/usr/local/lib/oc-supervise.sh
 LOG_CAP=/usr/local/lib/oc-log-cap.sh
 
-proc_alive() { # pid
+proc_state() {
+    awk '/^State:/{print $2; exit}' "/proc/$1/status" 2>/dev/null || true
+}
+proc_alive() { # pid not gone and not zombie
     local st
-    st=$(awk '/^State:/{print $2; exit}' "/proc/$1/status" 2>/dev/null) || return 1
+    st=$(proc_state "$1")
     [ -n "$st" ] && [ "$st" != Z ]
 }
 
+# Bounded TERM then SIGKILL; wait only after the process is gone or a zombie
+# so the end path can never block on an unresponsive child.
+stop_pid() {
+    local p=$1 i st
+    [ -n "$p" ] || return 0
+    st=$(proc_state "$p")
+    if [ -n "$st" ] && [ "$st" != Z ]; then
+        kill -TERM "$p" 2>/dev/null || true
+        for i in $(seq 1 20); do
+            st=$(proc_state "$p")
+            [ -z "$st" ] || [ "$st" = Z ] && break
+            sleep 0.05
+        done
+    fi
+    if [ -n "$st" ] && [ "$st" != Z ]; then
+        kill -KILL "$p" 2>/dev/null || true
+        for i in $(seq 1 20); do
+            st=$(proc_state "$p")
+            [ -z "$st" ] || [ "$st" = Z ] && break
+            sleep 0.05
+        done
+    fi
+    st=$(proc_state "$p")
+    if [ -z "$st" ] || [ "$st" = Z ]; then
+        wait "$p" 2>/dev/null || true
+    fi
+    return 0
+}
+
+labwc_pid=""
+sunshine_pid=""
+on_stop() {
+    trap - TERM INT
+    log "stop requested"
+    stop_pid "$sunshine_pid"
+    stop_pid "$labwc_pid"
+    exit 0
+}
+end_error() { # message status
+    local msg=$1 rc=$2
+    log "$msg"
+    stop_pid "$sunshine_pid"
+    stop_pid "$labwc_pid"
+    exit "$rc"
+}
+require_labwc() {
+    if ! proc_alive "$labwc_pid"; then
+        end_error "labwc exited before session ready" 1
+    fi
+}
+trap on_stop TERM INT
+
 # Private session bus and audio: nothing is shared with the host desktop.
-eval "$(dbus-launch --sh-syntax)"
+eval "$(timeout 5 dbus-launch --sh-syntax)"
 supervise() {
     local name=$1; shift
-    "$SUPERVISE" --log "$LOGDIR/$name.log" --max-bytes "$LOG_MAX_BYTES" -- "$@" &
+    "$SUPERVISE" --log "$LOGDIR/$name.log" --max-bytes "$LOG_MAX_BYTES" \
+        --fifo-dir "$XDG_RUNTIME_DIR" -- "$@" &
 }
 supervise pipewire pipewire
 for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break; sleep 0.1; done
 supervise wireplumber wireplumber
 supervise pipewire-pulse pipewire-pulse
-for _ in $(seq 50); do pactl info >/dev/null 2>&1 && break; sleep 0.2; done
-log "pipewire: $(pactl info 2>/dev/null | grep -E '^Server Name' || echo 'pulse not answering')"
+for _ in $(seq 50); do timeout 1 pactl info >/dev/null 2>&1 && break; sleep 0.2; done
+log "pipewire: $(timeout 1 pactl info 2>/dev/null | grep -E '^Server Name' || echo 'pulse not answering')"
 
 # Headless wlroots compositor; labwc starts its own Xwayland on :0.
 export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=1
@@ -51,22 +107,22 @@ labwc_pid=$!
 labwc_ready=0
 for _ in $(seq 100); do
     if ! proc_alive "$labwc_pid"; then
-        log "labwc exited before creating wayland-0"
-        exit 1
+        end_error "labwc exited before creating wayland-0" 1
     fi
     if [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then labwc_ready=1; break; fi
     sleep 0.1
 done
-[ "$labwc_ready" = 1 ] || { log "labwc did not create wayland-0"; exit 1; }
+[ "$labwc_ready" = 1 ] || end_error "labwc did not create wayland-0" 1
 export WAYLAND_DISPLAY=wayland-0
-wlr-randr --output HEADLESS-1 --custom-mode "$SLOT_RES" || log "wlr-randr failed; keeping default mode"
+timeout 2 wlr-randr --output HEADLESS-1 --custom-mode "$SLOT_RES" \
+    || log "wlr-randr failed; keeping default mode"
+require_labwc
 
 wait_socket() { # path
     for _ in $(seq 100); do
         [ -S "$1" ] && return 0
         if ! proc_alive "$labwc_pid"; then
-            log "labwc exited while waiting for $1"
-            exit 1
+            end_error "labwc exited while waiting for $1" 1
         fi
         sleep 0.2
     done
@@ -76,6 +132,7 @@ wait_socket() { # path
 wait_socket "/tmp/.X11-unix/X0"
 wait_socket "$XDG_RUNTIME_DIR/pipewire-0"
 wait_socket "$XDG_RUNTIME_DIR/pulse/native"
+require_labwc
 
 # Random Sunshine web UI password per console, generated once, stored 0600
 # under session/ (host path .../consoles/<n>/session/sunshine-web-password),
@@ -91,6 +148,7 @@ if [ ! -s "$PASSFILE" ]; then
 fi
 chmod 0600 "$PASSFILE"
 if [ ! -f "$PASSFILE" ] || [ ! -s "$PASSFILE" ]; then log "Sunshine password file missing"; exit 1; fi
+require_labwc
 
 # Sunshine identity and config persist in the console session state dir.
 mkdir -p "$HOME/.config/sunshine"
@@ -106,40 +164,23 @@ CONF
 cat > "$HOME/.config/sunshine/apps.json" <<'APPS'
 { "env": {}, "apps": [ { "name": "Open Console", "image-path": "" } ] }
 APPS
+require_labwc
 
 # Set web UI credentials only once so paired-client state is never reset.
 if [ ! -f "$HOME/.config/sunshine/sunshine_state.json" ]; then
     PASS=$(cat "$PASSFILE")
-    sunshine --creds slot "$PASS" >/dev/null 2>&1 || true
+    timeout 5 sunshine --creds slot "$PASS" >/dev/null 2>&1 || true
     unset PASS
 fi
 unset PASSFILE
+require_labwc
 
 # Input: tag Sunshine's virtual devices with the per-console slot tag.
 export DISPLAY=:0
 export OC_SLOT_TAG="${OC_SLOT_TAG:?OC_SLOT_TAG is not set}"
 export LD_PRELOAD="${SUNSHINE_PRELOAD:-/usr/local/lib/oc-devtag.so}"
 [ -f "$LD_PRELOAD" ] || { log "missing devtag shim $LD_PRELOAD"; exit 1; }
-
-labwc_pid=${labwc_pid:-}
-sunshine_pid=""
-on_stop() {
-    trap - TERM INT
-    log "stop requested"
-    [ -n "$sunshine_pid" ] && kill -TERM "$sunshine_pid" 2>/dev/null || true
-    [ -n "$labwc_pid" ] && kill -TERM "$labwc_pid" 2>/dev/null || true
-    exit 0
-}
-end_error() { # message status
-    local msg=$1 rc=$2
-    log "$msg"
-    [ -n "$sunshine_pid" ] && kill -TERM "$sunshine_pid" 2>/dev/null || true
-    [ -n "$labwc_pid" ] && kill -TERM "$labwc_pid" 2>/dev/null || true
-    [ -n "$sunshine_pid" ] && wait "$sunshine_pid" 2>/dev/null || true
-    [ -n "$labwc_pid" ] && wait "$labwc_pid" 2>/dev/null || true
-    exit "$rc"
-}
-trap on_stop TERM INT
+require_labwc
 
 # Readiness must not be reported before labwc is up (checked above) and the
 # Sunshine process has started.
@@ -164,7 +205,8 @@ log "started sunshine on base port $SLOT_PORT as '$SLOT_NAME'"
 # frozen stream. PipeWire services keep restarting through oc-supervise.sh.
 while :; do
     wait_rc=0
-    wait -n "$labwc_pid" "$sunshine_pid" || wait_rc=$?
+    done_pid=""
+    wait -n -p done_pid "$labwc_pid" "$sunshine_pid" || wait_rc=$?
     if ! proc_alive "$labwc_pid"; then
         rc=$wait_rc; [ "$rc" -ne 0 ] || rc=1
         end_error "labwc exited (status $rc); ending session" "$rc"
@@ -173,5 +215,4 @@ while :; do
         rc=$wait_rc; [ "$rc" -ne 0 ] || rc=1
         end_error "sunshine exited (status $rc); ending session" "$rc"
     fi
-    sleep 0.05
 done

@@ -141,6 +141,28 @@ if ! alive_identity "$steam_pid" "$steam_start"; then
     die "Steam exited before handling the launch request"
 fi
 
+# Request helper: bound waits after TERM/KILL and stop the request's process
+# group so a hung child cannot keep the request or a helper alive.
+req_kill() { # signal pid
+    local sig=$1 p=$2
+    kill -"$sig" -- "-$p" 2>/dev/null || true
+    kill -"$sig" "$p" 2>/dev/null || true
+}
+req_reap() { # pid: wait only after gone/zombie, bounded by KILL
+    local p=$1 i st
+    [ -n "$p" ] || return 0
+    for i in $(seq 1 20); do
+        st=$(awk '/^State:/{print $2; exit}' "/proc/$p/status" 2>/dev/null || true)
+        [ -z "$st" ] || [ "$st" = Z ] && break
+        sleep 0.05
+    done
+    st=$(awk '/^State:/{print $2; exit}' "/proc/$p/status" 2>/dev/null || true)
+    if [ -z "$st" ] || [ "$st" = Z ]; then
+        wait "$p" 2>/dev/null || true
+    fi
+    return 0
+}
+
 # Launch path for source "steam". A new source (non-Steam launcher, L13) adds
 # a validation branch here and in oc-profile launch. Success means the request
 # was handed to Steam, not that the game started: the request process must
@@ -157,19 +179,19 @@ while :; do
         break
     fi
     if ! alive_identity "$steam_pid" "$steam_start"; then
-        kill -TERM "$req_pid" 2>/dev/null || true
+        req_kill TERM "$req_pid"
         for _ in $(seq 1 20); do
             state=$(awk '/^State:/{print $2; exit}' "/proc/$req_pid/status" 2>/dev/null || true)
             [ -z "$state" ] || [ "$state" = Z ] && break
             sleep 0.05
         done
-        kill -KILL "$req_pid" 2>/dev/null || true
-        wait "$req_pid" 2>/dev/null || true
+        req_kill KILL "$req_pid"
+        req_reap "$req_pid"
         die "Steam exited while handling the launch request for $game"
     fi
     if [ "$(date +%s)" -ge "$req_deadline" ]; then
-        kill -KILL "$req_pid" 2>/dev/null || true
-        wait "$req_pid" 2>/dev/null || true
+        req_kill KILL "$req_pid"
+        req_reap "$req_pid"
         die "Steam launch request for $game timed out"
     fi
     sleep 0.05

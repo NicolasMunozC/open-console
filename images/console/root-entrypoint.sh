@@ -134,7 +134,7 @@ mount --make-shared /dev || die "cannot make /dev shared"
 : > /run/oc-ctl/broker.log
 chmod 0600 /run/oc-ctl/broker.log
 /usr/local/lib/oc-supervise.sh --log /run/oc-ctl/broker.log \
-    --max-bytes "$LOG_MAX_BYTES" -- /usr/local/bin/oc-input-broker &
+    --max-bytes "$LOG_MAX_BYTES" --fifo-dir /run/oc-ctl -- /usr/local/bin/oc-input-broker &
 broker_supervisor=$!
 log "input broker supervisor pid $broker_supervisor"
 
@@ -202,17 +202,38 @@ printf '%s\n' "$spid" > /run/oc-ctl/session.pid
 touch /run/oc-ctl/session.pinned
 log "session pid $spid, namespaces pinned at /run/oc-ctl/session.{mnt,pidns}"
 
+# On a requested stop, bound the wait and escalate to SIGKILL; never leave
+# the end path blocked on an unresponsive session process.
+pid_state() {
+    awk '/^State:/{print $2; exit}' "/proc/$1/status" 2>/dev/null || true
+}
+stop_session_bounded() {
+    local i st
+    for i in $(seq 1 20); do
+        st=$(pid_state "$session_outer")
+        [ -z "$st" ] || [ "$st" = Z ] && return 0
+        sleep 0.05
+    done
+    kill -KILL "$session_pid1" "$session_outer" 2>/dev/null || true
+    for i in $(seq 1 20); do
+        st=$(pid_state "$session_outer")
+        [ -z "$st" ] || [ "$st" = Z ] && return 0
+        sleep 0.05
+    done
+    return 0
+}
+
 set +e
 wait "$session_outer"
 session_rc=$?
 if [ "$stop_requested" = 1 ]; then
-    wait "$session_outer" 2>/dev/null || true
+    stop_session_bounded
+    st=$(pid_state "$session_outer")
+    if [ -z "$st" ] || [ "$st" = Z ]; then
+        wait "$session_outer" 2>/dev/null || true
+    fi
     log "stop requested; console exiting 0"
     exit 0
-fi
-if kill -0 "$session_outer" 2>/dev/null; then
-    wait "$session_outer"
-    session_rc=$?
 fi
 if [ "$session_rc" = 0 ]; then
     log "session exited cleanly"

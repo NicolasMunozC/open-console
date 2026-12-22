@@ -490,6 +490,54 @@ run_ok "$C1" sh -euc '
 '
 pass "supervise loop restarts with backoff and caps its log"
 
+# D6: a live noisy service stays capped while running; killing the logger
+# neither blocks the service nor leaves logger/drain/service orphans.
+run_ok "$C1" sh -euc '
+    d=/tmp/oc-supv-live-$$
+    mkdir -p "$d"
+    cat > "$d/svc.sh" <<"EOF"
+#!/bin/sh
+i=0
+trap "" PIPE
+while :; do
+    i=$((i + 1))
+    printf "%s\n" "$i" > "$PROGRESS.tmp" && mv -f "$PROGRESS.tmp" "$PROGRESS"
+    echo "noisy-output-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+done
+EOF
+    chmod +x "$d/svc.sh"
+    PROGRESS="$d/progress" /usr/local/lib/oc-supervise.sh --log "$d/live.log" --max-bytes 2048 \
+        --initial-delay 0.05 --max-delay 0.2 -- "$d/svc.sh" &
+    p=$!
+    sleep 0.5
+    size=$(stat -c %s "$d/live.log")
+    [ "$size" -ge 1 ] && [ "$size" -le 2048 ] || { echo "live size=$size"; kill -TERM "$p" 2>/dev/null; wait "$p"; exit 1; }
+    sink=""
+    for c in $(pgrep -P "$p"); do
+        cmd=$(tr "\0" " " < "/proc/$c/cmdline" 2>/dev/null || true)
+        case "$cmd" in *oc-log-cap.sh*) sink=$c ;; esac
+    done
+    [ -n "$sink" ] || { echo "no logger child"; kill -TERM "$p" 2>/dev/null; wait "$p"; exit 1; }
+    before=$(cat "$d/progress")
+    kill -KILL "$sink"
+    sleep 0.3
+    after=$(cat "$d/progress")
+    [ "$after" -gt "$before" ] || { echo "service stopped after logger death"; kill -TERM "$p" 2>/dev/null; wait "$p"; exit 1; }
+    size=$(stat -c %s "$d/live.log")
+    [ "$size" -le 2048 ]
+    kill -TERM "$p"
+    wait "$p"
+    for _ in $(seq 1 40); do
+        if ! pgrep -f "$d/live.log" >/dev/null 2>&1 && ! pgrep -f "$d/svc.sh" >/dev/null 2>&1; then break; fi
+        sleep 0.05
+    done
+    if pgrep -f "$d/live.log" >/dev/null 2>&1 || pgrep -f "$d/svc.sh" >/dev/null 2>&1; then
+        echo "orphans after supervisor stop"; pgrep -af "$d/" || true; exit 1
+    fi
+    rm -rf "$d"
+'
+pass "live service log stays capped, logger death does not block, no orphans"
+
 # Broker refuses a HOST_DEV that is not devtmpfs with one clear line.
 broker_rc=0
 broker_err=$(podman exec -u 0 -e HOST_DEV=/tmp "$C1" timeout 3 \
@@ -1324,34 +1372,72 @@ assert_eq "$(run_ok "$REAL_C" cat /etc/machine-id; printf '%s' "$LAST_OUT")" "$R
 pass "P1: legacy 5e2f6f2 state dir starts without migration"
 pass "D2: random Sunshine password accepted, slot/slot rejected, not logged"
 
-# R4-001/R4-002: labwc or Sunshine dying ends the session with an error so
-# the console (and ocd) sees it gone instead of a frozen stream.
+# D7: labwc or Sunshine dying at any moment (before ready, right after ready
+# and later) ends the real session with an error and the console exits
+# non-zero within a bounded time. Requested stop still exits 0.
 wait_real_stopped() { # container
     local c=$1 running=true
-    for _ in $(seq 1 120); do
+    for _ in $(seq 1 50); do
         running=$(podman inspect -f '{{.State.Running}}' "$c" 2>/dev/null || echo false)
         [ "$running" = false ] && return 0
         sleep 0.1
     done
     return 1
 }
-run_ok "$REAL_C" pgrep -x labwc
-podman exec -u 0 "$REAL_C" pkill -TERM -x labwc >/dev/null 2>&1 || fail "cannot signal labwc"
-wait_real_stopped "$REAL_C" || fail "console kept running after labwc died"
-labwc_rc=$(podman inspect -f '{{.State.ExitCode}}' "$REAL_C")
-[ "$labwc_rc" != 0 ] || fail "labwc death exited 0"
-assert_grep "$(podman logs "$REAL_C" 2>&1 || true)" 'labwc exited' "labwc death was silent"
-pass "labwc death ends the session and console non-zero (exit $labwc_rc)"
+kill_real_early() { # target
+    local target=$1
+    podman start "$REAL_C" >/dev/null
+    podman exec -u 0 "$REAL_C" sh -c '
+        target=$1
+        i=0
+        while [ "$i" -lt 1000 ]; do
+            p=$(pgrep -x "$target" | head -n 1 || true)
+            if [ -n "$p" ]; then
+                kill -KILL "$p" 2>/dev/null || true
+                exit 0
+            fi
+            sleep 0.01
+            i=$((i + 1))
+        done
+        exit 1
+    ' sh "$target" >/dev/null || fail "D7: $target did not appear for early kill"
+}
+for round in 1 2; do
+    for target in labwc sunshine; do
+        kill_real_early "$target"
+        wait_real_stopped "$REAL_C" || fail "D7 round $round: console stayed running after early $target kill"
+        rc=$(podman inspect -f '{{.State.ExitCode}}' "$REAL_C")
+        [ "$rc" != 0 ] || fail "D7 round $round: early $target death exited 0"
+        assert_grep "$(podman logs "$REAL_C" 2>&1 || true)" "$target exited" "D7 round $round: early $target death was silent"
+
+        podman start "$REAL_C" >/dev/null
+        wait_session "$REAL_C"
+        podman exec -u 0 "$REAL_C" pkill -KILL -x "$target" >/dev/null 2>&1 \
+            || fail "D7 round $round: cannot kill $target right after ready"
+        wait_real_stopped "$REAL_C" || fail "D7 round $round: console stayed running after $target kill right after ready"
+        rc=$(podman inspect -f '{{.State.ExitCode}}' "$REAL_C")
+        [ "$rc" != 0 ] || fail "D7 round $round: $target death right after ready exited 0"
+
+        podman start "$REAL_C" >/dev/null
+        wait_session "$REAL_C"
+        sleep 0.5
+        podman exec -u 0 "$REAL_C" pkill -KILL -x "$target" >/dev/null 2>&1 \
+            || fail "D7 round $round: cannot kill later $target"
+        wait_real_stopped "$REAL_C" || fail "D7 round $round: console stayed running after later $target kill"
+        rc=$(podman inspect -f '{{.State.ExitCode}}' "$REAL_C")
+        [ "$rc" != 0 ] || fail "D7 round $round: later $target death exited 0"
+        assert_grep "$(podman logs "$REAL_C" 2>&1 || true)" "$target exited" "D7 round $round: later $target death was silent"
+    done
+done
+pass "D7: real session ends non-zero within bounds when labwc or Sunshine dies at any tested moment"
 
 podman start "$REAL_C" >/dev/null
 wait_session "$REAL_C"
-run_ok "$REAL_C" pgrep -x sunshine
-podman exec -u 0 "$REAL_C" pkill -TERM -x sunshine >/dev/null 2>&1 || fail "cannot signal sunshine"
-wait_real_stopped "$REAL_C" || fail "console kept running after Sunshine died"
-sun_rc=$(podman inspect -f '{{.State.ExitCode}}' "$REAL_C")
-[ "$sun_rc" != 0 ] || fail "Sunshine death exited 0"
-assert_grep "$(podman logs "$REAL_C" 2>&1 || true)" 'sunshine exited' "Sunshine death was silent"
-pass "Sunshine death ends the session and console non-zero (exit $sun_rc)"
+podman stop -t 4 "$REAL_C" >/dev/null || fail "D7: requested stop of real session failed"
+wait_real_stopped "$REAL_C" || fail "D7: requested stop left console running"
+real_stop_rc=$(podman inspect -f '{{.State.ExitCode}}' "$REAL_C")
+assert_eq "$real_stop_rc" "0" "requested stop of real session must exit 0"
+pass "D7: requested stop of real session exits 0"
 
 # Requested INT stop exits 0 (TERM is covered by the P3 stop above).
 podman kill --signal INT "$C1" >/dev/null
