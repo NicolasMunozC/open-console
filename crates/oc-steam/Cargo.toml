@@ -1,0 +1,9 @@
+[package]
+name = "oc-steam"
+description = "Read-only reader of Steam libraries: libraryfolders.vdf and appmanifests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
