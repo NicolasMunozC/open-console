@@ -2,11 +2,18 @@
 
 use crate::api::{slot_error, ApiError};
 use crate::config::{load_config, Config};
+use crate::console::{
+    add_console_in_config, base_port, block_for_base, ephemeral_range_note_for_block,
+    remove_console_from_config,
+};
 use crate::daemon::{
     console_name, read_timeout, DaemonState, EventScope, EventSubscription, MAX_BODY_BYTES,
 };
+use crate::error::OcdError;
 use crate::orchestrator::{GameSource, Orchestrator, OrchestratorError, RecheckOutcome};
+use crate::profile::validate_profile_for_config;
 use crate::registry::RegistryError;
+use crate::store::{with_config_lock, write_config_atomic};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -14,12 +21,16 @@ use axum::extract::{Extension, Path as AxumPath, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::Arc;
+
+const MAX_WS_MESSAGE_BYTES: usize = 1024;
+const MAX_WS_FRAME_BYTES: usize = 1024;
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -151,6 +162,9 @@ pub fn build_admin_router(daemon: Arc<DaemonState>) -> Router {
         .route("/consoles/{n}/launch", post(admin_launch))
         .route("/games", get(games))
         .route("/config/reload", post(reload_config))
+        .route("/config/profiles", post(config_add_profile))
+        .route("/config/consoles", post(config_add_console))
+        .route("/config/consoles/{n}", delete(config_remove_console))
         .route("/events", get(ws_events))
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed)
@@ -278,16 +292,28 @@ fn slot_orchestrator_error(
 
 async fn run_orchestrator<T, F>(
     daemon: &Arc<DaemonState>,
-    slot: Option<u32>,
+    console: u32,
+    slot: bool,
     operation: F,
 ) -> Result<T, ApiError>
 where
     T: Send + 'static,
     F: FnOnce(Arc<Orchestrator>) -> Result<T, OrchestratorError> + Send + 'static,
 {
+    let guard = daemon
+        .acquire_user_console_op(console)
+        .await
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "console_busy",
+                format!("console {console} is busy with another operation"),
+            )
+        })?;
     let orchestrator = daemon.orchestrator.clone();
     let daemon_for_task = daemon.clone();
     let result = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         let result = operation(orchestrator);
         daemon_for_task.publish_state();
         result
@@ -302,10 +328,13 @@ where
     })?;
     match result {
         Ok(value) => Ok(value),
-        Err(err) => match slot {
-            Some(console) => Err(slot_orchestrator_error(daemon, console, err)),
-            None => Err(ApiError::from(err)),
-        },
+        Err(err) => {
+            if slot {
+                Err(slot_orchestrator_error(daemon, console, err))
+            } else {
+                Err(ApiError::from(err))
+            }
+        }
     }
 }
 
@@ -315,7 +344,7 @@ async fn admin_start(
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
     let console = parse_console(&n)?;
-    run_orchestrator(&ctx.daemon, None, move |orch| {
+    run_orchestrator(&ctx.daemon, console, false, move |orch| {
         orch.start_console(console)?;
         Ok(())
     })
@@ -329,7 +358,7 @@ async fn admin_stop(
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
     let console = parse_console(&n)?;
-    run_orchestrator(&ctx.daemon, None, move |orch| {
+    run_orchestrator(&ctx.daemon, console, false, move |orch| {
         orch.stop_console(console)?;
         Ok(())
     })
@@ -357,8 +386,10 @@ async fn admin_recheck(
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
     let console = parse_console(&n)?;
-    let outcome =
-        run_orchestrator(&ctx.daemon, None, move |orch| orch.recheck_console(console)).await?;
+    let outcome = run_orchestrator(&ctx.daemon, console, false, move |orch| {
+        orch.recheck_console(console)
+    })
+    .await?;
     Ok(Json(recheck_json(console, outcome)))
 }
 
@@ -374,7 +405,7 @@ async fn admin_pick(
         return Err(ApiError::bad_request("profile id must not be empty"));
     }
     let profile = request.profile.clone();
-    run_orchestrator(&ctx.daemon, None, move |orch| {
+    run_orchestrator(&ctx.daemon, console, false, move |orch| {
         orch.pick(console, &profile, crate::registry::LibraryAccess::Play)
     })
     .await?;
@@ -391,7 +422,10 @@ async fn admin_release(
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
     let console = parse_console(&n)?;
-    run_orchestrator(&ctx.daemon, None, move |orch| orch.release(console)).await?;
+    run_orchestrator(&ctx.daemon, console, false, move |orch| {
+        orch.release(console)
+    })
+    .await?;
     Ok(Json(
         json!({"console": console, "profile": null, "state": "idle"}),
     ))
@@ -410,7 +444,7 @@ async fn admin_launch(
         return Err(ApiError::bad_request("game id must not be empty"));
     }
     let id = request.id.clone();
-    run_orchestrator(&ctx.daemon, None, move |orch| {
+    run_orchestrator(&ctx.daemon, console, false, move |orch| {
         orch.launch(console, source, &id)
     })
     .await?;
@@ -430,7 +464,7 @@ async fn slot_pick(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, A
         return Err(ApiError::bad_request("profile id must not be empty"));
     }
     let profile = request.profile.clone();
-    run_orchestrator(&ctx.daemon, Some(console), move |orch| {
+    run_orchestrator(&ctx.daemon, console, true, move |orch| {
         orch.pick(console, &profile, crate::registry::LibraryAccess::Play)
     })
     .await?;
@@ -442,7 +476,7 @@ async fn slot_release(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
     let EventScope::Slot(console) = ctx.scope else {
         return Err(ApiError::not_found("route not found"));
     };
-    run_orchestrator(&ctx.daemon, Some(console), move |orch| {
+    run_orchestrator(&ctx.daemon, console, true, move |orch| {
         orch.release(console)
     })
     .await?;
@@ -460,7 +494,7 @@ async fn slot_launch(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>,
         return Err(ApiError::bad_request("game id must not be empty"));
     }
     let id = request.id.clone();
-    run_orchestrator(&ctx.daemon, Some(console), move |orch| {
+    run_orchestrator(&ctx.daemon, console, true, move |orch| {
         orch.launch(console, source, &id)
     })
     .await?;
@@ -521,33 +555,212 @@ async fn games(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
     Ok(Json(json!({"games": result?})))
 }
 
-async fn reload_config(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
-    ensure_ready(&ctx)?;
-    let _guard = ctx.daemon.reload_lock.lock().await;
-    let daemon = ctx.daemon.clone();
-    let config_path = daemon.config_path.clone();
-    let applied: Config = tokio::task::spawn_blocking(move || -> Result<Config, ApiError> {
-        let candidate = load_config(&config_path).map_err(ApiError::from)?;
-        daemon
-            .orchestrator
-            .reload_config(candidate)
-            .map_err(ApiError::from)
-    })
-    .await
-    .map_err(|_| {
+async fn run_config_task<T, F>(daemon: &Arc<DaemonState>, operation: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<DaemonState>) -> Result<(T, Config), ApiError> + Send + 'static,
+{
+    let daemon = daemon.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = async {
+            let _reload = daemon.reload_lock.lock().await;
+            let blocking_daemon = daemon.clone();
+            let joined = tokio::task::spawn_blocking(move || operation(blocking_daemon))
+                .await
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "config task failed",
+                    )
+                })?;
+            let (value, applied) = joined?;
+            daemon.sync_listeners(&applied).await?;
+            daemon.publish_state();
+            Ok(value)
+        }
+        .await;
+        let _ = tx.send(result);
+    });
+    rx.await.map_err(|_| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
-            "reload task failed",
+            "config task result lost",
         )
-    })??;
-    ctx.daemon.sync_listeners(&applied).await?;
-    ctx.daemon.publish_state();
-    Ok(Json(json!({
-        "reloaded": true,
-        "profiles": applied.profiles.len(),
-        "consoles": applied.consoles.len()
-    })))
+    })?
+}
+
+fn config_validation_error(err: OcdError) -> ApiError {
+    let message = err.to_string();
+    match err {
+        OcdError::Usage(_) => ApiError::bad_request(message),
+        OcdError::Failure(_) if message.starts_with("invalid config ") => {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid_config", message)
+        }
+        OcdError::Failure(_)
+            if message.starts_with("console ") && message.ends_with(" does not exist") =>
+        {
+            ApiError::new(StatusCode::NOT_FOUND, "console_not_found", message)
+        }
+        OcdError::Failure(_) => ApiError::new(StatusCode::BAD_REQUEST, "invalid_config", message),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddProfileRequest {
+    id: String,
+    name: String,
+    home: String,
+}
+
+#[derive(Deserialize)]
+struct AddConsoleRequest {
+    name: Option<String>,
+}
+
+async fn config_add_profile(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, ApiError> {
+    let request: AddProfileRequest = parse_json(&body)?;
+    let value = run_config_task(&ctx.daemon, move |daemon| {
+        let path = daemon.config_path.clone();
+        let orchestrator = daemon.orchestrator.clone();
+        with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
+            let mut config = load_config(&path).map_err(ApiError::from)?;
+            let profile = validate_profile_for_config(
+                &config,
+                &request.id,
+                &request.name,
+                Path::new(&request.home),
+            )
+            .map_err(config_validation_error)?;
+            config.profiles.push(profile.clone());
+            let persist_path = path.clone();
+            let applied = orchestrator
+                .persist_and_reload_config(config, move |cfg| {
+                    write_config_atomic(&persist_path, cfg)?;
+                    crate::daemon::maybe_pause_after_config_write();
+                    Ok(())
+                })
+                .map_err(ApiError::from)?;
+            Ok((
+                json!({"profile": {"id": profile.id, "name": profile.name}}),
+                applied,
+            ))
+        })
+    })
+    .await?;
+    Ok(Json(value))
+}
+
+async fn config_add_console(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, ApiError> {
+    let request: AddConsoleRequest = if body.is_empty() {
+        AddConsoleRequest { name: None }
+    } else {
+        parse_json(&body)?
+    };
+    let value = run_config_task(&ctx.daemon, move |daemon| {
+        let path = daemon.config_path.clone();
+        let orchestrator = daemon.orchestrator.clone();
+        with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
+            let mut config = load_config(&path).map_err(ApiError::from)?;
+            let probe = orchestrator.port_probe();
+            let mut skipped = Vec::new();
+            let console = add_console_in_config(
+                &mut config,
+                request.name.as_deref(),
+                probe.as_ref(),
+                |skip| {
+                    let note = base_port(skip.index)
+                        .and_then(block_for_base)
+                        .and_then(|(low, high)| ephemeral_range_note_for_block(low, high))
+                        .unwrap_or_default();
+                    skipped.push(json!({
+                        "index": skip.index,
+                        "port": skip.port,
+                        "note": note,
+                    }));
+                },
+            )
+            .map_err(config_validation_error)?;
+            let persist_path = path.clone();
+            let applied = orchestrator
+                .persist_and_reload_config(config, move |cfg| {
+                    write_config_atomic(&persist_path, cfg)?;
+                    crate::daemon::maybe_pause_after_config_write();
+                    Ok(())
+                })
+                .map_err(ApiError::from)?;
+            Ok((
+                json!({
+                    "console": {
+                        "index": console.index,
+                        "name": console.name,
+                        "port": console.port,
+                    },
+                    "skipped": skipped,
+                }),
+                applied,
+            ))
+        })
+    })
+    .await?;
+    Ok(Json(value))
+}
+
+async fn config_remove_console(
+    State(ctx): State<Ctx>,
+    AxumPath(n): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let index = parse_console(&n)?;
+    let value = run_config_task(&ctx.daemon, move |daemon| {
+        let path = daemon.config_path.clone();
+        let orchestrator = daemon.orchestrator.clone();
+        with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
+            let mut config = load_config(&path).map_err(ApiError::from)?;
+            let removed =
+                remove_console_from_config(&mut config, index).map_err(config_validation_error)?;
+            let persist_path = path.clone();
+            let applied = orchestrator
+                .persist_and_reload_config(config, move |cfg| {
+                    write_config_atomic(&persist_path, cfg)?;
+                    crate::daemon::maybe_pause_after_config_write();
+                    Ok(())
+                })
+                .map_err(ApiError::from)?;
+            Ok((
+                json!({"removed": {
+                    "index": removed.index,
+                    "name": removed.name,
+                    "port": removed.port,
+                }}),
+                applied,
+            ))
+        })
+    })
+    .await?;
+    Ok(Json(value))
+}
+
+async fn reload_config(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
+    let value = run_config_task(&ctx.daemon, move |daemon| {
+        let path = daemon.config_path.clone();
+        let orchestrator = daemon.orchestrator.clone();
+        let candidate = load_config(&path).map_err(ApiError::from)?;
+        let applied = orchestrator
+            .reload_config(candidate)
+            .map_err(ApiError::from)?;
+        Ok((
+            json!({
+                "reloaded": true,
+                "profiles": applied.profiles.len(),
+                "consoles": applied.consoles.len(),
+            }),
+            applied,
+        ))
+    })
+    .await?;
+    Ok(Json(value))
 }
 
 async fn ws_events(
@@ -559,7 +772,9 @@ async fn ws_events(
         return err.into_response();
     }
     let ws = match ws {
-        Ok(ws) => ws,
+        Ok(ws) => ws
+            .max_message_size(MAX_WS_MESSAGE_BYTES)
+            .max_frame_size(MAX_WS_FRAME_BYTES),
         Err(_) => return ApiError::bad_request("WebSocket upgrade required").into_response(),
     };
     let daemon = ctx.daemon.clone();

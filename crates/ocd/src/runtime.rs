@@ -523,50 +523,42 @@ impl Default for RuntimeConfig {
 
 impl RuntimeConfig {
     fn with_env_overrides(mut self) -> Self {
-        fn path_var(name: &str) -> Option<PathBuf> {
-            std::env::var_os(name)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        }
-        if let Some(path) = path_var("OCD_PODMAN") {
+        use crate::test_overrides as overrides;
+        if let Some(path) = overrides::path("OCD_PODMAN") {
             self.podman = path;
         }
-        if let Ok(image) = std::env::var("OCD_IMAGE") {
-            if !image.is_empty() {
-                self.image = image;
-            }
+        if let Some(image) = overrides::nonempty("OCD_IMAGE") {
+            self.image = image;
         }
-        if let Some(path) = path_var("OCD_HOST_DEV") {
+        if let Some(path) = overrides::path("OCD_HOST_DEV") {
             self.host_dev = path;
         }
-        if let Ok(value) = std::env::var("OCD_UHID") {
+        if let Some(value) = overrides::var("OCD_UHID") {
             self.uhid = if value.is_empty() {
                 None
             } else {
                 Some(PathBuf::from(value))
             };
         }
-        if let Ok(value) = std::env::var("OCD_GPU_DEVICE") {
+        if let Some(value) = overrides::var("OCD_GPU_DEVICE") {
             self.gpu_device = if value.is_empty() { None } else { Some(value) };
         }
-        if let Some(path) = path_var("OCD_GROUP_FILE") {
+        if let Some(path) = overrides::path("OCD_GROUP_FILE") {
             self.group_file = path;
         }
-        if let Some(path) = path_var("OCD_SUBGID_FILE") {
+        if let Some(path) = overrides::path("OCD_SUBGID_FILE") {
             self.subgid_file = path;
         }
-        if let Some(path) = path_var("OCD_PASSWD_FILE") {
+        if let Some(path) = overrides::path("OCD_PASSWD_FILE") {
             self.passwd_file = path;
         }
-        if let Ok(user) = std::env::var("OCD_USER") {
-            if !user.is_empty() {
-                self.user = user;
-            }
+        if let Some(user) = overrides::nonempty("OCD_USER") {
+            self.user = user;
         }
-        if let Some(path) = path_var("OCD_ID_COMMAND") {
+        if let Some(path) = overrides::path("OCD_ID_COMMAND") {
             self.id_command = path;
         }
-        if let Ok(value) = std::env::var("OCD_LIB32_BINDS") {
+        if let Some(value) = overrides::var("OCD_LIB32_BINDS") {
             self.lib32_binds = Some(
                 value
                     .split(':')
@@ -575,15 +567,12 @@ impl RuntimeConfig {
                     .collect(),
             );
         }
-        if let Ok(instance) = std::env::var("OCD_INSTANCE_ID") {
-            if !instance.is_empty() {
-                self.instance_id = Some(instance);
-            }
+        if let Some(instance) = overrides::nonempty("OCD_INSTANCE_ID") {
+            self.instance_id = Some(instance);
         }
         self
     }
 }
-
 /// Host runtime directory for the daemon and per-console API directories.
 pub(crate) fn default_runtime_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {

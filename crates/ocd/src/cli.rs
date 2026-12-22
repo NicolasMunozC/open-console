@@ -1,4 +1,4 @@
-use crate::client::{admin_call, notify_config_changed};
+use crate::client::{admin_call, admin_call_if_running};
 use crate::config::{config_path_from_env, load_config};
 use crate::console::{
     add_console, base_port, block_for_base, ephemeral_range_note_for_block, remove_console,
@@ -7,7 +7,6 @@ use crate::console::{
 use crate::daemon::run_serve;
 use crate::error::OcdError;
 use crate::profile::add_profile;
-use crate::store::write_config_atomic;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::ExitCode;
@@ -151,15 +150,13 @@ fn profile_add(args: &[String]) -> Result<(), OcdError> {
     let id = id.ok_or_else(|| OcdError::usage("missing profile id"))?;
     let name = name.ok_or_else(|| OcdError::usage("missing required option '--name'"))?;
     let home = home.ok_or_else(|| OcdError::usage("missing required option '--home'"))?;
-    let config_path = config_path_from_env()?;
-    let previous = load_config(&config_path).ok();
-    let added = add_profile(&config_path, &id, &name, Path::new(&home))?;
-    if let Err(err) = notify_config_changed() {
-        if let Some(previous) = previous {
-            let _ = write_config_atomic(&config_path, &previous);
-        }
-        return Err(err);
+    let body = json!({"id": id, "name": name, "home": home}).to_string();
+    if admin_call_if_running("POST", "/config/profiles", Some(&body))?.is_some() {
+        println!("added profile '{id}'");
+        return Ok(());
     }
+    let config_path = config_path_from_env()?;
+    let added = add_profile(&config_path, &id, &name, Path::new(&home))?;
     println!("added profile '{}'", added.profile.id);
     Ok(())
 }
@@ -253,8 +250,24 @@ fn console_add(args: &[String]) -> Result<(), OcdError> {
             _ => return Err(OcdError::usage(format!("unexpected argument '{arg}'"))),
         }
     }
+    let body = json!({"name": name}).to_string();
+    if let Some(value) = admin_call_if_running("POST", "/config/consoles", Some(&body))? {
+        if let Some(skipped) = value.get("skipped").and_then(Value::as_array) {
+            for skip in skipped {
+                let index = skip.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let port = skip.get("port").and_then(Value::as_u64).unwrap_or(0);
+                let note = skip.get("note").and_then(Value::as_str).unwrap_or("");
+                eprintln!("ocd: console {index} skipped: port {port} is busy{note}");
+            }
+        }
+        let console = value.get("console").cloned().unwrap_or(Value::Null);
+        let index = console.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let port = console.get("port").and_then(Value::as_u64).unwrap_or(0);
+        let name = console.get("name").and_then(Value::as_str).unwrap_or("");
+        println!("added console {index} (port {port}): {name}");
+        return Ok(());
+    }
     let path = config_path_from_env()?;
-    let previous = load_config(&path).ok();
     let probe = SystemPortProbe;
     let console = add_console(&path, name.as_deref(), &probe, |skip| {
         let note = base_port(skip.index)
@@ -266,12 +279,6 @@ fn console_add(args: &[String]) -> Result<(), OcdError> {
             skip.index, skip.port, note
         );
     })?;
-    if let Err(err) = notify_config_changed() {
-        if let Some(previous) = previous {
-            let _ = write_config_atomic(&path, &previous);
-        }
-        return Err(err);
-    }
     println!(
         "added console {} (port {}): {}",
         console.index, console.port, console.name
@@ -281,15 +288,12 @@ fn console_add(args: &[String]) -> Result<(), OcdError> {
 
 fn console_remove(args: &[String]) -> Result<(), OcdError> {
     let index = parse_console_number(args, "remove")?;
-    let path = config_path_from_env()?;
-    let previous = load_config(&path).ok();
-    let removed = remove_console(&path, index)?;
-    if let Err(err) = notify_config_changed() {
-        if let Some(previous) = previous {
-            let _ = write_config_atomic(&path, &previous);
-        }
-        return Err(err);
+    if admin_call_if_running("DELETE", &format!("/config/consoles/{index}"), None)?.is_some() {
+        println!("removed console {index}");
+        return Ok(());
     }
+    let path = config_path_from_env()?;
+    let removed = remove_console(&path, index)?;
     println!("removed console {}", removed.index);
     Ok(())
 }

@@ -26,10 +26,14 @@ pub fn request(method: &str, path: &str, body: Option<&str>) -> Result<Response,
     let socket = match admin_socket_path_from_env() {
         Ok(socket) => socket,
         Err(err) => {
+            let message = err.to_string();
+            if message.contains("cannot use XDG_RUNTIME_DIR") {
+                return Err(RequestError::Failed(message));
+            }
             return Err(RequestError::NotRunning {
                 socket: PathBuf::from("$XDG_RUNTIME_DIR/open-console/ocd.sock"),
-                reason: err.to_string(),
-            })
+                reason: message,
+            });
         }
     };
     let mut stream = UnixStream::connect(&socket).map_err(|err| match err.kind() {
@@ -164,18 +168,26 @@ pub fn admin_call(method: &str, path: &str, body: Option<&str>) -> Result<Value,
         .map_err(|err| OcdError::failure(format!("invalid response from daemon: {err}")))
 }
 
-/// Ask a running daemon to reload after a CLI config change. Without a
-/// daemon this is a no-op so the old CLI behaviour is unchanged.
-pub fn notify_config_changed() -> Result<(), OcdError> {
-    match request("POST", "/config/reload", Some("")) {
-        Ok(response) if is_success(&response) => Ok(()),
-        Ok(response) => Err(OcdError::failure(format!(
-            "daemon refused config reload: {}",
-            error_message(&response)
-        ))),
-        Err(RequestError::NotRunning { .. }) => Ok(()),
-        Err(RequestError::Failed(message)) => Err(OcdError::failure(format!(
-            "cannot ask the daemon to reload the config: {message}"
-        ))),
+/// Like [`admin_call`], but returns `Ok(None)` when no daemon is running.
+pub fn admin_call_if_running(
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<Option<Value>, OcdError> {
+    match request(method, path, body) {
+        Err(RequestError::NotRunning { .. }) => Ok(None),
+        Err(RequestError::Failed(message)) => Err(OcdError::failure(message)),
+        Ok(response) if !is_success(&response) => Err(OcdError::failure(error_message(&response))),
+        Ok(response) => {
+            if response.body.trim().is_empty() {
+                Ok(Some(Value::Null))
+            } else {
+                serde_json::from_str(&response.body)
+                    .map(Some)
+                    .map_err(|err| {
+                        OcdError::failure(format!("invalid response from daemon: {err}"))
+                    })
+            }
+        }
     }
 }

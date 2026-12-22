@@ -74,6 +74,10 @@ Every change (adding/removing a profile or console) holds an exclusive lock (`op
 
 Rejected input leaves `config.toml` byte-identical.
 
+With a daemon running, the daemon is the only writer of `config.toml`: `profile add`, `console add` and `console remove` send the change to the daemon over the admin socket (`/config/profiles`, `/config/consoles`, `/config/consoles/{n}`), which validates it, writes the file atomically and applies it in memory under one lock. A refused change never reaches the file; killing the CLI mid-request cannot leave a partial config (the daemon either does not start the change or completes it). If the daemon is killed after the atomic write and before applying it in memory, the file is already valid and the next daemon applies it on startup. External edits of `config.toml` followed by `POST /config/reload` still work as documented.
+
+Before the first successful rebuild, additions are accepted and removals or changes of existing entries are refused. While a console operation is in flight, additions are accepted and removals/changes are refused with `409 config_in_use` (busy). Without a daemon the CLI writes the file directly as before.
+
 ## Daemon runtime and environment
 
 `ocd serve` owns the per-user runtime directory `$XDG_RUNTIME_DIR/open-console/` (mode `0700`, socket files `0600`):
@@ -81,11 +85,13 @@ Rejected input leaves `config.toml` byte-identical.
 - `ocd.sock`: admin API socket; `ocd.lock`: single-daemon lock file.
 - `consoles/<n>/ocd.sock`: slot API socket, host directory mounted read-only at `/run/oc-api` in console `n`.
 
-A second daemon for the same runtime directory fails with `another ocd daemon is already running for this user`; a stale socket left after a crash is replaced after taking the lock. `SIGTERM`/`SIGINT` stop the daemon cleanly and leave console containers running.
+`XDG_RUNTIME_DIR` itself must exist as a directory owned by the current user with mode `0700` (not accessible by group or others); `ocd` refuses it otherwise. A second daemon for the same runtime directory fails with `another ocd daemon is already running for this user`. At a socket path only an existing socket owned by the current user that is dead (`ECONNREFUSED`) is replaced after taking the lock; a regular file, symlink, directory, foreign socket or live socket is an error and is left untouched. `SIGTERM`/`SIGINT` stop the daemon cleanly and leave console containers running.
 
-Environment variables for the daemon (the test/development overrides are also used by the integration tests):
+The daemon runs at most one operation per console at a time (admin, slot and background recheck): a concurrent request gets `409 console_busy`, background recheck skips busy consoles, the blocking thread pool is bounded to `32` threads, and read routes never wait on an operation. WebSocket messages and frames are limited to `1024` bytes; larger sends close the client. Events are published when a reservation is taken and when it ends, whatever the outcome; a slot receives library warnings only for its own console.
 
-| Variable | Meaning |
+The following test/development overrides are honored only in debug builds (`cargo test`/`cargo build`); release binaries ignore every `OCD_*` variable and use the defaults:
+
+| Variable | Meaning (debug/test builds only) |
 | --- | --- |
 | `OCD_RECHECK_INTERVAL_MS` | Background recheck interval in ms (default `1000`, minimum `10`) |
 | `OCD_REBUILD_BACKOFF_MS` | Initial rebuild retry backoff in ms (default `100`, minimum `10`) |
@@ -121,6 +127,6 @@ ocd games
 - `profile list` prints tab-separated `id`, `name` and `home`.
 - `console list` prints tab-separated `index`, `name` and base `port`, ordered by `index`.
 - `status`, `console start|stop|recheck`, `session pick|release|launch` and `games` talk to the running daemon over the admin socket (see `docs/API.md`).
-- `profile add`, `console add` and `console remove` write the config file as before; when a daemon is running they then ask it to reload the config and report a refusal (exit `1`, restoring the previous config file). Without a daemon they behave exactly as before.
+- `profile add`, `console add` and `console remove` go through the running daemon (which validates, writes and applies the change and reports refusals) and never write the file from the CLI while it runs; without a daemon they write the config file directly exactly as before.
 
 Exit codes: `0` success, `2` usage error, `1` any other failure (including no daemon running). Results go to stdout; errors go to stderr prefixed with `ocd: `.

@@ -3,6 +3,7 @@
 //! daemon.
 
 use crate::config::Config;
+use crate::error::OcdError;
 use crate::library::{LibrarySnapshot, LibraryWarning};
 use crate::registry::{
     LibraryAccess, ObservedSession, ProfileState, RebuildConflict, RegistryError, RegistrySnapshot,
@@ -50,6 +51,7 @@ pub enum OrchestratorError {
     ProfileHomeMissing { profile: String, path: PathBuf },
     ProfileNotMounted { console: u32, profile: String },
     ConfigReload(String),
+    ConfigWrite(String),
 }
 
 impl fmt::Display for OrchestratorError {
@@ -105,6 +107,7 @@ impl fmt::Display for OrchestratorError {
                 "profile '{profile}' is not mounted in console {console}; restart the console and try again"
             ),
             Self::ConfigReload(message) => f.write_str(message),
+            Self::ConfigWrite(message) => write!(f, "cannot write config: {message}"),
         }
     }
 }
@@ -177,6 +180,31 @@ fn classify_status(status: &ConsoleStatus) -> StatusClass {
     }
 }
 
+fn config_is_additions_only(current: &Config, candidate: &Config) -> bool {
+    if current.library != candidate.library {
+        return false;
+    }
+    for old in &current.profiles {
+        match candidate.profiles.iter().find(|entry| entry.id == old.id) {
+            Some(new) if new == old => {}
+            _ => return false,
+        }
+    }
+    for old in &current.consoles {
+        match candidate
+            .consoles
+            .iter()
+            .find(|entry| entry.index == old.index)
+        {
+            Some(new) if new == old => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+type ConfigPersist = Box<dyn FnOnce(&Config) -> Result<(), OcdError> + Send>;
+
 pub struct Orchestrator {
     config: RwLock<Config>,
     registry: SessionRegistry,
@@ -184,6 +212,7 @@ pub struct Orchestrator {
     state: Mutex<State>,
     console_locks: Mutex<BTreeMap<u32, Arc<Mutex<()>>>>,
     rebuild_lock: RwLock<()>,
+    state_observer: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Orchestrator {
@@ -196,7 +225,32 @@ impl Orchestrator {
             state: Mutex::new(State::default()),
             console_locks: Mutex::new(BTreeMap::new()),
             rebuild_lock: RwLock::new(()),
+            state_observer: RwLock::new(None),
         }
+    }
+
+    /// Register a callback invoked when a reservation is taken so event
+    /// subscribers see the in-flight state before the operation finishes.
+    pub fn set_state_observer(&self, observer: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .state_observer
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
+    }
+
+    fn notify_state_observer(&self) {
+        let observer = self
+            .state_observer
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(observer) = observer {
+            observer();
+        }
+    }
+
+    pub(crate) fn port_probe(&self) -> Arc<dyn crate::console::PortProbe + Send + Sync> {
+        self.runtime().port_probe()
     }
 
     pub fn config_snapshot(&self) -> Config {
@@ -217,15 +271,75 @@ impl Orchestrator {
     /// changing a profile/console in use (or the library while any console
     /// uses it) is refused and leaves the current configuration untouched.
     pub fn reload_config(&self, candidate: Config) -> Result<Config, OrchestratorError> {
+        self.reload_config_inner(candidate, None)
+    }
+
+    /// Like [`reload_config`](Self::reload_config), but writes the candidate
+    /// through `persist` while still holding the configuration transition,
+    /// so a crash after the write leaves a valid file for the next daemon and
+    /// a refused change never reaches the file.
+    pub fn persist_and_reload_config<F>(
+        &self,
+        candidate: Config,
+        persist: F,
+    ) -> Result<Config, OrchestratorError>
+    where
+        F: FnOnce(&Config) -> Result<(), OcdError> + Send + 'static,
+    {
+        self.reload_config_inner(candidate, Some(Box::new(persist)))
+    }
+
+    fn reload_config_inner(
+        &self,
+        candidate: Config,
+        persist: Option<ConfigPersist>,
+    ) -> Result<Config, OrchestratorError> {
         candidate
             .validate()
             .map_err(OrchestratorError::ConfigReload)?;
-        let _exclusive = self
-            .rebuild_lock
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.begin_operation()?;
+        let exclusive = match self.rebuild_lock.try_write() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        };
         let current = self.config_snapshot();
+        let Some(_exclusive) = exclusive else {
+            if !config_is_additions_only(&current, &candidate) {
+                return Err(OrchestratorError::ConfigReload(
+                    "configuration is busy: cannot change or remove it while a console operation is in progress; retry when it finishes".to_string(),
+                ));
+            }
+            if let Some(persist) = persist {
+                persist(&candidate)
+                    .map_err(|err| OrchestratorError::ConfigWrite(err.to_string()))?;
+            }
+            *self
+                .config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = candidate.clone();
+            self.registry.sync_catalog(&candidate);
+            self.notify_state_observer();
+            return Ok(candidate);
+        };
+        let rebuilt = self.lock_state().rebuilt;
+        if !rebuilt {
+            if !config_is_additions_only(&current, &candidate) {
+                return Err(OrchestratorError::ConfigReload(
+                    "only additions are accepted before the first rebuild succeeds; removing or changing profiles, consoles or the library is refused".to_string(),
+                ));
+            }
+            if let Some(persist) = persist {
+                persist(&candidate)
+                    .map_err(|err| OrchestratorError::ConfigWrite(err.to_string()))?;
+            }
+            *self
+                .config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = candidate.clone();
+            self.registry.sync_catalog(&candidate);
+            self.notify_state_observer();
+            return Ok(candidate);
+        }
         let registry_snapshot = self.registry.snapshot();
         let running = self.lock_state().running.clone();
         for old in &current.profiles {
@@ -287,6 +401,9 @@ impl Orchestrator {
                 "Steam library configuration is in use; stop all consoles and release profiles before changing it".to_string(),
             ));
         }
+        if let Some(persist) = persist {
+            persist(&candidate).map_err(|err| OrchestratorError::ConfigWrite(err.to_string()))?;
+        }
         {
             let mut config = self
                 .config
@@ -307,6 +424,7 @@ impl Orchestrator {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(runtime);
         }
+        self.notify_state_observer();
         Ok(candidate)
     }
 
@@ -515,6 +633,7 @@ impl Orchestrator {
                 ));
             };
             let ticket = self.registry.begin_release(console)?;
+            self.notify_state_observer();
             match self.runtime().stop(console, &entry.instance) {
                 Ok(()) => {
                     ticket.confirm_success()?;
@@ -558,6 +677,7 @@ impl Orchestrator {
         self.check_profile_mounted_and_home(console, profile, &entry)?;
         let ticket = self.registry.begin_pick(console, profile, access)?;
         self.capture_library_snapshot(console);
+        self.notify_state_observer();
         match self.runtime().exec_pick(console, &entry.instance, profile) {
             Ok(()) => {
                 ticket.confirm_success()?;
@@ -608,6 +728,7 @@ impl Orchestrator {
         self.check_profile_mounted_and_home(console, profile, &entry)?;
         let switch_ticket = self.registry.begin_switch(console, profile, access)?;
         self.ensure_library_baseline(console);
+        self.notify_state_observer();
         match self
             .runtime()
             .exec_stop(console, &entry.instance, DEFAULT_PROFILE_STOP_TIMEOUT_SECS)
@@ -660,6 +781,7 @@ impl Orchestrator {
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let running_entry = self.resolve_running_entry_strict(console)?;
         let ticket = self.registry.begin_release(console)?;
+        self.notify_state_observer();
         let Some(entry) = running_entry else {
             drop(ticket);
             return Err(OrchestratorError::ConsoleNotRunning { console });
@@ -731,6 +853,7 @@ impl Orchestrator {
                 let exists = self.container_exists_for_reconcile(console);
                 if exists == Some(false) {
                     let ticket = self.registry.begin_release(console)?;
+                    self.notify_state_observer();
                     ticket.confirm_success()?;
                     self.remove_snapshot(console);
                     self.lock_state().running.remove(&console);
@@ -740,13 +863,9 @@ impl Orchestrator {
         }
     }
 
-    /// Re-examine an `Unknown` console or an `Active` console whose profile
-    /// session may have died, resolving it once status is conclusive.
+    /// Re-examine an `Unknown`, `Active` or running idle console, resolving
+    /// it once status is conclusive.
     pub fn recheck_console(&self, console: u32) -> Result<RecheckOutcome, OrchestratorError> {
-        let _op = self
-            .rebuild_lock
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.begin_operation()?;
         let lock = self.console_lock(console);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -758,7 +877,10 @@ impl Orchestrator {
             .map(|session| session.state.clone())
             .unwrap_or(SessionState::Idle);
         let was_active = matches!(state, SessionState::Active(_));
-        if !matches!(state, SessionState::Unknown) && !was_active {
+        let was_unknown = matches!(state, SessionState::Unknown);
+        let was_idle_running =
+            matches!(state, SessionState::Idle) && self.lock_state().running.contains_key(&console);
+        if !was_unknown && !was_active && !was_idle_running {
             return Err(OrchestratorError::ConsoleNotUnknown { console });
         }
         let entry = match self.reinspect_running_console(console)? {
@@ -766,12 +888,14 @@ impl Orchestrator {
             None => {
                 if was_active {
                     let ticket = self.registry.begin_release(console)?;
+                    self.notify_state_observer();
                     ticket.confirm_success()?;
-                } else {
+                } else if was_unknown {
                     self.registry
                         .resolve_unknown(console, None, LibraryAccess::Play)?;
                 }
                 self.remove_snapshot(console);
+                self.lock_state().running.remove(&console);
                 return Ok(RecheckOutcome::Vanished);
             }
         };
@@ -783,10 +907,12 @@ impl Orchestrator {
                         // Fail closed: an Active console reporting no profile
                         // stays reserved until release.
                         Ok(RecheckOutcome::Unknown)
-                    } else {
+                    } else if was_unknown {
                         self.registry
                             .resolve_unknown(console, None, LibraryAccess::Play)?;
                         self.remove_snapshot(console);
+                        Ok(RecheckOutcome::Idle)
+                    } else {
                         Ok(RecheckOutcome::Idle)
                     }
                 }
@@ -801,6 +927,9 @@ impl Orchestrator {
                         }
                         return Ok(RecheckOutcome::Unknown);
                     }
+                    if !was_unknown {
+                        return Ok(RecheckOutcome::Unknown);
+                    }
                     if !entry.mounted_profiles.contains(&profile) {
                         return Ok(RecheckOutcome::Unknown);
                     }
@@ -810,6 +939,9 @@ impl Orchestrator {
                     Ok(RecheckOutcome::Active { profile })
                 }
                 StatusClass::StartFailed(profile) => {
+                    if was_idle_running {
+                        return Ok(RecheckOutcome::Unknown);
+                    }
                     self.registry
                         .apply_interrupted_pick(console, &profile, LibraryAccess::Play)?;
                     self.ensure_library_baseline(console);
@@ -820,8 +952,9 @@ impl Orchestrator {
                 Ok(false) => {
                     if was_active {
                         let ticket = self.registry.begin_release(console)?;
+                        self.notify_state_observer();
                         ticket.confirm_success()?;
-                    } else {
+                    } else if was_unknown {
                         self.registry
                             .resolve_unknown(console, None, LibraryAccess::Play)?;
                     }

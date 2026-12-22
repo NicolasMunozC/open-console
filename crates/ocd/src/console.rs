@@ -1,4 +1,4 @@
-use crate::config::Console;
+use crate::config::{Config, Console};
 use crate::error::OcdError;
 use crate::store::update_config;
 #[cfg(not(target_os = "linux"))]
@@ -47,9 +47,7 @@ pub fn port_block_fits(base: u16) -> bool {
 const IP_LOCAL_PORT_RANGE_FILE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
 
 fn ip_local_port_range_path() -> std::path::PathBuf {
-    std::env::var_os("OCD_IP_LOCAL_PORT_RANGE_FILE")
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
+    crate::test_overrides::path("OCD_IP_LOCAL_PORT_RANGE_FILE")
         .unwrap_or_else(|| std::path::PathBuf::from(IP_LOCAL_PORT_RANGE_FILE))
 }
 
@@ -247,17 +245,17 @@ fn ipv6_unavailable(err: &io::Error) -> bool {
     ) || matches!(err.raw_os_error(), Some(97 | 99))
 }
 
-/// Create a console at the lowest index not present in the config whose whole
-/// port block is free on the host. Busy blocks are reported through `on_skip`
-/// and skipped. The port is stored at creation and never recalculated.
-pub fn add_console<P, F>(
-    config_path: &Path,
+/// Add a console to `config` at the lowest index not present whose whole
+/// port block is free on the host. Busy blocks are reported through
+/// `on_skip` and skipped. The port is stored at creation and never recalculated.
+pub(crate) fn add_console_in_config<P, F>(
+    config: &mut Config,
     name: Option<&str>,
     probe: &P,
     mut on_skip: F,
 ) -> Result<Console, OcdError>
 where
-    P: PortProbe,
+    P: PortProbe + ?Sized,
     F: FnMut(SkippedBlock),
 {
     if let Some(name) = name {
@@ -270,45 +268,66 @@ where
             ));
         }
     }
-
-    update_config(config_path, |config| {
-        for index in 1..=MAX_CONSOLE_INDEX {
-            if config.consoles.iter().any(|console| console.index == index) {
-                continue;
-            }
-            let base = base_port(index).expect("index is within the console limit");
-            match probe.first_busy_port(base)? {
-                Some(port) => on_skip(SkippedBlock { index, port }),
-                None => {
-                    let console = Console {
-                        index,
-                        name: name
-                            .map(str::to_string)
-                            .unwrap_or_else(|| format!("Open Console {index}")),
-                        port: base,
-                    };
-                    config.consoles.push(console.clone());
-                    return Ok(console);
-                }
+    for index in 1..=MAX_CONSOLE_INDEX {
+        if config.consoles.iter().any(|console| console.index == index) {
+            continue;
+        }
+        let base = base_port(index).expect("index is within the console limit");
+        match probe.first_busy_port(base)? {
+            Some(port) => on_skip(SkippedBlock { index, port }),
+            None => {
+                let console = Console {
+                    index,
+                    name: name
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("Open Console {index}")),
+                    port: base,
+                };
+                config.consoles.push(console.clone());
+                return Ok(console);
             }
         }
-        Err(OcdError::failure(format!(
-            "cannot create console: no free console index left (indexes 1..={MAX_CONSOLE_INDEX} are used or their port block is busy)"
-        )))
+    }
+    Err(OcdError::failure(format!(
+        "cannot create console: no free console index left (indexes 1..={MAX_CONSOLE_INDEX} are used or their port block is busy)"
+    )))
+}
+
+/// Create a console at the lowest free index in the config file, using the
+/// host port probe. The port is stored at creation and never recalculated.
+pub fn add_console<P, F>(
+    config_path: &Path,
+    name: Option<&str>,
+    probe: &P,
+    on_skip: F,
+) -> Result<Console, OcdError>
+where
+    P: PortProbe,
+    F: FnMut(SkippedBlock),
+{
+    update_config(config_path, |config| {
+        add_console_in_config(config, name, probe, on_skip)
     })
+}
+
+pub(crate) fn remove_console_from_config(
+    config: &mut Config,
+    index: u32,
+) -> Result<Console, OcdError> {
+    if index == 0 || index > MAX_CONSOLE_INDEX {
+        return Err(OcdError::failure(format!("console {index} does not exist")));
+    }
+    let position = config
+        .consoles
+        .iter()
+        .position(|console| console.index == index)
+        .ok_or_else(|| OcdError::failure(format!("console {index} does not exist")))?;
+    Ok(config.consoles.remove(position))
 }
 
 /// Remove console `index`. Other consoles keep their stored ports unchanged.
 pub fn remove_console(config_path: &Path, index: u32) -> Result<Console, OcdError> {
-    if index == 0 || index > MAX_CONSOLE_INDEX {
-        return Err(OcdError::failure(format!("console {index} does not exist")));
-    }
     update_config(config_path, |config| {
-        let position = config
-            .consoles
-            .iter()
-            .position(|console| console.index == index)
-            .ok_or_else(|| OcdError::failure(format!("console {index} does not exist")))?;
-        Ok(config.consoles.remove(position))
+        remove_console_from_config(config, index)
     })
 }

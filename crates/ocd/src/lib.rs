@@ -14,6 +14,7 @@ mod registry;
 mod runtime;
 mod server_handlers;
 mod store;
+mod test_overrides;
 
 pub use cli::{run_cli, USAGE};
 pub use config::{

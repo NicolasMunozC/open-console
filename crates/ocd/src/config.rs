@@ -418,10 +418,55 @@ pub fn config_dir_from_env() -> Result<PathBuf, OcdError> {
     ))
 }
 
+pub(crate) fn current_euid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+fn validate_runtime_base(path: &Path) -> Result<(), OcdError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let metadata = fs::symlink_metadata(path).map_err(|err| {
+            OcdError::failure(format!(
+                "cannot use XDG_RUNTIME_DIR '{}': {err}",
+                path.display()
+            ))
+        })?;
+        if !metadata.is_dir() {
+            return Err(OcdError::failure(format!(
+                "cannot use XDG_RUNTIME_DIR '{}': not a directory",
+                path.display()
+            )));
+        }
+        if metadata.uid() != current_euid() {
+            return Err(OcdError::failure(format!(
+                "cannot use XDG_RUNTIME_DIR '{}': it is not owned by the current user",
+                path.display()
+            )));
+        }
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(OcdError::failure(format!(
+                "cannot use XDG_RUNTIME_DIR '{}': it is accessible by others (mode {mode:04o}); it must be 0700",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn runtime_dir_from_env() -> Result<PathBuf, OcdError> {
     if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
         let path = PathBuf::from(&xdg);
         if !xdg.is_empty() && path.is_absolute() {
+            validate_runtime_base(&path)?;
             return Ok(path.join(CONFIG_DIR_NAME));
         }
     }

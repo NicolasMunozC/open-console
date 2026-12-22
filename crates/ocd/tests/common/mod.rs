@@ -19,8 +19,14 @@ impl TempDir {
             .expect("clock")
             .as_nanos();
         let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ocd-test-{}-{}-{}", std::process::id(), nanos, n));
+        // Keep paths short enough for Unix socket paths (108-byte limit); the
+        // harness TMPDIR can be long. /tmp is the system temp directory.
+        let base = if std::path::Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let path = base.join(format!("ocd-{}-{}-{}", std::process::id(), nanos, n));
         fs::create_dir(&path).expect("create temp dir");
         Self { path }
     }
@@ -53,6 +59,12 @@ impl TestEnv {
         let xdg_runtime_dir = temp.path().join("xdg-runtime");
         for dir in [&xdg_config_home, &xdg_data_home, &xdg_runtime_dir, &home] {
             fs::create_dir_all(dir).expect("create test env dir");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&xdg_runtime_dir, fs::Permissions::from_mode(0o700))
+                .expect("private runtime dir");
         }
         Self {
             temp,
@@ -108,6 +120,16 @@ impl TestEnv {
 
     pub fn ocd_without_xdg(&self, args: &[&str]) -> Output {
         self.ocd_with_xdg(args, None)
+    }
+
+    pub fn ocd_with_env(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocd"));
+        cmd.args(args);
+        self.apply_env(&mut cmd);
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
+        cmd.output().expect("run ocd")
     }
 
     fn ocd_with_xdg(&self, args: &[&str], xdg: Option<&Path>) -> Output {

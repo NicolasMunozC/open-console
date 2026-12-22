@@ -9,6 +9,19 @@ const LOCK_FILE_NAME: &str = ".config.lock";
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// Hold the config lock around a config operation. The closure runs with the
+/// exclusive lock held and does not read or write the lock file itself.
+pub(crate) fn with_config_lock<T, E, F>(path: &Path, run: F) -> Result<T, E>
+where
+    F: FnOnce() -> Result<T, E>,
+    E: From<OcdError>,
+{
+    let dir = parent_dir(path).map_err(E::from)?;
+    ensure_private_dir(dir).map_err(E::from)?;
+    let _lock = acquire_lock(dir).map_err(E::from)?;
+    run()
+}
+
 /// Read-modify-write the config under an exclusive lock, then replace it
 /// atomically. The closure runs while the lock is held; the config is
 /// validated again before writing.
@@ -16,17 +29,15 @@ pub fn update_config<T, F>(path: &Path, update: F) -> Result<T, OcdError>
 where
     F: FnOnce(&mut Config) -> Result<T, OcdError>,
 {
-    let dir = parent_dir(path)?;
-    ensure_private_dir(dir)?;
-    let _lock = acquire_lock(dir)?;
-
-    let mut config = load_config(path)?;
-    let result = update(&mut config)?;
-    config.validate().map_err(|message| {
-        OcdError::failure(format!("invalid config {}: {message}", path.display()))
-    })?;
-    write_config_atomic(path, &config)?;
-    Ok(result)
+    with_config_lock(path, || -> Result<T, OcdError> {
+        let mut config = load_config(path)?;
+        let result = update(&mut config)?;
+        config.validate().map_err(|message| {
+            OcdError::failure(format!("invalid config {}: {message}", path.display()))
+        })?;
+        write_config_atomic(path, &config)?;
+        Ok(result)
+    })
 }
 
 fn parent_dir(path: &Path) -> Result<&Path, OcdError> {

@@ -4,8 +4,9 @@ use common::{stderr, stdout, FakePodman, TestEnv};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -79,6 +80,40 @@ fn unix_request(
     })
 }
 
+fn unix_request_timeout(
+    socket: &Path,
+    method: &str,
+    target: &str,
+    body: Option<&str>,
+    timeout: Duration,
+) -> std::io::Result<HttpResponse> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let payload = body.unwrap_or("");
+    let request = format!(
+        "{method} {target} HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no header end"))?;
+    let status_line = head.lines().next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok(HttpResponse {
+        status,
+        body: resp_body.to_string(),
+    })
+}
+
 struct WsClient {
     stream: UnixStream,
     buffer: Vec<u8>,
@@ -122,6 +157,73 @@ impl WsClient {
 
     fn set_timeout(&self, timeout: Duration) {
         self.stream.set_read_timeout(Some(timeout)).unwrap();
+    }
+
+    fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+        let mut frame = Vec::new();
+        frame.push(0x80 | opcode);
+        let len = payload.len();
+        if len < 126 {
+            frame.push(0x80 | len as u8);
+        } else if len <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        frame.extend_from_slice(&mask);
+        for (index, byte) in payload.iter().enumerate() {
+            frame.push(byte ^ mask[index % 4]);
+        }
+        self.stream.write_all(&frame)
+    }
+
+    fn write_partial_frame(
+        &mut self,
+        opcode: u8,
+        declared_len: usize,
+        partial: &[u8],
+    ) -> std::io::Result<()> {
+        let mut frame = Vec::new();
+        frame.push(0x80 | opcode);
+        if declared_len < 126 {
+            frame.push(0x80 | declared_len as u8);
+        } else if declared_len <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(declared_len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(declared_len as u64).to_be_bytes());
+        }
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        frame.extend_from_slice(&mask);
+        for (index, byte) in partial.iter().enumerate() {
+            frame.push(byte ^ mask[index % 4]);
+        }
+        self.stream.write_all(&frame)
+    }
+
+    fn send_text(&mut self, text: &str) -> std::io::Result<()> {
+        self.write_frame(0x1, text.as_bytes())
+    }
+
+    fn wait_closed(&mut self, timeout: Duration) -> bool {
+        self.set_timeout(timeout);
+        loop {
+            match self.read_frame() {
+                Ok((0x8, _)) => return true,
+                Ok(_) => continue,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return false;
+                }
+                Err(_) => return true,
+            }
+        }
     }
 
     fn read_frame(&mut self) -> std::io::Result<(u8, Vec<u8>)> {
@@ -274,7 +376,39 @@ impl TestDaemon {
             .env("OCD_PORT_PROBE", "free")
             .env("OCD_RECHECK_INTERVAL_MS", "50")
             .env("OCD_REBUILD_BACKOFF_MS", "20");
+        #[cfg(target_os = "linux")]
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         cmd
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.as_ref().expect("daemon child").id()
+    }
+
+    fn thread_count(&self) -> usize {
+        let status = fs::read_to_string(format!("/proc/{}/status", self.pid())).unwrap();
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Threads:"))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn rss_kb(&self) -> usize {
+        let status = fs::read_to_string(format!("/proc/{}/status", self.pid())).unwrap();
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))
+            .and_then(|value| value.split_whitespace().next())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
     }
 
     fn start(&mut self) {
@@ -435,6 +569,8 @@ fn serve_starts_serves_status_and_permissions() {
     for console in [1, 2] {
         wait_for_path(&fixture.world.slot_socket(console));
     }
+    assert!(fixture.world.admin_socket().as_os_str().len() <= 108);
+    assert!(fixture.world.slot_socket(1).as_os_str().len() <= 108);
     let out = fixture.cli(&["status"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let text = stdout(&out);
@@ -942,12 +1078,25 @@ fn events_start_with_a_snapshot_then_state_changes_without_gap() {
         .contains(&home_a.display().to_string()));
 
     f.pick(1, "a");
-    let admin_event = admin_ws.read_json().expect("admin state event");
+    let admin_starting = admin_ws.read_json().expect("admin starting event");
+    assert_eq!(admin_starting["type"], "state");
+    assert!(admin_starting["seq"].as_u64().unwrap() > first_seq);
+    assert_eq!(
+        admin_starting["snapshot"]["consoles"][0]["session"]["state"],
+        "starting"
+    );
+    assert_eq!(admin_starting["snapshot"]["profiles"][0]["state"], "in_use");
+    let admin_event = admin_ws.read_json().expect("admin active event");
     assert_eq!(admin_event["type"], "state");
-    assert!(admin_event["seq"].as_u64().unwrap() > first_seq);
-    assert_eq!(admin_event["snapshot"]["profiles"][0]["state"], "in_use");
+    assert_eq!(
+        admin_event["snapshot"]["consoles"][0]["session"]["state"],
+        "active"
+    );
 
-    let slot_event = slot_ws.read_json().expect("slot state event");
+    let slot_starting = slot_ws.read_json().expect("slot starting event");
+    assert_eq!(slot_starting["type"], "state");
+    assert_eq!(slot_starting["snapshot"]["session"]["state"], "starting");
+    let slot_event = slot_ws.read_json().expect("slot active event");
     assert_eq!(slot_event["type"], "state");
     assert_eq!(slot_event["snapshot"]["session"]["state"], "active");
     assert_eq!(slot_event["snapshot"]["session"]["profile"], "a");
@@ -1224,7 +1373,7 @@ fn reload_refuses_changes_in_use_and_cli_reports_refusal() {
     let out = f.cli(&["console", "remove", "1"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        stderr(&out).contains("daemon refused config reload"),
+        stderr(&out).contains("console 1 is in use"),
         "{}",
         stderr(&out)
     );
@@ -1485,4 +1634,557 @@ fn busy_port_start_error_reports_ephemeral_range_and_reserved_ports_remedy() {
     assert!(message.contains("ip_local_port_range"), "{message}");
     assert!(message.contains("ip_local_reserved_ports"), "{message}");
     drop(listener);
+}
+
+fn spawn_serve_and_wait_failure(f: &TestDaemon, extra: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = f.command();
+    cmd.arg("serve");
+    for (key, value) in extra {
+        cmd.env(key, value);
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait().expect("try_wait") {
+            Some(_) => return child.wait_with_output().expect("wait output"),
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("ocd serve did not refuse the invalid setup");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_pick_corrects_a_mid_pick_subscriber() {
+    let mut f = TestDaemon::new();
+    f.start();
+    f.start_console(1);
+    let mut watcher = WsClient::connect(&f.world.admin_socket(), "/events");
+    let _ = watcher.read_json().expect("initial snapshot");
+    f.fake.set("oc-profile.pick.gate", "1");
+    f.fake.set("oc-profile.pick.rc", "2");
+    let socket = f.world.admin_socket();
+    let handle = thread::spawn(move || {
+        unix_request(
+            &socket,
+            "POST",
+            "/consoles/1/profile",
+            Some(r#"{"profile":"a"}"#),
+        )
+        .expect("pick request")
+    });
+    wait_for_path(&f.fake.control.join("oc-profile.pick.started"));
+    let reservation = watcher.read_json().expect("reservation state event");
+    assert_eq!(reservation["type"], "state", "{reservation}");
+    assert_eq!(
+        reservation["snapshot"]["consoles"][0]["session"]["state"], "starting",
+        "{reservation}"
+    );
+    assert_eq!(
+        reservation["snapshot"]["profiles"][0]["state"], "in_use",
+        "{reservation}"
+    );
+
+    let mut mid = WsClient::connect(&f.world.slot_socket(1), "/events");
+    let snapshot = mid.read_json().expect("mid-pick snapshot");
+    assert_eq!(snapshot["type"], "snapshot");
+    assert_eq!(snapshot["snapshot"]["session"]["state"], "starting");
+    assert_eq!(snapshot["snapshot"]["profiles"][0]["state"], "in_use");
+
+    f.fake.clear("oc-profile.pick.gate");
+    let response = handle.join().unwrap();
+    assert_error(&response, 409, "helper_usage_or_state");
+    let correction = mid.read_json().expect("mid-pick correction event");
+    assert_eq!(correction["type"], "state", "{correction}");
+    assert_eq!(
+        correction["snapshot"]["session"]["state"], "idle",
+        "{correction}"
+    );
+    assert_eq!(
+        correction["snapshot"]["profiles"][0]["state"], "free",
+        "{correction}"
+    );
+    let watcher_correction = watcher.read_json().expect("watcher correction event");
+    assert_eq!(watcher_correction["type"], "state");
+    assert_eq!(
+        watcher_correction["snapshot"]["profiles"][0]["state"],
+        "free"
+    );
+    f.fake.clear("oc-profile.pick.rc");
+}
+
+#[test]
+fn vanished_idle_console_can_start_again() {
+    let mut f = TestDaemon::new();
+    f.start();
+    f.start_console(1);
+    f.fake.remove_container("open-console-1");
+    wait_until("idle console reported not running", || {
+        f.admin("GET", "/consoles", None).json()["consoles"][0]["running"] == false
+    });
+    f.start_console(1);
+    assert_eq!(
+        f.admin("GET", "/consoles", None).json()["consoles"][0]["running"],
+        true
+    );
+}
+
+#[test]
+fn refused_remove_keeps_the_console_in_the_file() {
+    let mut f = TestDaemon::new();
+    f.start();
+    f.start_console(1);
+    f.fake.set("oc-profile.pick.gate", "1");
+    let socket = f.world.admin_socket();
+    let pick_handle = thread::spawn(move || {
+        unix_request(
+            &socket,
+            "POST",
+            "/consoles/1/profile",
+            Some(r#"{"profile":"a"}"#),
+        )
+        .expect("pick request")
+    });
+    wait_for_path(&f.fake.control.join("oc-profile.pick.started"));
+    let before = f.config_text();
+    let out = f.cli(&["console", "remove", "1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("in use") || stderr(&out).contains("busy"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(f.config_text(), before, "refused remove modified the file");
+    assert_eq!(
+        f.admin("GET", "/consoles", None).json()["consoles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let home_c = f.world.profile_home("c");
+    let out = f.cli(&[
+        "profile",
+        "add",
+        "c",
+        "--name",
+        "Profile C",
+        "--home",
+        &home_c.display().to_string(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(f.config_text().contains("id = \"c\""));
+    let profiles = f.admin("GET", "/profiles", None).json();
+    assert_eq!(profiles["profiles"].as_array().unwrap().len(), 3);
+    f.fake.clear("oc-profile.pick.gate");
+    let response = pick_handle.join().unwrap();
+    assert_eq!(response.status, 200, "{}", response.body);
+}
+
+#[test]
+fn config_edits_while_rebuilding_accept_additions_and_refuse_removals() {
+    let mut f = TestDaemon::new();
+    f.fake.set("ps.rc", "125");
+    f.fake.set("ps.stderr", "podman unavailable\n");
+    let mut cmd = f.command();
+    cmd.arg("serve");
+    let child = cmd.spawn().expect("spawn serve");
+    f.child = Some(child);
+    wait_for_path(&f.world.admin_socket());
+    wait_until("rebuild error reported", || {
+        match unix_request(&f.world.admin_socket(), "GET", "/status", None) {
+            Ok(response) if response.status == 200 => {
+                let value = response.json();
+                value["ready"] == false && value["rebuild_error"].is_string()
+            }
+            _ => false,
+        }
+    });
+    let home_c = f.world.profile_home("c");
+    let out = f.cli(&[
+        "profile",
+        "add",
+        "c",
+        "--name",
+        "Profile C",
+        "--home",
+        &home_c.display().to_string(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(f.config_text().contains("id = \"c\""));
+    let before_remove = f.config_text();
+    let out = f.cli(&["console", "remove", "1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(f.config_text(), before_remove);
+
+    let home_d = f.world.profile_home("d");
+    let mut edited = f.config_text();
+    let extra = format!(
+        "[[profiles]]\nid = \"d\"\nname = \"Profile D\"\nhome = \"{}\"\n",
+        home_d.display()
+    );
+    edited = f.with_before_library(&edited, &extra);
+    f.write_config(&edited);
+    let response = f.admin("POST", "/config/reload", Some(""));
+    assert_eq!(response.status, 200, "{}", response.body);
+
+    f.fake.clear("ps.rc");
+    f.fake.clear("ps.stderr");
+    f.wait_ready();
+    let profiles = f.admin("GET", "/profiles", None).json();
+    let ids: Vec<&str> = profiles["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|profile| profile["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["a", "b", "c", "d"]);
+}
+
+#[test]
+fn cli_killed_mid_config_change_leaves_file_and_daemon_consistent() {
+    let mut f = TestDaemon::new();
+    let marker = f.world.temp.path().join("config-write-pause");
+    let release = f.world.temp.path().join("config-write-pause.release");
+    f.start_with(|cmd| {
+        cmd.env("OCD_TEST_PAUSE_AFTER_CONFIG_WRITE", &marker);
+    });
+    let home_c = f.world.profile_home("c");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocd"));
+    cmd.args([
+        "profile",
+        "add",
+        "c",
+        "--name",
+        "Profile C",
+        "--home",
+        &home_c.display().to_string(),
+    ]);
+    f.world.apply_env(&mut cmd);
+    let mut child = cmd.spawn().expect("spawn cli");
+    wait_for_path(&marker);
+    child.kill().expect("kill cli");
+    let _ = child.wait();
+    assert!(f.config_text().contains("id = \"c\""));
+    fs::write(&release, "go\n").unwrap();
+    wait_until("daemon applied profile c after cli died", || {
+        f.admin("GET", "/profiles", None).json()["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|profile| profile["id"] == "c")
+    });
+    assert!(f.config_text().contains("id = \"c\""));
+}
+
+#[test]
+fn daemon_killed_between_config_write_and_apply_recovers_consistent() {
+    let mut f = TestDaemon::new();
+    let marker = f.world.temp.path().join("config-write-pause");
+    let release = f.world.temp.path().join("config-write-pause.release");
+    f.start_with(|cmd| {
+        cmd.env("OCD_TEST_PAUSE_AFTER_CONFIG_WRITE", &marker);
+    });
+    let home_c = f.world.profile_home("c");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocd"));
+    cmd.args([
+        "profile",
+        "add",
+        "c",
+        "--name",
+        "Profile C",
+        "--home",
+        &home_c.display().to_string(),
+    ]);
+    f.world.apply_env(&mut cmd);
+    let mut child = cmd.stderr(Stdio::null()).spawn().expect("spawn cli");
+    wait_for_path(&marker);
+    f.kill();
+    let _ = child.wait();
+    let _ = fs::write(&release, "go\n");
+    assert!(f.config_text().contains("id = \"c\""));
+    f.start();
+    let profiles = f.admin("GET", "/profiles", None).json();
+    assert!(
+        profiles["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|profile| profile["id"] == "c"),
+        "{profiles}"
+    );
+}
+
+#[test]
+fn one_operation_per_console_blocks_duplicates_and_reads_stay_responsive() {
+    let mut f = TestDaemon::new();
+    f.start();
+    f.start_console(1);
+    f.pick(1, "a");
+    f.fake.set("oc-profile.launch.gate", "1");
+    let socket = f.world.admin_socket();
+    let launch_handle = thread::spawn(move || {
+        unix_request(
+            &socket,
+            "POST",
+            "/consoles/1/launch",
+            Some(r#"{"source":"steam","id":"100"}"#),
+        )
+        .expect("launch request")
+    });
+    wait_for_path(&f.fake.control.join("oc-profile.launch.started"));
+
+    let response = unix_request_timeout(
+        &f.world.admin_socket(),
+        "POST",
+        "/consoles/1/launch",
+        Some(r#"{"source":"steam","id":"100"}"#),
+        Duration::from_secs(2),
+    )
+    .expect("duplicate launch");
+    assert_error(&response, 409, "console_busy");
+    let response = unix_request_timeout(
+        &f.world.slot_socket(1),
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"steam","id":"100"}"#),
+        Duration::from_secs(2),
+    )
+    .expect("slot duplicate launch");
+    assert_error(&response, 409, "console_busy");
+    let response = unix_request_timeout(
+        &f.world.admin_socket(),
+        "POST",
+        "/consoles/1/recheck",
+        None,
+        Duration::from_secs(2),
+    )
+    .expect("busy recheck");
+    assert_error(&response, 409, "console_busy");
+
+    for (method, target) in [
+        ("GET", "/status"),
+        ("GET", "/profiles"),
+        ("GET", "/consoles"),
+        ("GET", "/games"),
+    ] {
+        let response = unix_request_timeout(
+            &f.world.admin_socket(),
+            method,
+            target,
+            None,
+            Duration::from_secs(2),
+        )
+        .expect("read route");
+        assert_eq!(response.status, 200, "{method} {target}: {}", response.body);
+    }
+    let mut ws = WsClient::connect(&f.world.slot_socket(1), "/events");
+    assert_eq!(
+        ws.read_json().expect("snapshot during op")["type"],
+        "snapshot"
+    );
+    let other = unix_request_timeout(
+        &f.world.admin_socket(),
+        "POST",
+        "/consoles/2/start",
+        None,
+        Duration::from_secs(3),
+    )
+    .expect("other console start");
+    assert_eq!(other.status, 200, "{}", other.body);
+    assert!(
+        f.thread_count() < 128,
+        "too many daemon threads: {}",
+        f.thread_count()
+    );
+
+    f.fake.clear("oc-profile.launch.gate");
+    let response = launch_handle.join().unwrap();
+    assert_eq!(response.status, 200, "{}", response.body);
+    let response = unix_request_timeout(
+        &f.world.admin_socket(),
+        "POST",
+        "/consoles/1/launch",
+        Some(r#"{"source":"steam","id":"100"}"#),
+        Duration::from_secs(3),
+    )
+    .expect("launch after operation");
+    assert_eq!(response.status, 200, "{}", response.body);
+}
+
+#[test]
+fn websocket_message_and_frame_limits_bound_memory() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_MAX_CONNECTIONS", "128");
+    });
+    let mut ws = WsClient::connect(&f.world.admin_socket(), "/events");
+    let _ = ws.read_json().expect("snapshot");
+    ws.send_text(&"x".repeat(2048)).unwrap();
+    assert!(
+        ws.wait_closed(Duration::from_secs(2)),
+        "oversized websocket message was not closed"
+    );
+
+    let rss_before = f.rss_kb();
+    let mut clients = Vec::new();
+    for _ in 0..64 {
+        let mut client = WsClient::connect(&f.world.admin_socket(), "/events");
+        let _ = client.read_json().expect("snapshot");
+        client.write_partial_frame(0x1, 1024, &[b'a'; 512]).unwrap();
+        clients.push(client);
+    }
+    let mut huge = WsClient::connect(&f.world.admin_socket(), "/events");
+    let _ = huge.read_json().expect("snapshot");
+    huge.write_partial_frame(0x1, 1_000_000, &[b'b'; 16])
+        .unwrap();
+    assert!(
+        huge.wait_closed(Duration::from_secs(2)),
+        "oversized frame header was not closed"
+    );
+    assert_eq!(f.admin("GET", "/status", None).status, 200);
+    let rss_after = f.rss_kb();
+    assert!(
+        rss_after < rss_before + 64 * 1024,
+        "memory grew unexpectedly: before {rss_before} KB after {rss_after} KB"
+    );
+    drop(clients);
+}
+
+#[test]
+fn slot_library_warnings_only_reach_their_own_console() {
+    let mut f = TestDaemon::new();
+    f.start();
+    f.start_console(1);
+    f.start_console(2);
+    f.pick(1, "a");
+    let mut slot1 = WsClient::connect(&f.world.slot_socket(1), "/events");
+    let _ = slot1.read_json().expect("slot1 snapshot");
+    let mut slot2 = WsClient::connect(&f.world.slot_socket(2), "/events");
+    let _ = slot2.read_json().expect("slot2 snapshot");
+    write_manifest(&f.library, 100, "Fake Game", 11, 4);
+    wait_until("slot1 library warning", || match slot1.read_json() {
+        Ok(event) if event["type"] == "library_warning" => {
+            assert_eq!(event["warning"]["console"], 1);
+            assert_eq!(event["warning"]["appid"], 100);
+            true
+        }
+        Ok(_) => false,
+        Err(_) => false,
+    });
+    slot2.set_timeout(Duration::from_millis(300));
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < deadline {
+        match slot2.read_json() {
+            Ok(event) if event["type"] == "library_warning" => {
+                panic!("slot2 received console 1 warning: {event}");
+            }
+            Ok(_) => {}
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+#[test]
+fn socket_path_replacement_requires_our_dead_socket() {
+    let f = TestDaemon::new();
+    let runtime_dir = f.world.runtime_dir();
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(&runtime_dir).unwrap();
+    let socket = f.world.admin_socket();
+    fs::write(&socket, "keep me\n").unwrap();
+    let output = spawn_serve_and_wait_failure(&f, &[]);
+    assert_eq!(output.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("not a socket") || err.contains("ocd.sock"),
+        "{err}"
+    );
+    assert_eq!(fs::read_to_string(&socket).unwrap(), "keep me\n");
+
+    fs::remove_file(&socket).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let output = spawn_serve_and_wait_failure(&f, &[]);
+    assert_eq!(output.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("in use") || err.contains("socket"), "{err}");
+    assert!(socket.exists());
+    drop(listener);
+}
+
+#[test]
+fn insecure_xdg_runtime_dir_is_refused() {
+    let f = TestDaemon::new();
+    fs::set_permissions(&f.world.xdg_runtime_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = spawn_serve_and_wait_failure(&f, &[]);
+    assert_eq!(output.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("XDG_RUNTIME_DIR"), "{err}");
+    assert!(
+        err.contains("accessible") || err.contains("owned") || err.contains("0700"),
+        "{err}"
+    );
+    assert!(!f.world.admin_socket().exists());
+    let home = f.world.profile_home("p");
+    let before = fs::read(f.world.config_path()).unwrap();
+    let out = f.cli(&[
+        "profile",
+        "add",
+        "p",
+        "--name",
+        "P",
+        "--home",
+        &home.display().to_string(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(fs::read(f.world.config_path()).unwrap(), before);
+}
+
+#[test]
+fn config_mutations_validate_and_leave_file_and_daemon_unchanged() {
+    let mut f = TestDaemon::new();
+    f.start();
+    let before = f.config_text();
+    let home = f.world.profile_home("x");
+    let home_text = home.display().to_string();
+    for args in [
+        vec![
+            "profile", "add", "BAD ID", "--name", "X", "--home", &home_text,
+        ],
+        vec![
+            "profile",
+            "add",
+            "x",
+            "--name",
+            "X",
+            "--home",
+            "/does/not/exist",
+        ],
+        vec!["console", "add", "--name", "   "],
+        vec!["console", "remove", "7"],
+    ] {
+        let out = f.cli(&args);
+        assert_eq!(out.status.code(), Some(1), "args: {args:?}");
+        assert_eq!(f.config_text(), before, "args: {args:?}");
+    }
+    let profiles = f.admin("GET", "/profiles", None).json();
+    assert_eq!(profiles["profiles"].as_array().unwrap().len(), 2);
+    let consoles = f.admin("GET", "/consoles", None).json();
+    assert_eq!(consoles["consoles"].as_array().unwrap().len(), 2);
 }

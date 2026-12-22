@@ -287,6 +287,11 @@ impl From<OrchestratorError> for ApiError {
             OrchestratorError::ConfigReload(_) => {
                 ApiError::new(StatusCode::CONFLICT, "config_in_use", message)
             }
+            OrchestratorError::ConfigWrite(_) => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config_write_failed",
+                message,
+            ),
         }
     }
 }

@@ -50,7 +50,7 @@ ocd session launch <n> <source> <id>
 ocd games
 ```
 
-Config-changing CLI commands (`profile add`, `console add`, `console remove`) ask a running daemon to reload the validated config and report a refusal; without a daemon they behave exactly as before. A profile in use elsewhere is shown in the slot API as `en uso en <console display name>` so the launcher can lock it (for example `en uso en TV comedor`).
+With a daemon running it is the only writer of `config.toml`: config-changing CLI commands (`profile add`, `console add`, `console remove`) send the change to the daemon, which validates it, writes atomically and applies it under one lock, and reports a refusal; without a daemon they behave exactly as before. `XDG_RUNTIME_DIR` must be owned by the user with mode `0700`. A profile in use elsewhere is shown in the slot API as `en uso en <console display name>` so the launcher can lock it (for example `en uso en TV comedor`).
 
 Results go to stdout and errors to stderr prefixed with `ocd: `. Exit codes: `0` success, `2` usage error, `1` any other failure.
 

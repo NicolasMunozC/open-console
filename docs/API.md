@@ -9,26 +9,30 @@ Contract for phase 1 (`ocd serve`, T5e2). The daemon speaks HTTP/1.1 with JSON o
 | `$XDG_RUNTIME_DIR/open-console/ocd.sock` | Desktop app, CLI, scripts | Admin API: everything |
 | `$XDG_RUNTIME_DIR/open-console/consoles/<n>/ocd.sock` | The launcher inside console `n` | Slot API for console `n` only |
 
-- The runtime directory `$XDG_RUNTIME_DIR/open-console` and the per-console directories are mode `0700`; socket files are mode `0600`.
+- `XDG_RUNTIME_DIR` must be an existing directory owned by the current user with mode `0700` (not accessible by group or others); otherwise the daemon and CLI refuse it. The runtime directory `$XDG_RUNTIME_DIR/open-console` and per-console directories are mode `0700`; socket files are mode `0600`.
+- At a socket path, only an existing socket owned by the current user that is dead (`ECONNREFUSED`) is replaced. A regular file, symlink, directory, foreign socket or live socket is an error and is left untouched.
 - The host directory `$XDG_RUNTIME_DIR/open-console/consoles/<n>/` is created before console `n` starts and mounted read-only at `/run/oc-api` inside that console only (container contract version `2`).
 - A slot's identity is the socket it connected to, never a request field. Admin routes do not exist on a slot socket and return `404`.
 - Only the console's session sees `/run/oc-api`; profile processes never do.
 
 ## Startup, lifecycle and consistency
 
-- One daemon per user. A lock file `$XDG_RUNTIME_DIR/open-console/ocd.lock` refuses a second daemon with a clear error. A stale socket left by a crash is replaced after taking the lock.
-- Before serving operations, `ocd` rebuilds state from running containers. While podman is not answering it retries with backoff and every request except `GET /status` returns `503 daemon_not_ready`.
+- One daemon per user. A lock file `$XDG_RUNTIME_DIR/open-console/ocd.lock` refuses a second daemon with a clear error. A stale socket left by a crash is replaced after taking the lock (see the socket replacement rule above).
+- Before serving operations, `ocd` rebuilds state from running containers. While podman is not answering it retries with backoff and every request except `GET /status` and config additions returns `503 daemon_not_ready`.
 - `SIGTERM` and `SIGINT` stop the daemon cleanly and remove its sockets; console containers keep running. A restarted daemon rebuilds from those containers and the slot sockets are recreated under `/run/oc-api`.
-- Orchestrator operations run on blocking threads. A client disconnect during a slow operation does not cancel it or drop its reservation; `status` and other consoles stay responsive.
-- Background rechecks run every `OCD_RECHECK_INTERVAL_MS` (default `1000`) and recheck `Unknown` and `Active` consoles. State changes and library change warnings are published as events.
-- Config reload validates the whole file and applies it atomically or rejects it leaving the current configuration untouched. Added profiles and consoles appear; removing or changing a profile/console in use, or the library while any console uses it, is refused with `409 config_in_use`.
+- One operation in flight per console, taken before any blocking thread is used and released when the operation ends, not when its client leaves: admin and slot start/stop/recheck/pick/release/launch requests for a busy console return `409 console_busy`. The blocking thread pool is bounded (`32` threads). A client disconnect during a slow operation does not cancel it or drop its reservation. Read routes (`/status`, `/profiles`, `/consoles`, `/games`, events) never wait on an operation, and one slow console does not block other consoles.
+- Background rechecks run every 1000 ms by default (`OCD_RECHECK_INTERVAL_MS` in debug builds) and recheck `Unknown`, `Active` and running idle consoles; a recheck skips a console that is busy. A vanished idle console stops showing as running and can be started again. State changes and library change warnings are published as events.
+- Events publish the state when a reservation is taken (for example `starting` with the profile `in_use`) and again when it ends, whatever the outcome, so a subscriber that connects mid-pick receives the final correction. Library warnings are sent to a slot only for its own console.
+- With a daemon running, the daemon is the only writer of `config.toml`: CLI config commands send the change to the daemon, which validates, writes atomically and applies it under one lock. A refused or interrupted CLI change never reaches the file; a client killed mid-request may still complete on the daemon. Before the first successful rebuild, additions are accepted and removals/changes are refused. Config reload validates the whole file and applies it atomically or rejects it leaving the current configuration untouched; external edits of the file followed by `POST /config/reload` still work. Added profiles and consoles appear; removing or changing a profile/console in use, or the library while any console uses it, is refused with `409 config_in_use`. While a console operation is in progress, additions are still accepted and removals/changes are refused with `409 config_in_use` (busy).
 
 ## Limits
 
 - Request body: at most `65536` bytes (`413 body_too_large`).
-- Reading a request (headers and body): `5` seconds (`OCD_READ_TIMEOUT_MS` for tests; `408 request_timeout`). Operation time is not bounded by this timeout.
-- Concurrent connections per socket: `64` (`OCD_MAX_CONNECTIONS` for tests); connections above the limit are dropped.
-- Per-client event queue: `16` events (`OCD_EVENT_QUEUE_CAPACITY` for tests); a slow client that fills it is dropped without blocking other clients or requests.
+- Reading a request (headers and body): `5` seconds (`408 request_timeout`). Operation time is not bounded by this timeout.
+- Concurrent connections per socket: `64`; connections above the limit are dropped.
+- Per-client event queue: `16` events; a slow client that fills it is dropped without blocking other clients or requests.
+- WebSocket messages and frames: at most `1024` bytes each. A client that sends more is closed; clients sending partial frames stay bounded by the 1024-byte frame limit, so total memory is bounded even with 64 clients sending partial frames.
+- The numeric limits above can be lowered through test overrides only in debug builds (`OCD_READ_TIMEOUT_MS`, `OCD_MAX_CONNECTIONS`, `OCD_EVENT_QUEUE_CAPACITY`, see `docs/CONFIG.md`); release binaries ignore those overrides.
 
 ## Error shape
 
@@ -48,7 +52,7 @@ Every error response has the same shape:
 | 408 | `request_timeout` |
 | 409 | `console_busy`, `console_has_session`, `console_not_active`, `console_not_running`, `console_already_running`, `console_not_unknown`, `console_pending`, `profile_in_use`, `profile_may_be_in_use`, `profile_home_missing`, `profile_not_mounted`, `library_in_use`, `launch_requires_active`, `contract_mismatch`, `update_not_available`, `stale_operation`, `rebuild_already_done`, `config_in_use`, `port_busy`, `path_overlap`, `container_conflict`, `helper_usage_or_state`, `helper_profile_not_mounted` |
 | 413 | `body_too_large` |
-| 500 | `internal_error`, `helper_setup_failed`, `helper_stray_state`, `helper_unexpected_exit`, `invalid_port_block`, `port_probe_failed`, `invalid_mount_path`, `subgid_invalid`, `io_error`, `user_lookup_failed`, `container_not_removed`, `stop_unconfirmed` |
+| 500 | `internal_error`, `config_write_failed`, `helper_setup_failed`, `helper_stray_state`, `helper_unexpected_exit`, `invalid_port_block`, `port_probe_failed`, `invalid_mount_path`, `subgid_invalid`, `io_error`, `user_lookup_failed`, `container_not_removed`, `stop_unconfirmed` |
 | 502 | `podman_failed`, `podman_unexpected_output`, `invalid_helper_status`, `console_not_ready` |
 | 503 | `daemon_not_ready`, `podman_unavailable`, `library_unavailable`, `host_setup_missing`, `host_group_missing`, `image_missing`, `container_start_pending`, `socket_error` |
 | 504 | `runtime_timeout` |
@@ -153,12 +157,50 @@ Request: `{"source":"steam","id":"332310"}`. Requires an active profile.
 
 ### `POST /config/reload`
 
-Reloads and validates the config file as a whole.
+Reloads and validates the config file as a whole. Used for external edits of `config.toml`; CLI config commands use the three endpoints below so that the daemon is the only writer while running.
 
 ```json
 // 200
 {"reloaded":true,"profiles":3,"consoles":2}
 // 400 invalid_config or 409 config_in_use (current config untouched)
+```
+
+Before the first successful rebuild, only additions are accepted; removals or changes of existing entries are refused. Additions are also accepted while a console operation is in flight; removals/changes are refused with `409 config_in_use` until it finishes.
+
+### `POST /config/profiles`
+
+Adds a profile directly through the daemon (admin only; used by `ocd profile add` when a daemon is running).
+
+```json
+// Request
+{"id":"c","name":"Profile C","home":"/home/example/profiles/c"}
+// 200
+{"profile":{"id":"c","name":"Profile C"}}
+// 400 invalid_config (validation error), 409 config_in_use (busy)
+```
+
+### `POST /config/consoles`
+
+Adds a console at the first free index using the daemon's host port probe (admin only; used by `ocd console add`).
+
+```json
+// Request (name may be omitted or null)
+{"name":"Extra"}
+// 200
+{"console":{"index":2,"name":"Extra","port":29089},
+ "skipped":[{"index":1,"port":28994,"note":"; host ip_local_port_range ..."}]}
+```
+
+The `note` is empty unless the host ephemeral range overlaps the skipped block.
+
+### `DELETE /config/consoles/{n}`
+
+Removes an idle console (admin only; used by `ocd console remove`). Refused with `409 config_in_use` if the console is running, has a session or an operation is in flight.
+
+```json
+// 200
+{"removed":{"index":2,"name":"Sala","port":29089}}
+// 404 console_not_found, 409 config_in_use
 ```
 
 ### `GET /events`
@@ -229,5 +271,6 @@ Then changes are sent in order with no gap between the snapshot and subsequent e
 
 - Admin snapshots: `{"ready":true,"rebuild_error":null,"profiles":[...],"consoles":[...]}`.
 - Slot snapshots: `{"ready":true,"console_name":"TV comedor","profiles":[...],"session":{...}}` with slot profile entries only (no homes, paths or other console details).
-- A library warning describes a changed app or an unreadable library while a console has it mounted; slot sockets receive warnings for their own console and never a host path.
+- State events are published when a reservation is taken (starting/stopping) and when it ends, whatever the outcome; a client that subscribes mid-pick gets the correction if it fails.
+- A library warning describes a changed app or an unreadable library while a console has it mounted; slot sockets receive warnings only for their own console and never a host path.
 - `seq` is monotonic per daemon. A client that cannot keep up has its bounded queue filled and is dropped; other clients and requests are unaffected.

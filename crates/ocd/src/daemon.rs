@@ -13,10 +13,10 @@ use axum::Router;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -27,10 +27,28 @@ use tokio::task::{JoinHandle, JoinSet};
 use tower::ServiceExt;
 
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_BLOCKING_THREADS: usize = 32;
+
+/// Debug-only pause used by tests to kill a daemon between the atomic config
+/// write and the in-memory apply. Compiled out of release builds.
+pub(crate) fn maybe_pause_after_config_write() {
+    #[cfg(debug_assertions)]
+    {
+        if let Some(marker) = crate::test_overrides::path("OCD_TEST_PAUSE_AFTER_CONFIG_WRITE") {
+            let _ = fs::write(
+                &marker, "written
+",
+            );
+            let release = marker.with_extension("release");
+            while !release.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
 
 fn env_positive(name: &str, default: usize, minimum: usize) -> usize {
-    std::env::var(name)
-        .ok()
+    crate::test_overrides::var(name)
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value >= minimum)
         .unwrap_or(default)
@@ -46,6 +64,12 @@ pub fn max_connections_per_socket() -> usize {
 
 pub fn event_queue_capacity() -> usize {
     env_positive("OCD_EVENT_QUEUE_CAPACITY", 16, 1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpKind {
+    User,
+    Background,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,9 +102,28 @@ pub struct DaemonState {
     listeners: tokio::sync::Mutex<HashMap<u32, JoinHandle<()>>>,
     pub reload_lock: tokio::sync::Mutex<()>,
     last_warnings: Mutex<Option<String>>,
-    recheck_inflight: Mutex<HashSet<u32>>,
+    console_ops: Mutex<HashMap<u32, OpKind>>,
+    console_ops_version: watch::Sender<u64>,
     library_check_inflight: AtomicBool,
     pub shutdown: watch::Receiver<bool>,
+}
+
+pub struct ConsoleOpGuard {
+    daemon: Arc<DaemonState>,
+    console: u32,
+}
+
+impl Drop for ConsoleOpGuard {
+    fn drop(&mut self) {
+        self.daemon
+            .console_ops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.console);
+        self.daemon.console_ops_version.send_modify(|value| {
+            *value = value.wrapping_add(1);
+        });
+    }
 }
 
 impl DaemonState {
@@ -107,7 +150,8 @@ impl DaemonState {
             listeners: tokio::sync::Mutex::new(HashMap::new()),
             reload_lock: tokio::sync::Mutex::new(()),
             last_warnings: Mutex::new(None),
-            recheck_inflight: Mutex::new(HashSet::new()),
+            console_ops: Mutex::new(HashMap::new()),
+            console_ops_version: watch::channel(0u64).0,
             library_check_inflight: AtomicBool::new(false),
             shutdown,
         })
@@ -425,18 +469,51 @@ impl DaemonState {
         }
     }
 
-    pub fn try_start_recheck(&self, console: u32) -> bool {
-        self.recheck_inflight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(console)
+    /// Take the single operation slot for `console` for a user request. A
+    /// background recheck is allowed to finish first; another user operation
+    /// in flight makes this return `None` (409 console_busy).
+    pub async fn acquire_user_console_op(self: &Arc<Self>, console: u32) -> Option<ConsoleOpGuard> {
+        let mut version = self.console_ops_version.subscribe();
+        loop {
+            {
+                let mut ops = self
+                    .console_ops
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match ops.get(&console) {
+                    None => {
+                        ops.insert(console, OpKind::User);
+                        return Some(ConsoleOpGuard {
+                            daemon: Arc::clone(self),
+                            console,
+                        });
+                    }
+                    Some(OpKind::User) => return None,
+                    Some(OpKind::Background) => {}
+                }
+            }
+            match tokio::time::timeout(Duration::from_millis(500), version.changed()).await {
+                Ok(Ok(())) => {}
+                _ => return None,
+            }
+        }
     }
 
-    pub fn finish_recheck(&self, console: u32) {
-        self.recheck_inflight
+    /// Take the operation slot for a background recheck. Any operation in
+    /// flight makes the recheck skip this console.
+    pub fn try_begin_background_op(self: &Arc<Self>, console: u32) -> Option<ConsoleOpGuard> {
+        let mut ops = self
+            .console_ops
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&console);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if ops.contains_key(&console) {
+            return None;
+        }
+        ops.insert(console, OpKind::Background);
+        Some(ConsoleOpGuard {
+            daemon: Arc::clone(self),
+            console,
+        })
     }
 }
 
@@ -602,8 +679,7 @@ fn warning_json(warning: &LibraryWarning, slot: bool) -> Value {
 }
 
 pub fn recheck_interval() -> Duration {
-    std::env::var("OCD_RECHECK_INTERVAL_MS")
-        .ok()
+    crate::test_overrides::var("OCD_RECHECK_INTERVAL_MS")
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|ms| *ms >= 10)
         .map(Duration::from_millis)
@@ -611,8 +687,7 @@ pub fn recheck_interval() -> Duration {
 }
 
 fn rebuild_backoff() -> Duration {
-    std::env::var("OCD_REBUILD_BACKOFF_MS")
-        .ok()
+    crate::test_overrides::var("OCD_REBUILD_BACKOFF_MS")
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|ms| *ms >= 10)
         .map(Duration::from_millis)
@@ -651,14 +726,46 @@ fn prepare_socket_path(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Err(io::Error::new(
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if !metadata.file_type().is_socket() {
+        return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("socket path {} is a directory", path.display()),
+            format!(
+                "socket path {} exists and is not a socket; refusing to replace it",
+                path.display()
+            ),
+        ));
+    }
+    if metadata.uid() != crate::config::current_euid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "socket path {} is not owned by the current user; refusing to replace it",
+                path.display()
+            ),
+        ));
+    }
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "socket path {} is in use by a live process; refusing to replace it",
+                path.display()
+            ),
         )),
-        Ok(_) => fs::remove_file(path),
+        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+            fs::remove_file(path)?;
+            Ok(())
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
+        Err(err) => Err(io::Error::new(
+            err.kind(),
+            format!("cannot check existing socket {}: {err}", path.display()),
+        )),
     }
 }
 
@@ -821,9 +928,7 @@ pub fn run_serve() -> Result<(), OcdError> {
     let runtime_config = RuntimeConfig::for_config(&config)?;
     let mut runtime_config = runtime_config;
     runtime_config.runtime_dir = runtime_dir.clone();
-    let use_free_probe = std::env::var("OCD_PORT_PROBE")
-        .map(|v| v == "free")
-        .unwrap_or(false);
+    let use_free_probe = crate::test_overrides::var("OCD_PORT_PROBE").as_deref() == Some("free");
     let runtime = if use_free_probe {
         struct FreeProbe;
         impl crate::console::PortProbe for FreeProbe {
@@ -839,15 +944,22 @@ pub fn run_serve() -> Result<(), OcdError> {
     let recheck = recheck_interval();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let state = DaemonState::new(
-        orchestrator,
+        orchestrator.clone(),
         runtime_dir.clone(),
         config_path,
         recheck,
         shutdown_rx.clone(),
     );
+    let weak_state = Arc::downgrade(&state);
+    orchestrator.set_state_observer(Arc::new(move || {
+        if let Some(state) = weak_state.upgrade() {
+            state.publish_state();
+        }
+    }));
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
         .build()
         .map_err(|err| OcdError::failure(format!("cannot start tokio runtime: {err}")))?;
     let result = runtime.block_on(serve_async(state, config, runtime_dir, shutdown_tx));
@@ -950,7 +1062,7 @@ async fn recheck_loop(state: Arc<DaemonState>, mut shutdown: watch::Receiver<boo
                     continue;
                 }
                 let snapshot = state.orchestrator.snapshot();
-                let consoles: Vec<u32> = snapshot
+                let mut consoles: BTreeSet<u32> = snapshot
                     .sessions
                     .iter()
                     .filter(|entry| {
@@ -958,18 +1070,19 @@ async fn recheck_loop(state: Arc<DaemonState>, mut shutdown: watch::Receiver<boo
                     })
                     .map(|entry| entry.console)
                     .collect();
+                consoles.extend(state.orchestrator.running_consoles());
                 for console in consoles {
-                    if !state.try_start_recheck(console) {
+                    let Some(guard) = state.try_begin_background_op(console) else {
                         continue;
-                    }
+                    };
                     let daemon = state.clone();
                     let orchestrator = state.orchestrator.clone();
                     tokio::spawn(async move {
                         let _ = tokio::task::spawn_blocking(move || {
+                            let _guard = guard;
                             orchestrator.recheck_console(console)
                         })
                         .await;
-                        daemon.finish_recheck(console);
                         daemon.publish_state();
                     });
                 }
