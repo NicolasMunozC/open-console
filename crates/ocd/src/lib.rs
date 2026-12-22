@@ -1,0 +1,22 @@
+//! `ocd`: the Open Console daemon and its config library.
+
+mod cli;
+mod config;
+mod console;
+mod error;
+mod profile;
+mod store;
+
+pub use cli::{run_cli, USAGE};
+pub use config::{
+    config_dir_from_env, config_path_from_env, load_config, Config, Console, Profile,
+    CONFIG_DIR_NAME, CONFIG_FILE_NAME,
+};
+pub use console::{
+    add_console, base_port, block_for_base, port_block_fits, remove_console, PortProbe,
+    SkippedBlock, SystemPortProbe, BLOCK_HIGH_OFFSET, BLOCK_LOW_OFFSET, FIRST_BASE_PORT,
+    MAX_CONSOLE_INDEX, MAX_PORT, PORT_STEP,
+};
+pub use error::OcdError;
+pub use profile::{add_profile, AddedProfile};
+pub use store::{update_config, write_config_atomic};

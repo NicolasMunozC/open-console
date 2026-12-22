@@ -9,6 +9,7 @@ Turn a Linux gaming PC into a console for the whole house. Each TV, phone or han
 - `plan.md`: vision, requirements, architecture and roadmap (Spanish).
 - `docs/spikes/`: phase-0 evidence; `docs/adr/`: decisions.
 - `docs/API.md`: the `ocd` local API (draft).
+- `docs/CONFIG.md`: `ocd` configuration format and port allocation.
 - `AGENTS.md`: how to build, test and contribute.
 
 ## Build
@@ -19,6 +20,24 @@ cargo run -p ocd -- --version
 ```
 
 Tested on CachyOS with an NVIDIA RTX 4060.
+
+## `ocd` commands
+
+Configuration lives in `$XDG_CONFIG_HOME/open-console/config.toml` (default `~/.config/open-console/config.toml`); see `docs/CONFIG.md` for the format, validation rules and port allocation.
+
+```bash
+# Register an existing directory in place as a profile; the first becomes the library owner.
+ocd profile add <id> --name <name> --home <abs dir>
+ocd profile list
+
+# Consoles get a fixed Sunshine base port, 49289 + 100*(n-1), stored at creation.
+# Creation takes the lowest index whose whole port block is free on the host.
+ocd console add [--name <name>]
+ocd console list
+ocd console remove <n>
+```
+
+Results go to stdout and errors to stderr prefixed with `ocd: `. Exit codes: `0` success, `2` usage error, `1` any other failure.
 
 ## License
 

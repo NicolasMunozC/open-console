@@ -1,3 +1,9 @@
+mod common;
+
+use common::{stderr, stdout, TestEnv};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
 
 fn ocd(args: &[&str]) -> std::process::Output {
@@ -7,14 +13,20 @@ fn ocd(args: &[&str]) -> std::process::Output {
         .expect("run ocd")
 }
 
+fn arg(path: &Path) -> &str {
+    path.to_str().expect("utf-8 path")
+}
+
+fn write_config(env: &TestEnv, text: &str) {
+    fs::create_dir_all(env.config_dir()).expect("create config dir");
+    fs::write(env.config_path(), text).expect("write config");
+}
+
 #[test]
 fn version_prints_name_and_version() {
     let out = ocd(&["--version"]);
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        format!("ocd {}\n", env!("CARGO_PKG_VERSION"))
-    );
+    assert_eq!(stdout(&out), format!("ocd {}\n", env!("CARGO_PKG_VERSION")));
     assert!(out.stderr.is_empty());
 }
 
@@ -23,7 +35,591 @@ fn unknown_command_fails_with_usage() {
     let out = ocd(&["bogus"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = stderr(&out);
     assert!(err.starts_with("ocd: unknown command 'bogus'\n"), "{err}");
     assert!(err.contains("usage: ocd"), "{err}");
+}
+
+#[test]
+fn help_prints_usage_without_error() {
+    for args in [&["help"][..], &["--help"][..], &["-h"][..], &[][..]] {
+        let out = ocd(args);
+        assert_eq!(out.status.code(), Some(0), "args: {args:?}");
+        let text = stdout(&out);
+        assert!(text.starts_with("usage: ocd <command>\n"), "{text}");
+        assert!(text.contains("profile add <id>"), "{text}");
+        assert!(text.contains("console remove <n>"), "{text}");
+        assert!(out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn profile_add_registers_in_place_and_first_is_owner() {
+    let env = TestEnv::new();
+    let home_a = env.profile_home("a");
+    let home_b = env.profile_home("b");
+
+    let out = env.ocd(&[
+        "profile",
+        "add",
+        "a",
+        "--name",
+        "Cuenta A",
+        "--home",
+        arg(&home_a),
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "added profile 'a' (library owner)\n");
+    assert!(out.stderr.is_empty());
+
+    assert_eq!(
+        fs::metadata(env.config_dir()).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(env.config_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read_dir(&home_a).unwrap().count(), 0);
+
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        stdout(&out),
+        format!("a\tCuenta A\t*\t{}\n", home_a.display())
+    );
+    assert!(out.stderr.is_empty());
+
+    let out = env.ocd(&[
+        "profile",
+        "add",
+        "b",
+        "--name",
+        "Cuenta B",
+        "--home",
+        arg(&home_b),
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "added profile 'b'\n");
+    assert!(out.stderr.is_empty());
+    assert_eq!(fs::read_dir(&home_b).unwrap().count(), 0);
+
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "a\tCuenta A\t*\t{}\nb\tCuenta B\t-\t{}\n",
+            home_a.display(),
+            home_b.display()
+        )
+    );
+}
+
+#[test]
+fn profile_add_rejects_bad_input_and_keeps_config_byte_identical() {
+    let env = TestEnv::new();
+    let home_a = env.profile_home("a");
+    let home_b = env.profile_home("b");
+    let out = env.ocd(&[
+        "profile",
+        "add",
+        "a",
+        "--name",
+        "Profile A",
+        "--home",
+        arg(&home_a),
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let before = fs::read(env.config_path()).unwrap();
+
+    let out = env.ocd(&[
+        "profile",
+        "add",
+        "c",
+        "--name",
+        "Profile C",
+        "--home",
+        "relative/dir",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr(&out),
+        "ocd: profile home must be an absolute path: 'relative/dir'\n"
+    );
+    assert_eq!(fs::read(env.config_path()).unwrap(), before);
+
+    let missing = env.temp.path().join("does-not-exist");
+    let out = env.ocd(&[
+        "profile",
+        "add",
+        "c",
+        "--name",
+        "Profile C",
+        "--home",
+        arg(&missing),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: profile home does not exist: '{}'\n",
+            missing.display()
+        )
+    );
+    assert_eq!(fs::read(env.config_path()).unwrap(), before);
+
+    let out = env.ocd(&[
+        "profile",
+        "add",
+        "a",
+        "--name",
+        "Other",
+        "--home",
+        arg(&home_b),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(stderr(&out), "ocd: profile 'a' already exists\n");
+    assert_eq!(fs::read(env.config_path()).unwrap(), before);
+
+    let link = env.temp.path().join("a-link");
+    std::os::unix::fs::symlink(&home_a, &link).unwrap();
+    let out = env.ocd(&[
+        "profile",
+        "add",
+        "b",
+        "--name",
+        "Profile B",
+        "--home",
+        arg(&link),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: profile home '{}' is already used by profile 'a'\n",
+            link.display()
+        )
+    );
+    assert_eq!(fs::read(env.config_path()).unwrap(), before);
+
+    let out = env.ocd(&[
+        "profile",
+        "add",
+        "Bad",
+        "--name",
+        "Bad",
+        "--home",
+        arg(&home_b),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr(&out),
+        "ocd: invalid profile id 'Bad': must be 1-32 characters of a-z, 0-9, '-' or '_', starting with a letter or digit\n"
+    );
+    assert_eq!(fs::read(env.config_path()).unwrap(), before);
+
+    let out = env.ocd(&["profile", "add", "b", "--name", "", "--home", arg(&home_b)]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(stderr(&out), "ocd: profile 'b' name must not be empty\n");
+    assert_eq!(fs::read(env.config_path()).unwrap(), before);
+}
+
+#[test]
+fn read_only_commands_do_not_create_config() {
+    let env = TestEnv::new();
+    for args in [&["profile", "list"][..], &["console", "list"][..]] {
+        let out = env.ocd(args);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stdout.is_empty());
+        assert!(out.stderr.is_empty());
+        assert!(!env.config_path().exists());
+        assert!(!env.config_dir().exists());
+    }
+}
+
+#[test]
+fn config_falls_back_to_home_when_xdg_is_unset() {
+    let env = TestEnv::new();
+    let home = env.profile_home("a");
+    let out = env.ocd_without_xdg(&[
+        "profile",
+        "add",
+        "a",
+        "--name",
+        "Profile A",
+        "--home",
+        arg(&home),
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "added profile 'a' (library owner)\n");
+    assert!(out.stderr.is_empty());
+
+    let expected = env
+        .home
+        .join(".config")
+        .join("open-console")
+        .join("config.toml");
+    assert!(expected.is_file());
+    assert_eq!(
+        fs::metadata(expected.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&expected).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn profile_list_rejects_invalid_config_without_modifying_it() {
+    let env = TestEnv::new();
+    let config = "\
+owner = \"a\"
+
+[[profiles]]
+id = \"a\"
+name = \"A\"
+home = \"/home/example/a\"
+
+[[profiles]]
+id = \"a\"
+name = \"A2\"
+home = \"/home/example/b\"
+";
+    write_config(&env, config);
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: invalid config {}: duplicate profile id 'a'\n",
+            env.config_path().display()
+        )
+    );
+    assert_eq!(fs::read_to_string(env.config_path()).unwrap(), config);
+}
+
+#[test]
+fn config_validation_covers_unknown_fields_owner_values_and_consoles() {
+    let env = TestEnv::new();
+    let unknown = "\
+owner = \"a\"
+mystery = 1
+
+[[profiles]]
+id = \"a\"
+name = \"A\"
+home = \"/home/example/a\"
+";
+    write_config(&env, unknown);
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = stderr(&out);
+    assert!(
+        err.starts_with(&format!(
+            "ocd: invalid config {}: ",
+            env.config_path().display()
+        )),
+        "{err}"
+    );
+    assert!(err.contains("unknown field"), "{err}");
+    assert_eq!(fs::read_to_string(env.config_path()).unwrap(), unknown);
+
+    let owner_missing = "\
+[[profiles]]
+id = \"a\"
+name = \"A\"
+home = \"/home/example/a\"
+";
+    write_config(&env, owner_missing);
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: invalid config {}: library owner is not set\n",
+            env.config_path().display()
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(env.config_path()).unwrap(),
+        owner_missing
+    );
+
+    let bad_owner = "\
+owner = \"z\"
+
+[[profiles]]
+id = \"a\"
+name = \"A\"
+home = \"/home/example/a\"
+";
+    write_config(&env, bad_owner);
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: invalid config {}: library owner 'z' is not an existing profile\n",
+            env.config_path().display()
+        )
+    );
+
+    let relative_home = "\
+owner = \"a\"
+
+[[profiles]]
+id = \"a\"
+name = \"A\"
+home = \"relative/home\"
+";
+    write_config(&env, relative_home);
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: invalid config {}: profile 'a' home must be absolute: 'relative/home'\n",
+            env.config_path().display()
+        )
+    );
+
+    let duplicate_index = "\
+[[consoles]]
+index = 1
+name = \"One\"
+port = 49289
+
+[[consoles]]
+index = 1
+name = \"Again\"
+port = 49389
+";
+    write_config(&env, duplicate_index);
+    let out = env.ocd(&["console", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: invalid config {}: duplicate console index 1\n",
+            env.config_path().display()
+        )
+    );
+
+    let duplicate_port = "\
+[[consoles]]
+index = 1
+name = \"One\"
+port = 49289
+
+[[consoles]]
+index = 2
+name = \"Two\"
+port = 49289
+";
+    write_config(&env, duplicate_port);
+    let out = env.ocd(&["console", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: invalid config {}: duplicate console port 49289\n",
+            env.config_path().display()
+        )
+    );
+
+    let bad_port = "\
+[[consoles]]
+index = 1
+name = \"One\"
+port = 65520
+";
+    write_config(&env, bad_port);
+    let out = env.ocd(&["console", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "ocd: invalid config {}: console 1 port 65520 has no valid block: base-5..base+21 must fit in ports 1..=65535\n",
+            env.config_path().display()
+        )
+    );
+}
+
+#[test]
+fn failed_add_never_overwrites_invalid_config() {
+    let env = TestEnv::new();
+    let invalid = "owner = \"a\"\nmystery = 1\n";
+    write_config(&env, invalid);
+    let home = env.profile_home("a");
+    let out = env.ocd(&["profile", "add", "a", "--name", "A", "--home", arg(&home)]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = stderr(&out);
+    assert!(err.starts_with(&format!(
+        "ocd: invalid config {}: ",
+        env.config_path().display()
+    )));
+    assert_eq!(fs::read_to_string(env.config_path()).unwrap(), invalid);
+}
+
+#[test]
+fn console_list_uses_stored_ports_and_remove_preserves_others() {
+    let env = TestEnv::new();
+    let config = "\
+[[consoles]]
+index = 2
+name = \"Living room\"
+port = 49777
+
+[[consoles]]
+index = 5
+name = \"Phone\"
+port = 49977
+";
+    write_config(&env, config);
+    let out = env.ocd(&["console", "list"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "2\tLiving room\t49777\n5\tPhone\t49977\n");
+    assert!(out.stderr.is_empty());
+
+    let out = env.ocd(&["console", "remove", "2"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "removed console 2\n");
+    assert!(out.stderr.is_empty());
+
+    let out = env.ocd(&["console", "list"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "5\tPhone\t49977\n");
+
+    let before = fs::read(env.config_path()).unwrap();
+    let out = env.ocd(&["console", "remove", "2"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(stderr(&out), "ocd: console 2 does not exist\n");
+    assert_eq!(fs::read(env.config_path()).unwrap(), before);
+}
+
+fn parse_added_console(out: &std::process::Output) -> (u32, u16, String) {
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(out));
+    let text = stdout(out);
+    let line = text.strip_suffix('\n').expect("newline");
+    let rest = line
+        .strip_prefix("added console ")
+        .unwrap_or_else(|| panic!("bad stdout: {line:?}"));
+    let (index, rest) = rest.split_once(" (port ").expect("port");
+    let (port, rest) = rest.split_once("): ").expect("name");
+    let index: u32 = index.parse().expect("index");
+    let port: u16 = port.parse().expect("port");
+    assert!((1..=163).contains(&index), "index out of range: {index}");
+    assert_eq!(port as u32, 49289 + 100 * (index - 1));
+    assert!(text.ends_with('\n'));
+    for skip_line in stderr(out).lines() {
+        let rest = skip_line
+            .strip_prefix("ocd: console ")
+            .unwrap_or_else(|| panic!("bad stderr line: {skip_line:?}"));
+        let (skip_index, rest) = rest.split_once(" skipped: port ").expect("skip format");
+        let (skip_port, rest) = rest.split_once(" is busy").expect("skip format");
+        assert_eq!(rest, "");
+        let skip_index: u32 = skip_index.parse().expect("skip index");
+        let skip_port: u16 = skip_port.parse().expect("skip port");
+        assert!(skip_index < index);
+        let base = (49289 + 100 * (skip_index - 1)) as u16;
+        assert!((base - 5..=base + 21).contains(&skip_port));
+    }
+    (index, port, rest.to_string())
+}
+
+#[test]
+fn console_add_uses_first_free_index_and_default_or_given_name() {
+    let env = TestEnv::new();
+    let out = env.ocd(&["console", "add", "--name", "Living room"]);
+    let (index, port, name) = parse_added_console(&out);
+    assert_eq!(name, "Living room");
+
+    let out = env.ocd(&["console", "list"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), format!("{index}\tLiving room\t{port}\n"));
+
+    let out = env.ocd(&["console", "add"]);
+    let (index2, port2, name2) = parse_added_console(&out);
+    assert_eq!(name2, format!("Open Console {index2}"));
+    assert_ne!(index2, index);
+    assert_ne!(port2, port);
+    assert_eq!(port2 as u32, 49289 + 100 * (index2 - 1));
+}
+
+#[test]
+fn console_add_exhaustion_is_clear_and_leaves_config_unchanged() {
+    let env = TestEnv::new();
+    let mut config = String::new();
+    for index in 1..=163u32 {
+        let port = 49289 + 100 * (index - 1);
+        config.push_str(&format!(
+            "[[consoles]]\nindex = {index}\nname = \"Open Console {index}\"\nport = {port}\n\n"
+        ));
+    }
+    write_config(&env, &config);
+    let before = fs::read(env.config_path()).unwrap();
+    let out = env.ocd(&["console", "add"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr(&out),
+        "ocd: cannot create console: no free console index left (indexes 1..=163 are used or their port block is busy)\n"
+    );
+    assert_eq!(fs::read(env.config_path()).unwrap(), before);
+}
+
+#[test]
+fn usage_errors_exit_2() {
+    let env = TestEnv::new();
+    let cases: &[(&[&str], &str)] = &[
+        (&["console", "add", "--bogus"], "unknown option '--bogus'"),
+        (
+            &["console", "add", "--name"],
+            "option '--name' requires a value",
+        ),
+        (
+            &["console", "remove", "abc"],
+            "invalid console number 'abc'",
+        ),
+        (
+            &["console", "remove", "0"],
+            "console number must be 1 or greater",
+        ),
+        (&["profile", "add", "a"], "missing required option '--name'"),
+        (&["profile", "bogus"], "unknown profile subcommand 'bogus'"),
+        (&["console", "bogus"], "unknown console subcommand 'bogus'"),
+        (&["console"], "missing console subcommand"),
+        (&["profile"], "missing profile subcommand"),
+    ];
+    for (args, expected) in cases {
+        let out = env.ocd(args);
+        assert_eq!(out.status.code(), Some(2), "args: {args:?}");
+        assert!(out.stdout.is_empty(), "args: {args:?}");
+        let err = stderr(&out);
+        assert!(
+            err.starts_with(&format!("ocd: {expected}\n")),
+            "args: {args:?} stderr: {err:?}"
+        );
+        assert!(err.contains("usage: ocd"), "args: {args:?} stderr: {err:?}");
+    }
 }
