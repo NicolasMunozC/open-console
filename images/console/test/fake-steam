@@ -1,0 +1,138 @@
+#!/bin/bash
+# Test stand-in for /usr/bin/steam (replaces only the Steam binary).
+#   steam -gamepadui            daemon: logs invocation/env and stays alive
+#   steam steam://rungameid/N   logs launch, writes a profile-view report
+#   steam -shutdown             graceful shutdown request; stops the daemon
+#                               unless $HOME/.oc-test-stubborn exists
+# If $HOME/.oc-hook exists it is executed once inside the profile on the first
+# invocation (like the security verifier's hook).
+set -u
+HOME="${HOME:-/home/player}"
+LOG="$HOME/fake-steam.log"
+mkdir -p "$HOME/.oc-test"
+if [ -f "$HOME/.oc-hook" ] && [ ! -e "$HOME/.oc-hook.done" ]; then
+    sh "$HOME/.oc-hook" >>"$HOME/.oc-test/hook.log" 2>&1 || true
+    : > "$HOME/.oc-hook.done" 2>/dev/null || true
+fi
+printf 'invoke' >> "$LOG"
+for a in "$@"; do printf ' %s' "$a" >> "$LOG"; done
+printf '\n' >> "$LOG"
+
+env_log() {
+    {
+        printf 'uid=%s\n' "$(id -u)"
+        printf 'HOME=%s\n' "$HOME"
+        printf 'DISPLAY=%s\n' "${DISPLAY:-}"
+        printf 'XDG_RUNTIME_DIR=%s\n' "${XDG_RUNTIME_DIR:-}"
+        printf 'DBUS_SESSION_BUS_ADDRESS=%s\n' "${DBUS_SESSION_BUS_ADDRESS:-}"
+        printf 'PRESSURE_VESSEL_VARIABLE_DIR=%s\n' "${PRESSURE_VESSEL_VARIABLE_DIR:-}"
+        printf 'args=%s\n' "$*"
+    } > "$HOME/.oc-test/env.txt"
+}
+
+write_report() {
+    local report="$HOME/.oc-test/report.txt"
+    local ctl_out ctl_rc other_rc other_store_rc
+    {
+        printf '=== identity ===\n'
+        id
+        printf '=== status ===\n'
+        grep -E '^(Uid|Gid|Groups|CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs):' /proc/self/status
+        printf '=== env ===\n'
+        printf 'HOME=%s\n' "$HOME"
+        printf 'DISPLAY=%s\n' "${DISPLAY:-}"
+        printf 'XDG_RUNTIME_DIR=%s\n' "${XDG_RUNTIME_DIR:-}"
+        printf 'DBUS_SESSION_BUS_ADDRESS=%s\n' "${DBUS_SESSION_BUS_ADDRESS:-}"
+        printf 'PRESSURE_VESSEL_VARIABLE_DIR=%s\n' "${PRESSURE_VESSEL_VARIABLE_DIR:-}"
+        printf 'fds='; ls -l /proc/self/fd 2>&1 | tr '\n' ' '; printf '\n'
+        printf '=== machine-id ===\n'
+        cat /etc/machine-id 2>&1 || true
+        printf '=== mounts ===\n'
+        cat /proc/self/mountinfo
+        printf '=== detached dirs ===\n'
+        for d in /run/oc-profiles /run/oc-library /run/oc-host-dev /run/oc-session /var/lib/oc-slot; do
+            printf '%s: [%s]\n' "$d" "$(ls -A "$d" 2>&1 | tr '\n' ' ')"
+        done
+        printf '=== ctl ===\n'
+        ctl_out=$(ls -A /run/oc-ctl 2>&1); ctl_rc=$?
+        printf 'ctl_rc=%s\n' "$ctl_rc"
+        printf 'ctl_err=%s\n' "$ctl_out"
+        printf '=== home ===\n'
+        ls -A /home/player 2>&1 | sort | tr '\n' ' '
+        printf '\n=== other profile ===\n'
+        if cat /home/player/../b/home/SECRET >/dev/null 2>&1; then other_rc=0; else other_rc=$?; fi
+        if cat /run/oc-profiles/b/home/SECRET >/dev/null 2>&1; then other_store_rc=0; else other_store_rc=$?; fi
+        printf 'other_profile_rc=%s\n' "$other_rc"
+        printf 'other_store_rc=%s\n' "$other_store_rc"
+        cat /home/player/../b/home/SECRET 2>&1 || true
+        printf '\n=== proc ===\n'
+        ls -l /proc/kcore 2>&1 || true
+        printf '=== dbus ===\n'
+        dbus-send --session --dest=org.freedesktop.DBus --type=method_call --print-reply \
+            / org.freedesktop.DBus.ListNames >/dev/null 2>&1
+        printf 'dbus_send_rc=%s\n' "$?"
+        printf '=== library ===\n'
+        printf 'appmanifest_100: '
+        awk -F'"' '$2=="buildid"{print $4; exit}' /library/steamapps/appmanifest_100.acf 2>&1 || true
+        printf 'appmanifest_200: '
+        awk -F'"' '$2=="buildid"{print $4; exit}' /library/steamapps/appmanifest_200.acf 2>&1 || true
+        printf 'saved_game: ['
+        cat /library/steamapps/compatdata/100/pfx/saved-game.dat 2>&1 || true
+        printf ']\n'
+        printf 'common_exists: %s\n' "$(test -d /library/steamapps/common && echo yes || echo no)"
+        printf 'game_present: %s\n' "$(test -f /library/steamapps/common/FakeGame/game.bin && echo yes || echo no)"
+        printf 'game_write: '
+        sh -c 'printf x >> /library/steamapps/common/FakeGame/game.bin' 2>&1
+        printf 'rc=%s\n' "$?"
+        printf 'common_create: '
+        sh -c ': > /library/steamapps/common/FakeGame/.oc-write-probe' 2>&1
+        printf 'rc=%s\n' "$?"
+        printf 'compat_write: '
+        sh -c 'printf ok > /library/steamapps/compatdata/100/pfx/created-by-profile.dat' 2>&1
+        printf 'rc=%s\n' "$?"
+        printf 'tool_write: '
+        sh -c 'printf ok > "/library/steamapps/common/Steamworks Shared/oc-tool-write.txt"' 2>&1
+        printf 'rc=%s\n' "$?"
+        printf 'proton_write: '
+        sh -c 'printf ok > "/library/steamapps/common/Proton 11.0/oc-tool-write.txt"' 2>&1
+        printf 'rc=%s\n' "$?"
+        printf 'slr_write: '
+        sh -c 'printf ok > "/library/steamapps/common/SteamLinuxRuntime_4/oc-tool-write.txt"' 2>&1
+        printf 'rc=%s\n' "$?"
+        printf 'proton_game_write: '
+        sh -c 'printf ok > "/library/steamapps/common/Proton Game/oc-write.txt"' 2>&1
+        printf 'rc=%s\n' "$?"
+        printf '=== end ===\n'
+    } > "$report" 2>&1
+    chmod 0644 "$report" 2>/dev/null || true
+}
+
+for arg in "$@"; do
+    case "$arg" in
+        -gamepadui)
+            env_log
+            printf '%s\n' "$$" > "$HOME/.oc-test/daemon.pid"
+            trap 'exit 0' TERM
+            while :; do sleep 1; done
+            ;;
+        -shutdown)
+            env_log
+            if [ -f "$HOME/.oc-test-stubborn" ]; then
+                printf 'stubborn: ignored shutdown\n' >> "$LOG"
+                exit 0
+            fi
+            if [ -f "$HOME/.oc-test/daemon.pid" ]; then
+                dpid=$(cat "$HOME/.oc-test/daemon.pid" 2>/dev/null || true)
+                if [ -n "$dpid" ]; then kill -TERM "$dpid" 2>/dev/null || true; fi
+            fi
+            sleep 0.1
+            exit 0
+            ;;
+        steam://rungameid/*)
+            env_log
+            write_report
+            exit 0
+            ;;
+    esac
+done
+exit 0

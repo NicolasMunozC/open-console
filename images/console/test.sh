@@ -1,0 +1,1140 @@
+#!/usr/bin/env bash
+# Automated product test for images/console (T5d1).
+# Uses real rootless podman, no GPU, no Steam client, no Moonlight and no host
+# /dev/uhid. A thin test image replaces only the console session and the
+# /usr/bin/steam binary with stand-ins; every product script is exercised.
+# All containers and temp data created here are removed on exit.
+set -euo pipefail
+
+DIR=$(cd "$(dirname "$0")" && pwd)
+PRODUCT_IMAGE=${OC_CONSOLE_IMAGE:-localhost/open-console:dev}
+PREFIX="oc-test-$$-${RANDOM}"
+TEST_IMAGE="localhost/open-console-test:${PREFIX}"
+TMP=$(mktemp -d)
+CONTAINERS=()
+
+cleanup() {
+    set +e
+    local c
+    if [ "${#CONTAINERS[@]}" -gt 0 ]; then
+        for c in "${CONTAINERS[@]}"; do podman rm -f "$c" >/dev/null 2>&1 || true; done
+        for c in "${CONTAINERS[@]}"; do
+            for _ in $(seq 1 30); do podman container exists "$c" 2>/dev/null || break; sleep 0.1; done
+        done
+    fi
+    [ -n "${TEST_IMAGE:-}" ] && podman rmi -f "$TEST_IMAGE" >/dev/null 2>&1 || true
+    if [ -n "${TMP:-}" ]; then
+        # Overlay work dirs are created by container root and are owned by a
+        # host subuid; unshare the removal in the same user namespace.
+        podman unshare rm -rf "$TMP" >/dev/null 2>&1 || rm -rf "$TMP" >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+
+fail() { printf '[test] FAIL: %s\n' "$*" >&2; exit 1; }
+pass() { printf '[test] ok: %s\n' "$*"; }
+
+assert_eq() { # got want message
+    [ "$1" = "$2" ] || fail "${3:-assertion}: expected '$2', got '$1'"
+}
+assert_grep() { # text regex message
+    printf '%s\n' "$1" | grep -qE -- "$2" || fail "${3:-missing pattern /$2/}: $1"
+}
+assert_not_grep() { # text regex message
+    if printf '%s\n' "$1" | grep -qE -- "$2"; then fail "${3:-unexpected pattern /$2/}"; fi
+}
+
+run_ok() { # container args...
+    local c=$1; shift
+    local rc=0 out err
+    out=$(podman exec -u 0 "$c" "$@" 2>"$TMP/stderr") || rc=$?
+    err=$(cat "$TMP/stderr")
+    [ "$rc" = 0 ] || fail "command failed (rc $rc): $*; stderr: $err; stdout: $out"
+    LAST_OUT=$out
+    LAST_ERR=$err
+}
+
+expect_rc() { # want container args...
+    local want=$1 c=$2; shift 2
+    local rc=0 out err
+    out=$(podman exec -u 0 "$c" "$@" 2>"$TMP/stderr") || rc=$?
+    err=$(cat "$TMP/stderr")
+    [ "$rc" = "$want" ] || fail "expected rc $want, got $rc for 'oc-profile $*'; stderr: $err; stdout: $out"
+    [ -n "$err" ] || fail "expected one error line on stderr for 'oc-profile $*', got nothing"
+    local lines
+    lines=$(printf '%s\n' "$err" | grep -c . || true)
+    [ "$lines" = 1 ] || fail "expected exactly one stderr line for 'oc-profile $*', got $lines: $err"
+    LAST_OUT=$out
+    LAST_ERR=$err
+    LAST_RC=$rc
+}
+
+parse_status() { # container; sets S_PROFILE (or -), S_RUNNING, S_READY, S_BUSY
+    local c=$1 json line
+    json=$(podman exec -u 0 "$c" oc-profile status --json 2>"$TMP/stderr") \
+        || fail "status --json failed in $c: $(cat "$TMP/stderr")"
+    STATUS_JSON=$json
+    line=$(printf '%s' "$json" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+assert isinstance(d, dict)
+assert "profile" in d and (d["profile"] is None or isinstance(d["profile"], str))
+assert isinstance(d.get("running"), bool)
+assert isinstance(d.get("session_ready"), bool)
+assert isinstance(d.get("busy"), bool)
+print("%s %s %s %s" % (d["profile"] if d["profile"] is not None else "-",
+                       "true" if d["running"] else "false",
+                       "true" if d["session_ready"] else "false",
+                       "true" if d["busy"] else "false"))
+') || fail "status --json is not valid JSON with the contract keys: $json"
+    read -r S_PROFILE S_RUNNING S_READY S_BUSY <<<"$line"
+}
+
+wait_session() {
+    local c=$1 running
+    for _ in $(seq 1 150); do
+        if podman exec -u 0 "$c" test -s /run/oc-ctl/session.ready 2>/dev/null \
+            && podman exec -u 0 "$c" test -e /run/oc-ctl/session.pinned 2>/dev/null \
+            && podman exec -u 0 "$c" test -e /run/oc-ctl/session.pidns 2>/dev/null; then
+            return 0
+        fi
+        running=$(podman inspect -f '{{.State.Running}}' "$c" 2>/dev/null || echo false)
+        if [ "$running" != true ]; then
+            podman logs "$c" >&2 || true
+            fail "container $c exited before the session was ready"
+        fi
+        sleep 0.1
+    done
+    podman logs "$c" >&2 || true
+    fail "session did not become ready in $c"
+}
+
+start_console() { # name state profiles library hostdev console_num port
+    local name=$1 state=$2 profiles=$3 library=$4 hostdev=$5 num=$6 port=$7
+    CONTAINERS+=("$name")
+    podman run -d --name "$name" \
+        --userns=keep-id --user 0 --security-opt no-new-privileges \
+        --cap-add SYS_ADMIN --init --network=none \
+        -e OC_CONSOLE="$num" -e OC_PORT="$port" -e OC_NAME="Open Console $num" \
+        -e "OC_SLOT_TAG=oc-console-$num" -e "OC_SLOT_GID=$((2010 + num))" \
+        -v "$state:/var/lib/oc-slot" \
+        -v "$profiles:/run/oc-profiles" \
+        -v "$library:/run/oc-library:ro" \
+        -v "$hostdev:/run/oc-host-dev:ro" \
+        "$TEST_IMAGE" >/dev/null
+    wait_session "$name"
+}
+
+nested_outside_session_script='
+    sp=$(cat /run/oc-ctl/session.pid 2>/dev/null || echo 0)
+    for p in /proc/[0-9]*; do
+        pid=${p#/proc/}
+        st=$(awk "/^State:/{print \$2; exit}" "$p/status" 2>/dev/null || true)
+        [ -n "$st" ] && [ "$st" != Z ] || continue
+        nested=$(awk "/^NSpid:/{n=NF} END{print (n>=3)?1:0}" "$p/status" 2>/dev/null)
+        [ "$nested" = 1 ] || continue
+        cur=$pid; found=0; depth=0
+        while [ "$cur" -gt 1 ] 2>/dev/null; do
+            if [ "$cur" = "$sp" ]; then found=1; break; fi
+            ppid=$(sed "s/^.*) //" "/proc/$cur/stat" 2>/dev/null | awk "{print \$2}")
+            [ -n "$ppid" ] || break
+            [ "$ppid" = "$cur" ] && break
+            cur=$ppid; depth=$((depth + 1))
+            [ "$depth" -gt 64 ] && break
+        done
+        if [ "$found" = 1 ]; then continue; fi
+        STRAY_PID=$pid
+        STRAY_CMDS=$(tr "\000" " " < "$p/cmdline" 2>/dev/null || true)
+        break
+    done
+'
+
+no_profile_pids() {
+    podman exec -u 0 "$1" sh -c "$nested_outside_session_script"'
+        if [ -n "${STRAY_PID:-}" ]; then echo "$STRAY_PID $STRAY_CMDS"; exit 0; fi
+        exit 1'
+}
+
+clean_stray() {
+    podman exec -u 0 "$1" sh -c "$nested_outside_session_script"'
+        for p in /proc/[0-9]*; do
+            pid=${p#/proc/}
+            st=$(awk "/^State:/{print \$2; exit}" "$p/status" 2>/dev/null || true)
+            [ -n "$st" ] && [ "$st" != Z ] || continue
+            nested=$(awk "/^NSpid:/{n=NF} END{print (n>=3)?1:0}" "$p/status" 2>/dev/null)
+            [ "$nested" = 1 ] || continue
+            cur=$pid; found=0; depth=0
+            while [ "$cur" -gt 1 ] 2>/dev/null; do
+                if [ "$cur" = "$sp" ]; then found=1; break; fi
+                ppid=$(sed "s/^.*) //" "/proc/$cur/stat" 2>/dev/null | awk "{print \$2}")
+                [ -n "$ppid" ] || break
+                [ "$ppid" = "$cur" ] && break
+                cur=$ppid; depth=$((depth + 1))
+                [ "$depth" -gt 64 ] && break
+            done
+            if [ "$found" = 1 ]; then continue; fi
+            kill -KILL "$pid" 2>/dev/null || true
+        done
+    ' || true
+    for _ in $(seq 1 50); do no_profile_pids "$1" >/dev/null 2>&1 || return 0; sleep 0.1; done
+    fail "could not clean stray nested pid namespace processes"
+}
+
+spawn_stray_pidns() {
+    podman exec -u 0 "$1" sh -c 'rm -f /run/oc-ctl/stray-*.pid'
+    podman exec -d -u 0 "$1" sh -c \
+        'setsid unshare --mount --propagation slave --pid --fork -- sleep 300 >/dev/null 2>&1 & echo $! > /run/oc-ctl/stray-outer.pid' >/dev/null 2>&1
+    for _ in $(seq 1 80); do
+        if no_profile_pids "$1" >/dev/null 2>&1; then return 0; fi
+        sleep 0.1
+    done
+    fail "stray nested pid namespace process did not appear"
+}
+
+run_killed_pick() { # container profile mode pending|ready|pinned
+    local c=$1 profile=$2 mode=$3
+    local cond
+    case "$mode" in
+        pending) cond='[ -f /run/oc-ctl/pending ] && [ ! -f /run/oc-ctl/active ]' ;;
+        ready)   cond='[ -f /run/oc-ctl/pending ] && [ -f /run/oc-ctl/ready ] && [ ! -f /run/oc-ctl/pinned ] && [ ! -f /run/oc-ctl/active ]' ;;
+        pinned)  cond='[ -f /run/oc-ctl/pending ] && [ -f /run/oc-ctl/pinned ] && [ ! -f /run/oc-ctl/active ]' ;;
+        *) fail "bad kill-pick mode $mode" ;;
+    esac
+    podman exec -u 0 "$c" sh -c 'rm -f /run/oc-ctl/kill-result /run/oc-ctl/stop-watch'
+    podman exec -d -u 0 "$c" sh -c "i=0; while [ \$i -lt 300000 ]; do if $cond; then p=\$(pgrep -f '^(/bin/bash )?/usr/local/bin/oc-profile pick' | head -n1); if [ -n \"\$p\" ]; then kill -KILL \"\$p\"; echo \"\$p\" > /run/oc-ctl/kill-result; exit 0; fi; fi; [ -f /run/oc-ctl/active ] && exit 1; [ -f /run/oc-ctl/stop-watch ] && exit 1; i=\$((i+1)); done; exit 1" >/dev/null 2>&1
+    sleep 0.05
+    podman exec -u 0 "$c" oc-profile pick "$profile" >"$TMP/p2-pick.out" 2>"$TMP/p2-pick.err" &
+    local client=$!
+    local killed=0
+    for _ in $(seq 1 200); do
+        if podman exec -u 0 "$c" test -e /run/oc-ctl/kill-result 2>/dev/null; then killed=1; break; fi
+        if ! kill -0 "$client" 2>/dev/null; then break; fi
+        sleep 0.02
+    done
+    podman exec -u 0 "$c" sh -c 'touch /run/oc-ctl/stop-watch' 2>/dev/null || true
+    wait "$client" 2>/dev/null || true
+    sleep 0.05
+    [ "$killed" = 1 ]
+}
+
+wait_for_file() { # path message
+    for _ in $(seq 1 80); do [ -e "$1" ] && return 0; sleep 0.1; done
+    fail "$2 (missing $1)"
+}
+
+wait_report() { # path message
+    for _ in $(seq 1 100); do
+        [ -f "$1" ] && grep -q '^=== end ===$' "$1" && return 0
+        sleep 0.1
+    done
+    fail "$2 (incomplete $1)"
+}
+
+wait_log_grep() { # file pattern message
+    for _ in $(seq 1 80); do
+        [ -f "$1" ] && grep -qE -- "$2" "$1" && return 0
+        sleep 0.1
+    done
+    fail "$3 (pattern /$2/ not in $1)"
+}
+
+lib_snapshot() {
+    (cd "$1" && find . -mindepth 0 -printf '%y %m %s %T@ %p -> %l\n' | LC_ALL=C sort \
+        && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2)
+}
+
+gen_file() { # path pattern size
+    yes "$2" 2>/dev/null | head -c "$3" > "$1" || true
+}
+
+# --- fixture: fake library, fake profiles, fake host /dev ------------------
+STATE1="$TMP/state1"
+STATE2="$TMP/state2"
+PROFILES="$TMP/profiles"
+LIB="$TMP/library"
+HOSTDEV="$TMP/hostdev"
+mkdir -p "$STATE1" "$STATE2" "$HOSTDEV/input"
+STATE1_META=$(stat -c '%u:%g %a' "$STATE1")
+STATE2_META=$(stat -c '%u:%g %a' "$STATE2")
+WEIRD_NL=$'\n' 
+printf 'HOST-DEV-SENTINEL\n' > "$HOSTDEV/SENTINEL"
+
+mkdir -p "$LIB/common/FakeGame" "$LIB/common/Steamworks Shared" \
+    "$LIB/compatdata/100/pfx/drive_c/users/steamuser/Saved Games/fake" \
+    "$LIB/shadercache/100" "$LIB/downloading"
+printf '%s\n' '"libraryfolders"' '{' '	"0"' '	{' '		"path"		"/library"' '	}' '}' > "$LIB/libraryfolders.vdf"
+cat > "$LIB/appmanifest_100.acf" <<'EOF'
+"AppState"
+{
+	"appid"		"100"
+	"name"		"FakeGame"
+	"StateFlags"	"4"
+	"buildid"	"1"
+	"BytesToDownload"	"1048576"
+}
+EOF
+cat > "$LIB/appmanifest_200.acf" <<'EOF'
+"AppState"
+{
+	"appid"		"200"
+	"name"		"OtherGame"
+	"StateFlags"	"4"
+	"buildid"	"1"
+}
+EOF
+cat > "$LIB/appmanifest_228980.acf" <<'EOF'
+"AppState"
+{
+	"appid"		"228980"
+	"name"		"Steamworks Common Redistributables"
+	"StateFlags"	"4"
+	"buildid"	"1"
+	"installdir"	"Steamworks Shared"
+}
+EOF
+cat > "$LIB/appmanifest_111111.acf" <<'EOF'
+"AppState"
+{
+	"appid"		"111111"
+	"name"		"Proton 11.0"
+	"StateFlags"	"4"
+	"buildid"	"1"
+	"installdir"	"Proton 11.0"
+}
+EOF
+cat > "$LIB/appmanifest_222222.acf" <<'EOF'
+"AppState"
+{
+	"appid"		"222222"
+	"name"		"Steam Linux Runtime 4.0"
+	"StateFlags"	"4"
+	"buildid"	"1"
+	"installdir"	"SteamLinuxRuntime_4"
+}
+EOF
+cat > "$LIB/appmanifest_333333.acf" <<'EOF'
+"AppState"
+{
+	"appid"		"333333"
+	"name"		"Proton Game"
+	"StateFlags"	"4"
+	"buildid"	"1"
+	"installdir"	"Proton Game"
+}
+EOF
+mkdir -p "$LIB/common/Proton 11.0" "$LIB/common/SteamLinuxRuntime_4/steamrt4_platform/files" "$LIB/common/Proton Game"
+printf 'proton tool manifest\n' > "$LIB/common/Proton 11.0/toolmanifest.vdf"
+printf 'slr tool manifest\n' > "$LIB/common/SteamLinuxRuntime_4/toolmanifest.vdf"
+printf 'runtime ref\n' > "$LIB/common/SteamLinuxRuntime_4/steamrt4_platform/files/.ref"
+printf 'game data\n' > "$LIB/common/Proton Game/game.dat"
+gen_file "$LIB/common/FakeGame/game.bin" 'FAKE-GAME-BUILD-1' 1048576
+printf 'a file Steam removes while updating\n' > "$LIB/common/FakeGame/obsolete.txt"
+printf 'tool data\n' > "$LIB/common/Steamworks Shared/tool.dat"
+# P4: a directory whose name contains a newline followed by another profile's
+# path, with a file to white out inside it.
+mkdir -p "$LIB/common/Steamworks Shared/$WEIRD_NL/run/oc-profiles/b/home/victim"
+printf 'weird lower\n' > "$LIB/common/Steamworks Shared/$WEIRD_NL/run/oc-profiles/b/home/victim/target"
+printf 'save from the desktop\n' > "$LIB/compatdata/100/pfx/drive_c/users/steamuser/Saved Games/fake/save.dat"
+printf 'cache from the desktop\n' > "$LIB/shadercache/100/pipe_cache.db"
+
+for p in a b; do
+    mkdir -p "$PROFILES/$p/home" "$PROFILES/$p/lib-upper" "$PROFILES/$p/lib-work"
+    printf 'profile %s\n' "$p" > "$PROFILES/$p/home/IDENTITY"
+done
+printf 'SECRET-B-PROFILE\n' > "$PROFILES/b/home/SECRET"
+mkdir -p "$PROFILES/b/home/victim"
+printf 'VICTIM-B-TARGET\n' > "$PROFILES/b/home/victim/target"
+mkdir -p "$PROFILES/a/lib-upper/compatdata/100/pfx" \
+    "$PROFILES/a/lib-upper/shadercache/100"
+printf 'profile save\n' > "$PROFILES/a/lib-upper/compatdata/100/pfx/saved-game.dat"
+printf 'profile cache\n' > "$PROFILES/a/lib-upper/shadercache/100/keep.dat"
+printf 'stale appmanifest 100\n' > "$PROFILES/a/lib-upper/appmanifest_100.acf"
+printf 'stale appmanifest 999\n' > "$PROFILES/a/lib-upper/appmanifest_999.acf"
+# Profile whose overlay is rejected by the kernel: workdir inside upperdir.
+mkdir -p "$PROFILES/bad/home" "$PROFILES/bad/lib-upper/work"
+ln -s lib-upper/work "$PROFILES/bad/lib-work"
+for p in w s s2 a_b; do
+    mkdir -p "$PROFILES/$p/home" "$PROFILES/$p/lib-upper" "$PROFILES/$p/lib-work"
+    printf 'profile %s\n' "$p" > "$PROFILES/$p/home/IDENTITY"
+done
+# D7 symlink components in lib-upper and lib-work.
+mkdir -p "$PROFILES/s/lib-upper/common"
+ln -s ../../../b/home "$PROFILES/s/lib-upper/common/Steamworks Shared"
+mkdir -p "$PROFILES/s2/lib-work"
+ln -s ../../../b/home "$PROFILES/s2/lib-work/main"
+
+LIB_BEFORE=$(lib_snapshot "$LIB")
+
+# --- image ----------------------------------------------------------------
+# Always rebuild the product image so tests never run stale product code.
+OLD_PRODUCT_ID=$(podman image inspect -f '{{.Id}}' "$PRODUCT_IMAGE" 2>/dev/null || true)
+podman build -t "$PRODUCT_IMAGE" "$DIR" >/dev/null
+NEW_PRODUCT_ID=$(podman image inspect -f '{{.Id}}' "$PRODUCT_IMAGE" 2>/dev/null || true)
+if [ -n "$OLD_PRODUCT_ID" ] && [ "$OLD_PRODUCT_ID" != "$NEW_PRODUCT_ID" ]; then
+    if [ -z "$(podman image inspect -f '{{if .RepoTags}}{{.RepoTags}}{{end}}' "$OLD_PRODUCT_ID" 2>/dev/null || true)" ]; then
+        podman rmi "$OLD_PRODUCT_ID" >/dev/null 2>&1 || true
+    fi
+fi
+podman build -q -t "$TEST_IMAGE" -f "$DIR/test/Containerfile" "$DIR" >/dev/null
+if ! podman run --rm --entrypoint /bin/sh "$TEST_IMAGE" -c '[ ! -s /etc/machine-id ]' >/dev/null 2>&1; then
+    fail "machine-id must not be baked into the image"
+fi
+pass "test image built (session + Steam stand-ins only)"
+
+C1="${PREFIX}-c1"
+start_console "$C1" "$STATE1" "$PROFILES" "$LIB" "$HOSTDEV" 1 49589
+ID1=$(run_ok "$C1" cat /etc/machine-id; printf '%s' "$LAST_OUT")
+printf '%s\n' "$ID1" | grep -qE '^[0-9a-f]{32}$' || fail "machine-id is not a 32-hex id: '$ID1'"
+assert_eq "$(podman exec -u 0 "$C1" cat /var/lib/oc-slot/root/machine-id)" "$ID1" "machine-id file in state root/"
+podman exec -u 0 "$C1" pgrep -x unshare >/dev/null 2>&1 \
+    || fail "test session nested PID-namespace child did not start"
+assert_eq "$(stat -c '%u:%g %a' "$STATE1")" "$STATE1_META" "P1: console state mount root owner/mode changed on start"
+pass "console 1 session ready with nested session child, machine-id $ID1"
+
+# Session namespace never sees profiles, library lower or host /dev.
+podman exec -u 0 "$C1" nsenter --mount=/run/oc-ctl/session.mnt -- sh -euc '
+    test -z "$(ls -A /run/oc-profiles)"
+    test -z "$(ls -A /run/oc-library)"
+    test -z "$(ls -A /run/oc-host-dev)"
+    test ! -e /run/oc-host-dev/input
+    test -z "$(ls -A /home/player)"
+' || fail "session namespace still sees privileged views"
+pass "session namespace is blind to profiles, library lower and host /dev"
+
+SESSION_PID=$(run_ok "$C1" cat /run/oc-ctl/session.pid; printf '%s' "$LAST_OUT")
+SESSION_CHILD=$(run_ok "$C1" cat /run/oc-session/run/session-child.pid; printf '%s' "$LAST_OUT")
+# --- status --json and exit codes before any profile ----------------------
+parse_status "$C1"
+assert_eq "$S_PROFILE" "-" "idle profile"
+assert_eq "$S_RUNNING" "false" "idle running"
+assert_eq "$S_READY" "true" "idle session_ready"
+assert_eq "$S_BUSY" "false" "idle busy"
+pass "status --json valid: profile null, not running, session ready, not busy"
+
+expect_rc 2 "$C1" oc-profile
+expect_rc 2 "$C1" oc-profile pick ../escape
+expect_rc 3 "$C1" oc-profile pick nosuch
+expect_rc 3 "$C1" oc-profile launch steam 100
+expect_rc 2 "$C1" oc-profile launch wine 100
+expect_rc 2 "$C1" oc-profile launch steam notanappid
+expect_rc 2 "$C1" oc-profile stop --timeout nonsense
+pass "usage/state/profile-not-mounted exit codes (2, 3) and one-line errors"
+
+# --- pick starts an idle profile session without starting Steam -----------
+run_ok "$C1" oc-profile pick a
+[ ! -e "$PROFILES/a/lib-upper/appmanifest_100.acf" ] || fail "stale appmanifest_100.acf not removed"
+[ ! -e "$PROFILES/a/lib-upper/appmanifest_999.acf" ] || fail "stale appmanifest_999.acf not removed"
+[ -f "$PROFILES/a/lib-upper/compatdata/100/pfx/saved-game.dat" ] || fail "compatdata deleted from profile layer"
+[ -f "$PROFILES/a/lib-upper/shadercache/100/keep.dat" ] || fail "shadercache deleted from profile layer"
+pass "stale appmanifest copies removed, compatdata/shadercache kept"
+
+parse_status "$C1"
+assert_eq "$S_PROFILE" "a" "active profile after pick"
+assert_eq "$S_RUNNING" "true" "running after pick"
+assert_eq "$S_READY" "true" "ready after pick"
+[ ! -e "$PROFILES/a/home/fake-steam.log" ] || fail "pick started Steam without launch"
+pass "pick starts idle profile session without Steam"
+
+assert_eq "$(run_ok "$C1" cat /run/oc-ctl/session.pid; printf '%s' "$LAST_OUT")" "$SESSION_PID" "session pid after pick"
+assert_eq "$(run_ok "$C1" cat /run/oc-session/run/session-child.pid; printf '%s' "$LAST_OUT")" "$SESSION_CHILD" "session child pid after pick"
+
+# --- launch steam <appid>: starts Steam when needed and launches the game --
+run_ok "$C1" oc-profile launch steam 100
+wait_report "$PROFILES/a/home/.oc-test/report.txt" "fake Steam report"
+REPORT=$(cat "$PROFILES/a/home/.oc-test/report.txt")
+assert_grep "$(cat "$PROFILES/a/home/fake-steam.log")" 'invoke -gamepadui' "Steam not started"
+assert_grep "$(cat "$PROFILES/a/home/fake-steam.log")" 'invoke steam://rungameid/100' "game not launched"
+[ -f "$PROFILES/a/home/.local/share/Steam/steamapps/libraryfolders.vdf" ] \
+    || fail "libraryfolders.vdf was not seeded in the profile HOME"
+assert_grep "$(cat "$PROFILES/a/home/.local/share/Steam/steamapps/libraryfolders.vdf")" '"/library"' \
+    "libraryfolders.vdf does not point at /library"
+[ -f "$PROFILES/a/home/.local/share/Steam/config/libraryfolders.vdf" ] \
+    || fail "config/libraryfolders.vdf was not seeded"
+pass "launch steam 100 started Steam, seeded /library and requested the game"
+
+# Isolation inside the profile process view.
+assert_grep "$REPORT" '^Uid:[[:space:]]+1000[[:space:]]+1000[[:space:]]+1000[[:space:]]+1000$' "profile uid not 1000"
+assert_grep "$REPORT" '^NoNewPrivs:[[:space:]]+1$' "no_new_privs not set"
+assert_grep "$REPORT" '^CapBnd:[[:space:]]+0000000000000000$' "CapBnd not empty"
+assert_grep "$REPORT" '^CapEff:[[:space:]]+0000000000000000$' "CapEff not empty"
+assert_grep "$REPORT" '^CapPrm:[[:space:]]+0000000000000000$' "CapPrm not empty"
+assert_grep "$REPORT" '^CapInh:[[:space:]]+0000000000000000$' "CapInh not empty"
+assert_grep "$REPORT" '^CapAmb:[[:space:]]+0000000000000000$' "CapAmb not empty"
+assert_grep "$REPORT" '^/run/oc-profiles: \[\]$' "profile sees /run/oc-profiles"
+assert_grep "$REPORT" '^/run/oc-library: \[\]$' "profile sees /run/oc-library"
+assert_grep "$REPORT" '^/run/oc-host-dev: \[\]$' "profile sees /run/oc-host-dev"
+assert_grep "$REPORT" '^/run/oc-session: \[\]$' "profile sees session runtime dir"
+assert_grep "$REPORT" '^/var/lib/oc-slot: \[\]$' "profile sees console state"
+assert_not_grep "$REPORT" 'SECRET-B-PROFILE' "other profile visible"
+assert_grep "$REPORT" '^other_profile_rc=[1-9][0-9]*$' "other profile path was readable"
+assert_grep "$REPORT" '^other_store_rc=[1-9][0-9]*$' "profile store path was readable"
+assert_not_grep "$REPORT" 'HOST-DEV-SENTINEL' "host /dev sentinel visible"
+assert_not_grep "$REPORT" ' /run/oc-(profiles|library|host-dev) | /var/lib/oc-slot ' "privileged mount visible"
+assert_grep "$REPORT" ' /home/player ' "profile HOME not mounted"
+assert_grep "$REPORT" ' oc-profile-tmp ' "private /tmp missing"
+assert_grep "$REPORT" ' oc-profile-shm ' "private /dev/shm missing"
+assert_grep "$REPORT" '^ctl_rc=[1-9][0-9]*$' "/run/oc-ctl should be inaccessible"
+assert_grep "$REPORT" '^ctl_err=.*Permission denied' "/run/oc-ctl error should be Permission denied"
+fds_line=$(printf '%s\n' "$REPORT" | grep '^fds=' || true)
+case "$fds_line" in
+    *"/run/oc-ctl"*|*"/run/oc-profiles"*|*"/run/oc-library"*|*"/var/lib/oc-slot"*|*"oc-ctl/lock"*)
+        fail "profile inherited a root/privileged file descriptor: $fds_line" ;;
+esac
+assert_grep "$REPORT" '^dbus_send_rc=0$' "profile D-Bus session not working"
+assert_grep "$REPORT" "^DBUS_SESSION_BUS_ADDRESS=unix:" "no profile D-Bus address"
+assert_grep "$REPORT" '^PRESSURE_VESSEL_VARIABLE_DIR=/home/player/.local/share/open-console/pressure-vessel$' "PRESSURE_VESSEL_VARIABLE_DIR not in HOME"
+assert_grep "$REPORT" "^${ID1}$" "machine-id not visible inside profile"
+pass "profile isolation: uid, caps, no-new-privs, mounts, other profiles, host /dev, console state"
+
+# Library Play: shared lower only, common read-only, tool dir writable.
+lib_mount=$(printf '%s\n' "$REPORT" | grep -E ' /library/steamapps ' | head -n 1 || true)
+[ -n "$lib_mount" ] || fail "library overlay mount not found"
+case "$lib_mount" in
+    *"lowerdir=/run/oc-library"*) ;;
+    *) fail "library overlay lower is not only /run/oc-library: $lib_mount" ;;
+esac
+case "$lib_mount" in
+    *"upperdir=/run/oc-profiles/a/lib-upper"*) ;;
+    *) fail "profile lib-upper not the library overlay upper: $lib_mount" ;;
+esac
+common_mount=$(printf '%s\n' "$REPORT" | grep -E ' /library/steamapps/common ' | head -n 1 || true)
+[ -n "$common_mount" ] || fail "read-only common mount not found"
+[ "$common_mount" != "$lib_mount" ] || fail "common is not a separate mount from steamapps"
+case "$common_mount" in
+    *"upperdir="*) fail "common mount must not have an upperdir: $common_mount" ;;
+esac
+case "$common_mount" in
+    *" ro,"*|*",ro,"*|*",ro "*) ;;
+    *) fail "common mount not mounted read-only: $common_mount" ;;
+esac
+assert_grep "$REPORT" '^appmanifest_100: 1$' "real appmanifest not visible (stale one hidden it?)"
+assert_grep "$REPORT" '^saved_game: \[profile save' "compatdata kept in profile layer not visible"
+assert_grep "$REPORT" 'Read-only file system' "game file write did not fail EROFS"
+game_write=$(printf '%s\n' "$REPORT" | grep -A1 '^game_write:' || true)
+case "$game_write" in
+    *"Read-only file system"*) ;;
+    *) fail "game.bin write did not fail EROFS: $game_write" ;;
+esac
+common_create=$(printf '%s\n' "$REPORT" | grep -A1 '^common_create:' || true)
+case "$common_create" in
+    *"Read-only file system"*) ;;
+    *) fail "common/ create did not fail EROFS: $common_create" ;;
+esac
+assert_grep "$REPORT" '^compat_write: rc=0$' "compatdata not writable in profile"
+assert_grep "$REPORT" '^tool_write: rc=0$' "tool dir not writable in profile"
+[ -f "$PROFILES/a/lib-upper/common/Steamworks Shared/oc-tool-write.txt" ] \
+    || fail "tool dir write did not land in profile layer"
+[ ! -e "$PROFILES/a/lib-upper/common/FakeGame/game.bin" ] \
+    || fail "game file copied into profile layer"
+[ -f "$PROFILES/a/lib-upper/compatdata/100/pfx/created-by-profile.dat" ] \
+    || fail "compatdata write did not land in profile layer"
+assert_grep "$REPORT" '^proton_write: rc=0$' "Proton tool dir not writable"
+assert_grep "$REPORT" '^slr_write: rc=0$' "Steam Linux Runtime tool dir not writable"
+pg_write=$(printf '%s\n' "$REPORT" | grep -A1 '^proton_game_write:' || true)
+case "$pg_write" in *"Read-only file system"*) ;; *) fail "a game named like a tool was made writable: $pg_write" ;; esac
+[ -f "$PROFILES/a/lib-upper/common/Proton 11.0/oc-tool-write.txt" ] \
+    || fail "Proton tool write did not land in profile layer"
+[ -f "$PROFILES/a/lib-upper/common/SteamLinuxRuntime_4/oc-tool-write.txt" ] \
+    || fail "Steam Linux Runtime tool write did not land in profile layer"
+[ ! -e "$PROFILES/a/lib-upper/common/Proton Game/oc-write.txt" ] \
+    || fail "Proton Game was wrongly writable"
+pass "library Play: game files EROFS, common read-only, Proton/SLR tool dirs writable, compatdata in profile"
+
+# Second launch reuses the running Steam.
+before_gamepadui=$(grep -c 'invoke -gamepadui' "$PROFILES/a/home/fake-steam.log")
+run_ok "$C1" oc-profile launch steam 200
+wait_log_grep "$PROFILES/a/home/fake-steam.log" 'invoke steam://rungameid/200' "second game not launched"
+after_gamepadui=$(grep -c 'invoke -gamepadui' "$PROFILES/a/home/fake-steam.log")
+assert_eq "$after_gamepadui" "$before_gamepadui" "launch restarted Steam"
+pass "second launch did not restart Steam"
+
+# --- graceful stop ---------------------------------------------------------
+t0=$(date +%s)
+run_ok "$C1" oc-profile stop --timeout 10
+t1=$(date +%s)
+assert_grep "$(cat "$PROFILES/a/home/fake-steam.log")" 'invoke -shutdown' "stop did not ask Steam to shut down"
+[ $((t1 - t0)) -lt 8 ] || fail "graceful stop took too long (${t0}-${t1})"
+parse_status "$C1"
+assert_eq "$S_PROFILE" "-" "active after graceful stop"
+assert_eq "$S_RUNNING" "false" "running after graceful stop"
+no_profile_pids "$C1" && fail "profile processes survived graceful stop"
+pass "stop requested Steam shutdown gracefully and left nothing behind"
+
+# --- stray state fails closed on pick (rc 5) -------------------------------
+spawn_stray_pidns "$C1"
+expect_rc 5 "$C1" oc-profile pick b
+parse_status "$C1"
+assert_eq "$S_PROFILE" "-" "stray pick must not activate a profile"
+clean_stray "$C1"
+pass "untracked profile process fails closed on pick (rc 5)"
+
+# --- kill after timeout ----------------------------------------------------
+run_ok "$C1" oc-profile pick a
+touch "$PROFILES/a/home/.oc-test-stubborn"
+before_lines=$(wc -l < "$PROFILES/a/home/fake-steam.log")
+run_ok "$C1" oc-profile launch steam 100
+for _ in $(seq 1 80); do
+    now_lines=$(wc -l < "$PROFILES/a/home/fake-steam.log")
+    [ "$now_lines" -ge $((before_lines + 2)) ] && break
+    sleep 0.1
+done
+[ "$(wc -l < "$PROFILES/a/home/fake-steam.log")" -ge $((before_lines + 2)) ] \
+    || fail "stubborn Steam did not start"
+t0=$(date +%s)
+run_ok "$C1" oc-profile stop --timeout 1
+t1=$(date +%s)
+[ $((t1 - t0)) -ge 1 ] || fail "stop did not wait for the timeout before killing"
+assert_grep "$LAST_OUT" 'killing' "stop did not log the kill after timeout"
+parse_status "$C1"
+assert_eq "$S_PROFILE" "-" "active after timeout kill"
+assert_eq "$S_RUNNING" "false" "running after timeout kill"
+no_profile_pids "$C1" && fail "profile processes survived timeout kill"
+rm -f "$PROFILES/a/home/.oc-test-stubborn"
+pass "stop killed the profile namespace after the timeout"
+
+# --- surviving state fails closed and keeps active -------------------------
+run_ok "$C1" oc-profile pick a
+spawn_stray_pidns "$C1"
+expect_rc 5 "$C1" oc-profile stop --timeout 1
+parse_status "$C1"
+assert_eq "$S_PROFILE" "a" "surviving state must keep reporting the active profile"
+clean_stray "$C1"
+run_ok "$C1" oc-profile stop --timeout 5
+parse_status "$C1"
+assert_eq "$S_PROFILE" "-" "active cleared after cleaning survivor"
+pass "surviving state fails closed (rc 5) and keeps the profile active"
+
+# --- setup failure (rc 4) --------------------------------------------------
+expect_rc 4 "$C1" oc-profile pick bad
+parse_status "$C1"
+assert_eq "$S_PROFILE" "-" "failed setup must leave no active profile"
+if no_profile_pids "$C1"; then
+    pids=$(podman exec -u 0 "$C1" sh -c 'for p in /proc/[0-9]*; do if awk "/^NSpid:/{exit !(NF>=3)}" "$p/status" 2>/dev/null; then echo "$p $(tr "\n" " " < "$p/cmdline")"; fi; done' || true)
+    fail "failed setup left profile processes: $pids"
+fi
+pass "failed setup exits 4 and starts no profile process"
+
+# --- switching profiles keeps session PIDs ---------------------------------
+run_ok "$C1" oc-profile pick a
+assert_eq "$(run_ok "$C1" cat /run/oc-ctl/session.pid; printf '%s' "$LAST_OUT")" "$SESSION_PID" "session pid after switch A"
+assert_eq "$(run_ok "$C1" cat /run/oc-session/run/session-child.pid; printf '%s' "$LAST_OUT")" "$SESSION_CHILD" "session child after switch A"
+run_ok "$C1" oc-profile pick b
+assert_eq "$(run_ok "$C1" cat /run/oc-ctl/session.pid; printf '%s' "$LAST_OUT")" "$SESSION_PID" "session pid after switch B"
+assert_eq "$(run_ok "$C1" cat /run/oc-session/run/session-child.pid; printf '%s' "$LAST_OUT")" "$SESSION_CHILD" "session child after switch B"
+parse_status "$C1"
+assert_eq "$S_PROFILE" "b" "active after switch"
+assert_eq "$S_RUNNING" "true" "running after switch"
+pass "switching A to B kept session PIDs"
+
+# --- concurrent pick/pick serialized ---------------------------------------
+run_ok "$C1" oc-profile stop --timeout 10
+p1_out="$TMP/p1.out"; p1_err="$TMP/p1.err"; p2_out="$TMP/p2.out"; p2_err="$TMP/p2.err"
+(
+    set +e
+    timeout 30 podman exec -u 0 "$C1" oc-profile pick a >"$p1_out" 2>"$p1_err"
+    echo $? > "$TMP/p1.rc"
+) &
+pid1=$!
+(
+    set +e
+    timeout 30 podman exec -u 0 "$C1" oc-profile pick b >"$p2_out" 2>"$p2_err"
+    echo $? > "$TMP/p2.rc"
+) &
+pid2=$!
+wait "$pid1"; wait "$pid2"
+assert_eq "$(cat "$TMP/p1.rc")" "0" "first concurrent pick failed: $(cat "$p1_err")"
+assert_eq "$(cat "$TMP/p2.rc")" "0" "second concurrent pick failed: $(cat "$p2_err")"
+parse_status "$C1"
+case "$S_PROFILE" in a|b) ;; *) fail "concurrent pick left unexpected active profile '$S_PROFILE'" ;; esac
+assert_eq "$S_RUNNING" "true" "concurrent pick running"
+assert_eq "$(run_ok "$C1" cat /run/oc-ctl/session.pid; printf '%s' "$LAST_OUT")" "$SESSION_PID" "session pid after concurrent pick"
+pass "concurrent pick/pick serialized (final active: $S_PROFILE)"
+
+# --- library byte-identical after everything -------------------------------
+run_ok "$C1" oc-profile stop --timeout 10
+LIB_AFTER=$(lib_snapshot "$LIB")
+[ "$LIB_BEFORE" = "$LIB_AFTER" ] || fail "the fake library changed: $(diff <(printf '%s\n' "$LIB_BEFORE") <(printf '%s\n' "$LIB_AFTER") || true)"
+pass "library byte-identical (mtime, size, sha256) after all runs"
+
+# --- machine-id persists across restart and differs between consoles -------
+podman stop -t 2 "$C1" >/dev/null
+podman start "$C1" >/dev/null
+wait_session "$C1"
+ID1R=$(run_ok "$C1" cat /etc/machine-id; printf '%s' "$LAST_OUT")
+assert_eq "$ID1R" "$ID1" "machine-id changed across container restart"
+assert_eq "$(podman exec -u 0 "$C1" cat /var/lib/oc-slot/root/machine-id)" "$ID1R" "state machine-id changed"
+assert_eq "$(stat -c '%u:%g %a' "$STATE1")" "$STATE1_META" "P1: console state mount root owner/mode changed on restart"
+pass "machine-id persistent across container restart"
+
+C2="${PREFIX}-c2"
+start_console "$C2" "$STATE2" "$PROFILES" "$LIB" "$HOSTDEV" 2 49592
+ID2=$(run_ok "$C2" cat /etc/machine-id; printf '%s' "$LAST_OUT")
+[ "$ID2" != "$ID1" ] || fail "two consoles share the same machine-id"
+assert_eq "$(podman exec -u 0 "$C2" cat /var/lib/oc-slot/root/machine-id)" "$ID2" "console 2 state machine-id"
+assert_eq "$(stat -c '%u:%g %a' "$STATE2")" "$STATE2_META" "P1: console 2 state mount root owner/mode changed on start"
+pass "machine-id differs between two consoles"
+
+
+# ======================= security attacks (L20 D1-D9) =======================
+in_session() { # container shell-command
+    local c=$1 cmd=$2
+    podman exec -u 0 "$c" sh -c '
+        cmd=$1
+        if [ -e /run/oc-ctl/session.pidns ]; then
+            exec nsenter --mount=/run/oc-ctl/session.mnt --pid=/run/oc-ctl/session.pidns -- \
+                setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- sh -c "$cmd"
+        else
+            exec nsenter --mount=/run/oc-ctl/session.mnt -- \
+                setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- sh -c "$cmd"
+        fi
+    ' sh "$cmd"
+}
+
+clear_hook() { # profile host dir
+    rm -f "$1/.oc-hook" "$1/.oc-hook.done"
+}
+install_hook() { # host profile home, hook script path/content via stdin
+    local home=$1
+    clear_hook "$home"
+    cat > "$home/.oc-hook"
+}
+
+C=$C1
+
+# D8: decimal --timeout and range validation before doing anything.
+run_ok "$C" oc-profile pick a
+run_ok "$C" oc-profile stop --timeout 09
+expect_rc 2 "$C" oc-profile stop --timeout 999999
+expect_rc 2 "$C" oc-profile stop --timeout -1
+run_ok "$C" oc-profile pick a
+expect_rc 2 "$C" oc-profile stop --timeout 999999
+parse_status "$C"
+assert_eq "$S_PROFILE" "a" "out-of-range timeout must not stop the active profile"
+run_ok "$C" oc-profile stop --timeout 5
+pass "D8: --timeout parses decimal and rejects out-of-range before acting"
+
+# D1: a profile plants symlinks in the shared/private runtime dir and old
+# control paths; root must never write through them.
+run_ok "$C" oc-profile pick a
+hook_d1="$TMP/hook-d1"; mkdir -p "$hook_d1"
+cat > "$hook_d1/hook" <<'EOF'
+mkdir -p /tmp/xdg-player /run/oc-session/run 2>/dev/null || true
+for f in /tmp/xdg-player/oc-profile-req.tmp /tmp/xdg-player/oc-profile-req \
+         /tmp/xdg-player/oc-profile-resp.tmp /tmp/xdg-player/oc-profile-resp \
+         /run/oc-session/run/oc-profile-req.tmp /run/oc-session/run/oc-profile-req \
+         /run/oc-session/run/oc-profile-resp.tmp /run/oc-session/run/oc-profile-resp; do
+    rm -f "$f" 2>/dev/null || true
+    ln -s /run/oc-profiles/b/home/SECRET "$f" 2>/dev/null || true
+done
+mkdir -p "$HOME/.local/state/open-console" 2>/dev/null || true
+for f in "$HOME/oc-profile-req.tmp" "$HOME/oc-profile-req" "$HOME/.local/state/open-console/oc-profile-resp.tmp"; do
+    rm -f "$f" 2>/dev/null || true
+    ln -s /run/oc-profiles/b/home/SECRET "$f" 2>/dev/null || true
+done
+EOF
+install_hook "$PROFILES/a/home" < "$hook_d1/hook"
+B_BEFORE=$(sha256sum "$PROFILES/b/home/SECRET")
+G_BEFORE=$(podman exec -u 0 "$C" cat /run/oc-ctl/groups)
+run_ok "$C" oc-profile launch steam 100
+wait_for_file "$PROFILES/a/home/.oc-hook.done" "D1 hook did not run inside profile"
+run_ok "$C" oc-profile launch steam 200
+sleep 0.3
+assert_eq "$(sha256sum "$PROFILES/b/home/SECRET")" "$B_BEFORE" "D1: profile symlink overwrote other profile file"
+assert_eq "$(podman exec -u 0 "$C" cat /run/oc-ctl/groups)" "$G_BEFORE" "D1: profile symlink overwrote /run/oc-ctl/groups"
+clear_hook "$PROFILES/a/home"
+run_ok "$C" oc-profile stop --timeout 5
+rm -rf "$hook_d1"
+pass "D1: no file channel; symlinks planted by profile do not redirect root writes"
+
+# D3: FIFO in the old file-channel paths and in the profile runtime does not
+# hang launch; the helper lock wait is bounded with a one-line error.
+run_ok "$C" oc-profile pick a
+hook_fifo="$TMP/hook-fifo"; mkdir -p "$hook_fifo"
+cat > "$hook_fifo/hook" <<'EOF'
+mkdir -p /tmp/xdg-player /run/oc-session/run 2>/dev/null || true
+for f in /tmp/xdg-player/oc-profile-req.tmp /tmp/xdg-player/oc-profile-req \
+         /tmp/xdg-player/oc-profile-resp.tmp /tmp/xdg-player/oc-profile-resp \
+         /tmp/xdg-player/steam.pid \
+         /run/oc-session/run/oc-profile-req.tmp /run/oc-session/run/oc-profile-req \
+         /run/oc-session/run/oc-profile-resp.tmp /run/oc-session/run/oc-profile-resp; do
+    rm -f "$f" 2>/dev/null || true
+    mkfifo "$f" 2>/dev/null || true
+done
+EOF
+install_hook "$PROFILES/a/home" < "$hook_fifo/hook"
+hook_rc=0
+timeout 20 podman exec -u 0 "$C" oc-profile launch steam 100 >"$TMP/d3.out" 2>"$TMP/d3.err" || hook_rc=$?
+[ "$hook_rc" = 0 ] || fail "D3: launch hung or failed with FIFOs planted (rc $hook_rc): $(cat "$TMP/d3.err")"
+wait_for_file "$PROFILES/a/home/.oc-hook.done" "D3 hook did not run inside profile"
+clear_hook "$PROFILES/a/home"
+rm -rf "$hook_fifo"
+# bounded lock wait
+podman exec -d -u 0 "$C" sh -c 'exec flock /run/oc-ctl/lock sleep 8' >/dev/null 2>&1
+sleep 0.3
+t0=$(date +%s)
+lrc=0
+lout=$(podman exec -u 0 -e OC_LOCK_WAIT=1 "$C" oc-profile launch steam 100 2>"$TMP/lock.err") || lrc=$?
+t1=$(date +%s)
+assert_eq "$lrc" "2" "D3: lock timeout must exit 2"
+[ $((t1 - t0)) -le 4 ] || fail "D3: lock wait not bounded (${t0}-${t1}s)"
+[ "$(printf '%s\n' "$(cat "$TMP/lock.err")" | grep -c .)" = 1 ] || fail "D3: lock timeout error must be one line"
+assert_grep "$(cat "$TMP/lock.err")" 'lock' "D3: lock timeout message unclear"
+sleep 8
+run_ok "$C" oc-profile stop --timeout 5
+pass "D3: FIFOs do not hang launch; lock wait bounded with one-line error"
+
+# D4: session has its own PID namespace/proc and cannot read root/ state.
+run_ok "$C" oc-profile pick a
+if ! podman exec -u 0 "$C" test -e /run/oc-ctl/session.pidns; then
+    run_ok "$C" oc-profile stop --timeout 5
+    fail "D4: session pid namespace is not pinned"
+fi
+profile_pid=$(podman exec -u 0 "$C" awk '{print $2}' /run/oc-ctl/active)
+if in_session "$C" "cat /proc/$profile_pid/root/home/player/IDENTITY >/dev/null 2>&1"; then
+    run_ok "$C" oc-profile stop --timeout 5
+    fail "D4: session can read the active profile through /proc/<pid>/root"
+fi
+if in_session "$C" "ls /proc | grep -qx '$profile_pid'"; then
+    run_ok "$C" oc-profile stop --timeout 5
+    fail "D4: session PID namespace shows the active profile init PID"
+fi
+run_ok "$C" oc-profile stop --timeout 5
+# planted machine-id symlink in session state must not be followed by root
+ID_BEFORE=$(run_ok "$C" cat /etc/machine-id; printf '%s' "$LAST_OUT")
+in_session "$C" "ln -sf /etc/passwd /var/lib/oc-slot/machine-id; mkdir -p /var/lib/oc-slot/root 2>/dev/null || true; ln -sf /etc/passwd /var/lib/oc-slot/root/machine-id 2>/dev/null || true" || true
+podman stop -t 2 "$C" >/dev/null
+podman start "$C" >/dev/null
+wait_session "$C"
+ID_AFTER=$(run_ok "$C" cat /etc/machine-id; printf '%s' "$LAST_OUT")
+assert_eq "$ID_AFTER" "$ID_BEFORE" "D4: planted machine-id symlink changed the console machine-id"
+pass "D4: session pid namespace isolated and root/ state split"
+
+# D5: whiteouted appmanifest and opaque markers are cleaned; stale manifest
+# copies/symlinks/FIFOs removed; saves kept.
+run_ok "$C" oc-profile pick a
+hook_d5="$TMP/hook-d5"; mkdir -p "$hook_d5"
+cat > "$hook_d5/hook" <<'EOF'
+rm -f /library/steamapps/appmanifest_200.acf
+EOF
+install_hook "$PROFILES/a/home" < "$hook_d5/hook"
+run_ok "$C" oc-profile launch steam 100
+wait_for_file "$PROFILES/a/home/.oc-hook.done" "D5 hook did not run inside profile"
+clear_hook "$PROFILES/a/home"
+run_ok "$C" oc-profile stop --timeout 5
+rm -rf "$hook_d5"
+# whiteout / whiteout-like entries in profile layer: character special file is
+# created by overlayfs when the profile deletes appmanifest_200 above.
+run_ok "$C" oc-profile pick a
+run_ok "$C" oc-profile launch steam 100
+wait_report "$PROFILES/a/home/.oc-test/report.txt" "D5 report missing"
+REPORT=$(cat "$PROFILES/a/home/.oc-test/report.txt")
+assert_grep "$REPORT" '^appmanifest_200: 1$' "D5: appmanifest whiteout still hides PC library manifest"
+run_ok "$C" oc-profile stop --timeout 5
+# stale symlink and FIFO named appmanifest_*.acf must be removed, save kept.
+ln -sf compatdata/100/pfx/saved-game.dat "$PROFILES/a/lib-upper/appmanifest_888.acf"
+mkfifo "$PROFILES/a/lib-upper/appmanifest_777.acf"
+run_ok "$C" oc-profile pick a
+[ ! -e "$PROFILES/a/lib-upper/appmanifest_888.acf" ] && [ ! -L "$PROFILES/a/lib-upper/appmanifest_888.acf" ] \
+    || fail "D5: appmanifest symlink not removed"
+[ ! -e "$PROFILES/a/lib-upper/appmanifest_777.acf" ] || fail "D5: appmanifest FIFO not removed"
+[ -f "$PROFILES/a/lib-upper/compatdata/100/pfx/saved-game.dat" ] || fail "D5: save deleted with stale manifests"
+run_ok "$C" oc-profile stop --timeout 5
+# whiteout of common/ and opaque marker on the upper root via a fresh profile.
+podman exec -u 0 "$C" sh -euc '
+    mkdir -p /run/oc-profiles/w/lib-work/attack
+    mount -t overlay attack -o lowerdir=/run/oc-library,upperdir=/run/oc-profiles/w/lib-upper,workdir=/run/oc-profiles/w/lib-work/attack,userxattr /mnt
+    rm -rf /mnt/common
+    umount /mnt
+'
+run_ok "$C" oc-profile pick w
+run_ok "$C" oc-profile launch steam 100
+wait_report "$PROFILES/w/home/.oc-test/report.txt" "D5 w report missing"
+REPORT=$(cat "$PROFILES/w/home/.oc-test/report.txt")
+assert_grep "$REPORT" '^common_exists: yes$' "D5: whiteout of common hides PC library common"
+assert_grep "$REPORT" '^game_present: yes$' "D5: game missing after common whiteout cleanup"
+run_ok "$C" oc-profile stop --timeout 5
+podman exec -u 0 "$C" sh -euc 'setfattr -n user.overlay.opaque -v y /run/oc-profiles/w/lib-upper'
+run_ok "$C" oc-profile pick w
+run_ok "$C" oc-profile launch steam 100
+wait_report "$PROFILES/w/home/.oc-test/report.txt" "D5 opaque report missing"
+REPORT=$(cat "$PROFILES/w/home/.oc-test/report.txt")
+assert_grep "$REPORT" '^appmanifest_100: 1$' "D5: opaque marker hides PC library"
+assert_grep "$REPORT" '^game_present: yes$' "D5: game missing after opaque marker cleanup"
+run_ok "$C" oc-profile stop --timeout 5
+pass "D5: appmanifest whiteouts/symlinks/FIFOs and common/opaque markers handled; saves kept"
+
+# D7: symlinks in lib-upper/lib-work components are refused before any
+# mkdir/chown/mount; the symlink target is untouched.
+S_BEFORE=$(find "$PROFILES/b/home" -printf '%y %m %s %p %l\n' | LC_ALL=C sort)
+expect_rc 4 "$C" oc-profile pick s
+expect_rc 4 "$C" oc-profile pick s2
+parse_status "$C"
+assert_eq "$S_PROFILE" "-" "D7: symlink profile must not become active"
+[ "$(find "$PROFILES/b/home" -printf '%y %m %s %p %l\n' | LC_ALL=C sort)" = "$S_BEFORE" ] \
+    || fail "D7: symlink in profile layer modified the symlink target"
+pass "D7: symlinks in lib-upper/lib-work refused fail-closed"
+
+# D1/D6: oc-socket-bind refuses symlink and FIFO sources.
+podman exec -u 0 "$C" sh -euc '
+    rm -f /run/oc-ctl/sock-src /run/oc-ctl/sock-fifo /run/oc-ctl/sock-dst /run/oc-ctl/sock-link
+    : > /run/oc-ctl/sock-dst
+    ln -s /etc/passwd /run/oc-ctl/sock-link
+    mkfifo /run/oc-ctl/sock-fifo
+    if /usr/local/lib/oc-profile/oc-socket-bind /run/oc-ctl/sock-link /run/oc-ctl/sock-dst; then exit 1; fi
+    if /usr/local/lib/oc-profile/oc-socket-bind /run/oc-ctl/sock-fifo /run/oc-ctl/sock-dst; then exit 1; fi
+'
+pass "D6: socket binder refuses symlink and FIFO sources"
+
+# D9: host setup README has the fixed prerequisites/check commands and states
+# that the rule file name must sort before the spike's rule.
+grep -qF 'grep "^$USER:" /etc/subgid' "$DIR/host/README.md"     || fail "D9: host README does not use grep ^\$USER: /etc/subgid"
+if grep -qF 'getent subgid' "$DIR/host/README.md"; then
+    fail "D9: host README still uses getent subgid"
+fi
+if grep -qF 'udevadm test' "$DIR/host/README.md"; then
+    fail "D9: host README still uses udevadm test"
+fi
+grep -qF 'udevadm info --query=property --name=' "$DIR/host/README.md"     || fail "D9: host README does not check a real event node"
+grep -qF 'must sort before' "$DIR/host/README.md"     || fail "D9: host README does not state the rule filename ordering"
+pass "D9: host README prerequisites, real-event check and ordering note"
+
+# L22: profile ids allow underscore, and status --json reports busy while
+# another operation holds the lock, without blocking or disturbing it.
+run_ok "$C" oc-profile pick a_b
+parse_status "$C"
+assert_eq "$S_PROFILE" "a_b" "underscore profile id rejected"
+assert_eq "$S_BUSY" "false" "busy after pick"
+run_ok "$C" oc-profile stop --timeout 5
+expect_rc 2 "$C" oc-profile pick Bad
+expect_rc 2 "$C" oc-profile pick a.b
+pass "L22: profile id rule [a-z0-9][a-z0-9_-]{0,31}"
+
+run_ok "$C" oc-profile pick a_b
+run_ok "$C" oc-profile stop --timeout 5
+# A slow lock holder (like an in-flight pick); status sees busy, returns
+# quickly, and a concurrent pick still succeeds after the holder releases.
+podman exec -d -u 0 "$C" sh -c 'exec flock /run/oc-ctl/lock sleep 2' >/dev/null 2>&1
+busy_seen=0
+for _ in $(seq 1 50); do
+    parse_status "$C"
+    if [ "$S_BUSY" = "true" ]; then busy_seen=1; break; fi
+    sleep 0.05
+done
+assert_eq "$busy_seen" "1" "busy not reported while lock is held"
+t0=$(date +%s)
+parse_status "$C"
+t1=$(date +%s)
+assert_eq "$S_BUSY" "true" "status busy during holder"
+[ $((t1 - t0)) -lt 2 ] || fail "status blocked while lock held"
+# Concurrent pick waits for the lock and succeeds while status polls.
+( podman exec -u 0 "$C" oc-profile pick a >"$TMP/busy-pick.out" 2>"$TMP/busy-pick.err"; echo $? >"$TMP/busy-pick.rc" ) &
+busy_pick=$!
+for _ in $(seq 1 15); do parse_status "$C"; done
+wait "$busy_pick"
+assert_eq "$(cat "$TMP/busy-pick.rc")" "0" "concurrent pick failed while status polled: $(cat "$TMP/busy-pick.err")"
+parse_status "$C"
+assert_eq "$S_PROFILE" "a" "concurrent pick result"
+assert_eq "$S_BUSY" "false" "busy after pick completed"
+run_ok "$C" oc-profile stop --timeout 5
+# After a failed pick busy is false.
+expect_rc 4 "$C" oc-profile pick bad
+parse_status "$C"
+assert_eq "$S_BUSY" "false" "busy after failed pick"
+# Kill a podman exec client while its pick waits on the lock; the helper
+# exits/releases eventually and status must return to not busy.
+podman exec -d -u 0 "$C" sh -c 'exec flock /run/oc-ctl/lock sleep 2' >/dev/null 2>&1
+for _ in $(seq 1 50); do parse_status "$C"; [ "$S_BUSY" = "true" ] && break; sleep 0.05; done
+podman exec -u 0 "$C" oc-profile pick a_b >/dev/null 2>&1 &
+killed_client=$!
+sleep 0.3
+kill -KILL "$killed_client" 2>/dev/null || true
+wait "$killed_client" 2>/dev/null || true
+busy_clear=0
+for _ in $(seq 1 100); do
+    parse_status "$C"
+    if [ "$S_BUSY" = "false" ]; then busy_clear=1; break; fi
+    sleep 0.1
+done
+assert_eq "$busy_clear" "1" "busy stuck after killed podman exec client"
+if [ "$S_PROFILE" != "-" ]; then run_ok "$C" oc-profile stop --timeout 5; fi
+parse_status "$C"
+assert_eq "$S_BUSY" "false" "busy after cleanup following killed client"
+pass "L22: status busy true during lock, fast, false after success/failure/killed client"
+
+# P2: killing oc-profile at several points during pick leaves a pending
+# record that status reports (profile named, running false, busy false), and
+# stop cleans processes, mounts and pins so the next pick works.
+run_ok "$C" oc-profile stop --timeout 5 || true
+for mode in pending ready pinned; do
+    killed=0
+    for _ in 1 2 3; do
+        run_ok "$C" oc-profile stop --timeout 5 >/dev/null 2>&1 || true
+        if run_killed_pick "$C" a "$mode"; then killed=1; break; fi
+    done
+    [ "$killed" = 1 ] || fail "P2: could not kill pick at point '$mode'"
+    parse_status "$C"
+    assert_eq "$S_PROFILE" "a" "P2 ($mode): status must name the pending profile"
+    assert_eq "$S_RUNNING" "false" "P2 ($mode): pending profile running must be false"
+    assert_eq "$S_BUSY" "false" "P2 ($mode): busy must be false after the killed helper"
+    run_ok "$C" oc-profile stop --timeout 5
+    parse_status "$C"
+    assert_eq "$S_PROFILE" "-" "P2 ($mode): stop did not clear pending state"
+    assert_eq "$S_BUSY" "false" "P2 ($mode): busy after pending cleanup"
+    if podman exec -u 0 "$C" sh -c 'grep -qE " /run/oc-ctl/profile\.(mnt|pidns) " /proc/self/mountinfo || [ -e /run/oc-ctl/profile.mnt ] || [ -e /run/oc-ctl/profile.pidns ] || [ -e /run/oc-ctl/pending ]'; then
+        fail "P2 ($mode): stop left pending state, mounts or pins"
+    fi
+    if no_profile_pids "$C" >/dev/null 2>&1; then
+        fail "P2 ($mode): stop left pending pick processes alive"
+    fi
+    run_ok "$C" oc-profile pick a
+    parse_status "$C"
+    assert_eq "$S_PROFILE" "a" "P2 ($mode): pick after cleanup failed to activate"
+    assert_eq "$S_RUNNING" "true" "P2 ($mode): profile not running after cleanup"
+    run_ok "$C" oc-profile stop --timeout 5
+done
+pass "P2: killed pick leaves status pending, stop cleans processes/mounts/pins, next pick works"
+
+# P4: a whiteout below a directory whose name has a newline followed by
+# another profile's path must not redirect cleanup outside the layer.
+P4_LIB_BEFORE=$(lib_snapshot "$LIB")
+run_ok "$C" oc-profile pick a
+p4_target="/library/steamapps/common/Steamworks Shared/${WEIRD_NL}/run/oc-profiles/b/home/victim/target"
+{
+    printf 'rm -f -- "%s"\n' "$p4_target"
+} > "$PROFILES/a/home/.oc-hook"
+rm -f "$PROFILES/a/home/.oc-hook.done"
+run_ok "$C" oc-profile launch steam 100
+wait_for_file "$PROFILES/a/home/.oc-hook.done" "P4 hook did not run inside profile"
+clear_hook "$PROFILES/a/home"
+run_ok "$C" oc-profile stop --timeout 5
+run_ok "$C" oc-profile pick a
+[ -f "$PROFILES/b/home/victim/target" ] && [ "$(cat "$PROFILES/b/home/victim/target")" = "VICTIM-B-TARGET" ] \
+    || fail "P4: cleanup followed a newline path and deleted another profile's file"
+chars=$(podman exec -u 0 "$C" sh -c 'find /run/oc-profiles/a/lib-upper/common -xdev -type c -print0 | wc -c' | tr -d '[:space:]')
+assert_eq "$chars" "0" "P4: whiteout below newline directory was not removed"
+run_ok "$C" oc-profile stop --timeout 5
+[ "$(lib_snapshot "$LIB")" = "$P4_LIB_BEFORE" ] || fail "P4: weird lower path changed the library"
+pass "P4: newline path cleanup stays inside the profile layer"
+
+# P3: the session PID 1 is oc-reaper (reaps orphans); container stop is prompt.
+pid1cmd=$(podman exec -u 0 "$C" nsenter --mount=/run/oc-ctl/session.mnt --pid=/run/oc-ctl/session.pidns -- cat /proc/1/cmdline | tr '\0' ' ')
+case "$pid1cmd" in
+    *oc-reaper*) ;;
+    *) fail "P3: session PID 1 is not oc-reaper: $pid1cmd" ;;
+esac
+in_session "$C" 'sleep 0.3 </dev/null >/dev/null 2>&1 & exit 0' || true
+sleep 0.8
+zombies=$(podman exec -u 0 "$C" nsenter --mount=/run/oc-ctl/session.mnt --pid=/run/oc-ctl/session.pidns -- sh -c '
+    for p in /proc/[0-9]*; do
+        st=$(awk "/^State:/{print \\$2; exit}" "$p/status" 2>/dev/null || true)
+        [ "$st" = Z ] && echo "${p#/proc/}"
+    done
+    exit 0')
+assert_eq "$zombies" "" "P3: orphaned child left as zombie (session PID 1 did not reap)"
+pass "P3: session oc-reaper reaps orphaned children"
+t0=$(date +%s)
+timeout 8 podman stop -t 4 "$C2" >/dev/null || fail "P3: container stop failed or timed out"
+t1=$(date +%s)
+[ $((t1 - t0)) -le 5 ] || fail "P3: container stop was not prompt"
+pass "P3: container stop ends promptly"
+
+# D2: the real session script generates a random Sunshine web UI password,
+# stores it 0600 under session/, never logs it, and Sunshine accepts it and
+# rejects slot/slot. Run with pixman (no GPU) in a throwaway console.
+REAL_C="${PREFIX}-real"
+REAL_STATE="$TMP/realstate"
+REAL_REALPROFILES="$TMP/realprofiles"
+mkdir -p "$REAL_STATE" "$REAL_REALPROFILES"
+REAL_STATE_META=$(stat -c '%u:%g %a' "$REAL_STATE")
+CONTAINERS+=("$REAL_C")
+podman run -d --name "$REAL_C" \
+    --userns=keep-id --user 0 --security-opt no-new-privileges \
+    --cap-add SYS_ADMIN --init --network=none \
+    -e OC_CONSOLE=3 -e OC_PORT=49689 -e OC_NAME="Real Password Test" \
+    -e OC_SLOT_TAG=oc-console-3 -e OC_SLOT_GID=2013 -e WLR_RENDERER=pixman \
+    -v "$REAL_STATE:/var/lib/oc-slot" \
+    -v "$REAL_REALPROFILES:/run/oc-profiles" \
+    -v "$LIB:/run/oc-library:ro" \
+    -v "$HOSTDEV:/run/oc-host-dev:ro" \
+    "$PRODUCT_IMAGE" >/dev/null
+for _ in $(seq 1 100); do
+    [ -f "$REAL_STATE/session/sunshine-web-password" ] && break
+    sleep 0.2
+done
+[ -f "$REAL_STATE/session/sunshine-web-password" ] || fail "D2: session did not generate sunshine-web-password under session/"
+PASSFILE="$REAL_STATE/session/sunshine-web-password"
+assert_eq "$(stat -c '%u:%g %a' "$REAL_STATE")" "$REAL_STATE_META" "P1: state mount root owner/mode changed on start"
+assert_eq "$(stat -c '%a' "$PASSFILE")" "600" "D2: password file mode"
+assert_eq "$(stat -c '%U' "$PASSFILE")" "$(id -un)" "D2: password file owner should be host user"
+PASS=$(cat "$PASSFILE")
+[ "${#PASS}" -ge 16 ] || fail "D2: password too short"
+[ "$PASS" != "slot" ] || fail "D2: password is still slot"
+if grep -RF --exclude="sunshine-web-password" -- "$PASS" "$REAL_STATE/session" >/dev/null 2>&1; then
+    fail "D2: password printed in session logs/state"
+fi
+if podman logs "$REAL_C" 2>&1 | grep -F -- "$PASS" >/dev/null 2>&1; then
+    fail "D2: password printed in container logs"
+fi
+web_ready=0
+code=""
+for _ in $(seq 1 100); do
+    code=$(podman exec -u 0 "$REAL_C" curl -sk --max-time 2 -o /dev/null -w '%{http_code}' "https://127.0.0.1:49690/" 2>/dev/null || true)
+    case "$code" in
+        [1-9][0-9][0-9]) web_ready=1; break ;;
+    esac
+    sleep 0.2
+done
+[ "$web_ready" = 1 ] || {
+    podman logs "$REAL_C" >&2 || true
+    find "$REAL_STATE/session" -maxdepth 4 -type f -printf '%m %p
+' >&2 2>/dev/null || true
+    fail "D2: Sunshine web UI did not come up (last HTTP code '$code')"
+}
+good_code=$(podman exec -u 0 "$REAL_C" curl -sk --max-time 3 -o /dev/null -w '%{http_code}' -u "slot:$PASS" "https://127.0.0.1:49690/" 2>/dev/null || true)
+bad_code=$(podman exec -u 0 "$REAL_C" curl -sk --max-time 3 -o /dev/null -w '%{http_code}' -u "slot:slot" "https://127.0.0.1:49690/" 2>/dev/null || true)
+case "$good_code" in
+    401|000|"") fail "D2: Sunshine rejected the generated password (HTTP $good_code)" ;;
+esac
+assert_eq "$bad_code" "401" "D2: Sunshine accepted slot/slot"
+REAL_ID1=$(run_ok "$REAL_C" cat /etc/machine-id; printf '%s' "$LAST_OUT")
+
+# P1: the host user owns the state mount root and can chmod it; a second
+# start keeps machine-id and password and leaves owner/mode alone.
+chmod 700 "$REAL_STATE"
+assert_eq "$(stat -c '%a' "$REAL_STATE")" "700" "P1: host chmod 700 on state dir failed"
+podman stop -t 5 "$REAL_C" >/dev/null
+assert_eq "$(stat -c '%u' "$REAL_STATE")" "$(id -u)" "P1: state mount root owner changed after stop"
+assert_eq "$(stat -c '%a' "$REAL_STATE")" "700" "P1: state mount root mode changed after stop"
+podman start "$REAL_C" >/dev/null
+wait_session "$REAL_C"
+for _ in $(seq 1 100); do
+    [ -s "$REAL_STATE/session/sunshine-web-password" ] && break
+    sleep 0.1
+done
+assert_eq "$(stat -c '%u' "$REAL_STATE")" "$(id -u)" "P1: state mount root owner changed on second start"
+assert_eq "$(stat -c '%a' "$REAL_STATE")" "700" "P1: state mount root mode changed on second start"
+[ "$(cat "$PASSFILE")" = "$PASS" ] || fail "P1: web UI password changed across restart"
+REAL_ID2=$(run_ok "$REAL_C" cat /etc/machine-id; printf '%s' "$LAST_OUT")
+assert_eq "$REAL_ID2" "$REAL_ID1" "P1: machine-id changed across restart"
+[ -r "$PASSFILE" ] || fail "P1: host user cannot read password file"
+pass "P1: state mount root untouched, host chmod works, second start keeps identity/password"
+
+# P1: a state dir left by 5e2f6f2 (mount root owned by the container subuid)
+# still starts without migration; host can still read the password via 0755.
+podman stop -t 5 "$REAL_C" >/dev/null
+podman run --rm --userns=keep-id --user 0 -v "$REAL_STATE:/state" \
+    --entrypoint /bin/sh "$PRODUCT_IMAGE" -c 'chmod 755 /state && chown 0:0 /state' >/dev/null
+podman start "$REAL_C" >/dev/null
+wait_session "$REAL_C"
+for _ in $(seq 1 100); do
+    [ -s "$PASSFILE" ] && break
+    sleep 0.1
+done
+[ -r "$PASSFILE" ] || fail "P1 legacy state: host cannot read password"
+[ "$(cat "$PASSFILE")" = "$PASS" ] || fail "P1 legacy state: password changed"
+assert_eq "$(run_ok "$REAL_C" cat /etc/machine-id; printf '%s' "$LAST_OUT")" "$REAL_ID1" "P1 legacy state: machine-id changed"
+podman stop -t 5 "$REAL_C" >/dev/null 2>&1 || true
+pass "P1: legacy 5e2f6f2 state dir starts without migration"
+pass "D2: random Sunshine password accepted, slot/slot rejected, not logged"
+
+printf '[test] all checks passed\n'
