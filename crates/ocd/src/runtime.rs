@@ -414,10 +414,25 @@ pub struct StartedConsole {
     pub mounted_profiles: Vec<String>,
 }
 
+/// Container lifecycle from Podman `State.Running` + `State.Status`.
+///
+/// Real Podman 6.2.1 reports `Running=false, Status=stopping` while a graceful
+/// stop is in progress (also `paused` has `Running=false`). Only definitely
+/// ended states (`exited`, `dead`, `created` that never ran) count as
+/// `Stopped`; every other non-running state is `Unknown` and must not be
+/// treated as a free stopped leftover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ContainerLifecycle {
+    Running,
+    Stopped,
+    #[default]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ContainerInfo {
     pub id: String,
-    pub running: bool,
+    pub lifecycle: ContainerLifecycle,
     pub console: Option<u32>,
     pub version: Option<String>,
     pub instance: Option<String>,
@@ -1009,6 +1024,17 @@ impl PodmanRuntime {
                 detail: "existing container labels do not match this start attempt".to_string(),
             });
         }
+        if info.lifecycle == ContainerLifecycle::Unknown {
+            // A stopping/removing/paused container must not be force-removed
+            // mid-transition; fail closed and let a later recheck resolve it.
+            return Err(RuntimeError::ContainerNotRemoved {
+                console,
+                instance: instance.to_string(),
+                mounted_profiles: mounted_profiles.to_vec(),
+                detail: "container state is unknown (stopping/removing/paused); refusing cleanup"
+                    .to_string(),
+            });
+        }
         let rm_error = self
             .remove_container_by_id(&info.id)
             .err()
@@ -1058,7 +1084,8 @@ impl PodmanRuntime {
                 })
             }
         };
-        if !info.running {
+        let lifecycle = info.lifecycle;
+        if lifecycle == ContainerLifecycle::Stopped {
             let rm_error = self
                 .remove_container_by_id(&info.id)
                 .err()
@@ -1111,7 +1138,11 @@ impl PodmanRuntime {
                 Err(err) => failures.push(format!("cannot check absence: {err}")),
             }
         }
-        if let Err(err) = self.remove_container_by_id(&info.id) {
+        if lifecycle == ContainerLifecycle::Unknown && !stop_ok {
+            // Never force-remove a stopping/removing/paused container just
+            // because `podman stop` failed; keep the reservation fail closed.
+            failures.push("container state unknown; refusing rm -f after failed stop".to_string());
+        } else if let Err(err) = self.remove_container_by_id(&info.id) {
             failures.push(format!("rm -f failed: {err}"));
         }
         match self.confirm_gone_detail(console) {
@@ -1243,11 +1274,18 @@ impl PodmanRuntime {
                 output: result.stdout.clone(),
             })?
             .to_string();
-        let running = object
-            .get("State")
-            .and_then(|state| state.get("Running"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let state = object.get("State").and_then(|value| value.as_object());
+        let running = state
+            .and_then(|value| value.get("Running"))
+            .and_then(|value| value.as_bool());
+        let status = state
+            .and_then(|value| value.get("Status"))
+            .and_then(|value| value.as_str());
+        let lifecycle = match (status, running) {
+            (Some("running"), Some(true)) => ContainerLifecycle::Running,
+            (Some("exited" | "dead" | "created"), Some(false)) => ContainerLifecycle::Stopped,
+            _ => ContainerLifecycle::Unknown,
+        };
         let labels = object
             .get("Config")
             .and_then(|config| config.get("Labels"))
@@ -1265,7 +1303,7 @@ impl PodmanRuntime {
         let contract = label("open-console.contract");
         Ok(Some(ContainerInfo {
             id,
-            running,
+            lifecycle,
             console,
             version,
             instance,

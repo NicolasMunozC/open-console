@@ -1399,3 +1399,72 @@ fn default_stop_timeouts_leave_clear_margins_for_graceful_shutdown() {
         "post-stop wait must be clearly above the podman stop grace"
     );
 }
+
+#[test]
+fn stop_waits_for_unknown_container_states_instead_of_removing_by_id() {
+    for status in [
+        "stopping",
+        "removing",
+        "paused",
+        "restarting",
+        "initialized",
+    ] {
+        let env = TestEnv::new();
+        let (config, fake, _console, _profiles) = fixture(&env);
+        let rt = runtime(config);
+        fake.add_container("open-console-1");
+        fake.set_container_status("open-console-1", status);
+        rt.stop(1, "inst-test")
+            .expect("unknown state stops gracefully");
+        let calls = fake.invocations();
+        assert_eq!(
+            calls[0],
+            vec!["container", "inspect", "open-console-1"],
+            "{status}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|call| call == &vec!["stop", "-t", "10", "id-open-console-1"]),
+            "{status}: expected podman stop, got {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.first().map(String::as_str) == Some("rm")),
+            "{status}: must not remove by id before stop finishes: {calls:?}"
+        );
+        assert!(!fake.control.join("containers/open-console-1").exists());
+    }
+}
+
+#[test]
+fn cleanup_after_failed_start_refuses_unknown_container_states() {
+    let env = TestEnv::new();
+    let (config, fake, console, profiles) = fixture(&env);
+    let rt = runtime(config);
+    fake.set("run.prebuild", "1");
+    fake.set("run.rc", "1");
+    fake.set("run.status", "stopping");
+    let err = rt
+        .start(&console, &profiles)
+        .expect_err("unknown container is not removed");
+    assert!(
+        matches!(err, RuntimeError::ContainerNotRemoved { console: 1, .. }),
+        "{err}"
+    );
+    let calls = fake.invocations();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.first().map(String::as_str) == Some("rm")),
+        "failed-start cleanup removed a stopping container: {calls:?}"
+    );
+    assert!(fake.control.join("containers/open-console-1").exists());
+    assert_eq!(
+        fs::read_to_string(fake.control.join("containers/open-console-1/status"))
+            .unwrap()
+            .trim(),
+        "stopping"
+    );
+}

@@ -49,7 +49,7 @@ remove_container_dir() {
     done
     rmdir "$d/labels" 2>/dev/null || true
   fi
-  rm -f "$d/running" "$d/id" 2>/dev/null || true
+  rm -f "$d/running" "$d/status" "$d/id" 2>/dev/null || true
   rmdir "$d" 2>/dev/null || true
 }
 
@@ -115,6 +115,10 @@ case "$cmd" in
         val=${kv#*=}
         printf '%s' "$val" > "$d/labels/$key"
       done
+      if [ -f "$control/run.status" ]; then
+        cp "$control/run.status" "$d/status"
+        rm -f "$d/running"
+      fi
     }
     if [ -f "$control/run.rc" ]; then
       rc=$(cat "$control/run.rc")
@@ -191,13 +195,20 @@ case "$cmd" in
     ;;
   stop)
     printf '%s\n' "$$" > "$control/stop.pid"
-    maybe_gate "stop"
-    maybe_sleep "stop"
     arg=""
     for a in "$@"; do arg=$a; done
+    dir=""
+    if dir=$(resolve_container_dir "$arg" 2>/dev/null); then
+      # Real Podman reports Running=false with Status=stopping as soon as
+      # graceful stop begins (captured with podman 6.2.1).
+      printf 'stopping\n' > "$dir/status"
+      rm -f "$dir/running"
+    fi
+    maybe_gate "stop"
+    maybe_sleep "stop"
     if [ -f "$control/stop.rc" ]; then
       rc=$(cat "$control/stop.rc")
-    elif dir=$(resolve_container_dir "$arg"); then
+    elif [ -n "${dir:-}" ]; then
       rc=0
     else
       rc=125
@@ -207,9 +218,19 @@ case "$cmd" in
     elif [ "$rc" = "125" ]; then
       printf 'Error: no such container: %s\n' "$arg" >&2
     fi
-    if [ "$rc" = "0" ] && [ ! -f "$control/stop.keep" ]; then
-      dir=$(resolve_container_dir "$arg" 2>/dev/null || true)
-      [ -n "${dir:-}" ] && remove_container_dir "$dir"
+    if [ "$rc" = "0" ]; then
+      if [ -f "$control/stop.keep" ]; then
+        if [ -n "${dir:-}" ] && [ -d "$dir" ]; then
+          printf 'exited\n' > "$dir/status"
+          rm -f "$dir/running"
+        fi
+      else
+        [ -n "${dir:-}" ] && remove_container_dir "$dir"
+      fi
+    elif [ -n "${dir:-}" ] && [ -d "$dir" ]; then
+      # Failed stop leaves the container running again.
+      printf 'running\n' > "$dir/status"
+      : > "$dir/running"
     fi
     exit "$rc"
     ;;
@@ -242,8 +263,15 @@ case "$cmd" in
         }
         cname=$(basename "$dir")
         id=$(cat "$dir/id" 2>/dev/null || printf 'id-%s' "$cname")
+        if [ -f "$dir/status" ]; then
+          status=$(cat "$dir/status")
+        elif [ -f "$dir/running" ]; then
+          status=running
+        else
+          status=exited
+        fi
         running=false
-        [ -f "$dir/running" ] && running=true
+        [ "$status" = "running" ] && running=true
         labels=""
         if [ -d "$dir/labels" ]; then
           for f in "$dir/labels"/*; do
@@ -254,8 +282,8 @@ case "$cmd" in
             labels="$labels\"$key\":\"$val\""
           done
         fi
-        printf '[{"Id":"%s","Name":"%s","State":{"Running":%s},"Config":{"Labels":{%s}}}]\n' \
-          "$id" "$cname" "$running" "$labels"
+        printf '[{"Id":"%s","Name":"%s","State":{"Running":%s,"Status":"%s"},"Config":{"Labels":{%s}}}]\n' \
+          "$id" "$cname" "$running" "$status" "$labels"
         exit 0
         ;;
     esac

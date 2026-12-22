@@ -1988,9 +1988,53 @@ fn stop_console_never_touches_unknown_consoles_or_unowned_containers() {
     assert!(fake.invocations().is_empty());
     assert!(fake.control.join("containers/open-console-99").exists());
 
-    orch.stop_console(1).expect("idle console stop is a no-op");
-    assert!(fake.invocations().is_empty());
+    // No tracked entry: stop inspects by name. A foreign container with
+    // neither console nor instance label is refused untouched.
+    let err = orch
+        .stop_console(1)
+        .expect_err("foreign untracked container is refused");
+    assert!(
+        matches!(
+            err,
+            OrchestratorError::Runtime(RuntimeError::ContainerConflict { console: 1, .. })
+        ),
+        "{err}"
+    );
+    let calls = fake.invocations();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == &vec!["container", "inspect", "open-console-1"]),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| matches!(
+            call.first().map(String::as_str),
+            Some("rm") | Some("stop") | Some("run")
+        )),
+        "{calls:?}"
+    );
     assert!(fake.control.join("containers/open-console-1").exists());
+
+    // No container at all: stop is a no-op after inspecting by name.
+    fake.remove_container("open-console-1");
+    fake.clear_log();
+    orch.stop_console(1)
+        .expect("idle console stop with no container");
+    let calls = fake.invocations();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == &vec!["container", "inspect", "open-console-1"]),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| matches!(
+            call.first().map(String::as_str),
+            Some("rm") | Some("stop") | Some("run")
+        )),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -2583,4 +2627,198 @@ fn recheck_maps_interrupted_pick_from_unknown_active_and_adoption_paths() {
     orch.release(1).expect("release adopted interrupted pick");
     assert_eq!(session_state(&orch, 1), SessionState::Idle);
     assert_eq!(profile_state(&orch, "a"), ProfileState::Free);
+}
+
+#[test]
+fn container_status_classification_holds_profiles_for_unknown_states_until_gone() {
+    // Real Podman 6.2.1 states captured with a harmless container:
+    // created/running/paused/stopping/exited. Only definitely ended states
+    // (exited, dead, created) may be treated as stopped leftovers.
+    for status in [
+        "stopped",
+        "stopping",
+        "removing",
+        "paused",
+        "restarting",
+        "initialized",
+        "mystery",
+    ] {
+        let env = TestEnv::new();
+        let (orch, fake) = raw_orchestrator(fixture(&env, Duration::from_secs(2)));
+        fake.set("ps.out", "1\n");
+        fake.add_container("open-console-1");
+        fake.set_container_status("open-console-1", status);
+        let report = orch.rebuild().expect("rebuild unknown status");
+        assert!(
+            report.unreadable.contains(&1),
+            "{status}: report={report:?}"
+        );
+        assert_eq!(session_state(&orch, 1), SessionState::Unknown, "{status}");
+        assert_eq!(
+            profile_state(&orch, "a"),
+            ProfileState::Unknown { console: 1 },
+            "{status}"
+        );
+        fake.clear_log();
+        let err = orch
+            .start_console(1)
+            .expect_err("start must not remove an unknown-state container");
+        assert_eq!(
+            err,
+            OrchestratorError::ConsoleAlreadyRunning { console: 1 },
+            "{status}"
+        );
+        assert!(
+            !fake.invocations().iter().any(|call| matches!(
+                call.first().map(String::as_str),
+                Some("rm") | Some("stop") | Some("run")
+            )),
+            "{status}: start touched container: {:?}",
+            fake.invocations()
+        );
+        assert_eq!(
+            orch.recheck_console(1).expect("recheck unknown status"),
+            RecheckOutcome::Unknown,
+            "{status}"
+        );
+        assert_eq!(session_state(&orch, 1), SessionState::Unknown, "{status}");
+        assert_eq!(
+            profile_state(&orch, "a"),
+            ProfileState::Unknown { console: 1 },
+            "{status}"
+        );
+        fake.remove_container("open-console-1");
+        assert_eq!(
+            orch.recheck_console(1).expect("recheck gone"),
+            RecheckOutcome::Vanished,
+            "{status}"
+        );
+        assert_eq!(session_state(&orch, 1), SessionState::Idle, "{status}");
+        assert_eq!(profile_state(&orch, "a"), ProfileState::Free, "{status}");
+        assert!(orch.running_consoles().is_empty(), "{status}");
+    }
+
+    for status in ["exited", "dead", "created"] {
+        let env = TestEnv::new();
+        let (orch, fake) = raw_orchestrator(fixture(&env, Duration::from_secs(2)));
+        fake.set("ps.out", "1\n");
+        fake.add_container("open-console-1");
+        fake.set_container_status("open-console-1", status);
+        let report = orch.rebuild().expect("rebuild stopped leftover");
+        assert!(report.unreadable.is_empty(), "{status}: report={report:?}");
+        assert_eq!(session_state(&orch, 1), SessionState::Idle, "{status}");
+        assert_eq!(profile_state(&orch, "a"), ProfileState::Free, "{status}");
+        assert_eq!(orch.running_consoles(), vec![1], "{status}");
+        fake.clear_log();
+        orch.stop_console(1).expect("stop removes stopped leftover");
+        let calls = fake.invocations();
+        assert!(
+            calls
+                .iter()
+                .any(|call| call == &vec!["rm", "-f", "id-open-console-1"]),
+            "{status}: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.first().map(String::as_str) == Some("stop")),
+            "{status}: stopped leftover should be removed by id: {calls:?}"
+        );
+        assert!(orch.running_consoles().is_empty(), "{status}");
+    }
+}
+
+#[test]
+fn untracked_late_container_is_adopted_by_stop_and_start() {
+    let labels = |instance: &str| {
+        [
+            ("open-console.console", "1".to_string()),
+            (
+                "open-console.version",
+                env!("CARGO_PKG_VERSION").to_string(),
+            ),
+            ("open-console.contract", "2".to_string()),
+            ("open-console.profiles", "a,b".to_string()),
+            ("open-console.instance", instance.to_string()),
+        ]
+    };
+
+    // A running container that appears after rebuild with no tracked entry:
+    // start adopts and reports already running (never container_conflict);
+    // stop adopts by name and removes it.
+    let env = TestEnv::new();
+    let (orch, fake) = raw_orchestrator(fixture(&env, Duration::from_secs(2)));
+    fake.set("ps.out", "");
+    orch.rebuild().expect("rebuild empty");
+    fake.add_container("open-console-1");
+    fake.clear_log();
+    let err = orch
+        .start_console(1)
+        .expect_err("late running container is adopted");
+    assert_eq!(err, OrchestratorError::ConsoleAlreadyRunning { console: 1 });
+    let calls = fake.invocations();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == &vec!["container", "inspect", "open-console-1"]),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| matches!(
+            call.first().map(String::as_str),
+            Some("rm") | Some("stop") | Some("run")
+        )),
+        "{calls:?}"
+    );
+    fake.clear_log();
+    orch.stop_console(1).expect("stop adopts late container");
+    let calls = fake.invocations();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.first().map(String::as_str) == Some("stop")),
+        "{calls:?}"
+    );
+    assert!(!fake.control.join("containers/open-console-1").exists());
+    assert!(orch.running_consoles().is_empty());
+
+    // A stopped leftover that appears after rebuild is adopted by name too.
+    let env = TestEnv::new();
+    let (orch, fake) = raw_orchestrator(fixture(&env, Duration::from_secs(2)));
+    fake.set("ps.out", "");
+    orch.rebuild().expect("rebuild empty");
+    let stop_labels = labels("late-stopped");
+    let refs: Vec<(&str, &str)> = stop_labels
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    fake.create_stopped_container("open-console-1", "late-stopped-id", &refs);
+    fake.clear_log();
+    orch.start_console(1)
+        .expect("start adopts late stopped leftover");
+    let calls = fake.invocations();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == &vec!["rm", "-f", "late-stopped-id"]),
+        "{calls:?}"
+    );
+    assert!(orch.running_consoles() == vec![1]);
+
+    let env = TestEnv::new();
+    let (orch, fake) = raw_orchestrator(fixture(&env, Duration::from_secs(2)));
+    fake.set("ps.out", "");
+    orch.rebuild().expect("rebuild empty");
+    fake.create_stopped_container("open-console-1", "late-stopped-id", &refs);
+    fake.clear_log();
+    orch.stop_console(1)
+        .expect("stop adopts late stopped leftover");
+    let calls = fake.invocations();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == &vec!["rm", "-f", "late-stopped-id"]),
+        "{calls:?}"
+    );
+    assert!(!fake.control.join("containers/open-console-1").exists());
 }

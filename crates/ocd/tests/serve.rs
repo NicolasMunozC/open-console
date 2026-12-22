@@ -2784,28 +2784,37 @@ fn games_cache_invalidates_cheaply_and_flood_keeps_other_console_pick_fast() {
         std::thread::yield_now();
     }
     let cpu_before = f.cpu_time();
-    let barrier = Arc::new(std::sync::Barrier::new(46));
+    let flood_started = Instant::now();
+    let barrier = Arc::new(std::sync::Barrier::new(13));
     let socket = f.world.slot_socket(1);
     let mut handles = Vec::new();
-    for _ in 0..45 {
+    for _ in 0..12 {
         let barrier = barrier.clone();
         let socket = socket.clone();
         handles.push(thread::spawn(move || {
             barrier.wait();
-            unix_request_timeout(&socket, "GET", "/games", None, Duration::from_secs(10))
-                .expect("flood games request")
+            for _ in 0..20 {
+                let response =
+                    unix_request_timeout(&socket, "GET", "/games", None, Duration::from_secs(10))
+                        .expect("flood games request");
+                assert_eq!(response.status, 200, "{}", response.body);
+                assert_eq!(response.json()["games"].as_array().unwrap().len(), 604);
+            }
         }));
     }
     barrier.wait();
     let pick_started = Instant::now();
     f.pick(2, "b");
     let pick_elapsed = pick_started.elapsed();
-    let responses: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    for response in responses {
-        assert_eq!(response.status, 200, "{}", response.body);
-        assert_eq!(response.json()["games"].as_array().unwrap().len(), 604);
+    for handle in handles {
+        handle.join().unwrap();
     }
+    let flood_elapsed = flood_started.elapsed();
     let cpu_used = f.cpu_time().checked_sub(cpu_before).unwrap_or_default();
+    let cores = cpu_used.as_secs_f64() / flood_elapsed.as_secs_f64().max(0.001);
+    eprintln!(
+        "games flood measurement: cpu_used={cpu_used:?} wall={flood_elapsed:?} cores={cores:.2} pick_elapsed={pick_elapsed:?}"
+    );
     assert!(
         pick_elapsed < Duration::from_millis(500),
         "pick on console 2 was delayed by games flood: {pick_elapsed:?}"
@@ -2814,6 +2823,41 @@ fn games_cache_invalidates_cheaply_and_flood_keeps_other_console_pick_fast() {
         cpu_used < Duration::from_millis(800),
         "games flood used too much daemon CPU: {cpu_used:?}"
     );
+}
+
+#[test]
+fn slot_request_limit_queues_excess_requests() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_READ_TIMEOUT_MS", "1000");
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    let socket = f.world.slot_socket(1);
+    let mut stalled = Vec::new();
+    for _ in 0..2 {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream
+            .write_all(b"POST /session/profile HTTP/1.1\r\nHost: ocd\r\nContent-Length: 5\r\n\r\n")
+            .unwrap();
+        stalled.push(stream);
+    }
+    // Let both stalled requests acquire the slot permits and block waiting
+    // for their bodies until the read timeout.
+    std::thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    let response = f.slot(1, "GET", "/profiles", None);
+    let waited = started.elapsed();
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        waited >= Duration::from_millis(400),
+        "third slot request was not queued behind the limit of 2: {waited:?}"
+    );
+    assert!(
+        waited < Duration::from_secs(2),
+        "queued slot request waited too long: {waited:?}"
+    );
+    drop(stalled);
 }
 
 #[test]
@@ -2900,34 +2944,41 @@ fn slot_read_route_flood_keeps_other_console_pick_fast() {
 }
 
 #[test]
-fn killed_daemon_leaves_gated_podman_stop_to_finish_and_new_daemon_handles_it() {
+fn killed_daemon_during_stop_holds_profile_until_container_is_gone() {
     let mut f = TestDaemon::new();
-    f.start();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "100");
+    });
     f.start_console(1);
+    f.start_console(2);
     f.pick(1, "a");
     f.fake.status_file(
         "open-console-1",
         r#"{"profile":"a","running":true,"session_ready":true,"busy":false}"#,
     );
-    f.fake.set("ps.out", "1\n");
+    f.fake.set("ps.out", "1\n2\n");
     f.fake.set("stop.gate", "1");
     let admin_socket = f.world.admin_socket();
     let stop_handle = thread::spawn(move || {
         let _ = unix_request(&admin_socket, "POST", "/consoles/1/stop", None);
     });
     wait_for_path(&f.fake.control.join("stop.started"));
+    wait_until("container reported stopping", || {
+        fs::read_to_string(f.fake.control.join("containers/open-console-1/status"))
+            .map(|status| status.trim() == "stopping")
+            .unwrap_or(false)
+    });
     let stop_pid = fs::read_to_string(f.fake.control.join("stop.pid"))
         .unwrap()
         .trim()
         .parse::<u32>()
         .unwrap();
     let events_pid = f.events_pid();
-    let daemon_pid = f.pid();
     f.kill_daemon_only();
     let _ = stop_handle.join();
 
-    // The events stream must die with the daemon, but `podman stop` must
-    // survive so the container is not left stuck in `stopping`.
+    // The events stream dies with the daemon, but `podman stop` survives
+    // and the container reports Running=false, Status=stopping.
     wait_until("events child died with daemon", || {
         TestDaemon::dead_pid(events_pid)
     });
@@ -2937,17 +2988,41 @@ fn killed_daemon_leaves_gated_podman_stop_to_finish_and_new_daemon_handles_it() 
     );
     assert!(f.fake.control.join("containers/open-console-1").exists());
 
-    // A new daemon started while the stop is still in progress adopts the
-    // running container and its active profile from the labels/status.
+    // A new daemon restarted during the stop must treat state=stopping as
+    // Unknown and keep profile a held, not as a stopped leftover.
     f.start();
     let consoles = f.admin("GET", "/consoles", None).json();
     assert_eq!(consoles["consoles"][0]["running"], true);
-    assert_eq!(consoles["consoles"][0]["session"]["state"], "active");
-    assert_eq!(consoles["consoles"][0]["session"]["profile"], "a");
-    assert!(TestDaemon::dead_pid(daemon_pid));
+    assert_eq!(consoles["consoles"][0]["session"]["state"], "unknown");
+    let profiles = f.admin("GET", "/profiles", None).json();
+    let profile_a = profiles["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "a")
+        .unwrap();
+    assert_eq!(profile_a["state"], "unknown", "{profiles}");
+    assert_eq!(profile_a["console"], 1, "{profiles}");
 
-    // Opening the gate lets the old stop finish by itself and remove the
-    // container; the new daemon's recheck notices the vanished container.
+    // Another console cannot pick the profile while the old stop finishes.
+    let pick = f.slot(2, "POST", "/session/profile", Some(r#"{"profile":"a"}"#));
+    assert_error(&pick, 409, "profile_may_be_in_use");
+    // Starting console 1 must not rm -f the stopping container.
+    f.fake.clear_log();
+    let start = f.admin("POST", "/consoles/1/start", None);
+    assert_error(&start, 409, "console_already_running");
+    let calls = f.fake.invocations();
+    assert!(
+        !calls.iter().any(|call| matches!(
+            call.first().map(String::as_str),
+            Some("rm") | Some("stop") | Some("run")
+        )),
+        "start touched the stopping container: {calls:?}"
+    );
+    assert!(f.fake.control.join("containers/open-console-1").exists());
+
+    // Opening the gate lets the surviving stop finish and the --rm
+    // container disappear; events/backoff then resolve the Unknown console.
     fs::remove_file(f.fake.control.join("stop.gate")).unwrap();
     wait_until("surviving podman stop finished", || {
         TestDaemon::dead_pid(stop_pid)
@@ -2955,14 +3030,85 @@ fn killed_daemon_leaves_gated_podman_stop_to_finish_and_new_daemon_handles_it() 
     wait_until("container removed by surviving stop", || {
         !f.fake.control.join("containers/open-console-1").exists()
     });
-    wait_until("new daemon sees vanished console", || {
-        f.admin("GET", "/consoles", None).json()["consoles"][0]["running"] == false
+    wait_until("console 1 resolved idle and profile free", || {
+        let consoles = f.admin("GET", "/consoles", None).json();
+        let profiles = f.admin("GET", "/profiles", None).json();
+        consoles["consoles"][0]["running"] == false
+            && profiles["profiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["id"] == "a" && entry["state"] == "free")
     });
+    let pick = f.slot(2, "POST", "/session/profile", Some(r#"{"profile":"a"}"#));
+    assert_eq!(pick.status, 200, "{}", pick.body);
+    let release = f.slot(2, "DELETE", "/session/profile", None);
+    assert_eq!(release.status, 200, "{}", release.body);
     f.start_console(1);
     assert_eq!(
         f.admin("GET", "/consoles", None).json()["consoles"][0]["running"],
         true
     );
+}
+
+#[test]
+fn late_podman_run_after_restart_is_adopted_by_stop_and_start() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.fake.set("run.gate", "1");
+    f.fake.set("ps.out", "");
+    let admin_socket = f.world.admin_socket();
+    let start_handle = thread::spawn(move || {
+        let _ = unix_request(&admin_socket, "POST", "/consoles/1/start", None);
+    });
+    wait_for_path(&f.fake.control.join("run.started"));
+    let events_pid = f.events_pid();
+    f.kill_daemon_only();
+    let _ = start_handle.join();
+    wait_until("events child died with daemon", || {
+        TestDaemon::dead_pid(events_pid)
+    });
+
+    // Restart before the late run creates the container: rebuild tracks
+    // nothing. Then the old run finishes and creates a labelled container.
+    f.start();
+    assert_eq!(
+        f.admin("GET", "/consoles", None).json()["consoles"][0]["running"],
+        false
+    );
+    fs::remove_file(f.fake.control.join("run.gate")).unwrap();
+    wait_for_path(
+        &f.fake
+            .control
+            .join("containers/open-console-1/labels/open-console.instance"),
+    );
+    assert!(f
+        .fake
+        .control
+        .join("containers/open-console-1/running")
+        .exists());
+
+    // With no tracked entry, stop inspects by name, adopts our labelled
+    // container and stops/removes it instead of returning a no-op 200.
+    let response = f.admin("POST", "/consoles/1/stop", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    wait_until("untracked late container removed by stop", || {
+        !f.fake.control.join("containers/open-console-1").exists()
+    });
+
+    // Recreate another untracked running container: start adopts it by
+    // name and reports already running, not container_conflict.
+    f.fake.add_container("open-console-1");
+    let response = f.admin("POST", "/consoles/1/start", None);
+    assert_error(&response, 409, "console_already_running");
+    assert!(f.fake.control.join("containers/open-console-1").exists());
+    let response = f.admin("POST", "/consoles/1/stop", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let response = f.admin("POST", "/consoles/1/start", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(f.fake.control.join("containers/open-console-1").exists());
 }
 
 #[test]

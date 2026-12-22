@@ -12,8 +12,8 @@
 
 use ocd::{
     Config, Console, GameSource, LibraryAccess, LibraryConfig, Orchestrator, OrchestratorError,
-    PodmanRuntime, PortProbe, Profile, ProfileState, RuntimeConfig, RuntimeError, SessionState,
-    SystemPortProbe, CONTAINER_CONTRACT_VERSION, CONTAINER_VERSION,
+    PodmanRuntime, PortProbe, Profile, ProfileState, RecheckOutcome, RuntimeConfig, RuntimeError,
+    SessionState, SystemPortProbe, CONTAINER_CONTRACT_VERSION, CONTAINER_VERSION,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -422,8 +422,11 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
     assert!(killed, "could not kill oc-profile pick mid-pick");
 
     let rebuilt = Orchestrator::new(
-        config_for_rebuild,
-        PodmanRuntime::new(runtime_config_for_rebuild, Box::new(SystemPortProbe)),
+        config_for_rebuild.clone(),
+        PodmanRuntime::new(
+            runtime_config_for_rebuild.clone(),
+            Box::new(SystemPortProbe),
+        ),
     );
     rebuilt.rebuild().expect("rebuild after interrupted pick");
     let session = rebuilt
@@ -470,4 +473,144 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
     rebuilt
         .stop_console(console_index)
         .expect("stop after recovery");
+
+    // Restart-during-stop with real Podman: a harmless labelled container
+    // ignores TERM for a few seconds, a real `podman stop -t 5` puts it in
+    // Running=false / Status=stopping, and a fresh rebuild must hold the
+    // profile Unknown without removing the stopping container.
+    let stopping_labels = [
+        format!("open-console.console={console_index}"),
+        format!("open-console.version={CONTAINER_VERSION}"),
+        format!("open-console.contract={CONTAINER_CONTRACT_VERSION}"),
+        "open-console.profiles=a".to_string(),
+        "open-console.instance=integration-stopping".to_string(),
+    ];
+    let started = Command::new("podman")
+        .args(["run", "-d", "--rm", "--name", &container_name])
+        .args(
+            stopping_labels
+                .iter()
+                .flat_map(|label| ["--label", label.as_str()]),
+        )
+        .args([
+            "--entrypoint",
+            "/bin/sh",
+            &test_image,
+            "-c",
+            "trap '' TERM; sleep 20",
+        ])
+        .output()
+        .expect("run harmless container ignoring TERM");
+    assert!(
+        started.status.success(),
+        "harmless stopping container failed: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let stop_thread = std::thread::spawn({
+        let container_name = container_name.clone();
+        move || {
+            Command::new("podman")
+                .args(["stop", "-t", "5", &container_name])
+                .output()
+                .expect("run real podman stop")
+        }
+    });
+    let mut seen_stopping = false;
+    for _ in 0..100 {
+        let inspect = Command::new("podman")
+            .args([
+                "container",
+                "inspect",
+                &container_name,
+                "--format",
+                "{{.State.Running}} {{.State.Status}}",
+            ])
+            .output()
+            .expect("inspect stopping container");
+        if inspect.status.success()
+            && String::from_utf8_lossy(&inspect.stdout).trim() == "false stopping"
+        {
+            seen_stopping = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        seen_stopping,
+        "real container never reached status stopping"
+    );
+
+    let stopping_orch = Orchestrator::new(
+        config_for_rebuild.clone(),
+        PodmanRuntime::new(
+            runtime_config_for_rebuild.clone(),
+            Box::new(SystemPortProbe),
+        ),
+    );
+    let report = stopping_orch
+        .rebuild()
+        .expect("rebuild during real podman stop");
+    assert!(report.unreadable.contains(&console_index), "{report:?}");
+    assert_eq!(
+        stopping_orch.snapshot().profiles[0].state,
+        ProfileState::Unknown {
+            console: console_index
+        }
+    );
+    assert!(matches!(
+        stopping_orch
+            .snapshot()
+            .sessions
+            .iter()
+            .find(|entry| entry.console == console_index)
+            .expect("console session")
+            .state,
+        SessionState::Unknown
+    ));
+    let err = stopping_orch
+        .start_console(console_index)
+        .expect_err("start must not remove the stopping container");
+    assert!(
+        matches!(err, OrchestratorError::ConsoleAlreadyRunning { .. }),
+        "{err}"
+    );
+    let still_there = Command::new("podman")
+        .args(["container", "exists", &container_name])
+        .status()
+        .expect("check stopping container");
+    assert!(
+        still_there.success(),
+        "start removed the container mid-shutdown"
+    );
+
+    let stop_output = stop_thread.join().expect("join podman stop");
+    assert!(
+        stop_output.status.success(),
+        "real podman stop failed: {}",
+        String::from_utf8_lossy(&stop_output.stderr)
+    );
+    let mut gone = false;
+    for _ in 0..100 {
+        let exists = Command::new("podman")
+            .args(["container", "exists", &container_name])
+            .status()
+            .expect("check stopped container gone");
+        if !exists.success() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(gone, "real --rm container still exists after stop");
+    assert_eq!(
+        stopping_orch
+            .recheck_console(console_index)
+            .expect("recheck after real stop finished"),
+        RecheckOutcome::Vanished
+    );
+    assert_eq!(
+        stopping_orch.snapshot().profiles[0].state,
+        ProfileState::Free
+    );
+    assert!(stopping_orch.running_consoles().is_empty());
 }

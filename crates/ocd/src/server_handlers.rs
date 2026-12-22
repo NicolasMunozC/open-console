@@ -19,7 +19,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Path as AxumPath, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -571,10 +571,10 @@ async fn slot_launch(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>,
     })))
 }
 
-async fn games(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
+async fn games(State(ctx): State<Ctx>) -> Result<Response, ApiError> {
     ensure_ready(&ctx)?;
     let slot = matches!(ctx.scope, EventScope::Slot(_));
-    let games = ctx
+    let body = ctx
         .daemon
         .games_cache
         .get(ctx.daemon.orchestrator.clone())
@@ -590,7 +590,12 @@ async fn games(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
                 },
             )
         })?;
-    Ok(Json(json!({"games": (*games).clone()})))
+    let mut response = Response::new(Body::from(body));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(response)
 }
 
 async fn limit_slot_requests(State(ctx): State<Ctx>, request: Request, next: Next) -> Response {

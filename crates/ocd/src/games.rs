@@ -8,6 +8,7 @@
 
 use crate::orchestrator::Orchestrator;
 use crate::test_overrides;
+use axum::body::Bytes;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-type ScanOutcome = Arc<Result<Arc<Vec<Value>>, String>>;
+type ScanOutcome = Arc<Result<Bytes, String>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {
@@ -38,7 +39,7 @@ struct LibrarySignature {
 struct CacheEntry {
     path: PathBuf,
     signature: LibrarySignature,
-    games: Arc<Vec<Value>>,
+    body: Bytes,
     created_at: Instant,
 }
 
@@ -128,7 +129,7 @@ fn library_signature(configured: &Path) -> LibrarySignature {
     }
 }
 
-fn scan_games(path: &Path) -> Result<Arc<Vec<Value>>, String> {
+fn scan_games(path: &Path) -> Result<Bytes, String> {
     #[cfg(debug_assertions)]
     if let Some(delay) = test_overrides::var("OCD_TEST_LIBRARY_SCAN_DELAY_MS")
         .and_then(|value| value.parse::<u64>().ok())
@@ -148,7 +149,11 @@ fn scan_games(path: &Path) -> Result<Arc<Vec<Value>>, String> {
             })
         })
         .collect();
-    Ok(Arc::new(games))
+    // Serialize the response once per scan and share the immutable bytes;
+    // every cached request returns the body without cloning Values or
+    // re-running serde_json.
+    let body = serde_json::to_vec(&json!({"games": games})).map_err(|err| err.to_string())?;
+    Ok(Bytes::from(body))
 }
 
 impl GamesCache {
@@ -163,10 +168,7 @@ impl GamesCache {
     }
 
     /// Return the cached games list or join/start the single in-flight scan.
-    pub async fn get(
-        self: &Arc<Self>,
-        orchestrator: Arc<Orchestrator>,
-    ) -> Result<Arc<Vec<Value>>, String> {
+    pub async fn get(self: &Arc<Self>, orchestrator: Arc<Orchestrator>) -> Result<Bytes, String> {
         let path = orchestrator
             .config_snapshot()
             .steamapps_path()
@@ -182,12 +184,12 @@ impl GamesCache {
                         .last_validated
                         .is_none_or(|validated| now.duration_since(validated) < ttl)
                     {
-                        return Ok(entry.games.clone());
+                        return Ok(entry.body.clone());
                     }
                     if library_signature(&path) == entry.signature {
-                        let games = entry.games.clone();
+                        let body = entry.body.clone();
                         inner.last_validated = Some(now);
-                        return Ok(games);
+                        return Ok(body);
                     }
                 }
                 inner.cached = None;
@@ -214,7 +216,7 @@ impl GamesCache {
                             inner.cached = Some(CacheEntry {
                                 path: cache_path,
                                 signature,
-                                games: games.clone(),
+                                body: games.clone(),
                                 created_at: Instant::now(),
                             });
                             inner.last_validated = Some(Instant::now());
@@ -229,7 +231,7 @@ impl GamesCache {
         loop {
             if let Some(outcome) = rx.borrow().clone() {
                 return match &*outcome {
-                    Ok(games) => Ok(games.clone()),
+                    Ok(body) => Ok(body.clone()),
                     Err(message) => Err(message.clone()),
                 };
             }

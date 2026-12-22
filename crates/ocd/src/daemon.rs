@@ -31,7 +31,7 @@ use tower::ServiceExt;
 
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_BLOCKING_THREADS: usize = 32;
-pub const MAX_CONCURRENT_SLOT_REQUESTS: usize = 8;
+pub const MAX_CONCURRENT_SLOT_REQUESTS: usize = 2;
 
 /// Debug-only pause used by tests to kill a daemon between the atomic config
 /// write and the in-memory apply. Compiled out of release builds.

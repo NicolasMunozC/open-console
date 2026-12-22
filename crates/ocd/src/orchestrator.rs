@@ -10,7 +10,8 @@ use crate::registry::{
     SessionRegistry, SessionState,
 };
 use crate::runtime::{
-    ConsoleStatus, PodmanRuntime, RuntimeError, DEFAULT_PROFILE_STOP_TIMEOUT_SECS,
+    ConsoleStatus, ContainerLifecycle, PodmanRuntime, RuntimeError,
+    DEFAULT_PROFILE_STOP_TIMEOUT_SECS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -143,14 +144,27 @@ pub enum RecheckOutcome {
     Vanished,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct RunningConsole {
     instance: String,
     mounted_profiles: BTreeSet<String>,
     contract_compatible: bool,
-    stopped: bool,
+    lifecycle: ContainerLifecycle,
     pending: bool,
     conflict: Option<String>,
+}
+
+impl Default for RunningConsole {
+    fn default() -> Self {
+        Self {
+            instance: String::new(),
+            mounted_profiles: BTreeSet::new(),
+            contract_compatible: false,
+            lifecycle: ContainerLifecycle::Unknown,
+            pending: false,
+            conflict: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -478,37 +492,44 @@ impl Orchestrator {
             .find(|entry| entry.index == console)
             .cloned()
             .ok_or(OrchestratorError::UnknownConsole { console })?;
-        let existing_entry = self.lock_state().running.get(&console).cloned();
-        if let Some(entry) = existing_entry {
-            if let Some(detail) = entry.conflict {
+        let tracked_entry = self.lock_state().running.get(&console).cloned();
+        let mut existing_entry = match tracked_entry {
+            Some(entry) => Some(entry),
+            // No tracked entry: inspect by name once so a late `podman run`
+            // that finished after a daemon restart is adopted by its labels
+            // instead of colliding in runtime.start as container_conflict.
+            None => self.adopt_running_console(console)?,
+        };
+        if let Some(entry) = &existing_entry {
+            if let Some(detail) = &entry.conflict {
                 return Err(OrchestratorError::Runtime(
                     RuntimeError::ContainerConflict {
                         console,
                         name: self.runtime().container_name(console),
-                        detail,
+                        detail: detail.clone(),
                     },
                 ));
             }
             if entry.pending {
                 return Err(OrchestratorError::ConsolePending { console });
             }
-            if entry.stopped && !entry.instance.is_empty() {
+        }
+        if existing_entry
+            .as_ref()
+            .is_some_and(|entry| entry.instance.is_empty())
+        {
+            existing_entry = self.adopt_running_console(console)?;
+        }
+        if let Some(entry) = existing_entry {
+            if entry.instance.is_empty() {
+                self.lock_state().running.remove(&console);
+            } else if entry.lifecycle == ContainerLifecycle::Stopped {
                 self.runtime().stop(console, &entry.instance)?;
                 self.lock_state().running.remove(&console);
                 self.remove_snapshot(console);
-            } else if entry.instance.is_empty() {
-                match self.adopt_running_console(console)? {
-                    Some(adopted) if adopted.stopped => {
-                        self.runtime().stop(console, &adopted.instance)?;
-                        self.lock_state().running.remove(&console);
-                        self.remove_snapshot(console);
-                    }
-                    Some(_) => return Err(OrchestratorError::ConsoleAlreadyRunning { console }),
-                    None => {
-                        self.lock_state().running.remove(&console);
-                    }
-                }
             } else {
+                // Running or unknown (stopping/removing/paused): never
+                // remove it mid-transition; start refuses as already running.
                 return Err(OrchestratorError::ConsoleAlreadyRunning { console });
             }
         }
@@ -526,7 +547,7 @@ impl Orchestrator {
                         instance: started.instance,
                         mounted_profiles: started.mounted_profiles.into_iter().collect(),
                         contract_compatible: true,
-                        stopped: false,
+                        lifecycle: ContainerLifecycle::Running,
                         pending: false,
                         conflict: None,
                     },
@@ -546,7 +567,7 @@ impl Orchestrator {
                                 instance: instance.clone(),
                                 mounted_profiles: mounted_profiles.iter().cloned().collect(),
                                 contract_compatible: true,
-                                stopped: false,
+                                lifecycle: ContainerLifecycle::Unknown,
                                 pending: false,
                                 conflict: None,
                             },
@@ -563,7 +584,7 @@ impl Orchestrator {
                                 instance: instance.clone(),
                                 mounted_profiles: mounted_profiles.iter().cloned().collect(),
                                 contract_compatible: true,
-                                stopped: false,
+                                lifecycle: ContainerLifecycle::Unknown,
                                 pending: true,
                                 conflict: None,
                             },
@@ -622,7 +643,10 @@ impl Orchestrator {
                     Some(entry)
                 }
             }
-            None => None,
+            // No tracked entry: inspect by name so a late container carrying
+            // our labels is adopted and stopped instead of returning 200 as
+            // a no-op.
+            None => self.adopt_running_console(console)?,
         };
         if matches!(state, SessionState::Idle) {
             let Some(entry) = entry else {
@@ -938,6 +962,27 @@ impl Orchestrator {
                 return Ok(RecheckOutcome::Vanished);
             }
         };
+        match entry.lifecycle {
+            ContainerLifecycle::Unknown => {
+                // Stopping/removing/paused/unknown: keep profiles held and
+                // wait for events/backoff to observe the container gone.
+                return Ok(RecheckOutcome::Unknown);
+            }
+            ContainerLifecycle::Stopped => {
+                // Definitely ended container: no profile can be active.
+                if was_active {
+                    let ticket = self.registry.begin_release(console)?;
+                    self.notify_state_observer();
+                    ticket.confirm_success()?;
+                } else if was_unknown {
+                    self.registry
+                        .resolve_unknown(console, None, LibraryAccess::Play)?;
+                }
+                self.remove_snapshot(console);
+                return Ok(RecheckOutcome::Idle);
+            }
+            ContainerLifecycle::Running => {}
+        }
         if was_idle_running {
             // Idle consoles only need their container inspected; the profile
             // helper is not running, so avoid the extra helpers/exec calls.
@@ -1092,7 +1137,7 @@ impl Orchestrator {
                                 instance,
                                 mounted_profiles: mounted_profiles.into_iter().collect(),
                                 contract_compatible: info.contract_compatible(),
-                                stopped: !info.running,
+                                lifecycle: info.lifecycle,
                                 pending: false,
                                 conflict: Some(detail),
                             },
@@ -1104,15 +1149,26 @@ impl Orchestrator {
                         instance: instance.clone(),
                         mounted_profiles: mounted_profiles.iter().cloned().collect(),
                         contract_compatible: info.contract_compatible(),
-                        stopped: !info.running,
+                        lifecycle: info.lifecycle,
                         pending: false,
                         conflict: None,
                     };
                     running.insert(console, entry);
-                    if !info.running {
-                        // Leftover stopped container: listed so start/stop can
-                        // remove it by id; no profile session is observed.
-                        continue;
+                    match info.lifecycle {
+                        ContainerLifecycle::Stopped => {
+                            // Definite leftover stopped container: listed so
+                            // start/stop can remove it by id; no profile
+                            // session is observed.
+                            continue;
+                        }
+                        ContainerLifecycle::Unknown => {
+                            // Stopping/removing/paused/unknown: keep the
+                            // console fail-closed and profiles held until the
+                            // container is gone (events/backoff recheck).
+                            unreadable.push(console);
+                            continue;
+                        }
+                        ContainerLifecycle::Running => {}
                     }
                     match self.runtime().status(console, &instance) {
                         Ok(status) => match classify_status(&status) {
@@ -1297,7 +1353,7 @@ impl Orchestrator {
                 .into_iter()
                 .collect(),
             contract_compatible: info.contract_compatible(),
-            stopped: !info.running,
+            lifecycle: info.lifecycle,
             pending: false,
             conflict: None,
         };

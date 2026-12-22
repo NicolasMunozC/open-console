@@ -239,6 +239,20 @@ impl FakePodman {
         }
     }
 
+    /// Set the container lifecycle reported by `container inspect` using the
+    /// real Podman `State.Status` values (`running`, `stopping`, `exited`,
+    /// `paused`, etc.).
+    pub fn set_container_status(&self, name: &str, status: &str) {
+        let dir = self.control.join("containers").join(name);
+        fs::create_dir_all(&dir).expect("create fake container for status");
+        fs::write(dir.join("status"), format!("{status}\n")).expect("write fake status");
+        if status == "running" {
+            fs::write(dir.join("running"), "1\n").expect("mark fake running");
+        } else {
+            let _ = fs::remove_file(dir.join("running"));
+        }
+    }
+
     pub fn add_container(&self, name: &str) {
         let console = name
             .strip_prefix("open-console-")
