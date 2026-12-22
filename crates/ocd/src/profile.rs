@@ -1,5 +1,6 @@
 use crate::config::{
-    homes_nested, resolved_home, validate_profile_id, validate_profile_name, Profile,
+    homes_nested, resolved_home, validate_profile_against_host, validate_profile_id,
+    validate_profile_name, Profile,
 };
 use crate::error::OcdError;
 use crate::store::update_config;
@@ -77,6 +78,7 @@ pub fn add_profile(
                 )));
             }
         }
+        validate_profile_against_host(config, id, home).map_err(OcdError::Failure)?;
         let profile = Profile {
             id: id.to_string(),
             name: name.to_string(),

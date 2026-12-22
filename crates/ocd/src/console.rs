@@ -12,8 +12,10 @@ pub const PORT_STEP: u32 = 100;
 pub const BLOCK_LOW_OFFSET: u32 = 5;
 pub const BLOCK_HIGH_OFFSET: u32 = 21;
 pub const MAX_PORT: u32 = 65535;
-/// Highest console index whose block (`base+21`) still fits in 65535.
-pub const MAX_CONSOLE_INDEX: u32 = (MAX_PORT - BLOCK_HIGH_OFFSET - FIRST_BASE_PORT) / PORT_STEP + 1;
+/// Fixed pool of consoles and host input groups `oc-console-1..8` (L16).
+pub const MAX_CONSOLES: u32 = 8;
+/// Highest console index; the fixed console pool is 1..=8.
+pub const MAX_CONSOLE_INDEX: u32 = MAX_CONSOLES;
 
 /// Base Sunshine port for console `index` (1-based). `None` past the limit.
 pub fn base_port(index: u32) -> Option<u16> {

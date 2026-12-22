@@ -24,6 +24,7 @@ fn test_config(profiles: &[&str], consoles: &[u32]) -> Config {
                 port: (49289 + 100 * (index - 1)) as u16,
             })
             .collect(),
+        library: Default::default(),
     }
 }
 

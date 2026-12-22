@@ -32,11 +32,24 @@ pub enum SessionState {
     Idle,
     Starting(HeldProfile),
     Active(HeldProfile),
-    Switching { old: HeldProfile, new: HeldProfile },
-    Stopping { held: Vec<HeldProfile> },
-    StopFailed { held: Vec<HeldProfile> },
+    Switching {
+        old: HeldProfile,
+        new: HeldProfile,
+    },
+    Stopping {
+        held: Vec<HeldProfile>,
+    },
+    StopFailed {
+        held: Vec<HeldProfile>,
+    },
     StartFailed(HeldProfile),
-    Blocked { held: Vec<HeldProfile> },
+    Blocked {
+        held: Vec<HeldProfile>,
+    },
+    /// The daemon knows a container exists but could not read its profile
+    /// status. Fail closed: the console is not idle and the library is
+    /// treated as held until a release confirms the container is gone.
+    Unknown,
 }
 
 impl SessionState {
@@ -50,6 +63,7 @@ impl SessionState {
             Self::Stopping { held } | Self::StopFailed { held } | Self::Blocked { held } => {
                 held.clone()
             }
+            Self::Unknown => Vec::new(),
         }
     }
 
@@ -64,8 +78,17 @@ impl SessionState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileState {
     Free,
-    InUse { console: u32 },
-    Conflict { consoles: Vec<u32> },
+    InUse {
+        console: u32,
+    },
+    Conflict {
+        consoles: Vec<u32>,
+    },
+    /// A console's status could not be read, so this profile might be held
+    /// by that console even though no holder is known.
+    Unknown {
+        console: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,8 +117,10 @@ pub enum RegistryError {
     ConsoleNotIdle { console: u32 },
     ConsoleNotActive { console: u32 },
     ProfileInUse { profile: String, console: u32 },
+    ProfileMayBeInUse { profile: String, console: u32 },
     LibraryInUse { console: u32 },
     StaleOperation { console: u32 },
+    ConsoleNotUnknown { console: u32 },
 }
 
 impl fmt::Display for RegistryError {
@@ -116,11 +141,18 @@ impl fmt::Display for RegistryError {
             Self::ProfileInUse { profile, console } => {
                 write!(f, "profile '{profile}' is in use by console {console}")
             }
+            Self::ProfileMayBeInUse { profile, console } => write!(
+                f,
+                "profile '{profile}' may be in use by console {console} (status unknown)"
+            ),
             Self::LibraryInUse { console } => {
                 write!(f, "library is in use by console {console}")
             }
             Self::StaleOperation { console } => {
                 write!(f, "operation on console {console} is no longer current")
+            }
+            Self::ConsoleNotUnknown { console } => {
+                write!(f, "console {console} is not in an unknown state")
             }
         }
     }
@@ -157,6 +189,16 @@ pub enum RebuildConflict {
         profile: String,
         others: Vec<u32>,
     },
+    UnreadableConsole {
+        console: u32,
+    },
+    InvalidLabel {
+        label: String,
+    },
+    InvalidContainerLabels {
+        console: u32,
+        detail: String,
+    },
 }
 
 impl fmt::Display for RebuildConflict {
@@ -185,6 +227,15 @@ impl fmt::Display for RebuildConflict {
                 f,
                 "update session for profile '{profile}' on console {console} conflicts with console(s) {others:?}"
             ),
+            Self::UnreadableConsole { console } => {
+                write!(f, "console {console} status could not be read")
+            }
+            Self::InvalidLabel { label } => {
+                write!(f, "console container has an invalid console label '{label}'")
+            }
+            Self::InvalidContainerLabels { console, detail } => {
+                write!(f, "console {console} container labels are invalid: {detail}")
+            }
         }
     }
 }
@@ -258,12 +309,24 @@ impl SessionRegistry {
                 holders.entry(held.profile).or_default().insert(console);
             }
         }
+        let unknown_consoles: Vec<u32> = inner
+            .sessions
+            .iter()
+            .filter(|(_, state)| matches!(state, SessionState::Unknown))
+            .map(|(console, _)| *console)
+            .collect();
         let profiles = inner
             .profiles
             .iter()
             .map(|profile| {
                 let state = match holders.get(profile) {
-                    None => ProfileState::Free,
+                    None if unknown_consoles.is_empty() => ProfileState::Free,
+                    None if unknown_consoles.len() == 1 => ProfileState::Unknown {
+                        console: unknown_consoles[0],
+                    },
+                    None => ProfileState::Conflict {
+                        consoles: unknown_consoles.clone(),
+                    },
                     Some(consoles) if consoles.len() == 1 => ProfileState::InUse {
                         console: *consoles.iter().next().expect("one console"),
                     },
@@ -403,11 +466,12 @@ impl SessionRegistry {
         if state.is_in_flight() {
             return Err(RegistryError::ConsoleBusy { console });
         }
-        let held = match state {
-            SessionState::Active(held) => vec![held],
-            SessionState::StopFailed { held } => held,
-            SessionState::StartFailed(held) => vec![held],
-            SessionState::Blocked { held } => held,
+        let (held, restore_unknown) = match state {
+            SessionState::Active(held) => (vec![held], false),
+            SessionState::StopFailed { held } => (held, false),
+            SessionState::StartFailed(held) => (vec![held], false),
+            SessionState::Blocked { held } => (held, false),
+            SessionState::Unknown => (Vec::new(), true),
             SessionState::Idle => return Err(RegistryError::ConsoleNotActive { console }),
             SessionState::Starting(_)
             | SessionState::Switching { .. }
@@ -423,6 +487,7 @@ impl SessionRegistry {
             registry: self.clone(),
             console,
             held,
+            restore_unknown,
             op_id,
             armed: true,
         })
@@ -438,9 +503,47 @@ impl SessionRegistry {
     /// in-flight reservations, and any ticket issued before the call becomes
     /// stale (`StaleOperation`).
     pub fn rebuild(&self, observed: Vec<ObservedSession>) -> Vec<RebuildConflict> {
+        self.rebuild_with_unreadable(observed, Vec::new())
+    }
+
+    /// Like [`rebuild`](Self::rebuild), but consoles whose status could not be
+    /// read are recorded as [`SessionState::Unknown`] instead of looking
+    /// free. They stay blocked and hold the library until a release confirms
+    /// their container is gone.
+    pub fn rebuild_with_unreadable(
+        &self,
+        observed: Vec<ObservedSession>,
+        unreadable: Vec<u32>,
+    ) -> Vec<RebuildConflict> {
+        self.rebuild_with_start_failed(observed, Vec::new(), unreadable)
+    }
+
+    /// Like [`rebuild_with_unreadable`](Self::rebuild_with_unreadable), but
+    /// sessions reported as interrupted picks / dead profile sessions are
+    /// restored as [`SessionState::StartFailed`] holding their profile.
+    pub fn rebuild_with_start_failed(
+        &self,
+        observed: Vec<ObservedSession>,
+        start_failed: Vec<ObservedSession>,
+        unreadable: Vec<u32>,
+    ) -> Vec<RebuildConflict> {
         let mut inner = self.lock();
-        let mut observed = observed;
-        observed.sort_by(|a, b| {
+        let mut unreadable = unreadable;
+        unreadable.sort_unstable();
+        unreadable.dedup();
+        let mut start_failed = start_failed;
+        start_failed.sort_by(|a, b| {
+            (a.console, a.profile.as_str(), a.access).cmp(&(
+                b.console,
+                b.profile.as_str(),
+                b.access,
+            ))
+        });
+        let interrupted_consoles: BTreeSet<u32> =
+            start_failed.iter().map(|obs| obs.console).collect();
+        let mut all = observed;
+        all.extend(start_failed);
+        all.sort_by(|a, b| {
             (a.console, a.profile.as_str(), a.access).cmp(&(
                 b.console,
                 b.profile.as_str(),
@@ -454,7 +557,7 @@ impl SessionRegistry {
         let mut conflicted_consoles: BTreeSet<u32> = BTreeSet::new();
 
         let mut console_counts: BTreeMap<u32, usize> = BTreeMap::new();
-        for obs in &observed {
+        for obs in &all {
             *console_counts.entry(obs.console).or_insert(0) += 1;
         }
         for (&console, &count) in &console_counts {
@@ -464,7 +567,7 @@ impl SessionRegistry {
             }
         }
 
-        for obs in &observed {
+        for obs in &all {
             if !inner.consoles.contains(&obs.console) {
                 conflicts.push(RebuildConflict::UnknownConsole {
                     console: obs.console,
@@ -482,7 +585,7 @@ impl SessionRegistry {
         }
 
         let mut profile_consoles: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
-        for obs in &observed {
+        for obs in &all {
             profile_consoles
                 .entry(obs.profile.as_str())
                 .or_default()
@@ -499,13 +602,13 @@ impl SessionRegistry {
             }
         }
 
-        if observed.len() > 1 {
-            for (index, obs) in observed.iter().enumerate() {
+        if all.len() > 1 {
+            for (index, obs) in all.iter().enumerate() {
                 if obs.access != LibraryAccess::Update {
                     continue;
                 }
                 let mut others = BTreeSet::new();
-                for (other_index, other) in observed.iter().enumerate() {
+                for (other_index, other) in all.iter().enumerate() {
                     if other_index != index && other.console != obs.console {
                         others.insert(other.console);
                     }
@@ -524,7 +627,7 @@ impl SessionRegistry {
         }
 
         let mut per_console: BTreeMap<u32, Vec<HeldProfile>> = BTreeMap::new();
-        for obs in &observed {
+        for obs in &all {
             let held = HeldProfile {
                 profile: obs.profile.clone(),
                 access: obs.access,
@@ -542,16 +645,121 @@ impl SessionRegistry {
                 inner
                     .sessions
                     .insert(console, SessionState::Blocked { held });
+            } else if interrupted_consoles.contains(&console) {
+                inner
+                    .sessions
+                    .insert(console, SessionState::StartFailed(held.remove(0)));
             } else {
                 inner
                     .sessions
                     .insert(console, SessionState::Active(held.remove(0)));
             }
         }
+        for &console in &unreadable {
+            conflicts.push(RebuildConflict::UnreadableConsole { console });
+            if inner.sessions.contains_key(&console) {
+                // Both an observed session and an unreadable status for the
+                // same console: keep it fail closed as Unknown.
+                conflicts.push(RebuildConflict::DuplicateConsole { console });
+            }
+            inner.sessions.insert(console, SessionState::Unknown);
+        }
 
         conflicts.sort();
         conflicts.dedup();
         conflicts
+    }
+    /// Resolve an `Unknown` console after a later, conclusive status read.
+    /// `profile = None` means the console is conclusively idle; conflicts are
+    /// refused and leave the console `Unknown` (fail closed).
+    pub fn resolve_unknown(
+        &self,
+        console: u32,
+        profile: Option<&str>,
+        access: LibraryAccess,
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        if !inner.consoles.contains(&console) {
+            return Err(RegistryError::UnknownConsole { console });
+        }
+        let state = inner
+            .sessions
+            .get(&console)
+            .cloned()
+            .unwrap_or(SessionState::Idle);
+        if !matches!(state, SessionState::Unknown) {
+            return Err(RegistryError::ConsoleNotUnknown { console });
+        }
+        match profile {
+            None => {
+                inner.sessions.remove(&console);
+                Ok(())
+            }
+            Some(profile) => {
+                if !inner.profiles.contains(profile) {
+                    return Err(RegistryError::UnknownProfile {
+                        profile: profile.to_string(),
+                    });
+                }
+                check_profile_against_known(&inner, profile, Some(console))?;
+                check_access_against_known(&inner, console, access)?;
+                inner.sessions.insert(
+                    console,
+                    SessionState::Active(HeldProfile {
+                        profile: profile.to_string(),
+                        access,
+                    }),
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Map a conclusive status with a named profile that is not running
+    /// (interrupted pick or dead profile session) to `StartFailed`, keeping
+    /// the profile held until release. Works from `Unknown` and `Active`.
+    pub fn apply_interrupted_pick(
+        &self,
+        console: u32,
+        profile: &str,
+        access: LibraryAccess,
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.lock();
+        if !inner.consoles.contains(&console) {
+            return Err(RegistryError::UnknownConsole { console });
+        }
+        if !inner.profiles.contains(profile) {
+            return Err(RegistryError::UnknownProfile {
+                profile: profile.to_string(),
+            });
+        }
+        let state = inner
+            .sessions
+            .get(&console)
+            .cloned()
+            .unwrap_or(SessionState::Idle);
+        match state {
+            SessionState::Unknown => {
+                check_profile_against_known(&inner, profile, Some(console))?;
+                check_access_against_known(&inner, console, access)?;
+                inner.sessions.insert(
+                    console,
+                    SessionState::StartFailed(HeldProfile {
+                        profile: profile.to_string(),
+                        access,
+                    }),
+                );
+                Ok(())
+            }
+            SessionState::Active(held) if held.profile == profile => {
+                inner
+                    .sessions
+                    .insert(console, SessionState::StartFailed(held));
+                Ok(())
+            }
+            SessionState::StartFailed(held) if held.profile == profile => Ok(()),
+            _ => Err(RegistryError::ConsoleNotActive { console }),
+        }
     }
 }
 
@@ -560,6 +768,17 @@ fn check_profile_available(
     profile: &str,
     ignore_console: Option<u32>,
 ) -> Result<(), RegistryError> {
+    for (&console, state) in &inner.sessions {
+        if Some(console) == ignore_console {
+            continue;
+        }
+        if matches!(state, SessionState::Unknown) {
+            return Err(RegistryError::ProfileMayBeInUse {
+                profile: profile.to_string(),
+                console,
+            });
+        }
+    }
     for (&console, state) in &inner.sessions {
         if Some(console) == ignore_console {
             continue;
@@ -578,11 +797,38 @@ fn check_profile_available(
     Ok(())
 }
 
-fn check_access(inner: &Inner, console: u32, access: LibraryAccess) -> Result<(), RegistryError> {
+fn check_profile_against_known(
+    inner: &Inner,
+    profile: &str,
+    ignore_console: Option<u32>,
+) -> Result<(), RegistryError> {
+    for (&console, state) in &inner.sessions {
+        if Some(console) == ignore_console || matches!(state, SessionState::Unknown) {
+            continue;
+        }
+        if state
+            .held_profiles()
+            .iter()
+            .any(|held| held.profile == profile)
+        {
+            return Err(RegistryError::ProfileInUse {
+                profile: profile.to_string(),
+                console,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_access_against_known(
+    inner: &Inner,
+    console: u32,
+    access: LibraryAccess,
+) -> Result<(), RegistryError> {
     match access {
         LibraryAccess::Update => {
             for (&other_console, state) in &inner.sessions {
-                if other_console == console {
+                if other_console == console || matches!(state, SessionState::Unknown) {
                     continue;
                 }
                 if !state.held_profiles().is_empty() {
@@ -594,13 +840,48 @@ fn check_access(inner: &Inner, console: u32, access: LibraryAccess) -> Result<()
         }
         LibraryAccess::Play => {
             for (&other_console, state) in &inner.sessions {
-                if other_console == console {
+                if other_console == console || matches!(state, SessionState::Unknown) {
                     continue;
                 }
                 if state
                     .held_profiles()
                     .iter()
                     .any(|held| held.access == LibraryAccess::Update)
+                {
+                    return Err(RegistryError::LibraryInUse {
+                        console: other_console,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_access(inner: &Inner, console: u32, access: LibraryAccess) -> Result<(), RegistryError> {
+    match access {
+        LibraryAccess::Update => {
+            for (&other_console, state) in &inner.sessions {
+                if other_console == console {
+                    continue;
+                }
+                if !state.held_profiles().is_empty() || matches!(state, SessionState::Unknown) {
+                    return Err(RegistryError::LibraryInUse {
+                        console: other_console,
+                    });
+                }
+            }
+        }
+        LibraryAccess::Play => {
+            for (&other_console, state) in &inner.sessions {
+                if other_console == console {
+                    continue;
+                }
+                if matches!(state, SessionState::Unknown)
+                    || state
+                        .held_profiles()
+                        .iter()
+                        .any(|held| held.access == LibraryAccess::Update)
                 {
                     return Err(RegistryError::LibraryInUse {
                         console: other_console,
@@ -743,6 +1024,7 @@ pub struct ReleaseTicket {
     registry: SessionRegistry,
     console: u32,
     held: Vec<HeldProfile>,
+    restore_unknown: bool,
     op_id: u64,
     armed: bool,
 }
@@ -759,9 +1041,12 @@ impl ReleaseTicket {
     /// Confirm that the stop failed. The reservation stays held in a visible
     /// `StopFailed` state from which release can be retried.
     pub fn confirm_failure(mut self) -> Result<(), RegistryError> {
-        let result =
-            self.registry
-                .finish_release_failure(self.console, self.held.clone(), self.op_id);
+        let result = self.registry.finish_release_failure(
+            self.console,
+            self.held.clone(),
+            self.restore_unknown,
+            self.op_id,
+        );
         self.armed = false;
         result
     }
@@ -772,8 +1057,12 @@ impl Drop for ReleaseTicket {
         if !self.armed {
             return;
         }
-        let failed = SessionState::StopFailed {
-            held: self.held.clone(),
+        let failed = if self.restore_unknown {
+            SessionState::Unknown
+        } else {
+            SessionState::StopFailed {
+                held: self.held.clone(),
+            }
         };
         let mut inner = self.registry.lock();
         inner.abandon_op(self.console, self.op_id, failed);
@@ -880,13 +1169,17 @@ impl SessionRegistry {
         &self,
         console: u32,
         held: Vec<HeldProfile>,
+        restore_unknown: bool,
         op_id: u64,
     ) -> Result<(), RegistryError> {
         let mut inner = self.lock();
         inner.complete_op(console, op_id)?;
-        inner
-            .sessions
-            .insert(console, SessionState::StopFailed { held });
+        let state = if restore_unknown {
+            SessionState::Unknown
+        } else {
+            SessionState::StopFailed { held }
+        };
+        inner.sessions.insert(console, state);
         Ok(())
     }
 }

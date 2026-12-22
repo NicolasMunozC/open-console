@@ -18,6 +18,187 @@ pub struct Config {
     pub profiles: Vec<Profile>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub consoles: Vec<Console>,
+    #[serde(skip_serializing_if = "LibraryConfig::is_empty")]
+    pub library: LibraryConfig,
+}
+
+/// Optional `[library]` section. The Steam library is only ever mounted
+/// read-only into consoles; `ocd` never writes to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LibraryConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steamapps: Option<PathBuf>,
+}
+
+impl LibraryConfig {
+    pub fn is_empty(&self) -> bool {
+        self.steamapps.is_none()
+    }
+}
+
+/// Default Steam `steamapps` directory for a given home directory.
+pub fn default_steamapps_dir_for_home(home: &Path) -> PathBuf {
+    home.join(".local")
+        .join("share")
+        .join("Steam")
+        .join("steamapps")
+}
+
+/// The ocd data directory from the environment: `$XDG_DATA_HOME/open-console`
+/// when `XDG_DATA_HOME` is absolute, otherwise `<HOME>/.local/share/open-console`.
+pub fn data_dir_from_env() -> Result<PathBuf, OcdError> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        let path = PathBuf::from(&xdg);
+        if !xdg.is_empty() && path.is_absolute() {
+            return Ok(path.join(CONFIG_DIR_NAME));
+        }
+    }
+    match std::env::var_os("HOME") {
+        Some(home) if !home.is_empty() => Ok(PathBuf::from(home)
+            .join(".local/share")
+            .join(CONFIG_DIR_NAME)),
+        _ => Err(OcdError::failure(
+            "cannot determine data directory: set XDG_DATA_HOME or HOME",
+        )),
+    }
+}
+
+/// The user's HOME directory from the environment.
+pub fn user_home_from_env() -> Option<PathBuf> {
+    match std::env::var_os("HOME") {
+        Some(home) if !home.is_empty() => Some(PathBuf::from(home)),
+        _ => None,
+    }
+}
+
+/// True when two resolved paths are equal or one contains the other in either
+/// direction.
+pub(crate) fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+fn validate_layout_paths(
+    profiles: &[(&str, &Path)],
+    user_home: Option<&Path>,
+    data_dir: Option<&Path>,
+    library: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> Result<(), String> {
+    let resolved_user_home = user_home.map(resolved_home);
+    let resolved_data = data_dir.map(resolved_home);
+    let resolved_library = library.map(resolved_home);
+    let resolved_config = config_dir.map(resolved_home);
+    for (id, home) in profiles {
+        let resolved = resolved_home(home);
+        if let Some(user_home) = &resolved_user_home {
+            if resolved == *user_home || user_home.starts_with(&resolved) {
+                return Err(format!(
+                    "profile '{id}' home '{}' must not be the user HOME '{}' or contain it",
+                    resolved.display(),
+                    user_home.display()
+                ));
+            }
+        }
+        if let Some(library) = &resolved_library {
+            if paths_overlap(&resolved, library) {
+                return Err(format!(
+                    "profile '{id}' home '{}' overlaps the Steam library '{}'",
+                    resolved.display(),
+                    library.display()
+                ));
+            }
+        }
+        if let Some(data) = &resolved_data {
+            if paths_overlap(&resolved, data) {
+                return Err(format!(
+                    "profile '{id}' home '{}' overlaps the ocd data directory '{}'",
+                    resolved.display(),
+                    data.display()
+                ));
+            }
+        }
+        if let Some(config) = &resolved_config {
+            if paths_overlap(&resolved, config) {
+                return Err(format!(
+                    "profile '{id}' home '{}' overlaps the ocd config directory '{}'",
+                    resolved.display(),
+                    config.display()
+                ));
+            }
+        }
+    }
+    if let (Some(library), Some(data)) = (&resolved_library, &resolved_data) {
+        if paths_overlap(library, data) {
+            return Err(format!(
+                "Steam library '{}' overlaps the ocd data directory '{}'",
+                library.display(),
+                data.display()
+            ));
+        }
+    }
+    if let (Some(library), Some(config)) = (&resolved_library, &resolved_config) {
+        if paths_overlap(library, config) {
+            return Err(format!(
+                "Steam library '{}' overlaps the ocd config directory '{}'",
+                library.display(),
+                config.display()
+            ));
+        }
+    }
+    if let (Some(data), Some(config)) = (&resolved_data, &resolved_config) {
+        if paths_overlap(data, config) {
+            return Err(format!(
+                "ocd data directory '{}' overlaps the ocd config directory '{}'",
+                data.display(),
+                config.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a candidate profile home against the user's HOME, the configured
+/// library and the ocd data directory.
+pub(crate) fn validate_profile_against_host(
+    config: &Config,
+    id: &str,
+    home: &Path,
+) -> Result<(), String> {
+    let user_home = user_home_from_env();
+    let data_dir = data_dir_from_env().ok();
+    let library = config.steamapps_path().ok();
+    let config_dir = config_dir_from_env().ok();
+    validate_layout_paths(
+        &[(id, home)],
+        user_home.as_deref(),
+        data_dir.as_deref(),
+        library.as_deref(),
+        config_dir.as_deref(),
+    )
+}
+
+impl Config {
+    /// Effective Steam `steamapps` directory: the configured absolute path
+    /// or `<HOME>/.local/share/Steam/steamapps`.
+    pub fn steamapps_path(&self) -> Result<PathBuf, OcdError> {
+        if let Some(path) = &self.library.steamapps {
+            return Ok(path.clone());
+        }
+        match std::env::var_os("HOME") {
+            Some(home) if !home.is_empty() => Ok(default_steamapps_dir_for_home(Path::new(&home))),
+            _ => Err(OcdError::failure(
+                "cannot determine the default Steam library: set HOME or [library] steamapps",
+            )),
+        }
+    }
+
+    pub fn steamapps_path_for_home(&self, home: &Path) -> PathBuf {
+        self.library
+            .steamapps
+            .clone()
+            .unwrap_or_else(|| default_steamapps_dir_for_home(home))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +219,17 @@ pub struct Console {
 
 impl Config {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(path) = &self.library.steamapps {
+            if path.as_os_str().is_empty() {
+                return Err("library steamapps must not be empty".to_string());
+            }
+            if !path.is_absolute() {
+                return Err(format!(
+                    "library steamapps must be absolute: '{}'",
+                    path.display()
+                ));
+            }
+        }
         let mut ids: HashSet<&str> = HashSet::new();
         let mut homes: Vec<(&str, PathBuf)> = Vec::new();
         for profile in &self.profiles {
@@ -76,6 +268,23 @@ impl Config {
             }
             homes.push((profile.id.as_str(), key));
         }
+
+        let layout_profiles: Vec<(&str, &Path)> = self
+            .profiles
+            .iter()
+            .map(|profile| (profile.id.as_str(), profile.home.as_path()))
+            .collect();
+        let user_home = user_home_from_env();
+        let data_dir = data_dir_from_env().ok();
+        let library = self.steamapps_path().ok();
+        let config_dir = config_dir_from_env().ok();
+        validate_layout_paths(
+            &layout_profiles,
+            user_home.as_deref(),
+            data_dir.as_deref(),
+            library.as_deref(),
+            config_dir.as_deref(),
+        )?;
 
         let mut indexes: HashSet<u32> = HashSet::new();
         let mut ports: HashSet<u16> = HashSet::new();

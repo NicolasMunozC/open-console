@@ -29,18 +29,24 @@ port = 49289
 index = 2
 name = "Living room"
 port = 49389
+
+[library]
+steamapps = "/home/example/.local/share/Steam/steamapps"
 ```
 
 - `profiles`: registered in place. A profile is an existing directory used as the sandbox `HOME`; `ocd` never copies, moves or writes to it.
-  - `id`: 1–32 characters of `a-z`, `0-9`, `-` or `_`, starting with a letter or digit. Ids are used later as container and path components.
+  - `id`: must match `[a-z0-9][a-z0-9_-]{0,31}` (1–32 characters; first character `a-z` or `0-9`, the rest `a-z`, `0-9`, `_` or `-`). Ids are used later as container and path components; the in-container helper applies the same rule.
   - `name`: non-empty, no control characters.
   - `home`: absolute path. `profile add` requires it to exist as a directory. The same canonical directory cannot be used by two profiles, and profile homes must not be nested inside one another; both rules apply on load and in `profile add`.
-- `consoles`: one entry per console.
-  - `index`: console number, 1–163.
+  - Resolved profile homes (symlinks resolved) must not equal or contain the user's `HOME`, and must not overlap the effective Steam library, the `ocd` data directory (`$XDG_DATA_HOME/open-console` or `~/.local/share/open-console`) or the `ocd` config directory (`$XDG_CONFIG_HOME/open-console` or `~/.config/open-console`) in either direction (equal, inside or containing). The library, data directory and config directory must not overlap each other either. These checks run on load, in `profile add`, and again right before starting a console.
+  - If a registered profile home is missing at start time, that profile is simply not mounted and the console records the mounted profile ids in its container label. Picking a profile that was not mounted at console start is refused with a "restart the console" error (even if its home later returns); the other mounted profiles still work. Profiles mounted at start whose home later disappears also fail with a clear error on pick.
+- `consoles`: one entry per console. The fixed console pool is 1–8 (L16), one per host input group `oc-console-1..8`.
+  - `index`: console number, 1–8.
   - `name`: non-empty, no control characters. Defaults to `Open Console <index>`.
   - `port`: stored Sunshine base port. Assigned once at creation and used as stored; `ocd` never recalculates it. Removing or adding other consoles never changes it.
+- `library`: optional. `steamapps`: absolute path to the PC's Steam `steamapps` directory; defaults to `~/.local/share/Steam/steamapps`. `ocd` only mounts this directory read-only into consoles (`/run/oc-library:ro`) and never writes there.
 
-Unknown fields, duplicate profile ids, duplicate console indexes, duplicate or overlapping console port blocks, equal or nested profile homes and invalid values are all rejected on load with an `ocd: invalid config <path>: ...` message. An invalid file is never overwritten.
+Unknown fields, duplicate profile ids, duplicate console indexes, duplicate or overlapping console port blocks, equal or nested or host-overlapping profile homes and invalid values are all rejected on load with an `ocd: invalid config <path>: ...` message. An invalid file is never overwritten.
 
 ## Port allocation
 
@@ -49,8 +55,11 @@ Console `n` uses base port `49289 + 100 * (n - 1)` (49289, 49389, …). One Suns
 - Creation picks the lowest index not already in the config whose block is free on the host. A busy block is skipped and its index and busy port are reported on stderr.
 - A port counts as busy when a TCP listener or a bound UDP socket uses it. On Linux this is read from `/proc/net/tcp`, `/proc/net/tcp6`, `/proc/net/udp` and `/proc/net/udp6`; an unrelated outbound TCP connection that happens to use an ephemeral port inside the block does not mark the block busy.
 - The config lock is held during the host port probe, so the probe and the config update are one serialized step.
-- `base+21` must stay within 65535, so the highest index is 163 (base 65489, block 65484–65510). When no index is left the command fails with a clear error.
+- Consoles are limited to the fixed pool of 8 (indexes 1–8, bases 49289–49989; the highest block ends at 50010, well within 65535). When no index is left the command fails with a clear error. Starting a console also rechecks its whole block on the host and names the busy port if it cannot start.
 - Stored ports are trusted on load; the formula is only used when creating a new console. Reusing a deleted console's index is harmless because each console later keeps its own Sunshine identity.
+- The Sunshine web UI port (`base+1/tcp`) is published on `127.0.0.1` only; the other published ports use the console block as before.
+- Console containers carry labels for the console index, a random instance id, the profiles mounted at start and a separate container-contract version (`open-console.contract`). The package version label is informational. A contract mismatch only refuses new picks with a "restart the console" error; stop, release and recheck still work after an `ocd` upgrade. A stopped leftover container with our labels is removed by id on start or stop; a foreign container with the same name is refused untouched.
+- `ocd` computes the container input group id (`OC_SLOT_GID`) from the host group `oc-console-<n>` in `/etc/group`, the user's uid/primary gid from `/etc/passwd` (falling back to `id -un`, `id -u`, `id -g` when there is no passwd entry) and all their `/etc/subgid` ranges (matched by user name or numeric uid). It follows the host mapping of `podman run --userns=keep-id --user 0`: host subgid gids at offset `O` in the concatenated ranges (file order) map to container gid `O` when `O < primary_gid`, and to `O + 1` when `O >= primary_gid` (the primary gid occupies the container gid slot at `primary_gid`). A host group equal to the primary gid is refused. See `images/console/host/README.md`; the host setup installs the groups once.
 
 ## Writes, locking and permissions
 

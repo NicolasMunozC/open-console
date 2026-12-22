@@ -120,11 +120,11 @@ fn add_console_exhaustion_reports_all_busy_blocks_and_does_not_write_config() {
     assert_eq!(
         err,
         OcdError::Failure(
-            "cannot create console: no free console index left (indexes 1..=163 are used or their port block is busy)"
+            "cannot create console: no free console index left (indexes 1..=8 are used or their port block is busy)"
                 .to_string()
         )
     );
-    assert_eq!(skipped.len(), 163);
+    assert_eq!(skipped.len(), 8);
     assert_eq!(
         skipped.first(),
         Some(&SkippedBlock {
@@ -135,8 +135,8 @@ fn add_console_exhaustion_reports_all_busy_blocks_and_does_not_write_config() {
     assert_eq!(
         skipped.last(),
         Some(&SkippedBlock {
-            index: 163,
-            port: 65489
+            index: 8,
+            port: 49989
         })
     );
     assert!(!env.config_path().exists());
@@ -154,12 +154,12 @@ fn add_console_exhaustion_leaves_existing_config_byte_identical() {
     assert_eq!(
         err,
         OcdError::Failure(
-            "cannot create console: no free console index left (indexes 1..=163 are used or their port block is busy)"
+            "cannot create console: no free console index left (indexes 1..=8 are used or their port block is busy)"
                 .to_string()
         )
     );
     assert_eq!(first.index, 1);
-    assert_eq!(skipped.len(), 162);
+    assert_eq!(skipped.len(), 7);
     assert_eq!(
         skipped.first(),
         Some(&SkippedBlock {

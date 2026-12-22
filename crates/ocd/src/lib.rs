@@ -4,21 +4,24 @@ mod cli;
 mod config;
 mod console;
 mod error;
+mod library;
 mod profile;
 mod registry;
 mod store;
 
 pub use cli::{run_cli, USAGE};
 pub use config::{
-    config_dir_from_env, config_path_from_env, load_config, Config, Console, Profile,
-    CONFIG_DIR_NAME, CONFIG_FILE_NAME,
+    config_dir_from_env, config_path_from_env, data_dir_from_env, default_steamapps_dir_for_home,
+    load_config, serialize_config, user_home_from_env, validate_profile_id, Config, Console,
+    LibraryConfig, Profile, CONFIG_DIR_NAME, CONFIG_FILE_NAME,
 };
 pub use console::{
     add_console, base_port, block_for_base, port_block_fits, remove_console, PortProbe,
     SkippedBlock, SystemPortProbe, BLOCK_HIGH_OFFSET, BLOCK_LOW_OFFSET, FIRST_BASE_PORT,
-    MAX_CONSOLE_INDEX, MAX_PORT, PORT_STEP,
+    MAX_CONSOLES, MAX_CONSOLE_INDEX, MAX_PORT, PORT_STEP,
 };
 pub use error::OcdError;
+pub use library::{LibraryChangeWarning, LibrarySnapshot, LibraryWarning};
 pub use profile::{add_profile, AddedProfile};
 pub use registry::{
     HeldProfile, LibraryAccess, ObservedSession, PickTicket, ProfileSnapshot, ProfileState,

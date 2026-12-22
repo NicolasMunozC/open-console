@@ -80,7 +80,9 @@ impl TestEnv {
 
     fn ocd_with_xdg(&self, args: &[&str], xdg: Option<&Path>) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocd"));
-        cmd.args(args).env("HOME", &self.home);
+        cmd.args(args)
+            .env("HOME", &self.home)
+            .env_remove("XDG_DATA_HOME");
         match xdg {
             Some(path) => cmd.env("XDG_CONFIG_HOME", path),
             None => cmd.env_remove("XDG_CONFIG_HOME"),
@@ -95,4 +97,121 @@ pub fn stdout(out: &Output) -> String {
 
 pub fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// A fake `podman` executable in a temp directory. It records every
+/// invocation (one argument per line between BEGIN/END) and is driven by
+/// files under `control/`. It never touches the real podman or host state.
+pub struct FakePodman {
+    pub control: PathBuf,
+    pub log: PathBuf,
+    pub script: PathBuf,
+}
+
+impl FakePodman {
+    pub fn new(root: &Path) -> Self {
+        let dir = root.join("fake-podman");
+        let control = dir.join("control");
+        fs::create_dir_all(control.join("containers")).expect("create fake podman control");
+        let log = dir.join("argv.log");
+        let script = dir.join("podman");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("fake-podman.sh");
+        std::os::unix::fs::symlink(&fixture, &script).expect("symlink fake podman fixture");
+        Self {
+            control,
+            log,
+            script,
+        }
+    }
+
+    pub fn set(&self, name: &str, value: &str) {
+        fs::write(self.control.join(name), value).expect("set fake control");
+    }
+
+    pub fn clear(&self, name: &str) {
+        let _ = fs::remove_file(self.control.join(name));
+    }
+
+    pub fn clear_log(&self) {
+        let _ = fs::remove_file(&self.log);
+    }
+
+    pub fn create_container(&self, name: &str, id: &str, labels: &[(&str, &str)]) {
+        let dir = self.control.join("containers").join(name);
+        let labels_dir = dir.join("labels");
+        fs::create_dir_all(&labels_dir).expect("create fake container");
+        fs::write(dir.join("running"), "1\n").expect("mark fake container");
+        fs::write(dir.join("id"), id).expect("write fake container id");
+        for (key, value) in labels {
+            fs::write(labels_dir.join(key), value).expect("write fake label");
+        }
+    }
+
+    pub fn create_stopped_container(&self, name: &str, id: &str, labels: &[(&str, &str)]) {
+        let dir = self.control.join("containers").join(name);
+        let labels_dir = dir.join("labels");
+        fs::create_dir_all(&labels_dir).expect("create fake stopped container");
+        fs::write(dir.join("id"), id).expect("write fake stopped container id");
+        for (key, value) in labels {
+            fs::write(labels_dir.join(key), value).expect("write fake label");
+        }
+    }
+
+    pub fn add_container(&self, name: &str) {
+        let console = name
+            .strip_prefix("open-console-")
+            .and_then(|suffix| suffix.parse::<u32>().ok())
+            .unwrap_or(1);
+        let console_value = console.to_string();
+        let version = env!("CARGO_PKG_VERSION");
+        let id = format!("id-{name}");
+        self.create_container(
+            name,
+            &id,
+            &[
+                ("open-console.console", &console_value),
+                ("open-console.version", version),
+                ("open-console.profiles", "a,b"),
+                ("open-console.instance", "inst-test"),
+                ("open-console.contract", "1"),
+            ],
+        );
+    }
+
+    pub fn remove_container(&self, name: &str) {
+        let dir = self.control.join("containers").join(name);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    pub fn status_file(&self, name: &str, json: &str) {
+        self.set(&format!("status-{name}.json"), json);
+    }
+
+    pub fn invocations(&self) -> Vec<Vec<String>> {
+        let text = match fs::read_to_string(&self.log) {
+            Ok(text) => text,
+            Err(_) => return Vec::new(),
+        };
+        let mut calls = Vec::new();
+        let mut current: Option<Vec<String>> = None;
+        for line in text.lines() {
+            match line {
+                "BEGIN" => current = Some(Vec::new()),
+                "END" => {
+                    if let Some(call) = current.take() {
+                        calls.push(call);
+                    }
+                }
+                arg => {
+                    if let Some(call) = current.as_mut() {
+                        call.push(arg.to_string());
+                    }
+                }
+            }
+        }
+        calls
+    }
 }

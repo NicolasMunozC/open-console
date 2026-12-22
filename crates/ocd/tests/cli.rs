@@ -510,7 +510,7 @@ fn parse_added_console(out: &std::process::Output) -> (u32, u16, String) {
     let (port, rest) = rest.split_once("): ").expect("name");
     let index: u32 = index.parse().expect("index");
     let port: u16 = port.parse().expect("port");
-    assert!((1..=163).contains(&index), "index out of range: {index}");
+    assert!((1..=8).contains(&index), "index out of range: {index}");
     assert_eq!(port as u32, 49289 + 100 * (index - 1));
     assert!(text.ends_with('\n'));
     for skip_line in stderr(out).lines() {
@@ -552,7 +552,7 @@ fn console_add_uses_first_free_index_and_default_or_given_name() {
 fn console_add_exhaustion_is_clear_and_leaves_config_unchanged() {
     let env = TestEnv::new();
     let mut config = String::new();
-    for index in 1..=163u32 {
+    for index in 1..=8u32 {
         let port = 49289 + 100 * (index - 1);
         config.push_str(&format!(
             "[[consoles]]\nindex = {index}\nname = \"Open Console {index}\"\nport = {port}\n\n"
@@ -565,7 +565,7 @@ fn console_add_exhaustion_is_clear_and_leaves_config_unchanged() {
     assert!(out.stdout.is_empty());
     assert_eq!(
         stderr(&out),
-        "ocd: cannot create console: no free console index left (indexes 1..=163 are used or their port block is busy)\n"
+        "ocd: cannot create console: no free console index left (indexes 1..=8 are used or their port block is busy)\n"
     );
     assert_eq!(fs::read(env.config_path()).unwrap(), before);
 }
