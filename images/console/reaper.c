@@ -72,10 +72,11 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (w == pid) {
-            while (waitpid(-1, &status, WNOHANG) > 0) {
+            int main_status = status;
+            while (waitpid(-1, NULL, WNOHANG) > 0) {
             }
-            if (WIFEXITED(status)) _exit(WEXITSTATUS(status));
-            if (WIFSIGNALED(status)) _exit(128 + WTERMSIG(status));
+            if (WIFEXITED(main_status)) _exit(WEXITSTATUS(main_status));
+            if (WIFSIGNALED(main_status)) _exit(128 + WTERMSIG(main_status));
             _exit(0);
         }
     }

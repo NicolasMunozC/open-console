@@ -115,7 +115,14 @@ session_pid1=""
 broker_supervisor=""
 stop_requested=0
 stop_console() {
+    if [ "$stop_requested" = 1 ]; then return; fi
     stop_requested=1
+    trap '' TERM INT
+    # Close the active profile and ask Steam to shut down first. The helper
+    # lock wait and whole call are bounded; if the lock is held or the helper
+    # fails, continue and end the console anyway.
+    OC_LOCK_WAIT=2 timeout --kill-after=2 25 \
+        /usr/local/bin/oc-profile stop --timeout 20 </dev/null >/dev/null 2>&1 || true
     if [ -n "$session_pid1" ]; then kill -TERM "$session_pid1" 2>/dev/null || true; fi
     if [ -n "$session_outer" ]; then kill -TERM "$session_outer" 2>/dev/null || true; fi
     if [ -n "$broker_supervisor" ]; then kill -TERM "$broker_supervisor" 2>/dev/null || true; fi

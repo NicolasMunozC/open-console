@@ -515,7 +515,7 @@ EOF
     sink=""
     for c in $(pgrep -P "$p"); do
         cmd=$(tr "\0" " " < "/proc/$c/cmdline" 2>/dev/null || true)
-        case "$cmd" in *oc-log-cap.sh*) sink=$c ;; esac
+        case "$cmd" in *oc-log-cap*) sink=$c ;; esac
     done
     [ -n "$sink" ] || { echo "no logger child"; kill -TERM "$p" 2>/dev/null; wait "$p"; exit 1; }
     before=$(cat "$d/progress")
@@ -537,6 +537,92 @@ EOF
     rm -rf "$d"
 '
 pass "live service log stays capped, logger death does not block, no orphans"
+
+# C log helper: a live line is visible within 1 s (one error line stays in a
+# non-empty log while the service runs) and the last line survives a stop.
+run_ok "$C1" sh -euc '
+    d=/tmp/oc-cap-live2-$$
+    mkdir -p "$d"
+    /usr/local/lib/oc-supervise.sh --log "$d/svc.log" --max-bytes 4096 \
+        --initial-delay 0.05 --max-delay 0.2 -- \
+        sh -c "echo first-line-visible; sleep 0.15; echo last-line-marker; sleep 3600" &
+    p=$!
+    seen=0
+    for _ in $(seq 1 100); do
+        if [ -s "$d/svc.log" ] && grep -qx "first-line-visible" "$d/svc.log" 2>/dev/null; then
+            seen=1
+            break
+        fi
+        sleep 0.01
+    done
+    [ "$seen" = 1 ] || { echo "first line not visible within 1s"; kill -TERM "$p"; wait "$p"; exit 1; }
+    sleep 0.25
+    kill -TERM "$p"
+    wait "$p"
+    grep -qx "last-line-marker" "$d/svc.log" || { echo "last line lost on stop"; cat "$d/svc.log"; exit 1; }
+    rm -rf "$d"
+'
+pass "log cap shows a live line within 1s and keeps the last line on stop"
+
+# C log helper: cap holds under a flood, never exceeds the cap and trims at a
+# line start.
+run_ok "$C1" sh -euc '
+    d=/tmp/oc-cap-flood-$$
+    mkdir -p "$d"
+    ( i=0; while [ "$i" -lt 5000 ]; do i=$((i + 1)); echo "flood-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"; done ) \
+        | /usr/local/lib/oc-log-cap "$d/flood.log" 1024 &
+    p=$!
+    max_seen=0
+    for _ in $(seq 1 500); do
+        if [ -f "$d/flood.log" ]; then
+            s=$(stat -c %s "$d/flood.log")
+            [ "$s" -le 1024 ] || { echo "cap exceeded live: $s"; kill -KILL "$p" 2>/dev/null; exit 1; }
+            [ "$s" -gt "$max_seen" ] && max_seen=$s
+        fi
+        kill -0 "$p" 2>/dev/null || break
+    done
+    wait "$p"
+    s=$(stat -c %s "$d/flood.log")
+    [ "$s" -le 1024 ] || { echo "cap exceeded final: $s"; exit 1; }
+    [ "$s" -gt "$max_seen" ] && max_seen=$s
+    [ "$max_seen" -gt 0 ] || { echo "log stayed empty"; exit 1; }
+    head -n 1 "$d/flood.log" | grep -qE "^flood-[0-9]+-x+$" \
+        || { echo "trim not at line start: $(head -n 1 "$d/flood.log")"; exit 1; }
+    tail -n 1 "$d/flood.log" | grep -qE "^flood-[0-9]+-x+$" \
+        || { echo "last line incomplete: $(tail -n 1 "$d/flood.log")"; exit 1; }
+    rm -rf "$d"
+'
+pass "log cap holds under flood, never exceeds it and trims at a line start"
+
+# C log helper: CPU for a 20 KB/s stream is negligible (loose bound).
+run_ok "$C1" sh -euc '
+    d=/tmp/oc-cap-cpu-$$
+    mkdir -p "$d"
+    mkfifo "$d/report.fifo"
+    ( exec /usr/local/lib/oc-log-cap "$d/cpu.log" 1048576 ) < "$d/report.fifo" &
+    p=$!
+    ( i=0; while [ "$i" -lt 120 ]; do
+          i=$((i + 1))
+          head -c 1000 /dev/zero | tr "\0" x
+          echo
+          sleep 0.05
+      done ) > "$d/report.fifo" &
+    prod=$!
+    sleep 0.2
+    [ "$(cat "/proc/$p/comm" 2>/dev/null || true)" = "oc-log-cap" ] \
+        || { echo "helper process missing"; kill -TERM "$prod" 2>/dev/null; exit 1; }
+    t0=$(awk "{print \$14 + \$15}" "/proc/$p/stat")
+    sleep 5
+    t1=$(awk "{print \$14 + \$15}" "/proc/$p/stat" 2>/dev/null || echo "$t0")
+    wait "$prod" || true
+    wait "$p" || true
+    hz=$(getconf CLK_TCK)
+    ticks=$((t1 - t0))
+    [ "$ticks" -lt $((hz / 2)) ] || { echo "log-cap CPU too high: $ticks ticks (hz=$hz)"; exit 1; }
+    [ -s "$d/cpu.log" ] || { echo "log-cap wrote nothing"; exit 1; }
+    rm -rf "$d"
+'
+pass "log cap CPU use for 20 KB/s is negligible"
 
 # Broker refuses a HOST_DEV that is not devtmpfs with one clear line.
 broker_rc=0
@@ -1407,7 +1493,7 @@ for round in 1 2; do
         kill_real_early "$target"
         wait_real_stopped "$REAL_C" || fail "D7 round $round: console stayed running after early $target kill"
         rc=$(podman inspect -f '{{.State.ExitCode}}' "$REAL_C")
-        [ "$rc" != 0 ] || fail "D7 round $round: early $target death exited 0"
+        [ "$rc" != 0 ] || { podman logs "$REAL_C" >&2 || true; fail "D7 round $round: early $target death exited 0"; }
         assert_grep "$(podman logs "$REAL_C" 2>&1 || true)" "$target exited" "D7 round $round: early $target death was silent"
 
         podman start "$REAL_C" >/dev/null
@@ -1416,7 +1502,7 @@ for round in 1 2; do
             || fail "D7 round $round: cannot kill $target right after ready"
         wait_real_stopped "$REAL_C" || fail "D7 round $round: console stayed running after $target kill right after ready"
         rc=$(podman inspect -f '{{.State.ExitCode}}' "$REAL_C")
-        [ "$rc" != 0 ] || fail "D7 round $round: $target death right after ready exited 0"
+        [ "$rc" != 0 ] || { podman logs "$REAL_C" >&2 || true; fail "D7 round $round: $target death right after ready exited 0"; }
 
         podman start "$REAL_C" >/dev/null
         wait_session "$REAL_C"
@@ -1425,7 +1511,7 @@ for round in 1 2; do
             || fail "D7 round $round: cannot kill later $target"
         wait_real_stopped "$REAL_C" || fail "D7 round $round: console stayed running after later $target kill"
         rc=$(podman inspect -f '{{.State.ExitCode}}' "$REAL_C")
-        [ "$rc" != 0 ] || fail "D7 round $round: later $target death exited 0"
+        [ "$rc" != 0 ] || { podman logs "$REAL_C" >&2 || true; fail "D7 round $round: later $target death exited 0"; }
         assert_grep "$(podman logs "$REAL_C" 2>&1 || true)" "$target exited" "D7 round $round: later $target death was silent"
     done
 done
@@ -1438,6 +1524,66 @@ wait_real_stopped "$REAL_C" || fail "D7: requested stop left console running"
 real_stop_rc=$(podman inspect -f '{{.State.ExitCode}}' "$REAL_C")
 assert_eq "$real_stop_rc" "0" "requested stop of real session must exit 0"
 pass "D7: requested stop of real session exits 0"
+
+# Requested stop with an active profile must first shut Steam down through
+# oc-profile stop (bounded), then stop the session, and exit 0.
+STOP_C="${PREFIX}-stop"
+STOP_STATE="$TMP/stopstate"
+mkdir -p "$STOP_STATE"
+start_console "$STOP_C" "$STOP_STATE" "$PROFILES" "$LIB" "$HOSTDEV" 5 29889
+rm -f "$PROFILES/a/home/.oc-test-stubborn"
+: > "$PROFILES/a/home/fake-steam.log"
+run_ok "$STOP_C" oc-profile pick a
+run_ok "$STOP_C" oc-profile launch steam 100
+wait_log_grep "$PROFILES/a/home/fake-steam.log" 'invoke steam://rungameid/100' \
+    "fake Steam did not receive launch before stop"
+t0=$(date +%s)
+timeout 45 podman stop -t 40 "$STOP_C" >/dev/null \
+    || fail "podman stop -t 40 with active profile failed or timed out"
+t1=$(date +%s)
+assert_grep "$(cat "$PROFILES/a/home/fake-steam.log")" 'invoke -shutdown' \
+    "podman stop did not ask Steam to shut down"
+assert_eq "$(podman inspect -f '{{.State.Running}}' "$STOP_C")" "false" "active-profile stop left container running"
+assert_eq "$(podman inspect -f '{{.State.ExitCode}}' "$STOP_C")" "0" "active-profile stop did not exit 0"
+pass "podman stop with active profile shuts Steam down and exits 0 (${t0}-${t1}s)"
+
+# Requested stop with a hung Steam still ends within the documented bound.
+podman start "$STOP_C" >/dev/null
+wait_session "$STOP_C"
+run_ok "$STOP_C" oc-profile pick a
+touch "$PROFILES/a/home/.oc-test-stubborn"
+: > "$PROFILES/a/home/fake-steam.log"
+run_ok "$STOP_C" oc-profile launch steam 100
+wait_log_grep "$PROFILES/a/home/fake-steam.log" 'invoke steam://rungameid/100' \
+    "fake Steam did not receive launch before hung stop"
+t0=$(date +%s)
+timeout 45 podman stop -t 40 "$STOP_C" >/dev/null \
+    || fail "podman stop -t 40 with hung Steam failed or timed out"
+t1=$(date +%s)
+[ $((t1 - t0)) -le 34 ] || fail "hung Steam stop exceeded bound (${t0}-${t1}s)"
+assert_grep "$(cat "$PROFILES/a/home/fake-steam.log")" 'invoke -shutdown' \
+    "hung-Steam stop did not ask Steam to shut down"
+assert_eq "$(podman inspect -f '{{.State.ExitCode}}' "$STOP_C")" "0" "hung-Steam stop did not exit 0"
+rm -f "$PROFILES/a/home/.oc-test-stubborn"
+pass "podman stop with hung Steam still ends within bound (${t0}-${t1}s)"
+
+# A held helper lock must not block the stop: it continues and ends 0.
+podman start "$STOP_C" >/dev/null
+wait_session "$STOP_C"
+run_ok "$STOP_C" oc-profile pick a
+: > "$PROFILES/a/home/fake-steam.log"
+run_ok "$STOP_C" oc-profile launch steam 100
+wait_log_grep "$PROFILES/a/home/fake-steam.log" 'invoke steam://rungameid/100' \
+    "fake Steam did not receive launch before locked stop"
+podman exec -d -u 0 "$STOP_C" sh -c 'exec flock /run/oc-ctl/lock sleep 30' >/dev/null 2>&1
+sleep 0.3
+t0=$(date +%s)
+timeout 15 podman stop -t 12 "$STOP_C" >/dev/null \
+    || fail "podman stop with held lock failed or timed out"
+t1=$(date +%s)
+[ $((t1 - t0)) -le 10 ] || fail "stop with held lock exceeded bound (${t0}-${t1}s)"
+assert_eq "$(podman inspect -f '{{.State.ExitCode}}' "$STOP_C")" "0" "locked stop did not exit 0"
+pass "podman stop with held helper lock ends 0 within bound (${t0}-${t1}s)"
 
 # Requested INT stop exits 0 (TERM is covered by the P3 stop above).
 podman kill --signal INT "$C1" >/dev/null

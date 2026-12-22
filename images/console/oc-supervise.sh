@@ -1,12 +1,14 @@
 #!/bin/bash
 # Keep one per-console service running. Restarts use exponential backoff up
-# to --max-delay. While the command runs its output goes through
-# oc-log-cap.sh so the log stays capped in real time; if the logger dies the
-# supervisor switches to a drain so the service never blocks or gets SIGPIPE,
-# and the child's exit status is still captured. The caller owns the log path
-# (same privilege domain); a symlink or non-regular file there is refused.
+# to --max-delay. While the command runs its output goes through the compiled
+# oc-log-cap helper so the log stays capped in real time; if the logger dies
+# the supervisor switches to a drain so the service never blocks or gets
+# SIGPIPE, and the child's exit status is still captured. On stop the child is
+# stopped, the pipe is closed and the log helper reaches EOF (bounded) before
+# any signal is sent to it. The caller owns the log path (same privilege
+# domain); a symlink or non-regular file there is refused.
 set -u
-LOG_CAP=/usr/local/lib/oc-log-cap.sh
+LOG_CAP=/usr/local/lib/oc-log-cap
 log=""
 max=1048576
 initial=1
@@ -124,25 +126,9 @@ stop_child_tree() { # pid started with setsid: stop its process group too
     return 0
 }
 
-trim_log() {
-    [ "$log" != /dev/null ] || return 0
-    local size limit tmp
-    size=$(stat -c %s -- "$log" 2>/dev/null) || return 0
-    [ "$size" -gt "$max" ] || return 0
-    limit=$(( max / 2 ))
-    [ "$limit" -gt 0 ] || limit=0
-    tmp="$log.tmp.$$"
-    if tail -c "$limit" -- "$log" > "$tmp" 2>/dev/null; then
-        mv -f -- "$tmp" "$log" 2>/dev/null || rm -f -- "$tmp"
-    else
-        rm -f -- "$tmp"
-    fi
-}
-
 append_notice() {
     [ "$log" != /dev/null ] || return 0
-    printf '%s\n' "$*" >> "$log" 2>/dev/null || true
-    trim_log
+    printf '%s\n' "$*" | "$LOG_CAP" "$log" "$max" >/dev/null 2>&1 || true
 }
 
 child=""
@@ -156,7 +142,6 @@ terminate() {
         kill -TERM -- "-$child" 2>/dev/null || true
         kill -TERM "$child" 2>/dev/null || true
     fi
-    [ -n "$sink_pid" ] && kill -TERM "$sink_pid" 2>/dev/null || true
     [ -n "$sleeper" ] && kill -TERM "$sleeper" 2>/dev/null || true
 }
 cleanup_fifo() {
@@ -223,14 +208,17 @@ run_logged() {
             sleep 0.05
         fi
     done
-    exec 7>&- 2>/dev/null || true
     if [ "$stop" = 1 ]; then
+        # Stop the writer side first, then close the supervisor's pipe end and
+        # let the log helper drain to EOF (bounded) before any signal.
         stop_child_tree "$child"
         child=""
-        stop_pid "$sink_pid"
+        exec 7>&- 2>/dev/null || true
+        wait_sink_done "$sink_pid"
         sink_pid=""
         return 143
     fi
+    exec 7>&- 2>/dev/null || true
     wait_sink_done "$sink_pid"
     sink_pid=""
     return "$child_rc"
@@ -250,7 +238,6 @@ while [ "$stop" = 0 ]; do
     fi
     [ "$stop" = 1 ] && break
     elapsed=$(( $(date +%s) - started ))
-    trim_log
     append_notice "[supervise] command exited (rc $rc) after ${elapsed}s; restarting in ${delay}s"
     if [ "$elapsed" -ge 30 ]; then
         delay=$initial

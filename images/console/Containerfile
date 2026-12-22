@@ -7,11 +7,12 @@
 
 FROM docker.io/library/archlinux:latest AS build
 RUN pacman -Sy --noconfirm --needed gcc linux-api-headers && pacman -Scc --noconfirm
-COPY oc-devtag.c reaper.c oc-socket-bind.c oc-pid.c /src/
+COPY oc-devtag.c reaper.c oc-socket-bind.c oc-pid.c oc-log-cap.c /src/
 RUN gcc -O2 -Wall -Wextra -shared -fPIC -o /out-oc-devtag.so /src/oc-devtag.c -ldl \
     && gcc -O2 -Wall -Wextra -o /out-oc-reaper /src/reaper.c \
     && gcc -O2 -Wall -Wextra -o /out-oc-socket-bind /src/oc-socket-bind.c \
-    && gcc -O2 -Wall -Wextra -o /out-oc-pid /src/oc-pid.c
+    && gcc -O2 -Wall -Wextra -o /out-oc-pid /src/oc-pid.c \
+    && gcc -O2 -Wall -Wextra -o /out-oc-log-cap /src/oc-log-cap.c
 
 FROM docker.io/library/archlinux:latest
 
@@ -57,6 +58,7 @@ COPY --from=build /out-oc-devtag.so /usr/local/lib/oc-devtag.so
 COPY --from=build /out-oc-reaper /usr/local/bin/oc-reaper
 COPY --from=build /out-oc-socket-bind /usr/local/lib/oc-profile/oc-socket-bind
 COPY --from=build /out-oc-pid /usr/local/lib/oc-profile/oc-pid
+COPY --from=build /out-oc-log-cap /usr/local/lib/oc-log-cap
 COPY root-entrypoint.sh /usr/local/bin/oc-slot-root
 COPY session.sh /usr/local/bin/oc-slot-session
 COPY input-broker.sh /usr/local/bin/oc-input-broker
@@ -73,7 +75,8 @@ RUN chmod 0755 /usr/local/bin/oc-slot-root /usr/local/bin/oc-slot-session \
         /usr/local/lib/oc-profile/setup-a.sh /usr/local/lib/oc-profile/tool-dirs.sh \
         /usr/local/lib/oc-profile/oc-socket-bind /usr/local/lib/oc-profile/oc-pid \
         /usr/local/lib/oc-profile/launch.sh /usr/local/lib/oc-profile/stop.sh \
-        /usr/local/lib/oc-supervise.sh /usr/local/lib/oc-log-cap.sh \
+        /usr/local/lib/oc-supervise.sh /usr/local/lib/oc-log-cap \
+        /usr/local/lib/oc-log-cap.sh \
         /usr/local/bin/oc-profile-session /usr/local/bin/oc-reaper
 
 WORKDIR /

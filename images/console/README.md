@@ -77,20 +77,30 @@ rootless containers cannot grant them.
   profile/library/host-dev views out of it; profile processes see neither
   console state directory.
 - Exit status: a crashed session makes the console exit with the session's
-  non-zero status; a requested stop (TERM or INT) exits 0.
+  non-zero status; a requested stop (TERM or INT) exits 0. On TERM/INT the
+  root entrypoint first runs `oc-profile stop --timeout 20` with a 2 s lock
+  wait under a `timeout --kill-after=2 25` outer bound (if the helper lock is
+  held or the helper fails it continues anyway), then stops the session.
+  **The longest a requested stop can take is about 30 s** (27 s bounded helper
+  call plus the bounded session shutdown). `ocd` must use a `podman stop -t`
+  larger than that (for example `-t 40`).
 - Supervision and bounded logs: PipeWire/WirePlumber/pulse and the input
   broker restart with exponential backoff (1 s doubling to 30 s) through
   `oc-supervise.sh`. While a service runs, its output streams through a FIFO
-  into `oc-log-cap.sh`, which keeps the log at or below the cap in real time
-  (default 1 MiB, dropping the oldest data); if the logger dies the supervisor
-  switches to a drain so the service never blocks or gets SIGPIPE, keeps the
-  child's exit status, and reaps the logger/service groups without orphans.
-  Long-running labwc/Sunshine output is capped the same way; total log storage
-  per console is bounded. The broker log is root-only at
-  `/run/oc-ctl/broker.log`. On restart the broker detaches stale binds from
-  `/dev/input/event*` and `/dev/hidraw*` left by the previous run and removes
-  their placeholders before publishing this run's devices; it still refuses
-  any `HOST_DEV` that is not `devtmpfs`.
+  into the compiled `oc-log-cap` helper, which writes each `read(2)` result
+  immediately and keeps the log at or below the cap at every instant (default
+  1 MiB; when the cap would be exceeded it trims to about half, cutting at a
+  line start). A write error only stops writes: the helper keeps draining so
+  the service never blocks or gets SIGPIPE. On stop the supervisor stops the
+  writer, closes the pipe and lets the helper reach EOF (bounded) before any
+  signal, so the last line survives; it keeps the child's exit status and
+  reaps the helper/service groups without orphans. Long-running
+  labwc/Sunshine output is capped by the same helper; total log storage per
+  console is bounded. The broker log is root-only at `/run/oc-ctl/broker.log`.
+  On restart the broker detaches stale binds from `/dev/input/event*` and
+  `/dev/hidraw*` left by the previous run and removes their placeholders
+  before publishing this run's devices; it still refuses any `HOST_DEV` that
+  is not `devtmpfs`.
 - Stream supervision: readiness is reported only after labwc is up (Wayland
   socket and live process) and Sunshine has started. Labwc and Sunshine are
   checked throughout startup and monitored for the whole session; if either
@@ -182,7 +192,12 @@ live log cap under a noisy service and logger-death drain/no-orphan checks;
 broker refusal of non-devtmpfs and broker supervision; crashed-session
 non-zero exit versus TERM/INT exit 0; and repeated real-pixman kills of labwc
 and Sunshine before ready, right after ready and later ending the console
-non-zero within bounds, plus requested stop exiting 0.
+non-zero within bounds, plus requested stop exiting 0. The compiled log helper
+is checked for a line visible within 1 s, last-line survival on stop, the cap
+under a flood with line-start trimming, and negligible CPU at 20 KB/s. Stop
+with an active profile verifies `podman stop -t 40` delivers `-shutdown` and
+exits 0, a held lock and a hung Steam both end within the documented bound,
+and an idle container stays prompt.
 
 ## What stays unproven until a human runs it
 

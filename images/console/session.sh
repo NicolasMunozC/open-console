@@ -22,7 +22,7 @@ LOG_MAX_BYTES="${OC_LOG_MAX_BYTES:-1048576}"
 case "$LOG_MAX_BYTES" in ''|*[!0-9]*) LOG_MAX_BYTES=1048576 ;; esac
 [ "$LOG_MAX_BYTES" -ge 64 ] || LOG_MAX_BYTES=1048576
 SUPERVISE=/usr/local/lib/oc-supervise.sh
-LOG_CAP=/usr/local/lib/oc-log-cap.sh
+LOG_CAP=/usr/local/lib/oc-log-cap
 
 proc_state() {
     awk '/^State:/{print $2; exit}' "/proc/$1/status" 2>/dev/null || true
