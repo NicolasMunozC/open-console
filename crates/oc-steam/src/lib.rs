@@ -11,9 +11,11 @@
 //! for example `~/.local/share/Steam`) or a single library directory directly
 //! (the directory containing `libraryfolders.vdf`, `appmanifest_*.acf` and
 //! `common/`). A Steam root reads `steamapps/libraryfolders.vdf` and follows
-//! every entry with a `path`; a listed folder that is absent is reported as a
-//! warning and the other folders are still scanned. A single library directory
-//! is scanned directly and its `libraryfolders.vdf` paths are not followed,
+//! every entry with an absolute `path`; an entry whose `path` is not absolute
+//! is reported as a warning and skipped, so the result never depends on the
+//! current directory. A listed folder that is absent is reported as a warning
+//! and the other folders are still scanned. A single library directory is
+//! scanned directly and its `libraryfolders.vdf` paths are not followed,
 //! because inside a slot those host paths do not exist (for example the
 //! library mounted at `/library`).
 //!
@@ -54,18 +56,31 @@
 //! `installdir` (empty, `.`, `..`, or containing `/`, `\` or NUL) is rejected
 //! with a warning.
 //!
-//! One appid found in several libraries is returned once, from the first
-//! library scanned (the Steam root's `steamapps/` first, then listed folders in
-//! file order, with manifest files sorted by file name). Games and tools are
+//! Steam can rewrite manifests while a scan runs, so a manifest that fails to
+//! read or parse is retried once after a short delay; all failed manifests
+//! share that single delay, keeping the added delay small and bounded even
+//! with many corrupt manifests. A manifest that disappears between listing
+//! and reading (uninstalled) is silently skipped. Only a failure that persists
+//! after the retry becomes a warning. An error on one directory entry becomes a
+//! warning naming the library and does not drop the other manifests; failure
+//! to open a library directory keeps its previous behaviour (a warning for a
+//! Steam root, a [`ScanError`] for a single library directory).
+//!
+//! One appid found in several libraries is returned once. A fully installed
+//! copy wins over an incomplete one; otherwise the first library scanned is
+//! kept (the Steam root's `steamapps/` first, then listed folders in file
+//! order, with manifest files sorted by file name). Games and tools are
 //! ordered case-insensitively by name, then by appid.
 
 pub mod vdf;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 pub use vdf::{parse as parse_vdf, Block, ParseError, Value, MAX_NESTING_DEPTH};
 
@@ -79,6 +94,9 @@ pub const STATE_FULLY_INSTALLED: u64 = 0x4;
 const KNOWN_TOOL_APPIDS: &[u32] = &[
     228_980, 1_070_560, 1_391_110, 1_493_710, 1_628_350, 2_805_730, 3_658_110, 4_183_110, 4_628_710,
 ];
+
+/// Delay before the single retry pass over failed manifests.
+const MANIFEST_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// One valid app manifest, either a game or a Steam tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,12 +194,9 @@ pub fn scan(path: impl AsRef<Path>) -> Result<Listing, ScanError> {
         add_library_dir(path, &mut library_dirs, &mut seen_libraries);
     }
 
-    let mut seen_appids = HashSet::new();
-    let mut games = Vec::new();
-    let mut tools = Vec::new();
-
+    let mut manifest_jobs = Vec::new();
     for library in library_dirs {
-        let manifests = match list_manifests(&library) {
+        let manifests = match list_manifests(&library, &mut warnings) {
             Ok(manifests) => manifests,
             Err(source) => {
                 if is_steam_root {
@@ -198,17 +213,42 @@ pub fn scan(path: impl AsRef<Path>) -> Result<Listing, ScanError> {
             }
         };
         for manifest_path in manifests {
-            let Some(app) = read_manifest(&manifest_path, &library, &mut warnings) else {
-                continue;
-            };
-            if !seen_appids.insert(app.appid) {
-                continue;
+            manifest_jobs.push((manifest_path, library.clone()));
+        }
+    }
+
+    let mut apps = Vec::new();
+    let mut app_indices = HashMap::new();
+    let mut retry = Vec::new();
+    for (manifest_path, library) in manifest_jobs {
+        match read_manifest(&manifest_path, &library) {
+            ManifestRead::App(app) => record_app(app, &mut apps, &mut app_indices),
+            ManifestRead::Gone => {}
+            ManifestRead::Failed(_) => retry.push((manifest_path, library)),
+        }
+    }
+
+    if !retry.is_empty() {
+        thread::sleep(MANIFEST_RETRY_DELAY);
+        for (manifest_path, library) in retry {
+            match read_manifest(&manifest_path, &library) {
+                ManifestRead::App(app) => record_app(app, &mut apps, &mut app_indices),
+                ManifestRead::Gone => {}
+                ManifestRead::Failed(message) => warnings.push(Warning {
+                    path: manifest_path,
+                    message,
+                }),
             }
-            if is_tool(&app) {
-                tools.push(app);
-            } else {
-                games.push(app);
-            }
+        }
+    }
+
+    let mut games = Vec::new();
+    let mut tools = Vec::new();
+    for app in apps {
+        if is_tool(&app) {
+            tools.push(app);
+        } else {
+            games.push(app);
         }
     }
 
@@ -219,6 +259,17 @@ pub fn scan(path: impl AsRef<Path>) -> Result<Listing, ScanError> {
         tools,
         warnings,
     })
+}
+
+fn record_app(app: InstalledApp, apps: &mut Vec<InstalledApp>, indices: &mut HashMap<u32, usize>) {
+    if let Some(&index) = indices.get(&app.appid) {
+        if !apps[index].fully_installed && app.fully_installed {
+            apps[index] = app;
+        }
+    } else {
+        indices.insert(app.appid, apps.len());
+        apps.push(app);
+    }
 }
 
 fn add_library_dir(dir: &Path, dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
@@ -292,6 +343,15 @@ fn collect_library_folders(
             }
         };
         let root = PathBuf::from(folder_path);
+        if !root.is_absolute() {
+            warnings.push(Warning {
+                path: path.clone(),
+                message: format!(
+                    "library entry '{key}' path '{folder_path}' is not absolute; skipped"
+                ),
+            });
+            continue;
+        }
         let lib_steamapps = root.join("steamapps");
         if !lib_steamapps.is_dir() {
             warnings.push(Warning {
@@ -304,10 +364,20 @@ fn collect_library_folders(
     }
 }
 
-fn list_manifests(library: &Path) -> io::Result<Vec<PathBuf>> {
+fn list_manifests(library: &Path, warnings: &mut Vec<Warning>) -> io::Result<Vec<PathBuf>> {
+    let entries = fs::read_dir(library)?;
     let mut manifests = Vec::new();
-    for entry in fs::read_dir(library)? {
-        let entry = entry?;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                warnings.push(Warning {
+                    path: library.to_path_buf(),
+                    message: format!("cannot read library directory entry: {err}"),
+                });
+                continue;
+            }
+        };
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             continue;
@@ -320,47 +390,28 @@ fn list_manifests(library: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(manifests)
 }
 
-fn read_manifest(
-    manifest_path: &Path,
-    library: &Path,
-    warnings: &mut Vec<Warning>,
-) -> Option<InstalledApp> {
+enum ManifestRead {
+    App(InstalledApp),
+    Gone,
+    Failed(String),
+}
+
+fn read_manifest(manifest_path: &Path, library: &Path) -> ManifestRead {
     let text = match fs::read_to_string(manifest_path) {
         Ok(text) => text,
-        Err(err) => {
-            warnings.push(Warning {
-                path: manifest_path.to_path_buf(),
-                message: format!("cannot read manifest: {err}"),
-            });
-            return None;
-        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return ManifestRead::Gone,
+        Err(err) => return ManifestRead::Failed(format!("cannot read manifest: {err}")),
     };
     let doc = match vdf::parse(&text) {
         Ok(doc) => doc,
-        Err(err) => {
-            warnings.push(Warning {
-                path: manifest_path.to_path_buf(),
-                message: format!("invalid VDF: {err}"),
-            });
-            return None;
-        }
+        Err(err) => return ManifestRead::Failed(format!("invalid VDF: {err}")),
     };
     let Some(state) = doc.get_block("AppState") else {
-        warnings.push(Warning {
-            path: manifest_path.to_path_buf(),
-            message: "missing AppState block".into(),
-        });
-        return None;
+        return ManifestRead::Failed("missing AppState block".into());
     };
     match parse_manifest_fields(state, library) {
-        Ok(app) => Some(app),
-        Err(message) => {
-            warnings.push(Warning {
-                path: manifest_path.to_path_buf(),
-                message,
-            });
-            None
-        }
+        Ok(app) => ManifestRead::App(app),
+        Err(message) => ManifestRead::Failed(message),
     }
 }
 
