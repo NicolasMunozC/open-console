@@ -14,18 +14,23 @@
 # bind-mounted onto an empty file at the same path in the container's /dev;
 # mounts propagate into the player's namespace (/dev is shared, child is slave).
 #
-# Stale binds: the kernel reuses event and hidraw numbers, and a reused number
-# has the SAME major:minor (event21 is always 13:85). A bind of a removed
-# device's node therefore opens whatever device gets that number next, which
-# may belong to another slot, and the inode keeps the old owner/group, so the
-# host udev rule does not stop it. The real guard is the tag check: every pass
-# re-reads the phys/HID_PHYS behind each bound path and unbinds it as soon as
-# it is not this slot's. Window: up to one poll interval (0.25 s) plus the
-# pass itself; a file opened through the stale node in that window stays open
-# after the unbind (bind removal does not revoke open fds).
+# Stale binds: on devtmpfs (enforced at start) the kernel revokes a removed
+# node's inode (uid/gid/mode reset to 0000 root:root) before reusing its
+# minor, so a stale bind cannot open the next device that gets that number.
+# The tag re-check and unbind below are cleanup: every pass unbinds a bound
+# path that is no longer this slot's device and removes the stale name; a
+# file already opened before the unbind stays open (bind removal does not
+# revoke open fds). A new bind is re-verified after mounting (major:minor and
+# tag) and unbound at once if the node changed.
 set -u
 HOST_DEV="${HOST_DEV:-/run/oc-host-dev}"
 TAG="@${OC_SLOT_TAG:?OC_SLOT_TAG not set}"
+fstype=$(findmnt -no FSTYPE --target "$HOST_DEV" 2>/dev/null) || fstype=""
+if [ "$fstype" != devtmpfs ]; then
+    printf '[broker] %s is on %s, not devtmpfs; refusing to run\n' \
+        "$HOST_DEV" "${fstype:-an unknown filesystem}" >&2
+    exit 1
+fi
 declare -A bound=()   # /dev path -> "major:minor"
 
 log() { printf '[broker] %s\n' "$*"; }
@@ -50,13 +55,18 @@ ours() { # $1 = sysfs class entry (…/eventN or …/hidrawN)
 }
 
 bind_node() { # $1 = node name relative to /dev (input/event21, hidraw7), $2 = major:minor
-    local dst=/dev/$1 src=$HOST_DEV/$1
+    local dst=/dev/$1 src=$HOST_DEV/$1 cls
+    case "$1" in input/*) cls=/sys/class/input/${1#input/} ;; *) cls=/sys/class/hidraw/$1 ;; esac
     [ -c "$src" ] || return
     mkdir -p "$(dirname "$dst")"
     : > "$dst" 2>/dev/null || return
     if mount --bind "$src" "$dst"; then
         bound[$dst]=$2
-        log "+ $dst ($2) $(cat "/sys/class/${1%%[0-9]*}/${1##*/}/device/name" 2>/dev/null || true)"
+        if [ "$(stat -c '%t:%T' "$dst" 2>/dev/null)" = "$(printf '%x:%x' "${2%:*}" "${2#*:}")" ] && ours "$cls"; then
+            log "+ $dst ($2) $(cat "$cls/device/name" 2>/dev/null || true)"
+        else
+            unbind_node "$dst"
+        fi
     else
         rm -f "$dst"
     fi
