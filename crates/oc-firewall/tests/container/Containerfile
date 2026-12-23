@@ -1,0 +1,4 @@
+# Test-only image for the ignored real-ufw/real-firewalld container test.
+FROM localhost/open-console:dev
+RUN pacman -Sy --noconfirm ufw firewalld \
+    && pacman -Scc --noconfirm
