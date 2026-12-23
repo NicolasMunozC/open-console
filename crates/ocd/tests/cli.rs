@@ -45,6 +45,11 @@ fn help_prints_usage_without_error() {
         assert!(text.starts_with("usage: ocd <command>\n"), "{text}");
         assert!(text.contains("profile add <id>"), "{text}");
         assert!(text.contains("console remove <n>"), "{text}");
+        assert!(
+            text.contains("console firewall <n> open|close|status"),
+            "{text}"
+        );
+        assert!(text.contains("--no-firewall"), "{text}");
         assert!(out.stderr.is_empty());
     }
 }

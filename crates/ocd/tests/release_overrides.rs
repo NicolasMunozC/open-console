@@ -5,9 +5,10 @@
 mod common;
 
 use common::TestEnv;
+use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
@@ -66,4 +67,61 @@ fn release_binary_ignores_test_overrides() {
     assert!(text.contains("\"recheck_interval_ms\":30000"), "{text}");
     assert!(!text.contains("9999"), "{text}");
     drop(child);
+}
+
+#[test]
+#[ignore = "needs target/release/ocd from cargo build --release -p ocd"]
+fn release_binary_ignores_firewall_overrides() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates")
+        .parent()
+        .expect("repo root")
+        .to_path_buf();
+    let binary = root.join("target/release/ocd");
+    assert!(
+        binary.is_file(),
+        "missing {}; build with cargo build --release -p ocd",
+        binary.display()
+    );
+    // The shared TestEnv points OCD_PKEXEC/OCD_FIREWALL_HELPER at fake scripts
+    // that record argv. Release builds must ignore them; to guarantee this
+    // never runs the real helper or pkexec, only assert when the real helper is
+    // not installed on this machine.
+    if Path::new("/usr/lib/open-console/oc-firewall").exists() {
+        eprintln!(
+            "skipping release firewall override check: /usr/lib/open-console/oc-firewall is installed"
+        );
+        return;
+    }
+    let env = TestEnv::new();
+    fs::create_dir_all(env.config_dir()).expect("create config dir");
+    fs::write(
+        env.config_path(),
+        "[[consoles]]\nindex = 1\nname = \"Open Console 1\"\nport = 28989\n",
+    )
+    .expect("write config");
+    let mut cmd = env.command(&binary);
+    cmd.args(["console", "firewall", "1", "open"]);
+    let out = cmd.output().expect("run release ocd");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("firewall helper is not installed"),
+        "release binary honored OCD_FIREWALL_HELPER: {err}"
+    );
+    assert!(err.contains("retry: ocd console firewall 1 open"), "{err}");
+    assert!(
+        env.fake_pkexec.invocations().is_empty(),
+        "release binary honored OCD_PKEXEC"
+    );
+    assert!(
+        env.fake_firewall_helper.invocations().is_empty(),
+        "release binary honored OCD_FIREWALL_HELPER"
+    );
 }

@@ -8,6 +8,7 @@ mod console;
 mod daemon;
 mod discovery;
 mod error;
+mod firewall;
 mod games;
 mod library;
 mod orchestrator;

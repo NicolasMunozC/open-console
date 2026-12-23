@@ -39,9 +39,12 @@ ocd profile saves <profile>
 
 # Consoles get a fixed Sunshine base port, 28989 + 100*(n-1), stored at creation.
 # Creation takes the lowest index whose whole port block is free on the host.
-ocd console add [--name <name>]
+# add/remove try to open/close the console's firewall ports through the
+# installed helper (pkexec); --no-firewall skips that step.
+ocd console add [--name <name>] [--no-firewall]
 ocd console list
-ocd console remove <n>
+ocd console remove <n> [--no-firewall]
+ocd console firewall <n> open|close|status
 
 # Lifecycle and session commands over the admin socket (exit 1 if no daemon runs).
 ocd console start <n>
@@ -52,6 +55,10 @@ ocd session release <n>
 ocd session launch <n> <source> <id>
 ocd games
 ```
+
+### Firewall helper
+
+The host firewall is managed by the small `oc-firewall` helper installed once with its polkit policy (commands in `crates/oc-firewall/README.md`, step d in `docs/FIRST-RUN.md`). `ocd` and the daemon stay unprivileged: only the user's CLI runs the helper through `pkexec`, with fixed absolute paths, exact argv and the inherited terminal for the polkit prompt. `ocd console add` opens the new console's ports after creating it and `ocd console remove <n>` closes them after removing it (both accept `--no-firewall`); any helper or password failure leaves the console operation's stdout and exit code untouched and prints one stderr message with the reason and the exact retry command. When the helper is not installed there is no prompt, only the install commands. Existing consoles created earlier are opened with `ocd console firewall <n> open`. `ocd console firewall <n> status` tries the helper unprivileged first and asks `pkexec` for the authoritative answer when it reports needing root; `close` and `status` also accept a console number that no longer exists. Rules added by hand with the `open-console console <n>` comment tag are recognised. The firewall is never exposed through the slot API.
 
 ### Saves per profile
 

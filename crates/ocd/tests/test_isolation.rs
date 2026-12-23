@@ -32,6 +32,8 @@ fn test_files_spawn_ocd_only_through_the_shared_constructor() {
         "XDG_RUNTIME_DIR",
         "XDG_STATE_HOME",
         "XDG_CACHE_HOME",
+        "OCD_PKEXEC",
+        "OCD_FIREWALL_HELPER",
     ] {
         assert!(
             common.contains(&format!("\"{name}\"")),

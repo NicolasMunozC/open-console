@@ -14,6 +14,7 @@ Contract for phase 1 (`ocd serve`, T5e2). The daemon speaks HTTP/1.1 with JSON o
 - The host directory `$XDG_RUNTIME_DIR/open-console/consoles/<n>/` is created before console `n` starts and mounted read-only at `/run/oc-api` inside that console only (container contract version `2`).
 - A slot's identity is the socket it connected to, never a request field. Admin routes do not exist on a slot socket and return `404`.
 - Only the console's session sees `/run/oc-api`; profile processes never do.
+- Firewall rules are not part of this API: the daemon gains no privileges and exposes no firewall endpoint (admin or slot). Only the user's `ocd` CLI runs the installed `oc-firewall` helper through `pkexec`; see `docs/CONFIG.md`.
 
 ## Startup, lifecycle and consistency
 

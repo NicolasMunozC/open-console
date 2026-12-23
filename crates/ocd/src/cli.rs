@@ -2,10 +2,11 @@ use crate::client::{admin_call, admin_call_if_running, admin_call_unbounded};
 use crate::config::{config_path_from_env, data_dir_from_env, load_config};
 use crate::console::{
     add_console, base_port, block_for_base, ephemeral_range_note_for_block, remove_console,
-    SystemPortProbe,
+    SystemPortProbe, MAX_CONSOLE_INDEX,
 };
 use crate::daemon::run_serve;
 use crate::error::OcdError;
+use crate::firewall::{self, FirewallVerb};
 use crate::profile::add_profile;
 use serde_json::{json, Value};
 use std::io::Write;
@@ -26,9 +27,10 @@ commands:\n\
 \x20             copy the PC's Proton prefix into the profile's lib-upper layer\n\
 \x20 profile saves <profile>\n\
 \x20             list profile lib-upper save data and PC import availability\n\
-\x20 console add [--name <name>]\n\
+\x20 console add [--name <name>] [--no-firewall]\n\
 \x20 console list\n\
-\x20 console remove <n>\n\
+\x20 console remove <n> [--no-firewall]\n\
+\x20 console firewall <n> open|close|status\n\
 \x20 console start <n>\n\
 \x20 console stop <n>\n\
 \x20 console recheck <n>\n\
@@ -303,6 +305,7 @@ fn run_console(args: &[String]) -> Result<(), OcdError> {
             Ok(())
         }
         Some("remove") => console_remove(&args[1..]),
+        Some("firewall") => console_firewall(&args[1..]),
         Some("start") => console_lifecycle(&args[1..], "start"),
         Some("stop") => console_lifecycle(&args[1..], "stop"),
         Some("recheck") => console_lifecycle(&args[1..], "recheck"),
@@ -357,6 +360,7 @@ fn console_lifecycle(args: &[String], action: &str) -> Result<(), OcdError> {
 
 fn console_add(args: &[String]) -> Result<(), OcdError> {
     let mut name: Option<String> = None;
+    let mut no_firewall = false;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -369,6 +373,13 @@ fn console_add(args: &[String]) -> Result<(), OcdError> {
                     return Err(OcdError::usage("option '--name' given twice"));
                 }
                 i += 2;
+            }
+            "--no-firewall" => {
+                if no_firewall {
+                    return Err(OcdError::usage("option '--no-firewall' given twice"));
+                }
+                no_firewall = true;
+                i += 1;
             }
             _ if arg.starts_with("--") => {
                 return Err(OcdError::usage(format!("unknown option '{arg}'")));
@@ -391,6 +402,11 @@ fn console_add(args: &[String]) -> Result<(), OcdError> {
         let port = console.get("port").and_then(Value::as_u64).unwrap_or(0);
         let name = console.get("name").and_then(Value::as_str).unwrap_or("");
         println!("added console {index} (port {port}): {name}");
+        if !no_firewall {
+            if let Some(message) = firewall::automatic_failure(FirewallVerb::Open, index as u32) {
+                eprintln!("ocd: {message}");
+            }
+        }
         return Ok(());
     }
     let path = config_path_from_env()?;
@@ -409,19 +425,75 @@ fn console_add(args: &[String]) -> Result<(), OcdError> {
         "added console {} (port {}): {}",
         console.index, console.port, console.name
     );
+    if !no_firewall {
+        if let Some(message) = firewall::automatic_failure(FirewallVerb::Open, console.index) {
+            eprintln!("ocd: {message}");
+        }
+    }
     Ok(())
 }
 
 fn console_remove(args: &[String]) -> Result<(), OcdError> {
-    let index = parse_console_number(args, "remove")?;
+    let mut no_firewall = false;
+    let mut positional: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--no-firewall" => {
+                if no_firewall {
+                    return Err(OcdError::usage("option '--no-firewall' given twice"));
+                }
+                no_firewall = true;
+            }
+            other if other.starts_with("--") => {
+                return Err(OcdError::usage(format!("unknown option '{other}'")));
+            }
+            _ => positional.push(arg.clone()),
+        }
+    }
+    let index = parse_console_number(&positional, "remove")?;
     if admin_call_if_running("DELETE", &format!("/config/consoles/{index}"), None)?.is_some() {
         println!("removed console {index}");
+        if !no_firewall {
+            if let Some(message) = firewall::automatic_failure(FirewallVerb::Close, index) {
+                eprintln!("ocd: {message}");
+            }
+        }
         return Ok(());
     }
     let path = config_path_from_env()?;
     let removed = remove_console(&path, index)?;
     println!("removed console {}", removed.index);
+    if !no_firewall {
+        if let Some(message) = firewall::automatic_failure(FirewallVerb::Close, removed.index) {
+            eprintln!("ocd: {message}");
+        }
+    }
     Ok(())
+}
+
+fn console_firewall(args: &[String]) -> Result<(), OcdError> {
+    if args.len() != 2 {
+        return Err(OcdError::usage(
+            "usage: ocd console firewall <n> open|close|status",
+        ));
+    }
+    let index = parse_console_number(&args[0..1], "firewall")?;
+    if index > MAX_CONSOLE_INDEX {
+        return Err(OcdError::usage(format!(
+            "console number must be between 1 and {MAX_CONSOLE_INDEX}"
+        )));
+    }
+    let verb = match args[1].as_str() {
+        "open" => FirewallVerb::Open,
+        "close" => FirewallVerb::Close,
+        "status" => FirewallVerb::Status,
+        other => {
+            return Err(OcdError::usage(format!(
+                "unknown firewall action '{other}'"
+            )))
+        }
+    };
+    firewall::run_firewall_command(index, verb)
 }
 
 fn run_session(args: &[String]) -> Result<(), OcdError> {

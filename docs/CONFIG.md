@@ -68,6 +68,44 @@ Console `n` uses base port `28989 + 100 * (n - 1)` (28989, 29089, …). One Suns
 - Before starting console `n`, `ocd` creates `$XDG_RUNTIME_DIR/open-console/consoles/<n>/` with mode `0700` and mounts that directory read-only at `/run/oc-api` inside console `n` only. The slot socket is `ocd.sock` inside it. Profile processes never see `/run/oc-api`.
 - `ocd` computes the container input group id (`OC_SLOT_GID`) from the host group `oc-console-<n>` in `/etc/group`, the user's uid/primary gid from `/etc/passwd` (falling back to `id -un`, `id -u`, `id -g` when there is no passwd entry) and all their `/etc/subgid` ranges (matched by user name or numeric uid). It follows the host mapping of `podman run --userns=keep-id --user 0`: host subgid gids at offset `O` in the concatenated ranges (file order) map to container gid `O` when `O < primary_gid`, and to `O + 1` when `O >= primary_gid` (the primary gid occupies the container gid slot at `primary_gid`). A host group equal to the primary gid is refused. See `images/console/host/README.md`; the host setup installs the groups once.
 
+## Firewall helper (console ports)
+
+`ocd` and the daemon stay unprivileged: the user's CLI (never the daemon or
+anything inside a console) runs the installed helper
+`/usr/lib/open-console/oc-firewall` through `/usr/bin/pkexec` with fixed
+absolute paths, exact argv (`<helper> <verb> <n>`) and the inherited terminal
+so that a text polkit agent can prompt for the system password. There is no
+firewall endpoint in the local API (admin or slot); see `docs/API.md`.
+The helper accepts only console numbers `1..=8`, computes the published ports
+itself and edits only its own tagged rules; install it and its polkit policy
+once with the commands in `crates/oc-firewall/README.md`.
+
+- `ocd console add` opens the new console's ports after the console is created;
+  `ocd console remove <n>` closes them after the console is removed. Both
+  accept `--no-firewall` to skip this step.
+- A firewall failure never undoes or fails the console operation: `console
+  add`/`remove` keep exactly their existing stdout and exit code, and print one
+  clear stderr line with the reason and the exact `ocd console firewall <n>
+  open|close` command to retry. When the helper is not installed there is no
+  pkexec prompt; the message includes the exact install commands.
+- `ocd console firewall <n> open` requires that console `n` exists in the
+  config (existing consoles created before the helper was installed are opened
+  with it). `close` and `status` accept any valid console number `1..=8`,
+  including a console that no longer exists, so cleanup works from the CLI.
+- `status` first runs the helper directly without root (read-only). If it
+  succeeds, its output is shown. If it exits `1` (the helper is honest when the
+  firewall tool needs root to read its rules), `ocd` reruns it through `pkexec`
+  for the authoritative answer, which may prompt for a password. Any other
+  non-zero exit is reported as a failure without prompting. Output is the
+  helper's stable tab-separated `console`, `backend` and `state` lines.
+- Explicit `console firewall` failures exit `1` (`0` success, `2` usage);
+  cancelled authentication (`pkexec` 126), no authorization/agent (`pkexec` 127),
+  helper exit `3` (unmanaged firewall), `4` (partial change) and other failures
+  are named in stderr with the retry command.
+- Rules added by hand with the old `open-console console <n>` comment tag are
+  recognised by the helper: `open` reuses them, `status` reports `open`, and
+  `close` removes them.
+
 ## Profile saves and imports
 
 `ocd profile import-saves <profile> <source> <game> [--replace]` copies the PC's Steam Proton prefix `<library>/compatdata/<appid>` into one profile's `lib-upper/compatdata/<appid>` through the admin API (`POST /profiles/{id}/import-saves`), and `ocd profile saves <profile>` lists games with profile data (`lib-upper/compatdata/<appid>` size) plus installed games and whether the PC has a prefix to import (`GET /profiles/{id}/saves`). Import requires a running daemon; `profile saves` works with the daemon or locally without one. Both are read-only on `profile saves`: a fresh profile (no layer, empty `lib-upper` and missing or empty old `compatdata`/`shadercache`) lists normally and creates nothing; a legacy non-empty `lib-upper`, or non-empty old `<id>/compatdata`/`<id>/shadercache`, without `.steamapps-v2`, or a symlink/non-regular marker, is refused with a clear error.
@@ -130,6 +168,7 @@ The following test/development overrides are honored only in debug builds (`carg
 | `OCD_TEST_IMPORT_AVAILABLE_BYTES` | Debug-only override of available destination bytes for free-space tests |
 | `OCD_DISCOVERY_TICK_MS`, `OCD_DISCOVERY_BACKOFF_MS` | Discovery reconcile tick and initial retry backoff in ms (defaults `5000` and `250`, minimum `10`) |
 | `OCD_TEST_AVAHI_BUS_ADDRESS`, `OCD_TEST_LAN_INTERFACES` | Debug-only discovery test overrides: private D-Bus address and comma-separated LAN ifindexes (release builds ignore them; tests always point at a private bus or a dead socket) |
+| `OCD_PKEXEC`, `OCD_FIREWALL_HELPER` | Debug-only paths for pkexec and the firewall helper (defaults `/usr/bin/pkexec` and `/usr/lib/open-console/oc-firewall`; release builds ignore them and tests always point at recording fakes) |
 
 ## Commands
 
@@ -140,9 +179,10 @@ ocd profile add <id> --name <name> --home <abs dir>
 ocd profile list
 ocd profile import-saves <profile> <source> <game> [--replace]
 ocd profile saves <profile>
-ocd console add [--name <name>]
+ocd console add [--name <name>] [--no-firewall]
 ocd console list
-ocd console remove <n>
+ocd console remove <n> [--no-firewall]
+ocd console firewall <n> open|close|status
 ocd console start <n>
 ocd console stop <n>
 ocd console recheck <n>
@@ -155,6 +195,7 @@ ocd games
 - `profile list` prints tab-separated `id`, `name` and `home`.
 - `profile import-saves` prints `importing saves for profile ...` before waiting, then `imported <source>:<id> into profile ...` (and `previous data moved aside to <sibling>` on replace); skipped special files are warnings on stderr. `profile saves` prints tab-separated `name`, `source`, `id`, `size` and `yes`/`no` for PC import availability.
 - `console list` prints tab-separated `index`, `name` and base `port`, ordered by `index`.
+- `console firewall <n> open|close|status` runs the installed `oc-firewall` helper through `pkexec` as described under "Firewall helper (console ports)".
 - `status` prints the existing `ready`, `rebuild_error`, `version`, profile and console lines, then additive discovery lines: `discovery\t<state>` (with the reason as a third field when unavailable) and `discovery_console\t<index>\t<name>\t<state>\t<announced name or ->` per running console. Discovery states: `disabled`, `idle`, `unavailable`, `announcing`, `partial`, `announced`.
 - `status`, `console start|stop|recheck`, `session pick|release|launch` and `games` talk to the running daemon over the admin socket (see `docs/API.md`).
 - `profile add`, `console add` and `console remove` go through the running daemon (which validates, writes and applies the change and reports refusals) and never write the file from the CLI while it runs; without a daemon they write the config file directly exactly as before.

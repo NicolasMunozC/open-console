@@ -51,6 +51,86 @@ impl Drop for TempDir {
     }
 }
 
+pub struct FakeTool {
+    pub control: PathBuf,
+    pub log: PathBuf,
+    pub script: PathBuf,
+}
+
+impl FakeTool {
+    fn new(root: &Path, name: &str) -> Self {
+        let dir = root.join(name);
+        let control = dir.join("control");
+        fs::create_dir_all(&control).expect("create fake tool control");
+        let log = dir.join("argv.log");
+        let script = dir.join(name);
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("fake-firewall-tool.sh");
+        std::os::unix::fs::symlink(&fixture, &script).expect("symlink fake tool fixture");
+        Self {
+            control,
+            log,
+            script,
+        }
+    }
+
+    pub fn set_exit(&self, code: i32) {
+        fs::write(self.control.join("exit"), format!("{code}\n")).expect("set fake exit");
+    }
+
+    pub fn clear_exit(&self) {
+        let _ = fs::remove_file(self.control.join("exit"));
+    }
+
+    pub fn set_stdout(&self, text: &str) {
+        fs::write(self.control.join("stdout"), text).expect("set fake stdout");
+    }
+
+    pub fn set_stderr(&self, text: &str) {
+        fs::write(self.control.join("stderr"), text).expect("set fake stderr");
+    }
+
+    pub fn clear_output(&self) {
+        let _ = fs::remove_file(self.control.join("stdout"));
+        let _ = fs::remove_file(self.control.join("stderr"));
+    }
+
+    pub fn clear_log(&self) {
+        let _ = fs::remove_file(&self.log);
+    }
+
+    pub fn invocations(&self) -> Vec<Vec<String>> {
+        read_invocations(&self.log)
+    }
+}
+
+fn read_invocations(log: &Path) -> Vec<Vec<String>> {
+    let text = match fs::read_to_string(log) {
+        Ok(text) => text,
+        Err(_) => return Vec::new(),
+    };
+    let mut calls = Vec::new();
+    let mut current: Option<Vec<String>> = None;
+    for line in text.lines() {
+        match line {
+            "BEGIN" => current = Some(Vec::new()),
+            "END" => {
+                if let Some(call) = current.take() {
+                    calls.push(call);
+                }
+            }
+            arg => {
+                if let Some(call) = current.as_mut() {
+                    call.push(arg.to_string());
+                }
+            }
+        }
+    }
+    calls
+}
+
 pub struct TestEnv {
     pub temp: TempDir,
     pub xdg_config_home: PathBuf,
@@ -59,6 +139,8 @@ pub struct TestEnv {
     pub xdg_state_home: PathBuf,
     pub xdg_cache_home: PathBuf,
     pub home: PathBuf,
+    pub fake_pkexec: FakeTool,
+    pub fake_firewall_helper: FakeTool,
 }
 
 impl TestEnv {
@@ -86,6 +168,8 @@ impl TestEnv {
             fs::set_permissions(&xdg_runtime_dir, fs::Permissions::from_mode(0o700))
                 .expect("private runtime dir");
         }
+        let fake_pkexec = FakeTool::new(temp.path(), "pkexec");
+        let fake_firewall_helper = FakeTool::new(temp.path(), "oc-firewall");
         Self {
             temp,
             xdg_config_home,
@@ -94,6 +178,8 @@ impl TestEnv {
             xdg_state_home,
             xdg_cache_home,
             home,
+            fake_pkexec,
+            fake_firewall_helper,
         }
     }
 
@@ -151,6 +237,9 @@ impl TestEnv {
         for (key, value) in self.env_paths() {
             cmd.env(key, value);
         }
+        // Guarantee tests never run the real pkexec or installed helper.
+        cmd.env("OCD_PKEXEC", &self.fake_pkexec.script);
+        cmd.env("OCD_FIREWALL_HELPER", &self.fake_firewall_helper.script);
     }
 
     /// Shared constructor for every command that runs an `ocd` binary (debug
@@ -214,6 +303,8 @@ impl TestEnv {
             std::env::set_var(key, value);
         }
         std::env::set_var("USER", "tester");
+        std::env::set_var("OCD_PKEXEC", &self.fake_pkexec.script);
+        std::env::set_var("OCD_FIREWALL_HELPER", &self.fake_firewall_helper.script);
         let _restore = Restore { saved, saved_ocd };
         f()
     }
@@ -392,28 +483,7 @@ impl FakePodman {
     }
 
     pub fn invocations(&self) -> Vec<Vec<String>> {
-        let text = match fs::read_to_string(&self.log) {
-            Ok(text) => text,
-            Err(_) => return Vec::new(),
-        };
-        let mut calls = Vec::new();
-        let mut current: Option<Vec<String>> = None;
-        for line in text.lines() {
-            match line {
-                "BEGIN" => current = Some(Vec::new()),
-                "END" => {
-                    if let Some(call) = current.take() {
-                        calls.push(call);
-                    }
-                }
-                arg => {
-                    if let Some(call) = current.as_mut() {
-                        call.push(arg.to_string());
-                    }
-                }
-            }
-        }
-        calls
+        read_invocations(&self.log)
     }
 }
 

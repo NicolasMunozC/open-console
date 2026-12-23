@@ -19,9 +19,8 @@ What this test proves (specs covered: **S1**, **S2** partially, **S6**, **S8**,
   read-only into the console and the game files are read-only inside profiles.
 
 What this test does **not** cover yet: the in-console launcher (T6, so games are
-launched from the terminal here), the automatic firewall helper (T8c, so the
-ufw rules are still step d; LAN discovery by `ocd` now works by itself and
-adding the console by IP stays as the fallback), and the one-hour TV run (T7).
+launched from the terminal here), the entry appearing in Moonlight (T8a is
+installed; T7 runs it on the TV), and the one-hour TV run (T7).
 Nothing here writes to the real Steam library
 (`~/.local/share/Steam/steamapps`) and nothing runs the host's `steam`.
 
@@ -191,6 +190,12 @@ Use `ocd console add --name "TV comedor"` if you want a different display name:
 it is the Sunshine host name in Moonlight and the `en uso en <nombre>` text
 when the profile is in use elsewhere. The port does not depend on the name.
 
+`console add` also tries to open the new console's firewall ports with the
+`oc-firewall` helper through `pkexec`. Step d installs that helper; until then
+the console is still created and the command prints an install reminder on
+stderr. Use `--no-firewall` when you want to skip the automatic firewall step
+(`console remove` accepts it too).
+
 If it fails:
 
 - `ocd: profile 'a' home does not exist or is not a directory: …`: run the
@@ -201,23 +206,90 @@ If it fails:
   block 28984–29010. Find it with `ss -ltnup | grep -E '2898|2899|2900|2901'`
   and stop that process (or report it).
 
-## d. Firewall with ufw (until T8)
+## d. Firewall helper (install once, then open console 1)
 
-`ufw` is active on this host and must allow the console's ports from your local
-subnet only. The console publishes (base 28989, see
-`crates/ocd/src/runtime.rs`) exactly:
+`ocd` and the daemon stay unprivileged. The user's CLI runs the installed
+helper `/usr/lib/open-console/oc-firewall` through `pkexec` (system password
+prompt) to allow exactly console `n`'s published Sunshine ports from the
+local LAN subnet. `console add` and `console remove` do this automatically
+after creating or removing a console (skip with `--no-firewall`); existing
+consoles created before the helper were installed are opened with
+`ocd console firewall <n> open`.
 
-| Port | Protocol | Purpose |
-| --- | --- | --- |
-| 28984 | TCP | Sunshine HTTPS pairing (`base-5`) |
-| 28989 | TCP | Sunshine HTTP, the port Moonlight connects to (`base`) |
-| 29010 | TCP | Sunshine RTSP (`base+21`) |
-| 28998, 28999, 29000, 29002 | UDP | Sunshine video/control/audio (`base+9`, `+10`, `+11`, `+13`) |
+Install the helper and its polkit policy once (needs sudo; agents never run
+these). From the repository root, the exact commands from
+`crates/oc-firewall/README.md`, building the helper first:
 
-`28990` (Sunshine web UI, `base+1`) is published on `127.0.0.1` only and must
-**never** be opened in the firewall.
+```sh
+cargo build --release -p oc-firewall
+sudo install -Dm755 target/release/oc-firewall /usr/lib/open-console/oc-firewall
+sudo install -Dm644 packaging/polkit/io.github.nicolasmunozc.open-console.firewall.policy \
+  /usr/share/polkit-1/actions/io.github.nicolasmunozc.open-console.firewall.policy
+```
 
-Find your local subnet (for example `192.168.1.0/24`) from:
+Optional checks that the policy parses:
+
+```sh
+xmllint --noout packaging/polkit/io.github.nicolasmunozc.open-console.firewall.policy
+pkaction --action-id io.github.nicolasmunozc.open-console.firewall --verbose
+```
+
+Open console 1's ports (idempotent, so it is fine if `console add` already did):
+
+```sh
+ocd console firewall 1 open
+```
+
+Enter your password at the pkexec prompt. Check the state with:
+
+```sh
+ocd console firewall 1 status
+```
+
+`status` is read-only and first tries the helper without root. When the
+firewall tool needs root to read its rules, the helper exits `1`; `ocd` then
+reruns it through `pkexec` for the authoritative answer, so `status` may
+prompt once. Expected output:
+
+```text
+console	1
+backend	ufw
+state	open
+```
+
+To close the rules (for example after removing a console; `console remove`
+does it automatically):
+
+```sh
+ocd console firewall 1 close
+```
+
+`close` and `status` also accept a valid number of a console that no longer
+exists, so cleanup works from the CLI; `open` requires the console to exist.
+
+Any firewall failure never undoes or fails a console add/remove: its stdout
+and exit code stay exactly as before, and one stderr line says what happened
+and the exact `ocd console firewall <n> open|close` command to retry. A
+cancelled password (`pkexec` 126), no authorization or authentication agent
+(`127`), an unmanaged raw nftables/iptables firewall (helper `3`, which prints
+suggested rules), a partial change (`4`) and other errors all work that way.
+When the helper is not installed there is no password prompt, only the exact
+install commands above.
+
+The helper computes the ports itself: `base-5`, `base` and `base+21` TCP and
+`base+9`, `+10`, `+11`, `+13` UDP (for console 1: 28984, 28989, 29010 TCP and
+28998, 28999, 29000, 29002 UDP). It allows only the local LAN subnet and tags
+its ufw rules `open-console console <n>`. `28990` (Sunshine web UI, `base+1`)
+is published on `127.0.0.1` only and is never opened. Rules you added by hand
+following the old section d carry the same tag (`open-console console <n>`),
+so the helper recognises them: `open` reuses them instead of duplicating,
+`status` reports `open`, and `close` removes them.
+
+### Manual ufw fallback
+
+If you cannot install the helper or use pkexec (or the helper reports an
+unmanaged firewall), add the seven rules by hand. Find your local subnet (for
+example `192.168.1.0/24`) from:
 
 ```sh
 ip -4 -o addr show scope global
@@ -239,10 +311,9 @@ sudo ufw status numbered
 
 Expected: seven new `ALLOW IN` rules from your subnet with the comment
 `open-console console 1` (three `tcp`, four `udp`), and no rule for 28990.
-T8 will replace these manual rules with the `oc-firewall` helper.
 
-To remove them (repeat `status numbered` after each delete, numbers shift;
-replace `NUMBER` with the rule number):
+To remove them manually (repeat `status numbered` after each delete, numbers
+shift; replace `NUMBER` with the rule number):
 
 ```sh
 sudo ufw status numbered
@@ -438,8 +509,9 @@ Send back, in your own words (results, not files):
    `ocd status` output after enabling the unit.
 3. Step c: output of `ocd profile list` and `ocd console list`; any message from
    `profile add` or `console add`.
-4. Step d: the `ufw status numbered` lines for the seven new rules and whether
-   an old 49289 rule was found and removed (no screenshots with your IP).
+4. Step d: helper and policy installed; output of `ocd console firewall 1
+   status` (or the manual ufw rules if you used the fallback) and whether an
+   old 49289 rule was found and removed (no screenshots with your IP).
 5. Step e: `ocd console start 1` result; web UI login worked? pairing worked?
    stream video worked (and its quality/latency impression)?
 6. Step f: which game and which profile (A and B); gamepad worked in Steam and
