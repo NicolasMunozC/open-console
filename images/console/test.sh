@@ -126,6 +126,7 @@ start_console() { # name state profiles library hostdev console_num port [api_di
         -e "OC_SLOT_TAG=oc-console-$num" -e "OC_SLOT_GID=$((2010 + num))" \
         -v "$state:/var/lib/oc-slot" \
         -v "$profiles:/run/oc-profiles" \
+        -v "$HOME_A:/run/oc-profiles/a/home" \
         -v "$library:/run/oc-library:ro" \
         -v "$hostdev:/run/oc-host-dev:ro" \
         "${mount_api[@]}" \
@@ -310,6 +311,7 @@ PY
 STATE1="$TMP/state1"
 STATE2="$TMP/state2"
 PROFILES="$TMP/profiles"
+HOME_A="$TMP/Steam Account A/home dir"
 LIB="$TMP/library"
 HOSTDEV="$TMP/hostdev"
 mkdir -p "$STATE1" "$STATE2" "$HOSTDEV/input"
@@ -400,6 +402,8 @@ for p in a b; do
     mkdir -p "$PROFILES/$p/home" "$PROFILES/$p/lib-upper" "$PROFILES/$p/lib-work"
     printf 'profile %s\n' "$p" > "$PROFILES/$p/home/IDENTITY"
 done
+mkdir -p "$HOME_A"
+printf 'profile a\n' > "$HOME_A/IDENTITY"
 printf 'SECRET-B-PROFILE\n' > "$PROFILES/b/home/SECRET"
 mkdir -p "$PROFILES/b/home/victim"
 printf 'VICTIM-B-TARGET\n' > "$PROFILES/b/home/victim/target"
@@ -726,7 +730,7 @@ parse_status "$C1"
 assert_eq "$S_PROFILE" "a" "active profile after pick"
 assert_eq "$S_RUNNING" "true" "running after pick"
 assert_eq "$S_READY" "true" "ready after pick"
-[ ! -e "$PROFILES/a/home/fake-steam.log" ] || fail "pick started Steam without launch"
+[ ! -e "$HOME_A/fake-steam.log" ] || fail "pick started Steam without launch"
 pass "pick starts idle profile session without Steam"
 
 assert_eq "$(run_ok "$C1" cat /run/oc-ctl/session.pid; printf '%s' "$LAST_OUT")" "$SESSION_PID" "session pid after pick"
@@ -734,15 +738,15 @@ assert_eq "$(run_ok "$C1" cat /run/oc-session/run/session-child.pid; printf '%s'
 
 # --- launch steam <appid>: starts Steam when needed and launches the game --
 run_ok "$C1" oc-profile launch steam 100
-wait_report "$PROFILES/a/home/.oc-test/report.txt" "fake Steam report"
-REPORT=$(cat "$PROFILES/a/home/.oc-test/report.txt")
-assert_grep "$(cat "$PROFILES/a/home/fake-steam.log")" 'invoke -gamepadui' "Steam not started"
-assert_grep "$(cat "$PROFILES/a/home/fake-steam.log")" 'invoke steam://rungameid/100' "game not launched"
-[ -f "$PROFILES/a/home/.local/share/Steam/steamapps/libraryfolders.vdf" ] \
+wait_report "$HOME_A/.oc-test/report.txt" "fake Steam report"
+REPORT=$(cat "$HOME_A/.oc-test/report.txt")
+assert_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -gamepadui' "Steam not started"
+assert_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke steam://rungameid/100' "game not launched"
+[ -f "$HOME_A/.local/share/Steam/steamapps/libraryfolders.vdf" ] \
     || fail "libraryfolders.vdf was not seeded in the profile HOME"
-assert_grep "$(cat "$PROFILES/a/home/.local/share/Steam/steamapps/libraryfolders.vdf")" '"/library"' \
+assert_grep "$(cat "$HOME_A/.local/share/Steam/steamapps/libraryfolders.vdf")" '"/library"' \
     "libraryfolders.vdf does not point at /library"
-[ -f "$PROFILES/a/home/.local/share/Steam/config/libraryfolders.vdf" ] \
+[ -f "$HOME_A/.local/share/Steam/config/libraryfolders.vdf" ] \
     || fail "config/libraryfolders.vdf was not seeded"
 pass "launch steam 100 started Steam, seeded /library and requested the game"
 
@@ -835,10 +839,10 @@ case "$pg_write" in *"Read-only file system"*) ;; *) fail "a game named like a t
 pass "library Play: game files EROFS, common read-only, Proton/SLR tool dirs writable, compatdata in profile"
 
 # Second launch reuses the running Steam.
-before_gamepadui=$(grep -c 'invoke -gamepadui' "$PROFILES/a/home/fake-steam.log")
+before_gamepadui=$(grep -c 'invoke -gamepadui' "$HOME_A/fake-steam.log")
 run_ok "$C1" oc-profile launch steam 200
-wait_log_grep "$PROFILES/a/home/fake-steam.log" 'invoke steam://rungameid/200' "second game not launched"
-after_gamepadui=$(grep -c 'invoke -gamepadui' "$PROFILES/a/home/fake-steam.log")
+wait_log_grep "$HOME_A/fake-steam.log" 'invoke steam://rungameid/200' "second game not launched"
+after_gamepadui=$(grep -c 'invoke -gamepadui' "$HOME_A/fake-steam.log")
 assert_eq "$after_gamepadui" "$before_gamepadui" "launch restarted Steam"
 pass "second launch did not restart Steam"
 
@@ -846,7 +850,7 @@ pass "second launch did not restart Steam"
 t0=$(date +%s)
 run_ok "$C1" oc-profile stop --timeout 10
 t1=$(date +%s)
-assert_grep "$(cat "$PROFILES/a/home/fake-steam.log")" 'invoke -shutdown' "stop did not ask Steam to shut down"
+assert_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' "stop did not ask Steam to shut down"
 [ $((t1 - t0)) -lt 8 ] || fail "graceful stop took too long (${t0}-${t1})"
 parse_status "$C1"
 assert_eq "$S_PROFILE" "-" "active after graceful stop"
@@ -856,35 +860,35 @@ pass "stop requested Steam shutdown gracefully and left nothing behind"
 
 # --- launch readiness and failure semantics (L30/R4-003) -------------------
 run_ok "$C1" oc-profile pick a
-touch "$PROFILES/a/home/.oc-test-slow-ready"
-rm -f "$PROFILES/a/home/.oc-test/report.txt" "$PROFILES/a/home/fake-steam.log"
+touch "$HOME_A/.oc-test-slow-ready"
+rm -f "$HOME_A/.oc-test/report.txt" "$HOME_A/fake-steam.log"
 run_ok "$C1" oc-profile launch steam 100
-wait_report "$PROFILES/a/home/.oc-test/report.txt" "slow-ready launch report missing"
-assert_grep "$(cat "$PROFILES/a/home/fake-steam.log")" '^pipe_present yes$' \
+wait_report "$HOME_A/.oc-test/report.txt" "slow-ready launch report missing"
+assert_grep "$(cat "$HOME_A/fake-steam.log")" '^pipe_present yes$' \
     "launch sent rungameid before Steam accepted URLs"
-rm -f "$PROFILES/a/home/.oc-test-slow-ready"
+rm -f "$HOME_A/.oc-test-slow-ready"
 
-touch "$PROFILES/a/home/.oc-test-request-fail"
+touch "$HOME_A/.oc-test-request-fail"
 expect_rc 4 "$C1" oc-profile launch steam 100
 assert_grep "$LAST_ERR" 'failed' "launch request failure not reported"
-rm -f "$PROFILES/a/home/.oc-test-request-fail"
+rm -f "$HOME_A/.oc-test-request-fail"
 run_ok "$C1" oc-profile stop --timeout 10
 
 run_ok "$C1" oc-profile pick a
-touch "$PROFILES/a/home/.oc-test-steam-exit"
+touch "$HOME_A/.oc-test-steam-exit"
 expect_rc 4 "$C1" oc-profile launch steam 100
 assert_grep "$LAST_ERR" 'Steam exited' "Steam exit during readiness not reported"
-rm -f "$PROFILES/a/home/.oc-test-steam-exit"
+rm -f "$HOME_A/.oc-test-steam-exit"
 run_ok "$C1" oc-profile stop --timeout 5
 
 run_ok "$C1" oc-profile pick a
-touch "$PROFILES/a/home/.oc-test-no-ready"
+touch "$HOME_A/.oc-test-no-ready"
 t0=$(date +%s)
 expect_rc 4 "$C1" oc-profile launch steam 100
 t1=$(date +%s)
 assert_grep "$LAST_ERR" 'did not accept URLs' "readiness timeout error missing"
 [ $((t1 - t0)) -le 15 ] || fail "Steam readiness wait was not bounded (${t0}-${t1}s)"
-rm -f "$PROFILES/a/home/.oc-test-no-ready"
+rm -f "$HOME_A/.oc-test-no-ready"
 run_ok "$C1" oc-profile stop --timeout 5
 pass "launch waits for Steam URL readiness and reports request/exit/timeout errors"
 
@@ -898,15 +902,15 @@ pass "untracked profile process fails closed on pick (rc 5)"
 
 # --- kill after timeout ----------------------------------------------------
 run_ok "$C1" oc-profile pick a
-touch "$PROFILES/a/home/.oc-test-stubborn"
-before_lines=$(wc -l < "$PROFILES/a/home/fake-steam.log")
+touch "$HOME_A/.oc-test-stubborn"
+before_lines=$(wc -l < "$HOME_A/fake-steam.log")
 run_ok "$C1" oc-profile launch steam 100
 for _ in $(seq 1 80); do
-    now_lines=$(wc -l < "$PROFILES/a/home/fake-steam.log")
+    now_lines=$(wc -l < "$HOME_A/fake-steam.log")
     [ "$now_lines" -ge $((before_lines + 2)) ] && break
     sleep 0.1
 done
-[ "$(wc -l < "$PROFILES/a/home/fake-steam.log")" -ge $((before_lines + 2)) ] \
+[ "$(wc -l < "$HOME_A/fake-steam.log")" -ge $((before_lines + 2)) ] \
     || fail "stubborn Steam did not start"
 t0=$(date +%s)
 run_ok "$C1" oc-profile stop --timeout 1
@@ -917,7 +921,7 @@ parse_status "$C1"
 assert_eq "$S_PROFILE" "-" "active after timeout kill"
 assert_eq "$S_RUNNING" "false" "running after timeout kill"
 no_profile_pids "$C1" && fail "profile processes survived timeout kill"
-rm -f "$PROFILES/a/home/.oc-test-stubborn"
+rm -f "$HOME_A/.oc-test-stubborn"
 pass "stop killed the profile namespace after the timeout"
 
 # --- surviving state fails closed and keeps active -------------------------
@@ -1024,11 +1028,11 @@ api_reply=$(in_session "$C2" 'python3 -c "import socket; s=socket.socket(socket.
 assert_eq "$api_reply" "pong-b" "recreated host socket was not reachable"
 pass "slot API visible read-only and connectable to session; host socket recreation works"
 
-rm -f "$PROFILES/a/home/.oc-test/report.txt"
+rm -f "$HOME_A/.oc-test/report.txt"
 run_ok "$C2" oc-profile pick a
 run_ok "$C2" oc-profile launch steam 100
-wait_report "$PROFILES/a/home/.oc-test/report.txt" "API profile report missing"
-API_REPORT=$(cat "$PROFILES/a/home/.oc-test/report.txt")
+wait_report "$HOME_A/.oc-test/report.txt" "API profile report missing"
+API_REPORT=$(cat "$HOME_A/.oc-test/report.txt")
 assert_grep "$API_REPORT" '^api_exists: no$' "profile sees /run/oc-api/ocd.sock"
 assert_grep "$API_REPORT" '^api_connect: no$' "profile connects to /run/oc-api/ocd.sock"
 assert_grep "$API_REPORT" '^/run/oc-api: \[\]$' "profile sees /run/oc-api content"
@@ -1083,16 +1087,16 @@ for f in "$HOME/oc-profile-req.tmp" "$HOME/oc-profile-req" "$HOME/.local/state/o
     ln -s /run/oc-profiles/b/home/SECRET "$f" 2>/dev/null || true
 done
 EOF
-install_hook "$PROFILES/a/home" < "$hook_d1/hook"
+install_hook "$HOME_A" < "$hook_d1/hook"
 B_BEFORE=$(sha256sum "$PROFILES/b/home/SECRET")
 G_BEFORE=$(podman exec -u 0 "$C" cat /run/oc-ctl/groups)
 run_ok "$C" oc-profile launch steam 100
-wait_for_file "$PROFILES/a/home/.oc-hook.done" "D1 hook did not run inside profile"
+wait_for_file "$HOME_A/.oc-hook.done" "D1 hook did not run inside profile"
 run_ok "$C" oc-profile launch steam 200
 sleep 0.3
 assert_eq "$(sha256sum "$PROFILES/b/home/SECRET")" "$B_BEFORE" "D1: profile symlink overwrote other profile file"
 assert_eq "$(podman exec -u 0 "$C" cat /run/oc-ctl/groups)" "$G_BEFORE" "D1: profile symlink overwrote /run/oc-ctl/groups"
-clear_hook "$PROFILES/a/home"
+clear_hook "$HOME_A"
 run_ok "$C" oc-profile stop --timeout 5
 rm -rf "$hook_d1"
 pass "D1: no file channel; symlinks planted by profile do not redirect root writes"
@@ -1112,12 +1116,12 @@ for f in /tmp/xdg-player/oc-profile-req.tmp /tmp/xdg-player/oc-profile-req \
     mkfifo "$f" 2>/dev/null || true
 done
 EOF
-install_hook "$PROFILES/a/home" < "$hook_fifo/hook"
+install_hook "$HOME_A" < "$hook_fifo/hook"
 hook_rc=0
 timeout 20 podman exec -u 0 "$C" oc-profile launch steam 100 >"$TMP/d3.out" 2>"$TMP/d3.err" || hook_rc=$?
 [ "$hook_rc" = 0 ] || fail "D3: launch hung or failed with FIFOs planted (rc $hook_rc): $(cat "$TMP/d3.err")"
-wait_for_file "$PROFILES/a/home/.oc-hook.done" "D3 hook did not run inside profile"
-clear_hook "$PROFILES/a/home"
+wait_for_file "$HOME_A/.oc-hook.done" "D3 hook did not run inside profile"
+clear_hook "$HOME_A"
 rm -rf "$hook_fifo"
 # bounded lock wait
 podman exec -d -u 0 "$C" sh -c 'exec flock /run/oc-ctl/lock sleep 8' >/dev/null 2>&1
@@ -1167,18 +1171,18 @@ hook_d5="$TMP/hook-d5"; mkdir -p "$hook_d5"
 cat > "$hook_d5/hook" <<'EOF'
 rm -f /library/steamapps/appmanifest_200.acf
 EOF
-install_hook "$PROFILES/a/home" < "$hook_d5/hook"
+install_hook "$HOME_A" < "$hook_d5/hook"
 run_ok "$C" oc-profile launch steam 100
-wait_for_file "$PROFILES/a/home/.oc-hook.done" "D5 hook did not run inside profile"
-clear_hook "$PROFILES/a/home"
+wait_for_file "$HOME_A/.oc-hook.done" "D5 hook did not run inside profile"
+clear_hook "$HOME_A"
 run_ok "$C" oc-profile stop --timeout 5
 rm -rf "$hook_d5"
 # whiteout / whiteout-like entries in profile layer: character special file is
 # created by overlayfs when the profile deletes appmanifest_200 above.
 run_ok "$C" oc-profile pick a
 run_ok "$C" oc-profile launch steam 100
-wait_report "$PROFILES/a/home/.oc-test/report.txt" "D5 report missing"
-REPORT=$(cat "$PROFILES/a/home/.oc-test/report.txt")
+wait_report "$HOME_A/.oc-test/report.txt" "D5 report missing"
+REPORT=$(cat "$HOME_A/.oc-test/report.txt")
 assert_grep "$REPORT" '^appmanifest_200: 1$' "D5: appmanifest whiteout still hides PC library manifest"
 run_ok "$C" oc-profile stop --timeout 5
 # stale symlink and FIFO named appmanifest_*.acf must be removed, save kept.
@@ -1352,11 +1356,11 @@ run_ok "$C" oc-profile pick a
 p4_target="/library/steamapps/common/Steamworks Shared/${WEIRD_NL}/run/oc-profiles/b/home/victim/target"
 {
     printf 'rm -f -- "%s"\n' "$p4_target"
-} > "$PROFILES/a/home/.oc-hook"
-rm -f "$PROFILES/a/home/.oc-hook.done"
+} > "$HOME_A/.oc-hook"
+rm -f "$HOME_A/.oc-hook.done"
 run_ok "$C" oc-profile launch steam 100
-wait_for_file "$PROFILES/a/home/.oc-hook.done" "P4 hook did not run inside profile"
-clear_hook "$PROFILES/a/home"
+wait_for_file "$HOME_A/.oc-hook.done" "P4 hook did not run inside profile"
+clear_hook "$HOME_A"
 run_ok "$C" oc-profile stop --timeout 5
 run_ok "$C" oc-profile pick a
 [ -f "$PROFILES/b/home/victim/target" ] && [ "$(cat "$PROFILES/b/home/victim/target")" = "VICTIM-B-TARGET" ] \
@@ -1579,17 +1583,17 @@ STOP_C="${PREFIX}-stop"
 STOP_STATE="$TMP/stopstate"
 mkdir -p "$STOP_STATE"
 start_console "$STOP_C" "$STOP_STATE" "$PROFILES" "$LIB" "$HOSTDEV" 5 29889
-rm -f "$PROFILES/a/home/.oc-test-stubborn"
-: > "$PROFILES/a/home/fake-steam.log"
+rm -f "$HOME_A/.oc-test-stubborn"
+: > "$HOME_A/fake-steam.log"
 run_ok "$STOP_C" oc-profile pick a
 run_ok "$STOP_C" oc-profile launch steam 100
-wait_log_grep "$PROFILES/a/home/fake-steam.log" 'invoke steam://rungameid/100' \
+wait_log_grep "$HOME_A/fake-steam.log" 'invoke steam://rungameid/100' \
     "fake Steam did not receive launch before stop"
 t0=$(date +%s)
 timeout 45 podman stop -t 40 "$STOP_C" >/dev/null \
     || fail "podman stop -t 40 with active profile failed or timed out"
 t1=$(date +%s)
-assert_grep "$(cat "$PROFILES/a/home/fake-steam.log")" 'invoke -shutdown' \
+assert_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' \
     "podman stop did not ask Steam to shut down"
 assert_eq "$(podman inspect -f '{{.State.Running}}' "$STOP_C")" "false" "active-profile stop left container running"
 assert_eq "$(podman inspect -f '{{.State.ExitCode}}' "$STOP_C")" "0" "active-profile stop did not exit 0"
@@ -1599,29 +1603,29 @@ pass "podman stop with active profile shuts Steam down and exits 0 (${t0}-${t1}s
 podman start "$STOP_C" >/dev/null
 wait_session "$STOP_C"
 run_ok "$STOP_C" oc-profile pick a
-touch "$PROFILES/a/home/.oc-test-stubborn"
-: > "$PROFILES/a/home/fake-steam.log"
+touch "$HOME_A/.oc-test-stubborn"
+: > "$HOME_A/fake-steam.log"
 run_ok "$STOP_C" oc-profile launch steam 100
-wait_log_grep "$PROFILES/a/home/fake-steam.log" 'invoke steam://rungameid/100' \
+wait_log_grep "$HOME_A/fake-steam.log" 'invoke steam://rungameid/100' \
     "fake Steam did not receive launch before hung stop"
 t0=$(date +%s)
 timeout 45 podman stop -t 40 "$STOP_C" >/dev/null \
     || fail "podman stop -t 40 with hung Steam failed or timed out"
 t1=$(date +%s)
 [ $((t1 - t0)) -le 34 ] || fail "hung Steam stop exceeded bound (${t0}-${t1}s)"
-assert_grep "$(cat "$PROFILES/a/home/fake-steam.log")" 'invoke -shutdown' \
+assert_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' \
     "hung-Steam stop did not ask Steam to shut down"
 assert_eq "$(podman inspect -f '{{.State.ExitCode}}' "$STOP_C")" "0" "hung-Steam stop did not exit 0"
-rm -f "$PROFILES/a/home/.oc-test-stubborn"
+rm -f "$HOME_A/.oc-test-stubborn"
 pass "podman stop with hung Steam still ends within bound (${t0}-${t1}s)"
 
 # A held helper lock must not block the stop: it continues and ends 0.
 podman start "$STOP_C" >/dev/null
 wait_session "$STOP_C"
 run_ok "$STOP_C" oc-profile pick a
-: > "$PROFILES/a/home/fake-steam.log"
+: > "$HOME_A/fake-steam.log"
 run_ok "$STOP_C" oc-profile launch steam 100
-wait_log_grep "$PROFILES/a/home/fake-steam.log" 'invoke steam://rungameid/100' \
+wait_log_grep "$HOME_A/fake-steam.log" 'invoke steam://rungameid/100' \
     "fake Steam did not receive launch before locked stop"
 podman exec -d -u 0 "$STOP_C" sh -c 'exec flock /run/oc-ctl/lock sleep 30' >/dev/null 2>&1
 sleep 0.3
@@ -1638,20 +1642,20 @@ pass "podman stop with held helper lock ends 0 within bound (${t0}-${t1}s)"
 podman start "$STOP_C" >/dev/null
 wait_session "$STOP_C"
 run_ok "$STOP_C" oc-profile pick a
-rm -f "$PROFILES/a/home/.oc-test-stubborn"
-touch "$PROFILES/a/home/.oc-test-request-hang"
-: > "$PROFILES/a/home/fake-steam.log"
+rm -f "$HOME_A/.oc-test-stubborn"
+touch "$HOME_A/.oc-test-request-hang"
+: > "$HOME_A/fake-steam.log"
 podman exec -u 0 "$STOP_C" oc-profile launch steam 100 >"$TMP/launch-stop.out" 2>"$TMP/launch-stop.err" &
 launch_client=$!
-wait_log_grep "$PROFILES/a/home/fake-steam.log" 'invoke steam://rungameid/100' \
+wait_log_grep "$HOME_A/fake-steam.log" 'invoke steam://rungameid/100' \
     "launch during stop did not reach the Steam request"
 t0=$(date +%s)
 timeout 45 podman stop -t 40 "$STOP_C" >/dev/null \
     || fail "podman stop during launch failed or timed out"
 t1=$(date +%s)
 wait "$launch_client" 2>/dev/null || true
-rm -f "$PROFILES/a/home/.oc-test-request-hang"
-assert_grep "$(cat "$PROFILES/a/home/fake-steam.log" 2>/dev/null || true)" 'invoke -shutdown' \
+rm -f "$HOME_A/.oc-test-request-hang"
+assert_grep "$(cat "$HOME_A/fake-steam.log" 2>/dev/null || true)" 'invoke -shutdown' \
     "stop during launch skipped Steam shutdown"
 assert_eq "$(podman inspect -f '{{.State.ExitCode}}' "$STOP_C")" "0" "stop during launch did not exit 0"
 pass "podman stop during launch outwaits the lock and shuts Steam down (${t0}-${t1}s)"

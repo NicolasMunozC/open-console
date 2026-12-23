@@ -166,7 +166,7 @@ unshare --mount --propagation slave --pid --fork -- /bin/sh -euc '
     for m in /run/oc-host-dev /run/oc-profiles /run/oc-library; do
         umount -l "$m" || { echo "[slot-root] cannot detach $m from the session; refusing to start" >&2; exit 1; }
     done
-    if grep -qE " /run/oc-(host-dev|profiles|library) " /proc/self/mountinfo; then
+    if awk "\$5 == \"/run/oc-host-dev\" || \$5 == \"/run/oc-profiles\" || \$5 == \"/run/oc-library\" { found=1 } END { exit !found }" /proc/self/mountinfo; then
         echo "[slot-root] privileged view still mounted in the session; refusing to start" >&2
         exit 1
     fi

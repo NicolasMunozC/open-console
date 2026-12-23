@@ -79,6 +79,9 @@ for p in "$P" "$P/home" "$P/lib-upper" "$P/lib-work"; do
     [ -d "$p" ] || fail "profile path missing: $p"
 done
 check_no_symlink_path "$P/home"
+# Identity of the registered HOME as mounted at <id>/home (host path is
+# irrelevant); the self-check below proves /home/player is this inode.
+home_id=$(stat -c '%d:%i' "$P/home") || fail "cannot stat $P/home"
 mount --bind "$P/home" /home/player || fail "bind $P/home -> /home/player failed"
 
 # Library Play overlay.
@@ -149,18 +152,26 @@ if awk '$5 == "/run/oc-api"' /proc/self/mountinfo 2>/dev/null | grep -q .; then
 fi
 mount -t tmpfs -o mode=0755,size=4k oc-profile-empty /run/oc-session \
     || fail "cannot hide /run/oc-session"
-grep -qE " /run/oc-(profiles|library|host-dev|api) | /var/lib/oc-slot " /proc/self/mountinfo \
-    && fail "a privileged view is still mounted"
+if awk '
+    $5 == "/run/oc-profiles" || $5 == "/run/oc-library" ||
+    $5 == "/run/oc-host-dev" || $5 == "/run/oc-api" ||
+    $5 == "/var/lib/oc-slot" { found=1 }
+    END { exit !found }' /proc/self/mountinfo; then
+    fail "a privileged view is still mounted"
+fi
 for d in /run/oc-profiles /run/oc-library /run/oc-host-dev /var/lib/oc-slot /run/oc-session /run/oc-api; do
     [ -z "$(ls -A "$d" 2>/dev/null)" ] || fail "$d still has content"
 done
 [ ! -e /run/oc-session/run ] || fail "session runtime dir still visible"
 
 # Self-checks before dropping privileges.
-grep -q "/profiles/$name/home /home/player " /proc/self/mountinfo \
+awk '$5 == "/home/player" { found=1 } END { exit !found }' /proc/self/mountinfo \
     || fail "profile HOME not mounted"
-grep -q " /library/steamapps " /proc/self/mountinfo || fail "library not mounted"
-grep -q " /library/steamapps/common " /proc/self/mountinfo \
+live_home_id=$(stat -c '%d:%i' /home/player 2>/dev/null) || fail "cannot stat /home/player"
+[ "$live_home_id" = "$home_id" ] || fail "profile HOME is not the registered profile home"
+awk '$5 == "/library/steamapps" { found=1 } END { exit !found }' /proc/self/mountinfo \
+    || fail "library not mounted"
+awk '$5 == "/library/steamapps/common" { found=1 } END { exit !found }' /proc/self/mountinfo \
     || fail "read-only common not mounted"
 common_opts=$(awk '$5=="/library/steamapps/common"{print $6}' /proc/self/mountinfo | head -n 1)
 case ",$common_opts," in
