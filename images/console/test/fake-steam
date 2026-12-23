@@ -34,6 +34,10 @@ env_log() {
     } > "$HOME/.oc-test/env.txt"
 }
 
+show_file() { # path
+    if [ -f "$1" ] && [ ! -L "$1" ]; then cat -- "$1"; else printf 'missing'; fi
+}
+
 write_report() {
     local report="$HOME/.oc-test/report.txt"
     local ctl_out ctl_rc other_rc other_store_rc
@@ -87,9 +91,10 @@ write_report() {
         awk -F'"' '$2=="buildid"{print $4; exit}' /library/steamapps/appmanifest_100.acf 2>&1 || true
         printf 'appmanifest_200: '
         awk -F'"' '$2=="buildid"{print $4; exit}' /library/steamapps/appmanifest_200.acf 2>&1 || true
-        printf 'saved_game: ['
-        cat /library/steamapps/compatdata/100/pfx/saved-game.dat 2>&1 || true
-        printf ']\n'
+        printf 'saved_game: [%s]\n' "$(show_file /library/steamapps/compatdata/100/pfx/saved-game.dat)"
+        printf 'pc_save: [%s]\n' "$(show_file '/library/steamapps/compatdata/100/pfx/drive_c/users/steamuser/Saved Games/fake/save.dat')"
+        printf 'pc_shadercache: [%s]\n' "$(show_file /library/steamapps/shadercache/100/pipe_cache.db)"
+        printf 'existing_save: [%s]\n' "$(show_file /library/steamapps/compatdata/100/pfx/created-by-profile.dat)"
         printf 'common_exists: %s\n' "$(test -d /library/steamapps/common && echo yes || echo no)"
         printf 'game_present: %s\n' "$(test -f /library/steamapps/common/FakeGame/game.bin && echo yes || echo no)"
         printf 'game_write: '
@@ -98,9 +103,38 @@ write_report() {
         printf 'common_create: '
         sh -c ': > /library/steamapps/common/FakeGame/.oc-write-probe' 2>&1
         printf 'rc=%s\n' "$?"
+        printf 'compatdata_list: [%s]\n' "$(ls -A /library/steamapps/compatdata 2>/dev/null | sort | tr '\n' ' ')"
+        printf 'shadercache_list: [%s]\n' "$(ls -A /library/steamapps/shadercache 2>/dev/null | sort | tr '\n' ' ')"
+        for hidden in workshop temp downloading sourcemods; do
+            printf '%s_list: [%s]\n' "$hidden" "$(ls -A "/library/steamapps/$hidden" 2>/dev/null | sort | tr '\n' ' ')"
+        done
+        printf 'libraryfolders_content: [%s]\n' "$(head -c 64 /library/steamapps/libraryfolders.vdf 2>/dev/null | tr '\n' ' ')"
         printf 'compat_write: '
-        sh -c 'printf ok > /library/steamapps/compatdata/100/pfx/created-by-profile.dat' 2>&1
+        sh -c 'mkdir -p /library/steamapps/compatdata/100/pfx && printf "save-%s" "${OC_PROFILE:-unknown}" > /library/steamapps/compatdata/100/pfx/created-by-profile.dat' 2>&1
         printf 'rc=%s\n' "$?"
+        printf 'shadercache_write: '
+        sh -c 'mkdir -p /library/steamapps/shadercache/100 && printf "cache-%s" "${OC_PROFILE:-unknown}" > /library/steamapps/shadercache/100/profile-cache.dat' 2>&1
+        printf 'rc=%s\n' "$?"
+        printf 'profile_own_save: [%s]\n' "$(show_file /library/steamapps/compatdata/100/pfx/created-by-profile.dat)"
+        printf 'profile_own_cache: [%s]\n' "$(show_file /library/steamapps/shadercache/100/profile-cache.dat)"
+        printf 'private_write: '
+        sh -c 'mkdir -p /library/steamapps/downloading /library/steamapps/temp /library/steamapps/workshop/content && printf "download-part" > /library/steamapps/downloading/part.bin && printf "temp-item" > /library/steamapps/temp/item.tmp' 2>&1
+        printf 'rc=%s\n' "$?"
+        printf 'rename_shadercache: '
+        sh -c 'mv /library/steamapps/downloading/part.bin /library/steamapps/shadercache/100/part.bin' 2>&1
+        printf 'rc=%s\n' "$?"
+        printf 'rename_workshop: '
+        sh -c 'mv /library/steamapps/temp/item.tmp /library/steamapps/workshop/content/item.bin' 2>&1
+        printf 'rc=%s\n' "$?"
+        printf 'libraryfolders_write: '
+        sh -c 'printf "plain-library\n" > /library/steamapps/libraryfolders.vdf' 2>&1
+        printf 'rc=%s\n' "$?"
+        printf 'libraryfolders_rename: '
+        sh -c 'printf "renamed-library\n" > /library/steamapps/.libraryfolders.tmp && mv -f /library/steamapps/.libraryfolders.tmp /library/steamapps/libraryfolders.vdf' 2>&1
+        printf 'rc=%s\n' "$?"
+        printf 'libraryfolders_after: [%s]\n' "$(head -c 64 /library/steamapps/libraryfolders.vdf 2>/dev/null | tr '\n' ' ')"
+        printf 'downloading_after: [%s]\n' "$(ls -A /library/steamapps/downloading 2>/dev/null | sort | tr '\n' ' ')"
+        printf 'workshop_after: [%s]\n' "$(ls -A /library/steamapps/workshop/content 2>/dev/null | sort | tr '\n' ' ')"
         printf 'tool_write: '
         sh -c 'printf ok > "/library/steamapps/common/Steamworks Shared/oc-tool-write.txt"' 2>&1
         printf 'rc=%s\n' "$?"
@@ -126,7 +160,7 @@ console_log() {
 deliver_url() { # url
     local appid=${1##*/}
     console_log "ExecuteSteamURL: \"steam://rungameid/$appid\""
-    console_log "GameAction [AppID $appid, ActionID 1] : LaunchApp"
+    console_log "GameAction [AppID $appid, ActionID 1] : LaunchApp changed task to CheckShaderDepotManifest with \"\""
     write_report
 }
 sleep_pid=""
@@ -170,7 +204,9 @@ for arg in "$@"; do
                 sleep_pid=""
             fi
             : > "$HOME/.oc-test/ready"
-            console_log "Steam is up"
+            console_log "Client version: 1794536281"
+            console_log "Console Log Start"
+            console_log "ExecCommandLine: \"'/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'\""
             if [ -n "$cmd_url" ]; then
                 if [ -f "$HOME/.oc-test-cold-lost-url" ]; then
                     printf 'dropped-commandline %s\n' "$cmd_url" >> "$LOG"

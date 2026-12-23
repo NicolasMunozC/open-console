@@ -64,6 +64,18 @@ safe_chown_1000() {
     chown 1000:1000 "$1" || fail "cannot chown $1"
 }
 
+safe_empty_file() {
+    check_no_symlink_path "$1"
+    if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+        fail "refusing non-regular profile file: $1"
+    fi
+    if [ ! -e "$1" ]; then
+        : > "$1" || fail "cannot create $1"
+    fi
+    chown 1000:1000 "$1" || fail "cannot chown $1"
+    chmod 0600 "$1" || fail "cannot chmod $1"
+}
+
 # Own /proc for the new pid namespace, keeping podman's masks.
 masks=$(awk '$5 ~ "^/proc/" {print $5}' /proc/self/mountinfo)
 mount -t proc -o nosuid,nodev,noexec proc /mnt || fail "mount proc failed"
@@ -84,10 +96,55 @@ check_no_symlink_path "$P/home"
 home_id=$(stat -c '%d:%i' "$P/home") || fail "cannot stat $P/home"
 mount --bind "$P/home" /home/player || fail "bind $P/home -> /home/player failed"
 
-# Library Play overlay.
+# Library Play overlay. The private lower contains ONLY copies of the PC's
+# appmanifest_*.acf files, so every writable library path (compatdata,
+# shadercache, workshop, temp, downloading, sourcemods, libraryfolders.vdf)
+# is the profile's own upper on one filesystem: writes and renames between
+# them never cross mounts. The PC's common/ is a separate read-only bind.
+UPPER=$P/lib-upper
+MARKER=$P/.steamapps-v2
+check_no_symlink_path "$UPPER"
+check_no_symlink_path "$MARKER"
+if [ -e "$MARKER" ] && { [ -L "$MARKER" ] || [ ! -f "$MARKER" ]; }; then
+    fail "refusing non-regular $MARKER"
+fi
+if [ ! -e "$MARKER" ]; then
+    legacy=0
+    if [ -n "$(ls -A "$UPPER" 2>/dev/null)" ]; then legacy=1; fi
+    for old in compatdata shadercache; do
+        if [ -n "$(ls -A "$P/$old" 2>/dev/null)" ]; then legacy=1; fi
+    done
+    if [ "$legacy" = 1 ]; then
+        fail "legacy lib-upper contains PC-derived files; archive $UPPER and $P/compatdata, $P/shadercache before using the private-lower layout"
+    fi
+    : > "$MARKER" || fail "cannot create $MARKER"
+    chown 0:0 "$MARKER" 2>/dev/null || true
+    chmod 0600 "$MARKER" || fail "cannot chmod $MARKER"
+fi
+
+# Profile-owned persistent library data, all in lib-upper (the overlay upper).
+for d in compatdata shadercache workshop temp downloading sourcemods; do
+    safe_mkdir "$UPPER/$d"
+    safe_chown_1000 "$UPPER/$d"
+    chmod 0700 "$UPPER/$d" || fail "cannot chmod $UPPER/$d"
+done
+
 safe_mkdir "$P/lib-work/main"
+LOWER=/run/oc-ctl/steamapps-lower
+if [ -L "$LOWER" ]; then fail "refusing symlink $LOWER"; fi
+if [ ! -e "$LOWER" ]; then mkdir -m 0700 "$LOWER" || fail "cannot create $LOWER"; fi
+if [ -L "$LOWER" ] || [ ! -d "$LOWER" ]; then fail "$LOWER is not a directory"; fi
+mount -t tmpfs -o mode=0700,size=16m,nosuid,nodev "oc-lib-lower-$name" "$LOWER" \
+    || fail "cannot create private steamapps lower"
+mkdir -m 0555 "$LOWER/common" || fail "cannot create private lower common mount point"
+for f in "$OL"/appmanifest_*.acf; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    base=${f##*/}
+    timeout 2 cat -- "$f" > "$LOWER/$base" \
+        || fail "cannot copy appmanifest $base into private lower"
+done
 mount -t overlay "oc-lib-$name" \
-    -o "lowerdir=$OL,upperdir=$P/lib-upper,workdir=$P/lib-work/main,userxattr" \
+    -o "lowerdir=$LOWER,upperdir=$UPPER,workdir=$P/lib-work/main,userxattr" \
     /library/steamapps || fail "library overlay failed"
 
 # Game files are read-only by mount; only Steam tool dirs get writable
@@ -180,6 +237,46 @@ case ",$common_opts," in
 esac
 if ( : > /library/steamapps/common/.oc-ro-probe ) 2>/dev/null; then
     fail "steamapps/common is writable in Play mode"
+fi
+
+# Private lower / single overlay self-checks: the lower holds only PC
+# appmanifests; all profile data directories are in the one upper and are
+# writable by uid 1000; no separate mount sits on them.
+lib_line=$(awk '$5 == "/library/steamapps" { print; exit }' /proc/self/mountinfo)
+case "$lib_line" in
+    *"lowerdir=$LOWER"*) ;;
+    *) fail "steamapps overlay lower is not the private lower: $lib_line" ;;
+esac
+case "$lib_line" in
+    *"upperdir=$UPPER"*) ;;
+    *) fail "steamapps overlay upper is not $UPPER: $lib_line" ;;
+esac
+for name in compatdata shadercache workshop temp downloading sourcemods; do
+    target="/library/steamapps/$name"
+    [ -d "$target" ] && [ ! -L "$target" ] || fail "$target missing from the steamapps overlay"
+    if awk -v t="$target" '$5 == t { found=1 } END { exit !found }' /proc/self/mountinfo; then
+        fail "$target is a separate mount; profile renames would cross mounts"
+    fi
+    [ "$(stat -c '%u' "$target")" = 1000 ] || fail "$target is not owned by uid 1000"
+    case "$(stat -c '%A' "$target")" in
+        drwx*) ;;
+        *) fail "$target is not writable by its owner" ;;
+    esac
+done
+for e in "$LOWER"/* "$LOWER"/.[!.]*; do
+    [ -e "$e" ] || continue
+    case "${e##*/}" in
+        appmanifest_*.acf) ;;
+        common)
+            [ -d "$e" ] && [ ! -L "$e" ] && [ -z "$(ls -A "$e")" ] \
+                || fail "private lower common is not an empty directory" ;;
+        *) fail "private steamapps lower has unexpected entry ${e##*/}" ;;
+    esac
+done
+if [ -e /run/oc-library/compatdata ] || [ -e /run/oc-library/shadercache ] \
+    || [ -e /run/oc-library/workshop ] || [ -e /run/oc-library/temp ] \
+    || [ -e /run/oc-library/downloading ]; then
+    fail "PC per-user library data is reachable through the detached lower view"
 fi
 [ -s /etc/machine-id ] || fail "per-console /etc/machine-id is missing"
 [ -S /tmp/.X11-unix/X0 ] || fail "X11 socket not bound in profile runtime"

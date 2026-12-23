@@ -37,8 +37,14 @@ rootless containers cannot grant them.
 - Mounts:
   - `/var/lib/oc-slot` (read-write console state, split below)
   - `/run/oc-profiles` with `<id>/home`, `<id>/lib-upper`, `<id>/lib-work`
-    (the registered profile HOME stays where the host registered it; profiles
-    added later appear after the console restarts)
+    and `<id>/.steamapps-v2` (private-lower format marker). The profile's
+    Steam library data lives in `lib-upper`: `compatdata/`, `shadercache/`,
+    `workshop/`, `temp/`, `downloading/`, `sourcemods/` and
+    `libraryfolders.vdf` (created safely, owned by uid 1000; the registered
+    profile HOME stays where the host registered it; profiles added later
+    appear after the console restarts). Host paths are
+    `<data_dir>/profiles/<id>/lib-upper/...`; the old `<id>/compatdata` and
+    `<id>/shadercache` host directories are no longer mounted or used.
   - `/run/oc-library` (the PC's `steamapps`, read-only)
   - `/run/oc-host-dev` (host `/dev`, read-only; broker only)
   - `/run/oc-api` (optional; the host's slot-scoped `ocd` socket directory,
@@ -119,7 +125,7 @@ id inside the container).
 | Command | Behaviour |
 | --- | --- |
 | `oc-profile pick <id>` | Stop the active profile (if any), clean its Play layer, create the profile's fresh mount+PID namespace and private runtime dir, self-check the view, drop to uid 1000 (`no_new_privs`, empty bounding set) and start the idle profile session (own D-Bus session + reaper, no Steam). |
-| `oc-profile launch <source> <game>` | Refuse with no active profile; first source `steam <appid>` (numeric appid). Root `nsenter`s the profile's pinned mount+PID namespaces, executes `launch.sh` as uid 1000 with the profile groups, clean env, no caps and no inherited root fds, under a timeout. That script seeds `libraryfolders.vdf` with `/library` and sets `PRESSURE_VESSEL_VARIABLE_DIR` under the profile HOME. **Cold Steam:** passes the URL on Steam's own command line (`steam -gamepadui steam://rungameid/<appid>`), records `~/.local/share/Steam/logs/console_log.txt` position/identity, checks Steam stays alive briefly, starts a bounded background watcher inside the profile namespaces and returns the distinct success `Steam is starting, launch queued` without holding the helper lock through a slow boot. The watcher records rotation/missing files, waits up to 180 s for a new `ExecuteSteamURL` or `GameAction [AppID <appid>` line, and if the log says Steam is up (with a 3 s grace) but no URL arrived resends once. **Warm Steam:** sends `steam steam://rungameid/<appid>` to completion (bounded, 5 s), waits 3 s for a new confirmation line, resends once if absent, and waits 4 s more; failure/exits/hang fail closed. Log reads are bounded, regular-file-only, non-symlink and timeout-guarded. Success means **handed to Steam** (or queued for cold Steam), not that the game started, and the game is never launched twice. A new source adds one validation branch and one launch-script case. |
+| `oc-profile launch <source> <game>` | Refuse with no active profile; first source `steam <appid>` (numeric appid). Root `nsenter`s the profile's pinned mount+PID namespaces, executes `launch.sh` as uid 1000 with the profile groups, clean env, no caps and no inherited root fds, under a timeout. That script seeds `libraryfolders.vdf` with `/library` and sets `PRESSURE_VESSEL_VARIABLE_DIR` under the profile HOME. **Cold Steam:** passes the URL on Steam's own command line (`steam -gamepadui steam://rungameid/<appid>`), records `~/.local/share/Steam/logs/console_log.txt` position/identity, checks Steam stays alive briefly, starts a bounded background watcher inside the profile namespaces and returns the distinct success `Steam is starting, launch queued` without holding the helper lock through a slow boot. The watcher records rotation/missing files, waits up to 180 s for a new `ExecuteSteamURL` or `GameAction [AppID <appid>` line, and if the real main-process `ExecCommandLine` line containing `-gamepadui` appears (with a 10 s grace) but no URL arrived resends once. **Warm Steam:** sends `steam steam://rungameid/<appid>` to completion (bounded, 5 s), waits 3 s for a new confirmation line, resends once if absent, and waits 4 s more; failure/exits/hang fail closed. Log reads are bounded, regular-file-only, non-symlink and timeout-guarded. Success means **handed to Steam** (or queued for cold Steam), not that the game started, and the game is never launched twice. A new source adds one validation branch and one launch-script case. |
 | `oc-profile stop [--timeout <s>]` | `--timeout` is decimal seconds (leading zeros like `09` work), range 0..3600, validated before locking or changing state. Ask Steam to shut down via the same nsenter+uid-1000 path (`stop.sh`), wait up to `<s>` (default 20), then kill the profile PID namespace and confirm nothing survives. A survivor fails closed (rc 5) and the profile stays active. |
 | `oc-profile status --json` | Valid JSON with required keys: `{"profile":<id|null>,"running":<bool>,"session_ready":<bool>,"busy":<bool>}`. `busy` is true while another `pick`/`launch`/`stop` holds the helper lock; status tries the lock without waiting, never blocks and never makes a concurrent operation fail. While a `pick` is in flight or after the helper was killed mid-pick before `active` was written, the pending profile is reported as `profile=<id>`, `running=false` and `busy=false` when the lock is free; `stop` cleans its processes, mounts and pins so the next `pick` works. |
 
@@ -135,18 +141,48 @@ mistaken for profile leftovers.
 
 ### Library Play mode
 
-`/library/steamapps` is an overlay whose only lower is `/run/oc-library` (the
-PC's `steamapps`) and whose upper is the profile's `lib-upper` (compatdata
-prefixes with saves, shadercache, small Steam metadata). `common/` is a
-read-only bind of the PC library's `common`, except each Steam tool directory
-listed by `tool-dirs.sh` (Proton, Steam Linux Runtime, Steamworks Shared),
-which gets a small writable overlay into the profile layer. Game file writes
-fail with `EROFS`; the real library stays byte-identical.
+`/library/steamapps` is one overlay whose **private lower** is a fresh
+per-profile tmpfs at `/run/oc-ctl/steamapps-lower` containing only copies of
+the PC's `appmanifest_*.acf` files and an empty `common/` mount point. The
+upper is the profile's `lib-upper`; all writable library data
+(`compatdata/`, `shadercache/`, `workshop/`, `temp/`, `downloading/`,
+`sourcemods/`, `libraryfolders.vdf`) lives in that same upper and mount, so
+Steam's writes and renames between them (for example `downloading/` or
+`temp/` into `shadercache/` or `workshop/content/`) stay on one filesystem and
+never hit `EXDEV`. `common/` is a read-only bind of the PC library's `common`
+on top of the overlay, except each Steam tool directory listed by
+`tool-dirs.sh` (Proton, Steam Linux Runtime, Steamworks Shared), which gets a
+small writable overlay into the profile layer. Game file writes fail with
+`EROFS`; the real library stays byte-identical.
+
+- Because the PC's other `steamapps` entries are not in the private lower,
+  they are hidden by construction: PC `compatdata/`, `shadercache/`,
+  `workshop/`, `temp/`, `downloading/`, `sourcemods/`, `libraryfolders.vdf`
+  and any other PC library file except appmanifests and `common/` are never
+  visible. The profile's own corresponding directories are empty initially,
+  writable and persistent in `lib-upper`; pressure-vessel/Proton get a
+  writable `compatdata/<appid>`.
+- What remains visible from the PC: `common/` (read-only; needed to run games
+  and tool dirs) and the `appmanifest_*.acf` copies (needed by Steam to know
+  what is installed and launch it; they include the PC account's `LastOwner`
+  field). `libraryfolders.vdf` is the profile's own writable file (plain
+  writes and temp+rename work); the profile also seeds its own
+  `libraryfolders.vdf` in its HOME.
+- Self-checks before dropping privileges require the overlay lower/upper to
+  match the private lower and `lib-upper`, the profile data directories to be
+  present/writable by uid 1000 with no separate mount on them, the private
+  lower to contain only appmanifests plus empty `common/`, and the detached
+  PC view to have no per-user data.
+- Existing `lib-upper` compatibility: new profiles get `<id>/.steamapps-v2`
+  automatically. If that marker is absent and `lib-upper` is non-empty (or an
+  old `<id>/compatdata` or `<id>/shadercache` directory has data), setup
+  fails closed rather than mixing old copied-up PC saves/cache: archive those
+  directories and retry to start the profile with clean private data.
 
 On `pick`, stale `appmanifest_*.acf` copies, symlinks, FIFOs and overlay
 whiteouts in the profile layer are removed so the PC's real manifests are
-never hidden. Overlay whiteout/opaque markers hiding `common/`, `compatdata/`,
-`shadercache/` or tool directories are cleared; saves are never deleted.
+never hidden. Overlay whiteout/opaque markers hiding `common/` or tool
+directories are cleared; saves in `lib-upper` are never deleted.
 Layer traversal and `tool-dirs.sh` use NUL-delimited paths so file names with
 newlines cannot redirect cleanup or tool mounts outside the layer.
 Symlinks in any component that setup would create, chown or mount under
@@ -191,8 +227,13 @@ stop; P4 newline-path whiteout cleanup staying inside the layer; T5e1
 slot-API visibility/read-only/connectivity to the session, hiding from
 profiles and host socket recreation; cold command-line URL with slow boot and
 queued return, warm confirmation with one resend and no duplicate launch,
-cold lost-URL background resend, request failure, Steam exit and bounded
-confirmation timeouts; supervised restart backoff, strict
+cold lost-URL background resend using the real `ExecCommandLine` up marker,
+request failure, Steam exit and bounded confirmation timeouts; per-profile
+saves/cache isolated between profiles and across stop/restart, PC save and
+per-user library data hidden, missing PC compatdata/shadercache, writable
+persistent private dirs with cross-directory renames and libraryfolders plain
+write/temp+rename, legacy lib-upper refused untouched, planted symlinks
+refused, and library byte-identical; supervised restart backoff, strict
 live log cap under a noisy service and logger-death drain/no-orphan checks;
 broker refusal of non-devtmpfs and broker supervision; crashed-session
 non-zero exit versus TERM/INT exit 0; and repeated real-pixman kills of labwc
@@ -209,11 +250,14 @@ container stays prompt.
 ## What stays unproven until a human runs it
 
 - Real Steam honoring a cold command-line URL after boot and writing the
-  expected `ExecuteSteamURL`/`GameAction` lines in `console_log.txt`, plus its
-  warm URL-request exit status and slow boot/update timing (the stand-in
-  models these); real Steam launching a game, pressure-vessel/Proton inside
-  the profile namespace, and Steam's own `-shutdown` behaviour with a game
-  running.
+  expected `ExecCommandLine`/`ExecuteSteamURL`/`GameAction` lines in
+  `console_log.txt`, plus its warm URL-request exit status and slow
+  boot/update timing (the stand-in models these); real Steam launching a game,
+  pressure-vessel/Proton writing its profile `compatdata/<appid>` inside the
+  profile namespace, Steam's own `-shutdown` with a game running, real Steam
+  behavior with hidden PC `workshop`/`temp`/`downloading`/`sourcemods` (now
+  the profile's writable `lib-upper` dirs), and migration of an existing
+  legacy `lib-upper` (manual archive required).
 - Real `ocd` talking on `/run/oc-api` (the tests use a host Unix-socket
   server) and real Podman slot-API mount/lifecycle behavior.
 - Broker stale-bind cleanup and supervised restarts against a real

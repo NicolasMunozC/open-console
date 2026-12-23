@@ -19,7 +19,7 @@ REQUEST_TIMEOUT=5
 WARM_CONFIRM_TIMEOUT=3
 WARM_RESEND_TIMEOUT=4
 WATCH_TIMEOUT=180
-UP_RESEND_GRACE=3
+UP_RESEND_GRACE=10
 SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 
 die() { printf '[profile-launch] %s\n' "$*" >&2; exit 1; }
@@ -157,7 +157,7 @@ scan_log() { # appid; returns 0 delivered, 2 Steam up, 1 nothing new
         if region_match "$f" "$start" "$marker_re"; then
             return 0
         fi
-        up_re='Steam is up|SteamUI ready|Steam is ready|Steam client ready|Steam client is ready|steamwebhelper.*ready|\[fake\] Steam up'
+        up_re='ExecCommandLine:.*-gamepadui'
         if region_match "$f" "$start" "$up_re"; then
             return 2
         fi

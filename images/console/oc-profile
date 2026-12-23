@@ -136,7 +136,8 @@ clear_opaque() {
 
 # Remove stale appmanifest copies/whiteouts/symlinks/FIFOs, and clear
 # whiteout/opaque markers that hide PC library directories the Play view needs
-# (common, compatdata, shadercache, tool dirs). Never deletes saves.
+# (common, tool dirs). Old lib-upper compatdata/shadercache is left untouched
+# (hidden by the per-profile mounts). Never deletes saves.
 clean_profile_layer() {
     local P=$1
     check_no_symlink_path "$P/lib-upper"
@@ -145,7 +146,7 @@ clean_profile_layer() {
     [ -d "$P/lib-work" ] || die "profile lib-work is missing" 4
     clear_opaque "$P/lib-upper"
     local name q
-    for name in common compatdata shadercache; do
+    for name in common; do
         q="$P/lib-upper/$name"
         check_no_symlink_path "$q"
         if [ -e "$q" ] || [ -L "$q" ] || [ -c "$q" ]; then

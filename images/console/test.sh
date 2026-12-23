@@ -232,7 +232,7 @@ wait_for_file() { # path message
 }
 
 wait_report() { # path message
-    for _ in $(seq 1 100); do
+    for _ in $(seq 1 180); do
         [ -f "$1" ] && grep -q '^=== end ===$' "$1" && return 0
         sleep 0.1
     done
@@ -322,7 +322,12 @@ printf 'HOST-DEV-SENTINEL\n' > "$HOSTDEV/SENTINEL"
 
 mkdir -p "$LIB/common/FakeGame" "$LIB/common/Steamworks Shared" \
     "$LIB/compatdata/100/pfx/drive_c/users/steamuser/Saved Games/fake" \
-    "$LIB/shadercache/100" "$LIB/downloading"
+    "$LIB/shadercache/100" "$LIB/downloading/100" "$LIB/temp/tmpdir" \
+    "$LIB/workshop/content/100" "$LIB/sourcemods"
+printf 'PC-DOWNLOAD-LEAK\n' > "$LIB/downloading/100/partial.bin"
+printf 'PC-TEMP-LEAK\n' > "$LIB/temp/tmpdir/tmpfile"
+printf 'PC-WORKSHOP-LEAK\n' > "$LIB/workshop/content/100/item.bin"
+printf 'PC-SOURCEMOD-LEAK\n' > "$LIB/sourcemods/mod.vdf"
 printf '%s\n' '"libraryfolders"' '{' '	"0"' '	{' '		"path"		"/library"' '	}' '}' > "$LIB/libraryfolders.vdf"
 cat > "$LIB/appmanifest_100.acf" <<'EOF'
 "AppState"
@@ -407,19 +412,35 @@ printf 'profile a\n' > "$HOME_A/IDENTITY"
 printf 'SECRET-B-PROFILE\n' > "$PROFILES/b/home/SECRET"
 mkdir -p "$PROFILES/b/home/victim"
 printf 'VICTIM-B-TARGET\n' > "$PROFILES/b/home/victim/target"
+: > "$PROFILES/a/.steamapps-v2"
 mkdir -p "$PROFILES/a/lib-upper/compatdata/100/pfx" \
     "$PROFILES/a/lib-upper/shadercache/100"
-printf 'profile save\n' > "$PROFILES/a/lib-upper/compatdata/100/pfx/saved-game.dat"
-printf 'profile cache\n' > "$PROFILES/a/lib-upper/shadercache/100/keep.dat"
+printf 'profile seed\n' > "$PROFILES/a/lib-upper/compatdata/100/pfx/profile-seed.dat"
+printf 'profile cache seed\n' > "$PROFILES/a/lib-upper/shadercache/100/profile-seed-cache.dat"
 printf 'stale appmanifest 100\n' > "$PROFILES/a/lib-upper/appmanifest_100.acf"
 printf 'stale appmanifest 999\n' > "$PROFILES/a/lib-upper/appmanifest_999.acf"
+# Legacy lib-upper from the old full-PC-lower layout must fail closed.
+mkdir -p "$PROFILES/legacy/home" "$PROFILES/legacy/lib-upper/compatdata/100/pfx" \
+    "$PROFILES/legacy/lib-upper/shadercache/100" "$PROFILES/legacy/lib-work"
+printf 'profile legacy\n' > "$PROFILES/legacy/home/IDENTITY"
+printf 'old PC-derived save\n' > "$PROFILES/legacy/lib-upper/compatdata/100/pfx/old-pc-save.dat"
+printf 'old PC-derived cache\n' > "$PROFILES/legacy/lib-upper/shadercache/100/old-pc-cache.dat"
 # Profile whose overlay is rejected by the kernel: workdir inside upperdir.
 mkdir -p "$PROFILES/bad/home" "$PROFILES/bad/lib-upper/work"
+: > "$PROFILES/bad/.steamapps-v2"
 ln -s lib-upper/work "$PROFILES/bad/lib-work"
-for p in w s s2 a_b; do
+for p in w s s2 a_b m; do
     mkdir -p "$PROFILES/$p/home" "$PROFILES/$p/lib-upper" "$PROFILES/$p/lib-work"
     printf 'profile %s\n' "$p" > "$PROFILES/$p/home/IDENTITY"
 done
+for p in cs sh ls; do
+    mkdir -p "$PROFILES/$p/home" "$PROFILES/$p/lib-upper" "$PROFILES/$p/lib-work"
+    printf 'profile %s\n' "$p" > "$PROFILES/$p/home/IDENTITY"
+done
+for p in cs sh ls; do : > "$PROFILES/$p/.steamapps-v2"; done
+ln -s /etc "$PROFILES/cs/lib-upper/compatdata"
+ln -s /etc "$PROFILES/sh/lib-upper/shadercache"
+ln -s /etc "$PROFILES/ls/lib-upper/compatdata"
 # D7 symlink components in lib-upper and lib-work.
 mkdir -p "$PROFILES/s/lib-upper/common"
 ln -s ../../../b/home "$PROFILES/s/lib-upper/common/Steamworks Shared"
@@ -722,9 +743,9 @@ pass "usage/state/profile-not-mounted exit codes (2, 3) and one-line errors"
 run_ok "$C1" oc-profile pick a
 [ ! -e "$PROFILES/a/lib-upper/appmanifest_100.acf" ] || fail "stale appmanifest_100.acf not removed"
 [ ! -e "$PROFILES/a/lib-upper/appmanifest_999.acf" ] || fail "stale appmanifest_999.acf not removed"
-[ -f "$PROFILES/a/lib-upper/compatdata/100/pfx/saved-game.dat" ] || fail "compatdata deleted from profile layer"
-[ -f "$PROFILES/a/lib-upper/shadercache/100/keep.dat" ] || fail "shadercache deleted from profile layer"
-pass "stale appmanifest copies removed, compatdata/shadercache kept"
+[ -f "$PROFILES/a/lib-upper/compatdata/100/pfx/profile-seed.dat" ] || fail "profile compatdata seed deleted"
+[ -f "$PROFILES/a/lib-upper/shadercache/100/profile-seed-cache.dat" ] || fail "profile shadercache seed deleted"
+pass "stale appmanifest copies removed, profile compatdata/shadercache seeds kept"
 
 parse_status "$C1"
 assert_eq "$S_PROFILE" "a" "active profile after pick"
@@ -800,8 +821,8 @@ pass "profile isolation: uid, caps, no-new-privs, mounts, other profiles, host /
 lib_mount=$(printf '%s\n' "$REPORT" | grep -E ' /library/steamapps ' | head -n 1 || true)
 [ -n "$lib_mount" ] || fail "library overlay mount not found"
 case "$lib_mount" in
-    *"lowerdir=/run/oc-library"*) ;;
-    *) fail "library overlay lower is not only /run/oc-library: $lib_mount" ;;
+    *"lowerdir=/run/oc-ctl/steamapps-lower"*) ;;
+    *) fail "library overlay lower is not the private lower: $lib_mount" ;;
 esac
 case "$lib_mount" in
     *"upperdir=/run/oc-profiles/a/lib-upper"*) ;;
@@ -818,7 +839,18 @@ case "$common_mount" in
     *) fail "common mount not mounted read-only: $common_mount" ;;
 esac
 assert_grep "$REPORT" '^appmanifest_100: 1$' "real appmanifest not visible (stale one hidden it?)"
-assert_grep "$REPORT" '^saved_game: \[profile save' "compatdata kept in profile layer not visible"
+assert_grep "$REPORT" '^saved_game: \[missing\]$' "old profile compatdata layer is visible"
+assert_grep "$REPORT" '^pc_save: \[missing\]$' "PC save is visible in profile"
+assert_grep "$REPORT" '^pc_shadercache: \[missing\]$' "PC shadercache is visible in profile"
+assert_grep "$REPORT" '^existing_save: \[missing\]$' "fresh profile A already sees a save"
+assert_not_grep "$REPORT" 'profile save' "old profile compatdata content visible"
+assert_not_grep "$REPORT" 'PC-(DOWNLOAD|TEMP|WORKSHOP|SOURCEMOD)-LEAK' "PC per-user library data visible"
+assert_grep "$REPORT" '^compatdata_list: \[100 \]$' "profile compatdata not isolated"
+assert_grep "$REPORT" '^shadercache_list: \[100 \]$' "profile shadercache not isolated"
+for hidden in workshop temp downloading sourcemods; do
+    assert_grep "$REPORT" "^${hidden}_list: \[\]$" "PC $hidden is visible in profile"
+done
+assert_grep "$REPORT" '^libraryfolders_content: \[\]$' "PC libraryfolders.vdf is visible"
 assert_grep "$REPORT" 'Read-only file system' "game file write did not fail EROFS"
 game_write=$(printf '%s\n' "$REPORT" | grep -A1 '^game_write:' || true)
 case "$game_write" in
@@ -830,14 +862,40 @@ case "$common_create" in
     *"Read-only file system"*) ;;
     *) fail "common/ create did not fail EROFS: $common_create" ;;
 esac
-assert_grep "$REPORT" '^compat_write: rc=0$' "compatdata not writable in profile"
+assert_grep "$REPORT" '^compat_write: rc=0$' "profile compatdata not writable"
+assert_grep "$REPORT" '^shadercache_write: rc=0$' "profile shadercache not writable"
+assert_grep "$REPORT" '^profile_own_save: \[save-a\]$' "profile A save not visible"
+assert_grep "$REPORT" '^profile_own_cache: \[cache-a\]$' "profile A shadercache not visible"
+for op in private_write rename_shadercache rename_workshop libraryfolders_write libraryfolders_rename; do
+    assert_grep "$REPORT" "^${op}: rc=0$" "profile library operation $op failed"
+done
+assert_grep "$REPORT" '^libraryfolders_after: \[renamed-library \]$' "profile libraryfolders rewrite missing"
+assert_grep "$REPORT" '^downloading_after: \[\]$' "downloading rename did not move temp entry"
+assert_grep "$REPORT" '^workshop_after: \[item.bin \]$' "workshop rename missing"
 assert_grep "$REPORT" '^tool_write: rc=0$' "tool dir not writable in profile"
 [ -f "$PROFILES/a/lib-upper/common/Steamworks Shared/oc-tool-write.txt" ] \
     || fail "tool dir write did not land in profile layer"
 [ ! -e "$PROFILES/a/lib-upper/common/FakeGame/game.bin" ] \
     || fail "game file copied into profile layer"
 [ -f "$PROFILES/a/lib-upper/compatdata/100/pfx/created-by-profile.dat" ] \
-    || fail "compatdata write did not land in profile layer"
+    || fail "compatdata write did not land in profile lib-upper/compatdata"
+assert_eq "$(cat "$PROFILES/a/lib-upper/compatdata/100/pfx/created-by-profile.dat")" "save-a" "profile A save content"
+[ -f "$PROFILES/a/lib-upper/shadercache/100/profile-cache.dat" ] \
+    || fail "shadercache write did not land in profile lib-upper/shadercache"
+assert_eq "$(cat "$PROFILES/a/lib-upper/shadercache/100/profile-cache.dat")" "cache-a" "profile A cache content"
+[ -f "$PROFILES/a/lib-upper/compatdata/100/pfx/profile-seed.dat" ] \
+    || fail "profile compatdata seed deleted"
+[ -f "$PROFILES/a/lib-upper/shadercache/100/profile-seed-cache.dat" ] \
+    || fail "profile shadercache seed deleted"
+[ -f "$PROFILES/a/lib-upper/shadercache/100/part.bin" ] \
+    && [ "$(cat "$PROFILES/a/lib-upper/shadercache/100/part.bin")" = "download-part" ] \
+    || fail "rename downloading -> shadercache did not persist"
+[ -f "$PROFILES/a/lib-upper/workshop/content/item.bin" ] \
+    && [ "$(cat "$PROFILES/a/lib-upper/workshop/content/item.bin")" = "temp-item" ] \
+    || fail "rename temp -> workshop did not persist"
+[ ! -e "$PROFILES/a/lib-upper/downloading/part.bin" ] || fail "download temp file not moved"
+[ ! -e "$PROFILES/a/lib-upper/temp/item.tmp" ] || fail "temp file not moved"
+assert_eq "$(cat "$PROFILES/a/lib-upper/libraryfolders.vdf")" "renamed-library" "profile libraryfolders rewrite"
 assert_grep "$REPORT" '^proton_write: rc=0$' "Proton tool dir not writable"
 assert_grep "$REPORT" '^slr_write: rc=0$' "Steam Linux Runtime tool dir not writable"
 pg_write=$(printf '%s\n' "$REPORT" | grep -A1 '^proton_game_write:' || true)
@@ -848,7 +906,7 @@ case "$pg_write" in *"Read-only file system"*) ;; *) fail "a game named like a t
     || fail "Steam Linux Runtime tool write did not land in profile layer"
 [ ! -e "$PROFILES/a/lib-upper/common/Proton Game/oc-write.txt" ] \
     || fail "Proton Game was wrongly writable"
-pass "library Play: game files EROFS, common read-only, Proton/SLR tool dirs writable, compatdata in profile"
+pass "library Play: single private-lower overlay, per-profile saves/cache, writable renames, PC data hidden"
 
 # Second launch reuses the running Steam.
 before_gamepadui=$(grep -c 'invoke -gamepadui' "$HOME_A/fake-steam.log")
@@ -988,6 +1046,14 @@ if no_profile_pids "$C1"; then
 fi
 pass "failed setup exits 4 and starts no profile process"
 
+# Legacy lib-upper from the old full-PC-lower scheme is refused, not mixed.
+expect_rc 4 "$C1" oc-profile pick legacy
+assert_grep "$LAST_ERR" 'legacy lib-upper' "legacy lib-upper not refused clearly"
+assert_eq "$(cat "$PROFILES/legacy/lib-upper/compatdata/100/pfx/old-pc-save.dat")" "old PC-derived save" "legacy save changed"
+assert_eq "$(cat "$PROFILES/legacy/lib-upper/shadercache/100/old-pc-cache.dat")" "old PC-derived cache" "legacy cache changed"
+[ ! -e "$PROFILES/legacy/.steamapps-v2" ] || fail "legacy profile was marked as converted"
+pass "legacy lib-upper fails closed instead of mixing old PC-derived files"
+
 # --- switching profiles keeps session PIDs ---------------------------------
 run_ok "$C1" oc-profile pick a
 assert_eq "$(run_ok "$C1" cat /run/oc-ctl/session.pid; printf '%s' "$LAST_OUT")" "$SESSION_PID" "session pid after switch A"
@@ -998,7 +1064,17 @@ assert_eq "$(run_ok "$C1" cat /run/oc-session/run/session-child.pid; printf '%s'
 parse_status "$C1"
 assert_eq "$S_PROFILE" "b" "active after switch"
 assert_eq "$S_RUNNING" "true" "running after switch"
-pass "switching A to B kept session PIDs"
+rm -f "$PROFILES/b/home/.oc-test/report.txt"
+run_ok "$C1" oc-profile launch steam 100
+wait_report "$PROFILES/b/home/.oc-test/report.txt" "profile B report missing"
+REPORT_B=$(cat "$PROFILES/b/home/.oc-test/report.txt")
+assert_grep "$REPORT_B" '^existing_save: \[missing\]$' "profile B saw profile A's save"
+assert_grep "$REPORT_B" '^profile_own_save: \[save-b\]$' "profile B save not visible"
+assert_grep "$REPORT_B" '^pc_save: \[missing\]$' "profile B saw PC save"
+assert_not_grep "$REPORT_B" 'save-a' "profile A save leaked into B"
+assert_eq "$(cat "$PROFILES/b/lib-upper/compatdata/100/pfx/created-by-profile.dat")" "save-b" "profile B save content"
+assert_eq "$(cat "$PROFILES/a/lib-upper/compatdata/100/pfx/created-by-profile.dat")" "save-a" "profile A save changed after switching to B"
+pass "switching A to B kept session PIDs and isolated saves"
 
 # --- concurrent pick/pick serialized ---------------------------------------
 run_ok "$C1" oc-profile stop --timeout 10
@@ -1039,6 +1115,17 @@ assert_eq "$ID1R" "$ID1" "machine-id changed across container restart"
 assert_eq "$(podman exec -u 0 "$C1" cat /var/lib/oc-slot/root/machine-id)" "$ID1R" "state machine-id changed"
 assert_eq "$(stat -c '%u:%g %a' "$STATE1")" "$STATE1_META" "P1: console state mount root owner/mode changed on restart"
 pass "machine-id persistent across container restart"
+
+# Profile saves follow profile A across stop and container restart.
+rm -f "$HOME_A/.oc-test/report.txt"
+run_ok "$C1" oc-profile pick a
+run_ok "$C1" oc-profile launch steam 100
+wait_report "$HOME_A/.oc-test/report.txt" "profile A save report after restart missing"
+REPORT_R=$(cat "$HOME_A/.oc-test/report.txt")
+assert_grep "$REPORT_R" '^existing_save: \[save-a\]$' "profile A save lost across stop/restart"
+assert_grep "$REPORT_R" '^profile_own_save: \[save-a\]$' "profile A save changed after restart"
+run_ok "$C1" oc-profile stop --timeout 10
+pass "profile A save follows to the restarted console"
 
 C2="${PREFIX}-c2"
 APIDIR="$TMP/oc-api"
@@ -1228,13 +1315,13 @@ REPORT=$(cat "$HOME_A/.oc-test/report.txt")
 assert_grep "$REPORT" '^appmanifest_200: 1$' "D5: appmanifest whiteout still hides PC library manifest"
 run_ok "$C" oc-profile stop --timeout 5
 # stale symlink and FIFO named appmanifest_*.acf must be removed, save kept.
-ln -sf compatdata/100/pfx/saved-game.dat "$PROFILES/a/lib-upper/appmanifest_888.acf"
+ln -sf compatdata/100/pfx/profile-seed.dat "$PROFILES/a/lib-upper/appmanifest_888.acf"
 mkfifo "$PROFILES/a/lib-upper/appmanifest_777.acf"
 run_ok "$C" oc-profile pick a
 [ ! -e "$PROFILES/a/lib-upper/appmanifest_888.acf" ] && [ ! -L "$PROFILES/a/lib-upper/appmanifest_888.acf" ] \
     || fail "D5: appmanifest symlink not removed"
 [ ! -e "$PROFILES/a/lib-upper/appmanifest_777.acf" ] || fail "D5: appmanifest FIFO not removed"
-[ -f "$PROFILES/a/lib-upper/compatdata/100/pfx/saved-game.dat" ] || fail "D5: save deleted with stale manifests"
+[ -f "$PROFILES/a/lib-upper/compatdata/100/pfx/profile-seed.dat" ] || fail "D5: profile save deleted with stale manifests"
 run_ok "$C" oc-profile stop --timeout 5
 # whiteout of common/ and opaque marker on the upper root via a fresh profile.
 podman exec -u 0 "$C" sh -euc '
@@ -1270,6 +1357,12 @@ assert_eq "$S_PROFILE" "-" "D7: symlink profile must not become active"
 [ "$(find "$PROFILES/b/home" -printf '%y %m %s %p %l\n' | LC_ALL=C sort)" = "$S_BEFORE" ] \
     || fail "D7: symlink in profile layer modified the symlink target"
 pass "D7: symlinks in lib-upper/lib-work refused fail-closed"
+
+# Planted symlinks for per-profile compatdata/shadercache are refused.
+expect_rc 4 "$C" oc-profile pick cs
+expect_rc 4 "$C" oc-profile pick sh
+expect_rc 4 "$C" oc-profile pick ls
+pass "planted compatdata/shadercache symlinks refused fail-closed"
 
 # D1/D6: oc-socket-bind refuses symlink and FIFO sources.
 podman exec -u 0 "$C" sh -euc '
@@ -1624,7 +1717,32 @@ pass "D7: requested stop of real session exits 0"
 STOP_C="${PREFIX}-stop"
 STOP_STATE="$TMP/stopstate"
 mkdir -p "$STOP_STATE"
-start_console "$STOP_C" "$STOP_STATE" "$PROFILES" "$LIB" "$HOSTDEV" 5 29889
+LIB_MISSING="$TMP/Steam Library Missing"
+cp -a "$LIB" "$LIB_MISSING"
+rm -rf "$LIB_MISSING/compatdata" "$LIB_MISSING/shadercache"
+start_console "$STOP_C" "$STOP_STATE" "$PROFILES" "$LIB_MISSING" "$HOSTDEV" 5 29889
+rm -f "$PROFILES/m/home/.oc-test/report.txt"
+run_ok "$STOP_C" oc-profile pick m
+run_ok "$STOP_C" oc-profile launch steam 100
+wait_report "$PROFILES/m/home/.oc-test/report.txt" "missing-library launch report missing"
+REPORT_M=$(cat "$PROFILES/m/home/.oc-test/report.txt")
+assert_grep "$REPORT_M" '^saved_game: \[missing\]$' "missing library leaked old compatdata"
+assert_grep "$REPORT_M" '^pc_save: \[missing\]$' "missing library showed PC save"
+assert_grep "$REPORT_M" '^compat_write: rc=0$' "missing library compatdata not writable"
+assert_grep "$REPORT_M" '^shadercache_write: rc=0$' "missing library shadercache not writable"
+assert_grep "$REPORT_M" '^profile_own_save: \[save-m\]$' "missing library own save missing"
+assert_grep "$REPORT_M" '^profile_own_cache: \[cache-m\]$' "missing library own cache missing"
+assert_grep "$REPORT_M" '^private_write: rc=0$' "missing library private write failed"
+assert_grep "$REPORT_M" '^rename_shadercache: rc=0$' "missing library rename shadercache failed"
+assert_grep "$REPORT_M" '^rename_workshop: rc=0$' "missing library rename workshop failed"
+assert_grep "$REPORT_M" '^libraryfolders_write: rc=0$' "missing library libraryfolders write failed"
+assert_grep "$REPORT_M" '^libraryfolders_rename: rc=0$' "missing library libraryfolders rename failed"
+[ -f "$PROFILES/m/lib-upper/compatdata/100/pfx/created-by-profile.dat" ] \
+    || fail "missing-library compatdata write not in profile lib-upper"
+[ -f "$PROFILES/m/lib-upper/shadercache/100/profile-cache.dat" ] \
+    || fail "missing-library shadercache write not in profile lib-upper"
+run_ok "$STOP_C" oc-profile stop --timeout 10
+pass "private-lower profile data works when the PC library lacks compatdata/shadercache"
 rm -f "$HOME_A/.oc-test-stubborn"
 : > "$HOME_A/fake-steam.log"
 run_ok "$STOP_C" oc-profile pick a
