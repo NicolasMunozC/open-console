@@ -1,0 +1,10 @@
+[package]
+name = "oc-firewall"
+description = "Open Console privileged firewall helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc = "0.2"

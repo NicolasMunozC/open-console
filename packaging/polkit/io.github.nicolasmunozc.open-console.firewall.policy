@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD polkit Policy Configuration 1.0//EN" "http://www.freedesktop.org/software/polkit/policyconfig-1.dtd">
+<policyconfig>
+  <vendor>Open Console</vendor>
+  <vendor_url>https://github.com/NicolasMunozC/open-console</vendor_url>
+  <action id="io.github.nicolasmunozc.open-console.firewall">
+    <description>Change the Open Console LAN firewall rules</description>
+    <description xml:lang="es">Cambiar las reglas del cortafuegos de Open Console en la red local</description>
+    <message>Authentication is required to open or close the local-network ports of an Open Console console (only the selected console's published Sunshine ports are allowed from the local subnet; other firewall rules are not changed).</message>
+    <message xml:lang="es">Se requiere autenticación para abrir o cerrar los puertos de red local de una consola de Open Console (solo se permiten los puertos publicados de Sunshine de la consola seleccionada desde la subred local; las demás reglas del cortafuegos no se cambian).</message>
+    <icon_name>network-firewall</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/open-console/oc-firewall</annotate>
+  </action>
+</policyconfig>
