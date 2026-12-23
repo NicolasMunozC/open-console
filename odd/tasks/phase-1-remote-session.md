@@ -39,7 +39,7 @@ Risky mechanisms (mounting a profile into a running slot, the launcher UI inside
 | T6 | S4, S9 | worker | none | none | pending | |
 | T7 | S2, S4, S7 | inline + human | Moonlight on the TV, one hour of play | none | pending | |
 | T8 | S2 | umbrella of T8a-T8c | install polkit policy, run on phones | item 2 | in progress | |
-| T8a | S2, S8 | worker | see consoles listed in Moonlight | none | in progress | |
+| T8a | S2, S8 | worker | see consoles listed in Moonlight | none | done (real Moonlight pending) | 2711e31 |
 | T8b | S2, S8 | worker (worktree) | install helper and policy (sudo) | item 2 | in progress | |
 | T8c | S2, S9 | worker | none | item 2 | pending (after T8a, T8b) | |
 
@@ -118,3 +118,4 @@ Risky mechanisms (mounting a profile into a running slot, the launcher UI inside
 - L47: Native review of the fixes (707eefd..e5321aa) declined at the consent prompt; the earlier part of T5i never got one (whole range over the context budget). Published to `main` (e5321aa). New `ocd` installed and the service restarted: both profiles free, `profile saves a` lists LEGO Worlds, B has none. Next: short real test with the phone, then T8.
 - L48 (human run, Nicolas, phone with Moonlight, real Steam): "Esta perfecto funciono todo el flujo, las partida eran distintas entre cada perfil." One `launch` per profile opened the game on a cold Steam; A and B had different saves; release 8 s, stop clean. Checked on disk: A's save was written at 19:04, B has its own prefix, the real library has no file changed during the run. T5i done. The switch back to A was not shown in the output. The old layers in `legacy-layers/2026-12-23` are kept until Nicolas says otherwise.
 - L49 (T8 design, corrects L8 (2)): `/run/avahi-daemon/socket` only resolves names; publishing goes through D-Bus (`org.freedesktop.Avahi`), so mounting the socket would not work and mounting the system bus would expose the host. `ocd` publishes from the host instead: safer (a slot can publish nothing) and the user's outcome is the same. The helper opens exactly the seven published ports, not the whole block, so the web UI port (base+1) never opens. Raw nftables is detected and reported with instructions, not edited: a rule in our own table cannot override another table's drop.
+- L50: T8a done in 2711e31 (237 workspace tests pass, rerun by the parent). Checked with the real Avahi and console 1: listed as "Open Console 1" on the LAN interface only (no Docker, VPN or loopback), still listed after restarting `ocd` with the console running, gone after `console stop`. Installed on the PC. Not checked: the entry appearing in Moonlight.
