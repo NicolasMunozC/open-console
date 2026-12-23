@@ -166,9 +166,11 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
         "\"AppState\"\n{\n\t\"appid\"\t\"100\"\n\t\"name\"\t\"FakeGame\"\n\t\"installdir\"\t\"FakeGame\"\n\t\"buildid\"\t\"1\"\n\t\"SizeOnDisk\"\t\"1\"\n\t\"StateFlags\"\t\"4\"\n}\n",
     )
     .unwrap();
-    let profiles_root = temp.join("profiles");
-    let home_a = profiles_root.join("a/home");
+    let profiles_root = temp.join("Profile homes");
+    let home_a = profiles_root.join("Account A/home");
+    let home_b = profiles_root.join("Account B/home");
     fs::create_dir_all(&home_a).unwrap();
+    fs::create_dir_all(&home_b).unwrap();
 
     let hostdev = temp.join("hostdev");
     fs::create_dir_all(hostdev.join("input")).unwrap();
@@ -193,11 +195,18 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
         port: base,
     };
     let config = Config {
-        profiles: vec![Profile {
-            id: "a".to_string(),
-            name: "Profile A".to_string(),
-            home: home_a.clone(),
-        }],
+        profiles: vec![
+            Profile {
+                id: "a".to_string(),
+                name: "Profile A".to_string(),
+                home: home_a.clone(),
+            },
+            Profile {
+                id: "b".to_string(),
+                name: "Profile B".to_string(),
+                home: home_b.clone(),
+            },
+        ],
         consoles: vec![console],
         library: LibraryConfig {
             steamapps: Some(library.clone()),
@@ -242,7 +251,7 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
         format!("open-console.console={console_index}"),
         format!("open-console.version={CONTAINER_VERSION}"),
         format!("open-console.contract={CONTAINER_CONTRACT_VERSION}"),
-        "open-console.profiles=a".to_string(),
+        "open-console.profiles=a,b".to_string(),
         "open-console.instance=integration-leftover".to_string(),
     ];
     let leftover = Command::new("podman")
@@ -321,6 +330,10 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
         .expect("pick profile a after second start");
     orch.release(console_index)
         .expect("release profile after second start");
+    orch.pick(console_index, "b", LibraryAccess::Play)
+        .expect("pick profile b after second start");
+    orch.release(console_index)
+        .expect("release profile b after second start");
     orch.stop_console(console_index)
         .expect("stop real console container a second time");
     assert!(orch.running_consoles().is_empty());
@@ -482,7 +495,7 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
         format!("open-console.console={console_index}"),
         format!("open-console.version={CONTAINER_VERSION}"),
         format!("open-console.contract={CONTAINER_CONTRACT_VERSION}"),
-        "open-console.profiles=a".to_string(),
+        "open-console.profiles=a,b".to_string(),
         "open-console.instance=integration-stopping".to_string(),
     ];
     let started = Command::new("podman")

@@ -4,13 +4,9 @@ use common::{stderr, stdout, TestEnv};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 
 fn ocd(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_ocd"))
-        .args(args)
-        .output()
-        .expect("run ocd")
+    TestEnv::new().ocd(args)
 }
 
 fn arg(path: &Path) -> &str {
@@ -811,21 +807,18 @@ port = 29089
 fn relative_xdg_config_home_is_ignored_and_falls_back_to_home() {
     let env = TestEnv::new();
     let home = env.profile_home("a");
-    let out = Command::new(env!("CARGO_BIN_EXE_ocd"))
-        .args([
-            "profile",
-            "add",
-            "a",
-            "--name",
-            "Profile A",
-            "--home",
-            arg(&home),
-        ])
-        .current_dir(env.temp.path())
-        .env("HOME", &env.home)
-        .env("XDG_CONFIG_HOME", "relative-xdg")
-        .output()
-        .expect("run ocd");
+    let mut cmd = env.ocd_command(&[
+        "profile",
+        "add",
+        "a",
+        "--name",
+        "Profile A",
+        "--home",
+        arg(&home),
+    ]);
+    cmd.current_dir(env.temp.path())
+        .env("XDG_CONFIG_HOME", "relative-xdg");
+    let out = cmd.output().expect("run ocd");
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out), "added profile 'a'\n");
     assert!(out.stderr.is_empty());
@@ -861,11 +854,8 @@ fn concurrent_profile_add_processes_lose_no_updates() {
     for (n, home) in homes.iter().enumerate() {
         let id = format!("p{n}");
         let name = format!("Profile {n}");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ocd"));
-        command
-            .args(["profile", "add", &id, "--name", &name, "--home", arg(home)])
-            .env("HOME", &env.home)
-            .env("XDG_CONFIG_HOME", &env.xdg_config_home);
+        let mut command =
+            env.ocd_command(&["profile", "add", &id, "--name", &name, "--home", arg(home)]);
         children.push(command.spawn().expect("spawn ocd"));
     }
     for (n, child) in children.into_iter().enumerate() {
@@ -900,34 +890,72 @@ fn concurrent_profile_add_processes_lose_no_updates() {
 #[cfg(target_os = "linux")]
 #[test]
 fn busy_port_skip_reports_ephemeral_range_and_reserved_ports_remedy() {
+    use ocd::{base_port, block_for_base, PortProbe, SystemPortProbe, MAX_CONSOLE_INDEX};
     use std::net::TcpListener;
-    let network_env = TestEnv::new();
-    let listener = (28984..=29010)
-        .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
-        .expect("bind a port inside console 1 block");
+
+    let probe = SystemPortProbe;
+    let target = (1..MAX_CONSOLE_INDEX)
+        .find(|index| {
+            let base = base_port(*index).expect("block base");
+            probe.first_busy_port(base).expect("probe").is_none()
+                && ((*index + 1)..=MAX_CONSOLE_INDEX).any(|next| {
+                    probe
+                        .first_busy_port(base_port(next).expect("next base"))
+                        .expect("probe")
+                        .is_none()
+                })
+        })
+        .expect("a free console port block with a later free block");
+    let base = base_port(target).expect("target base");
+    let (low, high) = block_for_base(base).expect("target block");
+    let listener = TcpListener::bind(("127.0.0.1", base)).expect("bind free block base");
     let busy_port = listener.local_addr().unwrap().port();
+    assert_eq!(busy_port, base);
+
+    let network_env = TestEnv::new();
+    let mut config = String::new();
+    for index in 1..target {
+        let port = base_port(index).expect("existing base");
+        config.push_str(&format!(
+            "[[consoles]]\nindex = {index}\nname = \"Existing {index}\"\nport = {port}\n\n"
+        ));
+    }
+    write_config(&network_env, &config);
     let range_file = network_env.temp.path().join("ip_local_port_range");
-    fs::write(&range_file, "28984 29010\n").unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocd"));
-    cmd.args(["console", "add"])
-        .env("HOME", &network_env.home)
-        .env("XDG_CONFIG_HOME", &network_env.xdg_config_home)
-        .env("XDG_RUNTIME_DIR", &network_env.xdg_runtime_dir)
-        .env("OCD_IP_LOCAL_PORT_RANGE_FILE", &range_file);
+    fs::write(&range_file, format!("{low} {high}\n")).unwrap();
+
+    let mut cmd = network_env.ocd_command(&["console", "add"]);
+    cmd.env("OCD_IP_LOCAL_PORT_RANGE_FILE", &range_file);
     let out = cmd.output().expect("run ocd console add");
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let err = stderr(&out);
     let line = err.lines().next().unwrap_or("");
     assert!(
-        line.starts_with(&format!("ocd: console 1 skipped: port {busy_port} is busy")),
+        line.starts_with(&format!(
+            "ocd: console {target} skipped: port {busy_port} is busy"
+        )),
         "{err}"
     );
     assert!(line.contains("ip_local_port_range"), "{err}");
     assert!(line.contains("ip_local_reserved_ports"), "{err}");
+    let out_text = stdout(&out);
+    let rest = out_text
+        .trim_end()
+        .strip_prefix("added console ")
+        .unwrap_or_else(|| panic!("bad stdout: {out_text:?}"));
+    let (added_index, rest) = rest.split_once(" (port ").expect("added index");
+    let (added_port, rest) = rest.split_once("): ").expect("added port");
+    let added_index: u32 = added_index.parse().expect("index");
+    let added_port: u16 = added_port.parse().expect("port");
     assert!(
-        stdout(&out).contains("added console 2 (port 29089)"),
-        "{}",
-        stdout(&out)
+        added_index > target,
+        "expected a later console: {out_text:?}"
     );
+    assert_eq!(
+        added_port,
+        base_port(added_index).expect("added base"),
+        "{out_text:?}"
+    );
+    assert_eq!(rest, format!("Open Console {added_index}"));
     drop(listener);
 }

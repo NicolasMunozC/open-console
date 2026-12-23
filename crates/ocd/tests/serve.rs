@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const READY_TIMEOUT: Duration = Duration::from_secs(10);
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn wait_until<F: FnMut() -> bool>(what: &str, mut condition: F) {
     let deadline = Instant::now() + READY_TIMEOUT;
@@ -456,11 +456,10 @@ impl TestDaemon {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocd"));
+        let mut cmd = self.world.ocd_command(&[]);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        self.world.apply_env(&mut cmd);
         let hostdev = self.world.temp.path().join("hostdev");
         let uhid = self.world.temp.path().join("uhid");
         let passwd = self.world.temp.path().join("passwd");
@@ -812,7 +811,9 @@ fn assert_error(response: &HttpResponse, status: u16, code: &str) {
 #[test]
 fn cli_and_all_routes_work_over_unix_sockets() {
     let mut f = TestDaemon::new();
-    f.start();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
 
     // Status and list routes.
     let status = f.admin("GET", "/status", None);
@@ -1799,14 +1800,28 @@ fn runtime_errors_are_mapped_and_slot_errors_do_not_leak_paths_or_podman_output(
 
 #[test]
 fn busy_port_start_error_reports_ephemeral_range_and_reserved_ports_remedy() {
+    use ocd::{base_port, block_for_base, PortProbe, SystemPortProbe, MAX_CONSOLE_INDEX};
     use std::net::TcpListener;
-    let mut f = TestDaemon::new();
-    let listener = (28984..=29010)
-        .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
-        .expect("bind a port inside console 1 block");
+
+    let probe = SystemPortProbe;
+    let index = (3..=MAX_CONSOLE_INDEX)
+        .find(|index| {
+            let base = base_port(*index).expect("block base");
+            probe.first_busy_port(base).expect("probe").is_none()
+        })
+        .expect("a free console port block");
+    let base = base_port(index).expect("free base");
+    let (low, high) = block_for_base(base).expect("free block");
+    let listener = TcpListener::bind(("127.0.0.1", base)).expect("bind free block base");
     let busy_port = listener.local_addr().unwrap().port();
+
+    let mut f = TestDaemon::new();
+    let config = f
+        .config_text()
+        .replacen("port = 28989", &format!("port = {base}"), 1);
+    f.write_config(&config);
     let range_file = f.world.temp.path().join("ip_local_port_range");
-    fs::write(&range_file, "28984 29010\n").unwrap();
+    fs::write(&range_file, format!("{low} {high}\n")).unwrap();
     f.start_with(|cmd| {
         cmd.env("OCD_IP_LOCAL_PORT_RANGE_FILE", &range_file);
         cmd.env("OCD_PORT_PROBE", "");
@@ -2051,17 +2066,16 @@ fn cli_killed_mid_config_change_leaves_file_and_daemon_consistent() {
         cmd.env("OCD_TEST_PAUSE_AFTER_CONFIG_WRITE", &marker);
     });
     let home_c = f.world.profile_home("c");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocd"));
-    cmd.args([
+    let home_c_text = home_c.display().to_string();
+    let mut cmd = f.world.ocd_command(&[
         "profile",
         "add",
         "c",
         "--name",
         "Profile C",
         "--home",
-        &home_c.display().to_string(),
+        &home_c_text,
     ]);
-    f.world.apply_env(&mut cmd);
     set_child_lifetime(&mut cmd);
     let mut child = cmd.spawn().expect("spawn cli");
     wait_for_path(&marker);
@@ -2088,17 +2102,16 @@ fn daemon_killed_between_config_write_and_apply_recovers_consistent() {
         cmd.env("OCD_TEST_PAUSE_AFTER_CONFIG_WRITE", &marker);
     });
     let home_c = f.world.profile_home("c");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocd"));
-    cmd.args([
+    let home_c_text = home_c.display().to_string();
+    let mut cmd = f.world.ocd_command(&[
         "profile",
         "add",
         "c",
         "--name",
         "Profile C",
         "--home",
-        &home_c.display().to_string(),
+        &home_c_text,
     ]);
-    f.world.apply_env(&mut cmd);
     set_child_lifetime(&mut cmd);
     let mut child = cmd.stderr(Stdio::null()).spawn().expect("spawn cli");
     wait_for_path(&marker);

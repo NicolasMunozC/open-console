@@ -1375,7 +1375,12 @@ fn console_api_dir_is_created_at_0700_before_the_container_starts_and_mounted_re
 
 #[test]
 fn default_stop_timeouts_leave_clear_margins_for_graceful_shutdown() {
-    let defaults = RuntimeConfig::default();
+    let env = TestEnv::new();
+    let defaults = env.with_process_env(RuntimeConfig::default);
+    assert!(defaults.data_dir.starts_with(env.temp.path()));
+    assert!(defaults.config_dir.starts_with(env.temp.path()));
+    assert!(defaults.runtime_dir.starts_with(env.temp.path()));
+    assert_eq!(defaults.user_home, env.home);
     assert_eq!(DEFAULT_CONTAINER_STOP_TIMEOUT_SECS, 45);
     assert_eq!(
         defaults.container_stop_timeout_secs,

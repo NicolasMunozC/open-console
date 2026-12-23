@@ -1,9 +1,11 @@
 #![allow(dead_code)]
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -53,6 +55,8 @@ pub struct TestEnv {
     pub xdg_config_home: PathBuf,
     pub xdg_data_home: PathBuf,
     pub xdg_runtime_dir: PathBuf,
+    pub xdg_state_home: PathBuf,
+    pub xdg_cache_home: PathBuf,
     pub home: PathBuf,
 }
 
@@ -63,7 +67,16 @@ impl TestEnv {
         let home = temp.path().join("home");
         let xdg_data_home = home.join(".local/share");
         let xdg_runtime_dir = temp.path().join("xdg-runtime");
-        for dir in [&xdg_config_home, &xdg_data_home, &xdg_runtime_dir, &home] {
+        let xdg_state_home = temp.path().join("xdg-state");
+        let xdg_cache_home = temp.path().join("xdg-cache");
+        for dir in [
+            &xdg_config_home,
+            &xdg_data_home,
+            &xdg_runtime_dir,
+            &xdg_state_home,
+            &xdg_cache_home,
+            &home,
+        ] {
             fs::create_dir_all(dir).expect("create test env dir");
         }
         #[cfg(unix)]
@@ -77,6 +90,8 @@ impl TestEnv {
             xdg_config_home,
             xdg_data_home,
             xdg_runtime_dir,
+            xdg_state_home,
+            xdg_cache_home,
             home,
         }
     }
@@ -99,11 +114,97 @@ impl TestEnv {
         self.slot_dir(console).join("ocd.sock")
     }
 
+    fn env_paths(&self) -> [(&'static str, &Path); 6] {
+        [
+            ("HOME", &self.home),
+            ("XDG_CONFIG_HOME", &self.xdg_config_home),
+            ("XDG_DATA_HOME", &self.xdg_data_home),
+            ("XDG_RUNTIME_DIR", &self.xdg_runtime_dir),
+            ("XDG_STATE_HOME", &self.xdg_state_home),
+            ("XDG_CACHE_HOME", &self.xdg_cache_home),
+        ]
+    }
+
+    fn inherited_path() -> OsString {
+        std::env::var_os("PATH")
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin"))
+    }
+
+    /// Prepare a command with a cleared environment and only the explicit
+    /// allow list plus this test's private temp directories.
     pub fn apply_env(&self, cmd: &mut Command) {
-        cmd.env("HOME", &self.home)
-            .env("XDG_CONFIG_HOME", &self.xdg_config_home)
-            .env("XDG_DATA_HOME", &self.xdg_data_home)
-            .env("XDG_RUNTIME_DIR", &self.xdg_runtime_dir);
+        cmd.env_clear();
+        cmd.env("PATH", Self::inherited_path());
+        cmd.env("USER", "tester");
+        for (key, value) in self.env_paths() {
+            cmd.env(key, value);
+        }
+    }
+
+    /// Shared constructor for every command that runs an `ocd` binary (debug
+    /// or release). Callers may add test-specific overrides afterwards.
+    pub fn command(&self, program: impl AsRef<OsStr>) -> Command {
+        let mut cmd = Command::new(program);
+        self.apply_env(&mut cmd);
+        cmd
+    }
+
+    pub fn ocd_command(&self, args: &[&str]) -> Command {
+        let mut cmd = self.command(env!("CARGO_BIN_EXE_ocd"));
+        cmd.args(args);
+        cmd
+    }
+
+    /// Set the same isolated environment on this test process for an
+    /// in-process call that reads the environment, restoring it afterwards.
+    pub fn with_process_env<T>(&self, f: impl FnOnce() -> T) -> T {
+        static PROCESS_ENV_LOCK: Mutex<()> = Mutex::new(());
+        struct Restore {
+            saved: Vec<(&'static str, Option<OsString>)>,
+            saved_ocd: Vec<(OsString, OsString)>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, value) in &self.saved {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+                let current_ocd: Vec<OsString> = std::env::vars_os()
+                    .filter_map(|(key, _)| key.to_string_lossy().starts_with("OCD_").then_some(key))
+                    .collect();
+                for key in current_ocd {
+                    std::env::remove_var(key);
+                }
+                for (key, value) in &self.saved_ocd {
+                    std::env::set_var(key, value);
+                }
+            }
+        }
+        let _lock = PROCESS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let saved = self
+            .env_paths()
+            .into_iter()
+            .map(|(key, _)| key)
+            .chain(std::iter::once("USER"))
+            .map(|key| (key, std::env::var_os(key)))
+            .collect();
+        let saved_ocd: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(key, _)| key.to_string_lossy().starts_with("OCD_"))
+            .collect();
+        for entry in &saved_ocd {
+            std::env::remove_var(&entry.0);
+        }
+        for (key, value) in self.env_paths() {
+            std::env::set_var(key, value);
+        }
+        std::env::set_var("USER", "tester");
+        let _restore = Restore { saved, saved_ocd };
+        f()
     }
 
     pub fn config_dir(&self) -> PathBuf {
@@ -129,9 +230,7 @@ impl TestEnv {
     }
 
     pub fn ocd_with_env(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocd"));
-        cmd.args(args);
-        self.apply_env(&mut cmd);
+        let mut cmd = self.ocd_command(args);
         #[cfg(target_os = "linux")]
         unsafe {
             use std::os::unix::process::CommandExt;
@@ -149,9 +248,7 @@ impl TestEnv {
     }
 
     fn ocd_with_xdg(&self, args: &[&str], xdg: Option<&Path>) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ocd"));
-        cmd.args(args);
-        self.apply_env(&mut cmd);
+        let mut cmd = self.ocd_command(args);
         #[cfg(target_os = "linux")]
         unsafe {
             use std::os::unix::process::CommandExt;

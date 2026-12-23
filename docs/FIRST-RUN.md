@@ -28,6 +28,10 @@ Commands are run from the repository root unless said otherwise. `ocd` is
 `~/.local/bin/ocd` after step b (if your `PATH` does not include
 `~/.local/bin`, use the full path).
 
+Copy only the lines inside a code block: the ``` lines are not part of the
+command. Blocks work unchanged in both bash and fish; where a shell needs a
+different form, both versions are shown (bash first, then fish).
+
 ## a. Host preparation (once, needs sudo)
 
 This creates the eight console input groups and installs the udev rule that
@@ -218,16 +222,17 @@ Find your local subnet (for example `192.168.1.0/24`) from:
 ip -4 -o addr show scope global
 ```
 
-Then, replacing `192.168.1.0/24` with your subnet:
+Then, replacing `192.168.1.0/24` in each line with your subnet (plain repeated
+commands, so the block works unchanged in bash and fish):
 
 ```sh
-LAN=192.168.1.0/24
-for p in 28984 28989 29010; do
-    sudo ufw allow from "$LAN" to any port "$p" proto tcp comment 'open-console console 1'
-done
-for p in 28998 28999 29000 29002; do
-    sudo ufw allow from "$LAN" to any port "$p" proto udp comment 'open-console console 1'
-done
+sudo ufw allow from 192.168.1.0/24 to any port 28984 proto tcp comment 'open-console console 1'
+sudo ufw allow from 192.168.1.0/24 to any port 28989 proto tcp comment 'open-console console 1'
+sudo ufw allow from 192.168.1.0/24 to any port 29010 proto tcp comment 'open-console console 1'
+sudo ufw allow from 192.168.1.0/24 to any port 28998 proto udp comment 'open-console console 1'
+sudo ufw allow from 192.168.1.0/24 to any port 28999 proto udp comment 'open-console console 1'
+sudo ufw allow from 192.168.1.0/24 to any port 29000 proto udp comment 'open-console console 1'
+sudo ufw allow from 192.168.1.0/24 to any port 29002 proto udp comment 'open-console console 1'
 sudo ufw status numbered
 ```
 
@@ -235,11 +240,12 @@ Expected: seven new `ALLOW IN` rules from your subnet with the comment
 `open-console console 1` (three `tcp`, four `udp`), and no rule for 28990.
 T8 will replace these manual rules with the `oc-firewall` helper.
 
-To remove them (repeat `status numbered` after each delete, numbers shift):
+To remove them (repeat `status numbered` after each delete, numbers shift;
+replace `NUMBER` with the rule number):
 
 ```sh
 sudo ufw status numbered
-sudo ufw delete <number>
+sudo ufw delete NUMBER
 ```
 
 Also remove the old spike rule still open for the phase-0 base port 49289
@@ -249,7 +255,7 @@ Also remove the old spike rule still open for the phase-0 base port 49289
 sudo ufw status numbered | grep -E '4928[0-9]|4929[0-9]|4930[0-9]|49310'
 ```
 
-Delete each matching line by its number with `sudo ufw delete <number>`. The
+Delete each matching line by its number with `sudo ufw delete NUMBER`. The
 product no longer uses those ports; leaving them open is unnecessary exposure.
 
 ## e. Start the console, open the Sunshine web UI, pair Moonlight
@@ -266,7 +272,9 @@ Expected: `started console 1` (up to ~30 s), then `ocd status` shows
 console	1	Open Console 1	28989	running	idle
 ```
 
-and Podman lists `open-console-1 Up …`.
+and Podman lists `open-console-1 Up …`. `running idle` means the console is up
+and no profile is picked yet (the last column is the session state; it becomes
+`active` in step f).
 
 If it fails, the message names the cause:
 
@@ -282,11 +290,16 @@ If it fails, the message names the cause:
 
 Read the console's generated Sunshine web UI password (username is `slot`; the
 password is a random 48-hex string, stored `0600`, never printed in logs, never
-share it):
+share it). To keep it off the screen, copy it to the clipboard with `wl-copy <`
+and paste it into the browser password field:
 
 ```sh
-cat "${XDG_DATA_HOME:-$HOME/.local/share}/open-console/consoles/1/session/sunshine-web-password"
+wl-copy < ~/.local/share/open-console/consoles/1/session/sunshine-web-password
 ```
+
+If `XDG_DATA_HOME` is set to a non-default path, replace `~/.local/share` with
+its value. If `wl-copy` is not available, replace `wl-copy <` with `cat` in the
+same command (the password then appears on screen).
 
 Open the web UI in a browser on the PC at **`https://127.0.0.1:28990/`**
 (not `https://localhost:28990/`: `localhost` resolves to IPv6 and the console's
@@ -423,10 +436,13 @@ systemctl --user status ocd.service --no-pager
 journalctl --user -u ocd.service -n 100 --no-pager
 podman ps -a --filter label=open-console.console=1
 podman logs --tail 80 open-console-1
-ls -l "${XDG_DATA_HOME:-$HOME/.local/share}/open-console/consoles/1/session/logs/"
-tail -n 60 "${XDG_DATA_HOME:-$HOME/.local/share}/open-console/consoles/1/session/logs/sunshine.log"
+ls -l ~/.local/share/open-console/consoles/1/session/logs/
+tail -n 60 ~/.local/share/open-console/consoles/1/session/logs/sunshine.log
 podman exec -u 0 open-console-1 cat /run/oc-ctl/profile.log
 ```
+
+If `XDG_DATA_HOME` is set to a non-default path, replace `~/.local/share` in
+the two log lines with its value.
 
 - `podman logs` shows the console's own startup/session lines and the profile
   helper's lines; it is lost when the container is removed, so capture it

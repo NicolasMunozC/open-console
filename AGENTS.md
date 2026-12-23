@@ -25,6 +25,8 @@ cargo test --workspace
 
 Tests check behaviour through the public interface (CLI, API), asserting exit code, stdout and stderr.
 
+New tests must spawn `ocd` only through the shared temp-environment constructor in `crates/ocd/tests/common/mod.rs` and must not depend on paths or ports used by a real daemon or console.
+
 ## Rules
 
 - **The desktop is sacred.** No session may take the desktop's screen, audio or input.

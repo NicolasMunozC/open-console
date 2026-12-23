@@ -2,11 +2,13 @@
 //!   cargo build --release -p ocd
 //!   cargo test -p ocd --test release_overrides -- --ignored --nocapture
 
-use std::fs;
+mod common;
+
+use common::TestEnv;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 struct ChildGuard(Child);
@@ -32,28 +34,14 @@ fn release_binary_ignores_test_overrides() {
         "missing {}; build with cargo build --release -p ocd",
         binary.display()
     );
-    let temp = PathBuf::from("/tmp").join(format!("ocd-release-check-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&temp);
-    let config = temp.join("config");
-    let runtime = temp.join("runtime");
-    let data = temp.join("data");
-    let home = temp.join("home");
-    for dir in [&config, &runtime, &data, &home] {
-        fs::create_dir_all(dir).expect("create dir");
-    }
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
-    let socket = runtime.join("open-console/ocd.sock");
-    let mut cmd = Command::new(&binary);
+    let env = TestEnv::new();
+    let socket = env.admin_socket();
+    let mut cmd = env.command(&binary);
     cmd.arg("serve")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.env("HOME", &home)
-        .env("XDG_CONFIG_HOME", &config)
-        .env("XDG_RUNTIME_DIR", &runtime)
-        .env("XDG_DATA_HOME", &data)
-        .env("OCD_RECHECK_INTERVAL_MS", "9999")
+    cmd.env("OCD_RECHECK_INTERVAL_MS", "9999")
         .env("OCD_READ_TIMEOUT_MS", "77")
         .env("OCD_MAX_CONNECTIONS", "1")
         .env("OCD_EVENT_QUEUE_CAPACITY", "1")
@@ -78,5 +66,4 @@ fn release_binary_ignores_test_overrides() {
     assert!(text.contains("\"recheck_interval_ms\":30000"), "{text}");
     assert!(!text.contains("9999"), "{text}");
     drop(child);
-    let _ = fs::remove_dir_all(&temp);
 }
