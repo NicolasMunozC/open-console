@@ -536,6 +536,54 @@ fn temp_siblings(dir: &Path, appid: &str) -> Vec<String> {
     }
 }
 
+fn backup_siblings(dir: &Path, appid: &str) -> Vec<String> {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&format!("{appid}.old-")))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn find_file_with_content(dir: &Path, name: &str, content: &[u8]) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let candidate = path.join(name);
+        if fs::read(&candidate)
+            .map(|bytes| bytes == content)
+            .unwrap_or(false)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn rewrite_marker_dev(marker: &Path, dev: u64) {
+    let text = fs::read_to_string(marker).expect("read swap marker");
+    let mut updated = String::new();
+    let mut saw_dev = false;
+    for line in text.lines() {
+        if line.starts_with("dev=") {
+            updated.push_str(&format!("dev={dev}\n"));
+            saw_dev = true;
+        } else {
+            updated.push_str(line);
+            updated.push('\n');
+        }
+    }
+    assert!(saw_dev, "marker had no dev line: {text}");
+    fs::write(marker, updated).expect("rewrite marker dev");
+}
+
 fn copy_tree_test(from: &Path, to: &Path) {
     let meta = fs::symlink_metadata(from).unwrap();
     if meta.is_dir() {
@@ -1579,7 +1627,11 @@ fn marker_symlink_or_non_regular_is_refused_without_following() {
 }
 
 #[test]
-fn old_compatdata_and_shadercache_dirs_are_ignored_and_never_deleted() {
+fn old_compatdata_and_shadercache_dirs_are_legacy_without_marker_and_ignored_with_marker() {
+    // V4: the image refuses a fresh profile whose old <id>/compatdata or
+    // <id>/shadercache has data while .steamapps-v2 is absent; ocd must not
+    // create the marker and hide that data. With the marker present the old
+    // directories are ignored and left untouched, as before.
     let daemon = SavesDaemon::new();
     build_source_prefix(
         &daemon.library,
@@ -1595,6 +1647,17 @@ fn old_compatdata_and_shadercache_dirs_are_ignored_and_never_deleted() {
     let outside = daemon.world.temp.path().join("outside-old-shadercache");
     write_file(&outside.join("secret.dat"), b"outside\n", 0o600);
     std::os::unix::fs::symlink(&outside, profile.join("shadercache")).unwrap();
+    let before = snapshot_tree(&profile);
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_error(&response, 409, "legacy_profile_layer");
+    assert!(!daemon.marker_path("a").exists());
+    assert_eq!(snapshot_tree(&profile), before);
+    let response = daemon.admin("GET", "/profiles/a/saves", None);
+    assert_error(&response, 409, "legacy_profile_layer");
+    assert!(!daemon.marker_path("a").exists());
+    assert_eq!(snapshot_tree(&profile), before);
+
+    daemon.write_marker("a");
     let response = daemon.import_admin("a", "steam", "100", false);
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(
@@ -1668,4 +1731,531 @@ fn failed_import_into_fresh_profile_creates_no_marker_or_layer() {
     assert_error(&response, 507, "insufficient_space");
     assert!(!daemon.marker_path("a").exists());
     assert!(!daemon.profile_dir("a").exists());
+}
+
+#[test]
+fn empty_old_dirs_are_not_legacy_but_data_in_either_is() {
+    // Empty old directories match the image's `ls -A` rule: not legacy.
+    let daemon = SavesDaemon::new();
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let profile_b = daemon.profile_dir("b");
+    fs::create_dir_all(profile_b.join("compatdata")).unwrap();
+    fs::create_dir_all(profile_b.join("shadercache")).unwrap();
+    let response = daemon.import_admin("b", "steam", "100", false);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(daemon.marker_path("b").is_file());
+    assert!(fs::read_dir(profile_b.join("compatdata"))
+        .unwrap()
+        .next()
+        .is_none());
+    assert!(fs::read_dir(profile_b.join("shadercache"))
+        .unwrap()
+        .next()
+        .is_none());
+
+    // Data in the old shadercache alone (no old compatdata) is legacy too.
+    let daemon = SavesDaemon::new();
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let profile_a = daemon.profile_dir("a");
+    write_file(
+        &profile_a.join("shadercache/100/cache.bin"),
+        b"old shader\n",
+        0o600,
+    );
+    let before = snapshot_tree(&profile_a);
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_error(&response, 409, "legacy_profile_layer");
+    assert!(!daemon.marker_path("a").exists());
+    assert_eq!(snapshot_tree(&profile_a), before);
+}
+
+#[test]
+fn torn_swap_marker_never_deletes_the_old_prefix() {
+    let daemon = SavesDaemon::new();
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    daemon.write_marker("a");
+    let compat = daemon.dest_compatdata("a");
+    write_file(
+        &compat.join(".oc-import-100-1-1-0/only-copy"),
+        b"old save only copy\n",
+        0o600,
+    );
+    write_file(&compat.join(".oc-import-100.swap"), b"", 0o600);
+    let response = daemon.import_admin("a", "steam", "100", true);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(daemon.dest_prefix("a", "100").join("pfx").is_dir());
+    assert!(!compat.join(".oc-import-100.swap").exists());
+    assert!(temp_siblings(&compat, "100").is_empty());
+    assert!(
+        find_file_with_content(&compat, "only-copy", b"old save only copy\n").is_some(),
+        "ambiguous sibling was deleted instead of preserved"
+    );
+}
+
+#[test]
+fn import_saves_detects_a_pc_game_using_an_alias_of_the_prefix() {
+    let daemon = SavesDaemon::new();
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let alias = daemon.world.temp.path().join("library-alias");
+    std::os::unix::fs::symlink(&daemon.library, &alias).unwrap();
+    let alias_prefix = alias.join("compatdata/100");
+    let mut cmd = daemon.world.command("sleep");
+    cmd.arg("30")
+        .env("STEAM_COMPAT_DATA_PATH", &alias_prefix)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut sleeper = OwnedChild::new(cmd.spawn().expect("spawn alias sleeper"));
+    let pid = sleeper.0.as_ref().unwrap().id();
+    wait_until("alias sleeper visible", || {
+        fs::read(format!("/proc/{pid}/environ"))
+            .map(|data| {
+                data.split(|byte| *byte == 0).any(|entry| {
+                    entry == format!("STEAM_COMPAT_DATA_PATH={}", alias_prefix.display()).as_bytes()
+                })
+            })
+            .unwrap_or(false)
+    });
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_error(&response, 409, "game_running_on_pc");
+    assert!(!daemon.dest_prefix("a", "100").exists());
+    sleeper.kill_wait();
+
+    let double_prefix = PathBuf::from(format!("{}//compatdata//100", daemon.library.display()));
+    let mut cmd = daemon.world.command("sleep");
+    cmd.arg("30")
+        .env("STEAM_COMPAT_DATA_PATH", &double_prefix)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut sleeper = OwnedChild::new(cmd.spawn().expect("spawn double-slash sleeper"));
+    let pid = sleeper.0.as_ref().unwrap().id();
+    wait_until("double-slash sleeper visible", || {
+        fs::read(format!("/proc/{pid}/environ"))
+            .map(|data| {
+                data.split(|byte| *byte == 0).any(|entry| {
+                    entry
+                        == format!("STEAM_COMPAT_DATA_PATH={}", double_prefix.display()).as_bytes()
+                })
+            })
+            .unwrap_or(false)
+    });
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_error(&response, 409, "game_running_on_pc");
+    assert!(!daemon.dest_prefix("a", "100").exists());
+    sleeper.kill_wait();
+
+    let out = daemon.import_cli("a", "steam", "100", false);
+    assert_eq!(out.status.code(), Some(0), "{}", cli_stderr(&out));
+    assert!(daemon.dest_prefix("a", "100").join("pfx").is_dir());
+}
+
+#[test]
+fn import_rechecks_pc_prefix_use_before_swap() {
+    let mut daemon = SavesDaemon::new();
+    let appid = "100";
+    build_source_prefix(
+        &daemon.library,
+        appid,
+        &daemon.world.temp.path().join("outside"),
+    );
+    daemon.write_marker("a");
+    let old = daemon.dest_prefix("a", appid);
+    write_file(&old.join("pfx/old.dat"), b"old stays\n", 0o640);
+    let old_snapshot = snapshot_tree(&old);
+    let pause = daemon.world.temp.path().join("recheck.pause");
+    let release = pause.with_extension("release");
+    let pause_text = pause.to_string_lossy().into_owned();
+    daemon.kill_daemon();
+    daemon.start(&[
+        ("OCD_TEST_IMPORT_PAUSE_MARKER", &pause_text),
+        ("OCD_TEST_IMPORT_PAUSE_STAGE", "after-copy"),
+    ]);
+    let socket = daemon.world.admin_socket();
+    let import_thread = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/profiles/a/import-saves",
+            Some(r#"{"source":"steam","id":"100","replace":true}"#),
+            Some(Duration::from_secs(10)),
+        )
+    });
+    wait_for_path(&pause);
+    let source = daemon.source_prefix(appid);
+    let mut cmd = daemon.world.command("sleep");
+    cmd.arg("30")
+        .env("STEAM_COMPAT_DATA_PATH", &source)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut sleeper = OwnedChild::new(cmd.spawn().expect("spawn late sleeper"));
+    let pid = sleeper.0.as_ref().unwrap().id();
+    wait_until("late sleeper visible", || {
+        fs::read(format!("/proc/{pid}/environ"))
+            .map(|data| {
+                data.split(|byte| *byte == 0).any(|entry| {
+                    entry == format!("STEAM_COMPAT_DATA_PATH={}", source.display()).as_bytes()
+                })
+            })
+            .unwrap_or(false)
+    });
+    fs::write(&release, b"go\n").unwrap();
+    let response = import_thread.join().unwrap().expect("import response");
+    assert_error(&response, 409, "game_running_on_pc");
+    assert_eq!(snapshot_tree(&old), old_snapshot);
+    let compat = daemon.dest_compatdata("a");
+    assert!(!compat.join(".oc-import-100.swap").exists());
+    assert!(temp_siblings(&compat, appid).is_empty());
+    assert!(backup_siblings(&compat, appid).is_empty());
+    sleeper.kill_wait();
+}
+
+#[test]
+fn torn_markers_preserve_ambiguous_siblings_and_clean_proven_new_temps() {
+    let daemon = SavesDaemon::new();
+    daemon.write_marker("a");
+    let mut next_appid = 500u32;
+    for variant in ["missing", "empty", "truncated", "invalid", "symlink"] {
+        for after_exchange in [false, true] {
+            let appid = next_appid.to_string();
+            next_appid += 1;
+            build_source_prefix(
+                &daemon.library,
+                &appid,
+                &daemon.world.temp.path().join("outside"),
+            );
+            let compat = daemon.dest_compatdata("a");
+            fs::create_dir_all(&compat).unwrap();
+            let final_prefix = daemon.dest_prefix("a", &appid);
+            if after_exchange {
+                write_file(&final_prefix.join("pfx/new.dat"), b"new state\n", 0o600);
+            } else {
+                write_file(&final_prefix.join("pfx/old.dat"), b"old state\n", 0o600);
+            }
+            let final_snapshot = snapshot_tree(&final_prefix);
+            let sentinel = format!("sentinel-{variant}-{after_exchange}\n");
+            write_file(
+                &compat.join(format!(".oc-import-{appid}-ready-stale/only-copy")),
+                sentinel.as_bytes(),
+                0o600,
+            );
+            write_file(
+                &compat.join(format!(".oc-import-{appid}-new-stale/partial")),
+                b"partial\n",
+                0o600,
+            );
+            let marker = compat.join(format!(".oc-import-{appid}.swap"));
+            match variant {
+                "missing" => {}
+                "empty" => write_file(&marker, b"", 0o600),
+                "truncated" => write_file(
+                    &marker,
+                    format!("temp=.oc-import-{appid}-ready-stale\nbackup={appid}.old-x\n")
+                        .as_bytes(),
+                    0o600,
+                ),
+                "invalid" => write_file(
+                    &marker,
+                    format!("temp=../escape\nbackup=../{appid}.old-x\ndev=1\nino=2\n").as_bytes(),
+                    0o600,
+                ),
+                "symlink" => {
+                    let target = daemon
+                        .world
+                        .temp
+                        .path()
+                        .join(format!("marker-target-{appid}"));
+                    write_file(
+                        &target,
+                        format!(
+                            "temp=.oc-import-{appid}-ready-stale\nbackup={appid}.old-x\ndev=1\nino=2\n"
+                        )
+                        .as_bytes(),
+                        0o600,
+                    );
+                    std::os::unix::fs::symlink(&target, &marker).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let response = daemon.import_admin("a", "steam", &appid, false);
+            assert_error(&response, 409, "saves_already_present");
+            let label = format!("{variant} after_exchange={after_exchange}");
+            assert_eq!(snapshot_tree(&final_prefix), final_snapshot, "{label}");
+            assert!(!marker.exists(), "{label}");
+            assert!(
+                !compat
+                    .join(format!(".oc-import-{appid}-new-stale"))
+                    .exists(),
+                "{label}"
+            );
+            assert!(temp_siblings(&compat, &appid).is_empty(), "{label}");
+            assert!(
+                find_file_with_content(&compat, "only-copy", sentinel.as_bytes()).is_some(),
+                "{label}"
+            );
+            assert!(!backup_siblings(&compat, &appid).is_empty(), "{label}");
+        }
+    }
+
+    // Ambiguous leftovers are also preserved when --replace rewrites the prefix.
+    let appid = next_appid.to_string();
+    build_source_prefix(
+        &daemon.library,
+        &appid,
+        &daemon.world.temp.path().join("outside"),
+    );
+    let compat = daemon.dest_compatdata("a");
+    let old = daemon.dest_prefix("a", &appid);
+    write_file(&old.join("pfx/old.dat"), b"old final\n", 0o600);
+    write_file(
+        &compat.join(format!(".oc-import-{appid}-1-1-0/only-copy")),
+        b"legacy old\n",
+        0o600,
+    );
+    let marker = compat.join(format!(".oc-import-{appid}.swap"));
+    write_file(&marker, b"garbage\n", 0o600);
+    let response = daemon.import_admin("a", "steam", &appid, true);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(find_file_with_content(&compat, "only-copy", b"legacy old\n").is_some());
+    assert!(backup_siblings(&compat, &appid)
+        .iter()
+        .any(|name| snapshot_tree(&compat.join(name)).contains_key("pfx/old.dat")));
+}
+
+#[test]
+fn reboot_device_change_after_exchange_never_deletes_old_prefix() {
+    for (idx, replace_after) in [false, true].into_iter().enumerate() {
+        let mut daemon = SavesDaemon::new();
+        let appid = (700 + idx as u32).to_string();
+        build_source_prefix(
+            &daemon.library,
+            &appid,
+            &daemon.world.temp.path().join("outside"),
+        );
+        daemon.write_marker("a");
+        let old = daemon.dest_prefix("a", &appid);
+        write_file(
+            &old.join("pfx/old-save.dat"),
+            b"old survives reboot\n",
+            0o640,
+        );
+        let old_snapshot = snapshot_tree(&old);
+        let pause = daemon
+            .world
+            .temp
+            .path()
+            .join(format!("reboot-{appid}.pause"));
+        let release = pause.with_extension("release");
+        let pause_text = pause.to_string_lossy().into_owned();
+        daemon.kill_daemon();
+        daemon.start(&[
+            ("OCD_TEST_IMPORT_PAUSE_MARKER", &pause_text),
+            ("OCD_TEST_IMPORT_PAUSE_STAGE", "after-exchange"),
+        ]);
+        let socket = daemon.world.admin_socket();
+        let id = appid.clone();
+        let import_thread = std::thread::spawn(move || {
+            let body = format!(r#"{{"source":"steam","id":"{id}","replace":true}}"#);
+            raw_http(
+                &socket,
+                "POST",
+                "/profiles/a/import-saves",
+                Some(&body),
+                Some(Duration::from_secs(10)),
+            )
+        });
+        wait_for_path(&pause);
+        let compat = daemon.dest_compatdata("a");
+        let marker = compat.join(format!(".oc-import-{appid}.swap"));
+        assert!(marker.is_file());
+        daemon.kill_daemon();
+        let _ = import_thread.join();
+        fs::remove_file(&pause).unwrap();
+        let _ = fs::remove_file(&release);
+        rewrite_marker_dev(&marker, 0xdead_beef);
+        daemon.start(&[]);
+        let response = daemon.import_admin("a", "steam", &appid, replace_after);
+        if replace_after {
+            assert_eq!(response.status, 200, "{}", response.body);
+        } else {
+            assert_error(&response, 409, "saves_already_present");
+        }
+        let backups = backup_siblings(&compat, &appid);
+        assert!(
+            backups
+                .iter()
+                .any(|name| snapshot_tree(&compat.join(name)) == old_snapshot),
+            "old prefix lost after simulated reboot (replace_after={replace_after}): backups={backups:?}"
+        );
+        assert!(temp_siblings(&compat, &appid).is_empty());
+        assert!(!marker.exists());
+    }
+}
+
+#[test]
+fn reboot_device_change_before_exchange_keeps_old_at_final() {
+    let daemon = SavesDaemon::new();
+    daemon.write_marker("a");
+    let appid = "800";
+    build_source_prefix(
+        &daemon.library,
+        appid,
+        &daemon.world.temp.path().join("outside"),
+    );
+    let compat = daemon.dest_compatdata("a");
+    fs::create_dir_all(&compat).unwrap();
+    let old = daemon.dest_prefix("a", appid);
+    write_file(&old.join("pfx/old.dat"), b"old stays final\n", 0o640);
+    let old_snapshot = snapshot_tree(&old);
+    let staged = compat.join(".oc-import-800-ready-stale");
+    write_file(&staged.join("pfx/new.dat"), b"staged new\n", 0o600);
+    let old_meta = fs::symlink_metadata(&old).unwrap();
+    let staged_meta = fs::symlink_metadata(&staged).unwrap();
+    let marker = compat.join(".oc-import-800.swap");
+    write_file(
+        &marker,
+        format!(
+            "temp=.oc-import-800-ready-stale\nbackup=800.old-x\ndev={}\nino={}\nnew_ino={}\n",
+            old_meta.dev().wrapping_add(12345),
+            old_meta.ino(),
+            staged_meta.ino()
+        )
+        .as_bytes(),
+        0o600,
+    );
+    let response = daemon.import_admin("a", "steam", appid, false);
+    assert_error(&response, 409, "saves_already_present");
+    assert_eq!(snapshot_tree(&old), old_snapshot);
+    assert!(!marker.exists());
+    assert!(!staged.exists(), "proven staged new copy should be cleaned");
+    assert!(temp_siblings(&compat, appid).is_empty());
+    assert!(backup_siblings(&compat, appid).is_empty());
+
+    // A previous-format marker (no new_ino) before the exchange cannot prove
+    // temp is disposable: preserve it as a backup and keep old at its final name.
+    let appid = "801";
+    build_source_prefix(
+        &daemon.library,
+        appid,
+        &daemon.world.temp.path().join("outside"),
+    );
+    let old = daemon.dest_prefix("a", appid);
+    write_file(&old.join("pfx/old.dat"), b"old stays final 2\n", 0o640);
+    let old_snapshot = snapshot_tree(&old);
+    let staged = compat.join(".oc-import-801-123-1-1");
+    write_file(&staged.join("only-copy"), b"staged new 2\n", 0o600);
+    let old_meta = fs::symlink_metadata(&old).unwrap();
+    let marker = compat.join(".oc-import-801.swap");
+    write_file(
+        &marker,
+        format!(
+            "temp=.oc-import-801-123-1-1\nbackup=801.old-x\ndev={}\nino={}\n",
+            old_meta.dev().wrapping_add(12345),
+            old_meta.ino()
+        )
+        .as_bytes(),
+        0o600,
+    );
+    let response = daemon.import_admin("a", "steam", appid, false);
+    assert_error(&response, 409, "saves_already_present");
+    assert_eq!(snapshot_tree(&old), old_snapshot);
+    assert!(!marker.exists());
+    assert!(temp_siblings(&compat, appid).is_empty());
+    assert!(
+        find_file_with_content(&compat, "only-copy", b"staged new 2\n").is_some(),
+        "unproven temp was deleted instead of preserved"
+    );
+}
+
+#[test]
+fn previous_format_marker_and_backup_restore_never_delete_unproven_temp() {
+    let daemon = SavesDaemon::new();
+    daemon.write_marker("a");
+    let compat = daemon.dest_compatdata("a");
+
+    // After exchange, previous-format marker with changed dev: temp is old
+    // (inode matches) and must be moved to backup, not deleted.
+    let appid = "810";
+    build_source_prefix(
+        &daemon.library,
+        appid,
+        &daemon.world.temp.path().join("outside"),
+    );
+    let final_prefix = daemon.dest_prefix("a", appid);
+    write_file(
+        &final_prefix.join("pfx/new.dat"),
+        b"new after exchange\n",
+        0o600,
+    );
+    let temp = compat.join(".oc-import-810-1-1-0");
+    write_file(&temp.join("pfx/old.dat"), b"old after exchange\n", 0o640);
+    let old_snapshot = snapshot_tree(&temp);
+    let old_meta = fs::symlink_metadata(&temp).unwrap();
+    let marker = compat.join(".oc-import-810.swap");
+    write_file(
+        &marker,
+        format!(
+            "temp=.oc-import-810-1-1-0\nbackup=810.old-old\ndev={}\nino={}\n",
+            old_meta.dev().wrapping_add(99),
+            old_meta.ino()
+        )
+        .as_bytes(),
+        0o600,
+    );
+    let response = daemon.import_admin("a", "steam", appid, false);
+    assert_error(&response, 409, "saves_already_present");
+    assert!(backup_siblings(&compat, appid)
+        .iter()
+        .any(|name| snapshot_tree(&compat.join(name)) == old_snapshot));
+    assert!(!marker.exists());
+    assert!(temp_siblings(&compat, appid).is_empty());
+
+    // Fallback restore: final missing, backup is old, temp not proven new
+    // (previous-format marker). Restore old to final and preserve temp.
+    let appid = "811";
+    build_source_prefix(
+        &daemon.library,
+        appid,
+        &daemon.world.temp.path().join("outside"),
+    );
+    let backup = compat.join("811.old-old");
+    write_file(&backup.join("pfx/old.dat"), b"backup old\n", 0o640);
+    let backup_snapshot = snapshot_tree(&backup);
+    let temp = compat.join(".oc-import-811-1-1-0");
+    write_file(&temp.join("only-copy"), b"unproven temp\n", 0o600);
+    let backup_meta = fs::symlink_metadata(&backup).unwrap();
+    let marker = compat.join(".oc-import-811.swap");
+    write_file(
+        &marker,
+        format!(
+            "temp=.oc-import-811-1-1-0\nbackup=811.old-old\ndev={}\nino={}\n",
+            backup_meta.dev().wrapping_add(99),
+            backup_meta.ino()
+        )
+        .as_bytes(),
+        0o600,
+    );
+    let response = daemon.import_admin("a", "steam", appid, false);
+    assert_error(&response, 409, "saves_already_present");
+    assert_eq!(
+        snapshot_tree(&daemon.dest_prefix("a", appid)),
+        backup_snapshot
+    );
+    assert!(find_file_with_content(&compat, "only-copy", b"unproven temp\n").is_some());
+    assert!(temp_siblings(&compat, appid).is_empty());
+    assert!(!marker.exists());
 }

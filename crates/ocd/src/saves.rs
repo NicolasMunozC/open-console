@@ -8,8 +8,25 @@
 //! is never overwritten without `replace`, and old data is moved aside to a
 //! timestamped sibling, never deleted. New profiles get the image's
 //! `.steamapps-v2` format marker durably before their library layer becomes
-//! non-empty; a legacy non-empty `lib-upper` without that marker is refused
-//! untouched.
+//! non-empty; a legacy non-empty `lib-upper` (or non-empty old `<id>/compatdata`
+//! or `<id>/shadercache`) without that marker is refused untouched.
+//!
+//! Replace uses a durable swap protocol: the copied tree is synced before it
+//! can replace the old prefix, the swap marker is written and synced before
+//! the exchange, and every rename is followed by a directory sync. The marker
+//! records the old prefix inode and the staged new copy inode; inode numbers
+//! survive a reboot while `st_dev` does not (for example btrfs anonymous
+//! devices), so recovery never compares device numbers and deletes a temp only
+//! with positive proof that it is the recorded new copy while the final entry
+//! is the recorded old one (and the new inode differs from the old one).
+//! Previous-format markers without the new inode, and every other combination,
+//! preserve temp as `<appid>.old-*` instead of deleting it. Temps are created
+//! with a `-new-` name and only complete copies are renamed to a `-ready-`
+//! name before any exchange, so a leftover `-new-` sibling is proven to be an
+//! unfinished copy. Any ambiguous sibling (ready, legacy or other
+//! `.oc-import-<appid>-*`) is preserved as `<appid>.old-*` when the marker is
+//! missing, empty, truncated or invalid, because after an exchange it can be
+//! the only copy of the old prefix.
 
 use crate::registry::RegistryError;
 use crate::test_overrides;
@@ -58,7 +75,7 @@ impl std::fmt::Display for SavesError {
             ),
             Self::LegacyLayer { profile } => write!(
                 f,
-                "profile '{profile}' has a non-empty lib-upper without the .steamapps-v2 marker (legacy layout); archive the old layer before importing"
+                "profile '{profile}' has legacy library data (a non-empty lib-upper, compatdata or shadercache) without the .steamapps-v2 marker; archive the old layer before importing"
             ),
             Self::InsufficientSpace {
                 required,
@@ -160,12 +177,70 @@ fn trim_trailing_slashes(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+fn resolve_process_path(pid: u32, raw: &[u8]) -> Option<PathBuf> {
+    let trimmed = trim_trailing_slashes(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(trimmed));
+    if path.is_absolute() {
+        return Some(path);
+    }
+    let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    Some(cwd.join(path))
+}
+
+struct PrefixIdentity {
+    prefix_bytes: Vec<u8>,
+    pfx_bytes: Vec<u8>,
+    prefix_id: Option<(u64, u64)>,
+    pfx_id: Option<(u64, u64)>,
+    prefix_canon: Option<PathBuf>,
+    pfx_canon: Option<PathBuf>,
+}
+
+impl PrefixIdentity {
+    fn new(prefix: &Path) -> Self {
+        let pfx = prefix.join("pfx");
+        let id = |path: &Path| fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()));
+        Self {
+            prefix_bytes: trim_trailing_slashes(prefix.as_os_str().as_bytes()).to_vec(),
+            pfx_bytes: trim_trailing_slashes(pfx.as_os_str().as_bytes()).to_vec(),
+            prefix_id: id(prefix),
+            pfx_id: id(&pfx),
+            prefix_canon: fs::canonicalize(prefix).ok(),
+            pfx_canon: fs::canonicalize(&pfx).ok(),
+        }
+    }
+
+    fn matches(&self, pid: u32, raw: &[u8]) -> bool {
+        let trimmed = trim_trailing_slashes(raw);
+        if trimmed == self.prefix_bytes.as_slice() || trimmed == self.pfx_bytes.as_slice() {
+            return true;
+        }
+        let Some(path) = resolve_process_path(pid, raw) else {
+            return false;
+        };
+        if let Ok(meta) = fs::metadata(&path) {
+            let id = (meta.dev(), meta.ino());
+            if Some(id) == self.prefix_id || Some(id) == self.pfx_id {
+                return true;
+            }
+        }
+        if let Ok(canon) = fs::canonicalize(&path) {
+            if Some(&canon) == self.prefix_canon.as_ref() || Some(&canon) == self.pfx_canon.as_ref()
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 fn prefix_in_use(prefix: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let target = trim_trailing_slashes(prefix.as_os_str().as_bytes());
-        let pfx = prefix.join("pfx");
-        let pfx_target = trim_trailing_slashes(pfx.as_os_str().as_bytes());
+        let identity = PrefixIdentity::new(prefix);
         let Ok(proc_entries) = fs::read_dir("/proc") else {
             return false;
         };
@@ -184,14 +259,12 @@ fn prefix_in_use(prefix: &Path) -> bool {
             if let Ok(data) = fs::read(proc_dir.join("environ")) {
                 for var in data.split(|byte| *byte == 0) {
                     if let Some(value) = var.strip_prefix(b"STEAM_COMPAT_DATA_PATH=") {
-                        let value = trim_trailing_slashes(value);
-                        if value == target || value == pfx_target {
+                        if identity.matches(pid, value) {
                             return true;
                         }
                     }
                     if let Some(value) = var.strip_prefix(b"WINEPREFIX=") {
-                        let value = trim_trailing_slashes(value);
-                        if value == target || value == pfx_target {
+                        if identity.matches(pid, value) {
                             return true;
                         }
                     }
@@ -199,8 +272,7 @@ fn prefix_in_use(prefix: &Path) -> bool {
             }
             if let Ok(cmdline) = fs::read(proc_dir.join("cmdline")) {
                 for arg in cmdline.split(|byte| *byte == 0) {
-                    let arg = trim_trailing_slashes(arg);
-                    if arg == target || arg == pfx_target {
+                    if !arg.is_empty() && identity.matches(pid, arg) {
                         return true;
                     }
                 }
@@ -272,6 +344,30 @@ fn sync_dir(path: &Path) -> Result<(), SavesError> {
         .map_err(|err| io_error(format!("cannot sync directory '{}'", path.display()), err))
 }
 
+/// Flush the whole filesystem holding `path` (data and metadata), so a copied
+/// tree is durable before it can replace the old prefix without one fsync per
+/// file.
+fn sync_filesystem(path: &Path) -> Result<(), SavesError> {
+    #[cfg(target_os = "linux")]
+    {
+        let dir = File::open(path)
+            .map_err(|err| io_error(format!("cannot open '{}' for sync", path.display()), err))?;
+        let rc = unsafe { libc::syscall(libc::SYS_syncfs, dir.as_raw_fd()) };
+        if rc != 0 {
+            return Err(io_error(
+                format!("cannot sync filesystem for '{}'", path.display()),
+                io::Error::last_os_error(),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 fn ensure_private_dir_strict(path: &Path) -> Result<(), SavesError> {
     let existed = inspect_existing_component(path)?.is_some();
     if !existed {
@@ -301,10 +397,40 @@ fn marker_path(profile_dir: &Path) -> PathBuf {
     profile_dir.join(".steamapps-v2")
 }
 
+/// Match the image's `ls -A` legacy check for an old `<id>/compatdata` or
+/// `<id>/shadercache`: any entry (including hidden ones) means legacy, an
+/// empty directory (or a dangling symlink) does not.
+fn old_profile_dir_has_data(path: &Path) -> Result<bool, SavesError> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(io_error(
+            format!("cannot inspect '{}'", path.display()),
+            err,
+        )),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                match fs::read_dir(path) {
+                    Ok(mut entries) => Ok(entries.next().is_some()),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+                    Err(err) if err.kind() == io::ErrorKind::NotADirectory => Ok(true),
+                    Err(err) => Err(io_error(format!("cannot read '{}'", path.display()), err)),
+                }
+            } else if meta.is_dir() {
+                let mut entries = fs::read_dir(path)
+                    .map_err(|err| io_error(format!("cannot read '{}'", path.display()), err))?;
+                Ok(entries.next().is_some())
+            } else {
+                Ok(true)
+            }
+        }
+    }
+}
+
 /// Validate the profile format marker without following symlinks. Returns
 /// Present for an existing regular marker, Absent for a fresh profile (no
-/// layer or an empty lib-upper), and refuses a symlink/non-regular marker or
-/// a non-empty legacy lib-upper without the marker.
+/// layer, an empty lib-upper and empty/missing old compatdata/shadercache),
+/// and refuses a symlink/non-regular marker or a non-empty legacy lib-upper
+/// without the marker.
 fn profile_marker_state(profile_dir: &Path, profile: &str) -> Result<MarkerState, SavesError> {
     let marker = marker_path(profile_dir);
     match fs::symlink_metadata(&marker) {
@@ -357,6 +483,13 @@ fn profile_marker_state(profile_dir: &Path, profile: &str) -> Result<MarkerState
                 format!("cannot inspect '{}'", lib_upper.display()),
                 err,
             ))
+        }
+    }
+    for old in ["compatdata", "shadercache"] {
+        if old_profile_dir_has_data(&profile_dir.join(old))? {
+            return Err(SavesError::LegacyLayer {
+                profile: profile.to_string(),
+            });
         }
     }
     Ok(MarkerState::Absent)
@@ -565,6 +698,112 @@ fn parse_marker_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|line| line.strip_prefix(&format!("{key}=")))
 }
 
+fn valid_sibling_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
+/// Classify an `.oc-import-...` sibling. `Some(true)` means it was created
+/// with the `-new-` token, which is only ever used for an unfinished copy that
+/// never participates in an exchange; `Some(false)` is any other sibling for
+/// this appid (staged/ready or legacy), which might hold old data after a
+/// crash; `None` is unrelated.
+fn classify_import_sibling(name: &str, appid: &str) -> Option<bool> {
+    let rest = name.strip_prefix(".oc-import-")?;
+    let (id_part, rest) = rest.split_once('-')?;
+    if id_part != appid {
+        return None;
+    }
+    let kind = rest.split('-').next().unwrap_or("");
+    Some(kind == "new")
+}
+
+struct SwapMarker {
+    temp_name: String,
+    backup_name: String,
+    old_ino: u64,
+    new_ino: Option<u64>,
+}
+
+fn parse_swap_marker(text: &str, appid: &str) -> Option<SwapMarker> {
+    let temp_name = parse_marker_field(text, "temp")?;
+    let backup_name = parse_marker_field(text, "backup")?;
+    // `dev` is kept for format compatibility and diagnostics only; it is not
+    // stable across reboots on filesystems with anonymous devices (btrfs).
+    let _old_dev = parse_marker_field(text, "dev")?.parse::<u64>().ok()?;
+    let old_ino = parse_marker_field(text, "ino")?.parse::<u64>().ok()?;
+    let new_ino = match parse_marker_field(text, "new_ino") {
+        Some(raw) => Some(raw.parse::<u64>().ok()?),
+        None => None,
+    };
+    let backup_prefix = format!("{appid}.old-");
+    if !valid_sibling_name(temp_name)
+        || !valid_sibling_name(backup_name)
+        || temp_name == backup_name
+    {
+        return None;
+    }
+    if classify_import_sibling(temp_name, appid) != Some(false) {
+        return None;
+    }
+    if !backup_name.starts_with(&backup_prefix) {
+        return None;
+    }
+    Some(SwapMarker {
+        temp_name: temp_name.to_string(),
+        backup_name: backup_name.to_string(),
+        old_ino,
+        new_ino,
+    })
+}
+
+fn entry_inode(path: &Path) -> Result<Option<u64>, SavesError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.ino())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(io_error(
+            format!("cannot inspect '{}'", path.display()),
+            err,
+        )),
+    }
+}
+
+fn write_swap_marker(marker: &Path, text: &str) -> Result<(), SavesError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(marker)
+        .map_err(|err| {
+            io_error(
+                format!("cannot write import marker '{}'", marker.display()),
+                err,
+            )
+        })?;
+    file.write_all(text.as_bytes()).map_err(|err| {
+        io_error(
+            format!("cannot write import marker '{}'", marker.display()),
+            err,
+        )
+    })?;
+    file.sync_all().map_err(|err| {
+        io_error(
+            format!("cannot sync import marker '{}'", marker.display()),
+            err,
+        )
+    })?;
+    Ok(())
+}
+
+fn preserve_ambiguous_prefix(
+    compatdata: &Path,
+    appid: &str,
+    path: &Path,
+) -> Result<(), SavesError> {
+    let alternate = unique_backup_path(compatdata, appid)?;
+    fs::rename(path, &alternate)
+        .map_err(|err| io_error(format!("cannot preserve '{}'", path.display()), err))
+}
+
 fn recover_swap(compatdata: &Path, appid: &str) -> Result<(), SavesError> {
     let marker = swap_marker_path(compatdata, appid);
     let meta = match fs::symlink_metadata(&marker) {
@@ -572,87 +811,143 @@ fn recover_swap(compatdata: &Path, appid: &str) -> Result<(), SavesError> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(io_error("cannot inspect import marker", err)),
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if meta.file_type().is_symlink() {
         fs::remove_file(&marker).map_err(|err| io_error("cannot remove invalid marker", err))?;
+        sync_dir(compatdata)?;
         return Ok(());
     }
-    let text =
-        fs::read_to_string(&marker).map_err(|err| io_error("cannot read import marker", err))?;
-    let temp_name = parse_marker_field(&text, "temp");
-    let backup_name = parse_marker_field(&text, "backup");
-    let old_dev = parse_marker_field(&text, "dev").and_then(|value| value.parse::<u64>().ok());
-    let old_ino = parse_marker_field(&text, "ino").and_then(|value| value.parse::<u64>().ok());
-    let (Some(temp_name), Some(backup_name), Some(old_dev), Some(old_ino)) =
-        (temp_name, backup_name, old_dev, old_ino)
-    else {
+    if !meta.is_file() {
+        return Err(SavesError::InvalidPath(format!(
+            "import marker '{}' is not a regular file",
+            marker.display()
+        )));
+    }
+    let parsed = if meta.len() > 4096 {
+        None
+    } else {
+        let bytes = fs::read(&marker).map_err(|err| io_error("cannot read import marker", err))?;
+        std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| parse_swap_marker(text, appid))
+    };
+    let Some(parsed) = parsed else {
         fs::remove_file(&marker).map_err(|err| io_error("cannot remove invalid marker", err))?;
+        sync_dir(compatdata)?;
         return Ok(());
     };
-    if temp_name.contains('/') || backup_name.contains('/') || temp_name == "." || temp_name == ".."
-    {
-        fs::remove_file(&marker).map_err(|err| io_error("cannot remove invalid marker", err))?;
-        return Ok(());
-    }
-    let temp = compatdata.join(temp_name);
-    let backup = compatdata.join(backup_name);
+    let temp = compatdata.join(&parsed.temp_name);
+    let backup = compatdata.join(&parsed.backup_name);
     let final_path = compatdata.join(appid);
-    let temp_meta = fs::symlink_metadata(&temp).ok();
-    let final_exists = fs::symlink_metadata(&final_path).is_ok();
-    let backup_exists = fs::symlink_metadata(&backup).is_ok();
-    if let Some(temp_meta) = temp_meta {
-        let temp_is_old = temp_meta.dev() == old_dev && temp_meta.ino() == old_ino;
+    let temp_inode = entry_inode(&temp)?;
+    let final_inode = entry_inode(&final_path)?;
+    let backup_inode = entry_inode(&backup)?;
+    let old_ino = parsed.old_ino;
+    let new_ino = parsed.new_ino.filter(|ino| *ino != old_ino);
+    let temp_is_old = temp_inode == Some(old_ino);
+    let temp_is_new = new_ino.is_some() && temp_inode == new_ino;
+    let final_is_old = final_inode == Some(old_ino);
+    let backup_is_old = backup_inode == Some(old_ino);
+    let mut changed = false;
+    if temp_inode.is_some() {
         if temp_is_old {
-            if final_exists {
+            if final_inode.is_some() {
                 // RENAME_EXCHANGE installed the complete new prefix; the old
                 // prefix lives at the temp name. Move it to the backup name
                 // rather than deleting it.
-                if !backup_exists {
-                    fs::rename(&temp, &backup)
-                        .map_err(|err| io_error("cannot recover moved old prefix", err))?;
+                let destination = if backup_inode.is_some() {
+                    unique_backup_path(compatdata, appid)?
                 } else {
-                    let alternate = unique_backup_path(compatdata, appid)?;
-                    fs::rename(&temp, alternate)
-                        .map_err(|err| io_error("cannot recover moved old prefix", err))?;
-                }
+                    backup.clone()
+                };
+                fs::rename(&temp, &destination)
+                    .map_err(|err| io_error("cannot recover moved old prefix", err))?;
             } else {
                 // Exchange did not happen (or final vanished): keep old data
                 // at its final name.
                 fs::rename(&temp, &final_path)
                     .map_err(|err| io_error("cannot restore old prefix", err))?;
             }
-        } else if !final_exists && backup_exists {
+            changed = true;
+        } else if final_inode.is_none() && backup_is_old {
             // Fallback rename moved the old prefix to backup before failing;
-            // restore it and discard the uninstalled temporary copy.
+            // restore it, and delete temp only with positive proof it is the
+            // recorded staged new copy.
             fs::rename(&backup, &final_path)
                 .map_err(|err| io_error("cannot restore old prefix", err))?;
-            remove_entry_nofollow(&temp)?;
-        } else if final_exists {
-            // Interrupted before exchange: temp is a disposable new copy.
-            remove_entry_nofollow(&temp)?;
+            if temp_is_new {
+                remove_entry_nofollow(&temp)?;
+            } else {
+                preserve_ambiguous_prefix(compatdata, appid, &temp)?;
+            }
+            changed = true;
+        } else if final_inode.is_some() {
+            if final_is_old && temp_is_new {
+                // Positive proof: final is the recorded old prefix and temp is
+                // the recorded staged new copy (not the old inode).
+                remove_entry_nofollow(&temp)?;
+            } else {
+                preserve_ambiguous_prefix(compatdata, appid, &temp)?;
+            }
+            changed = true;
         } else {
-            remove_entry_nofollow(&temp)?;
+            // Nothing is proven to be the old prefix or a disposable new copy;
+            // preserve temp instead of deleting something that might matter.
+            preserve_ambiguous_prefix(compatdata, appid, &temp)?;
+            changed = true;
         }
-    } else if !final_exists && backup_exists {
+    } else if final_inode.is_none() && backup_is_old {
         fs::rename(&backup, &final_path)
             .map_err(|err| io_error("cannot restore old prefix", err))?;
+        changed = true;
     }
-    fs::remove_file(&marker).map_err(|err| io_error("cannot remove import marker", err))
+    if changed {
+        sync_dir(compatdata)?;
+    }
+    fs::remove_file(&marker).map_err(|err| io_error("cannot remove import marker", err))?;
+    sync_dir(compatdata)?;
+    Ok(())
 }
 
 fn cleanup_stale_temps(compatdata: &Path, appid: &str) -> Result<(), SavesError> {
     recover_swap(compatdata, appid)?;
-    let prefix = format!(".oc-import-{appid}-");
-    let entries = fs::read_dir(compatdata)
-        .map_err(|err| io_error(format!("cannot read '{}'", compatdata.display()), err))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| io_error("cannot read directory entry", err))?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
+    let entries: Vec<PathBuf> = fs::read_dir(compatdata)
+        .map_err(|err| io_error(format!("cannot read '{}'", compatdata.display()), err))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| io_error("cannot read directory entry", err))?;
+    let mut changed = false;
+    for path in entries {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let Some(name) = name else {
             continue;
         };
-        if name.starts_with(&prefix) {
-            remove_entry_nofollow(&entry.path())?;
+        match classify_import_sibling(name, appid) {
+            Some(true) => {
+                // Only unfinished new copies use the `-new-` token and they are
+                // never passed to an exchange, so they cannot hold old data.
+                remove_entry_nofollow(&path)?;
+                changed = true;
+            }
+            Some(false) => {
+                // Staged/legacy sibling without a usable marker: after an
+                // exchange this could be the only copy of the old prefix.
+                let alternate = unique_backup_path(compatdata, appid)?;
+                fs::rename(&path, &alternate).map_err(|err| {
+                    io_error(
+                        format!(
+                            "cannot preserve ambiguous import leftover '{}'",
+                            path.display()
+                        ),
+                        err,
+                    )
+                })?;
+                changed = true;
+            }
+            None => {}
         }
+    }
+    if changed {
+        sync_dir(compatdata)?;
     }
     Ok(())
 }
@@ -691,7 +986,7 @@ fn create_temp_dir(compatdata: &Path, appid: &str) -> Result<PathBuf, SavesError
             .unwrap_or_default()
             .as_nanos();
         let path = compatdata.join(format!(
-            ".oc-import-{appid}-{}-{stamp}-{attempt}",
+            ".oc-import-{appid}-new-{}-{stamp}-{attempt}",
             std::process::id()
         ));
         let mut builder = fs::DirBuilder::new();
@@ -712,6 +1007,43 @@ fn create_temp_dir(compatdata: &Path, appid: &str) -> Result<PathBuf, SavesError
     }
     Err(SavesError::Io {
         context: "cannot create temporary import directory".to_string(),
+        message: "no unique sibling name".to_string(),
+    })
+}
+
+/// Give a complete, durable new copy its `-ready-` name, the only kind of
+/// temp the swap protocol may exchange with the final prefix.
+fn stage_temp_dir(compatdata: &Path, appid: &str, temp: &Path) -> Result<PathBuf, SavesError> {
+    for attempt in 0..100u32 {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = compatdata.join(format!(
+            ".oc-import-{appid}-ready-{}-{stamp}-{attempt}",
+            std::process::id()
+        ));
+        match fs::symlink_metadata(&path) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::rename(temp, &path).map_err(|err| {
+                    io_error(
+                        format!("cannot stage temporary import '{}'", path.display()),
+                        err,
+                    )
+                })?;
+                return Ok(path);
+            }
+            Err(err) => {
+                return Err(io_error(
+                    format!("cannot inspect '{}'", path.display()),
+                    err,
+                ))
+            }
+        }
+    }
+    Err(SavesError::Io {
+        context: "cannot stage temporary import directory".to_string(),
         message: "no unique sibling name".to_string(),
     })
 }
@@ -1099,13 +1431,15 @@ pub fn import_saves_prefix(
             ))
         }
     };
+    if old_exists_now && !replace {
+        return Err(SavesError::AlreadyPresent {
+            profile: profile.to_string(),
+            id: appid_text,
+        });
+    }
+    // Make the complete copied tree durable before it can replace old data.
+    sync_filesystem(&compatdata)?;
     if old_exists_now {
-        if !replace {
-            return Err(SavesError::AlreadyPresent {
-                profile: profile.to_string(),
-                id: appid_text,
-            });
-        }
         let backup_path = unique_backup_path(&compatdata, &appid_text)?;
         let backup_name = backup_path
             .file_name()
@@ -1117,45 +1451,63 @@ pub fn import_saves_prefix(
                 err,
             )
         })?;
-        let temp_name = temp
+        let ready_temp = stage_temp_dir(&compatdata, &appid_text, &temp)?;
+        let new_meta = fs::symlink_metadata(&ready_temp).map_err(|err| {
+            io_error(
+                format!("cannot inspect staged import '{}'", ready_temp.display()),
+                err,
+            )
+        })?;
+        let temp_name = ready_temp
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let marker = swap_marker_path(&compatdata, &appid_text);
         let marker_text = format!(
-            "temp={temp_name}\nbackup={backup_name}\ndev={}\nino={}\n",
+            "temp={temp_name}\nbackup={backup_name}\ndev={}\nino={}\nnew_ino={}\n",
             old_meta.dev(),
-            old_meta.ino()
+            old_meta.ino(),
+            new_meta.ino()
         );
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&marker)
-            .and_then(|mut file| file.write_all(marker_text.as_bytes()))
-            .map_err(|err| {
-                io_error(
-                    format!("cannot write import marker '{}'", marker.display()),
-                    err,
-                )
-            })?;
-        match rename_exchange(&temp, &final_path) {
+        if let Err(err) = write_swap_marker(&marker, &marker_text) {
+            let _ = fs::remove_file(&marker);
+            let _ = remove_entry_nofollow(&ready_temp);
+            return Err(err);
+        }
+        // Marker file is fsynced; sync the directory to make the marker entry
+        // and the staged rename durable before the exchange.
+        sync_dir(&compatdata)?;
+        // Recheck right before the swap: a game may have started while the
+        // copy was in progress.
+        if prefix_in_use(&source) {
+            let _ = fs::remove_file(&marker);
+            let _ = remove_entry_nofollow(&ready_temp);
+            let _ = sync_dir(&compatdata);
+            return Err(SavesError::PrefixInUse { id: appid_text });
+        }
+        match rename_exchange(&ready_temp, &final_path) {
             Ok(()) => {
-                // final now holds the new complete prefix; temp holds the old
-                // prefix. Move it to the timestamped backup name unchanged.
+                // final now holds the new complete prefix; ready_temp holds the
+                // old prefix. Make the exchange durable before moving old data.
                 debug_pause("after-exchange")?;
-                match fs::rename(&temp, &backup_path) {
+                sync_dir(&compatdata)?;
+                match fs::rename(&ready_temp, &backup_path) {
                     Ok(()) => {
+                        sync_dir(&compatdata)?;
                         let _ = fs::remove_file(&marker);
+                        let _ = sync_dir(&compatdata);
                         replaced = true;
                         backup = Some(backup_name);
                     }
                     Err(err) => {
-                        if rename_exchange(&temp, &final_path).is_err() {
+                        if rename_exchange(&ready_temp, &final_path).is_err() {
                             // Leave the marker so the next import preserves the
                             // old prefix at its backup name.
                         } else {
+                            sync_dir(&compatdata)?;
                             let _ = fs::remove_file(&marker);
+                            let _ = sync_dir(&compatdata);
+                            let _ = remove_entry_nofollow(&ready_temp);
                         }
                         return Err(io_error(
                             format!("cannot move old prefix to '{}'", backup_path.display()),
@@ -1169,6 +1521,8 @@ pub fn import_saves_prefix(
                 // restores old if interrupted between the two renames.
                 if let Err(rename_err) = fs::rename(&final_path, &backup_path) {
                     let _ = fs::remove_file(&marker);
+                    let _ = sync_dir(&compatdata);
+                    let _ = remove_entry_nofollow(&ready_temp);
                     return Err(io_error(
                         format!(
                             "cannot move existing prefix '{}' aside",
@@ -1177,15 +1531,21 @@ pub fn import_saves_prefix(
                         rename_err,
                     ));
                 }
-                match fs::rename(&temp, &final_path) {
+                sync_dir(&compatdata)?;
+                match fs::rename(&ready_temp, &final_path) {
                     Ok(()) => {
+                        sync_dir(&compatdata)?;
                         let _ = fs::remove_file(&marker);
+                        let _ = sync_dir(&compatdata);
                         replaced = true;
                         backup = Some(backup_name);
                     }
                     Err(rename_err) => {
                         if fs::rename(&backup_path, &final_path).is_ok() {
+                            let _ = sync_dir(&compatdata);
                             let _ = fs::remove_file(&marker);
+                            let _ = sync_dir(&compatdata);
+                            let _ = remove_entry_nofollow(&ready_temp);
                         }
                         return Err(io_error(
                             format!("cannot install imported prefix '{}'", final_path.display()),
@@ -1196,6 +1556,8 @@ pub fn import_saves_prefix(
             }
             Err(err) => {
                 let _ = fs::remove_file(&marker);
+                let _ = sync_dir(&compatdata);
+                let _ = remove_entry_nofollow(&ready_temp);
                 return Err(io_error(
                     format!(
                         "cannot exchange temporary prefix into '{}'",
@@ -1206,12 +1568,18 @@ pub fn import_saves_prefix(
             }
         }
     } else {
+        if prefix_in_use(&source) {
+            let _ = remove_entry_nofollow(&temp);
+            let _ = sync_dir(&compatdata);
+            return Err(SavesError::PrefixInUse { id: appid_text });
+        }
         fs::rename(&temp, &final_path).map_err(|err| {
             io_error(
                 format!("cannot install imported prefix '{}'", final_path.display()),
                 err,
             )
         })?;
+        sync_dir(&compatdata)?;
     }
 
     Ok(ImportReport {
