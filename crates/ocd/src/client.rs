@@ -23,6 +23,26 @@ pub enum RequestError {
 }
 
 pub fn request(method: &str, path: &str, body: Option<&str>) -> Result<Response, RequestError> {
+    request_with_timeout(method, path, body, Some(CLIENT_TIMEOUT))
+}
+
+/// Like [`request`], without a client read timeout, for long operations such
+/// as a saves import that can take minutes. A disconnected client does not
+/// cancel the daemon-side operation.
+pub fn request_unbounded(
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<Response, RequestError> {
+    request_with_timeout(method, path, body, None)
+}
+
+fn request_with_timeout(
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<Response, RequestError> {
     let socket = match admin_socket_path_from_env() {
         Ok(socket) => socket,
         Err(err) => {
@@ -52,8 +72,10 @@ pub fn request(method: &str, path: &str, body: Option<&str>) -> Result<Response,
             socket.display()
         )),
     })?;
-    let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
+    if let Some(timeout) = timeout {
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+    }
     let payload = body.unwrap_or("");
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
@@ -151,7 +173,20 @@ pub fn is_success(response: &Response) -> bool {
 }
 
 pub fn admin_call(method: &str, path: &str, body: Option<&str>) -> Result<Value, OcdError> {
-    let response = request(method, path, body).map_err(|err| match err {
+    admin_value(request(method, path, body))
+}
+
+/// Like [`admin_call`] but waits without the default 120 s client timeout.
+pub fn admin_call_unbounded(
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<Value, OcdError> {
+    admin_value(request_unbounded(method, path, body))
+}
+
+fn admin_value(response: Result<Response, RequestError>) -> Result<Value, OcdError> {
+    let response = response.map_err(|err| match err {
         RequestError::NotRunning { socket, reason } => OcdError::failure(format!(
             "no daemon is running at {} ({reason})",
             socket.display()

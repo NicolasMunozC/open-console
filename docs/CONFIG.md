@@ -34,7 +34,7 @@ port = 29089
 steamapps = "/home/example/.local/share/Steam/steamapps"
 ```
 
-- `profiles`: registered in place. A profile is an existing directory used as the sandbox `HOME`; `ocd` never copies, moves or writes to it.
+- `profiles`: registered in place. A profile is an existing directory used as the sandbox `HOME`; `ocd` never copies, moves or writes to it. Its per-profile data lives under `$XDG_DATA_HOME/open-console/profiles/<id>/` (`home`, `lib-upper`, `lib-work`, `compatdata`, `shadercache`), all private `0700` directories with no symlink components; console start and saves import refuse a symlink in that layout. `compatdata/<appid>` is the profile's own Proton prefix and `shadercache` its own cache; the PC's `compatdata`/`shadercache` are not visible inside profiles.
   - `id`: must match `[a-z0-9][a-z0-9_-]{0,31}` (1–32 characters; first character `a-z` or `0-9`, the rest `a-z`, `0-9`, `_` or `-`). Ids are used later as container and path components; the in-container helper applies the same rule.
   - `name`: non-empty, no control characters.
   - `home`: absolute path. `profile add` requires it to exist as a directory. The same canonical directory cannot be used by two profiles, and profile homes must not be nested inside one another; both rules apply on load and in `profile add`.
@@ -63,6 +63,16 @@ Console `n` uses base port `28989 + 100 * (n - 1)` (28989, 29089, …). One Suns
 - Console containers carry labels for the console index, a random instance id, the profiles mounted at start and a separate container-contract version (`open-console.contract`, currently `2`). The package version label is informational. A contract mismatch only refuses new picks with a "restart the console" error; stop, release and recheck still work after an `ocd` upgrade. Only definitely ended states (`exited`, `dead`, `created` that never ran, or absence) count as stopped leftovers and are removed by id on start or stop. `stopping`, `removing`, `paused`, `restarting`, `initialized` and unknown/missing status are `Unknown`: profiles stay held, start refuses without removing the container, and events/backoff resolve it once the container is gone. With no tracked entry, start and stop inspect by name and adopt a labelled container (such as a late `podman run` finishing after a restart); a foreign container with the same name is refused untouched.
 - Before starting console `n`, `ocd` creates `$XDG_RUNTIME_DIR/open-console/consoles/<n>/` with mode `0700` and mounts that directory read-only at `/run/oc-api` inside console `n` only. The slot socket is `ocd.sock` inside it. Profile processes never see `/run/oc-api`.
 - `ocd` computes the container input group id (`OC_SLOT_GID`) from the host group `oc-console-<n>` in `/etc/group`, the user's uid/primary gid from `/etc/passwd` (falling back to `id -un`, `id -u`, `id -g` when there is no passwd entry) and all their `/etc/subgid` ranges (matched by user name or numeric uid). It follows the host mapping of `podman run --userns=keep-id --user 0`: host subgid gids at offset `O` in the concatenated ranges (file order) map to container gid `O` when `O < primary_gid`, and to `O + 1` when `O >= primary_gid` (the primary gid occupies the container gid slot at `primary_gid`). A host group equal to the primary gid is refused. See `images/console/host/README.md`; the host setup installs the groups once.
+
+## Profile saves and imports
+
+`ocd profile import-saves <profile> <source> <game> [--replace]` copies the PC's Steam Proton prefix `<library>/compatdata/<appid>` into one profile through the admin API (`POST /profiles/{id}/import-saves`), and `ocd profile saves <profile>` lists games with profile data (`compatdata/<appid>` size) plus installed games and whether the PC has a prefix to import (`GET /profiles/{id}/saves`). Import requires a running daemon; `profile saves` works with the daemon or locally without one.
+
+- The profile is reserved for the whole copy (`in_use`/`importing saves`); picks, switches and other imports wait/refuse (`409 profile_in_use`), and config removals/changes/library changes needing the profile are refused until the copy ends.
+- Refused when the profile already has data unless `--replace` (old prefix moved to `<appid>.old-<timestamp>` and never deleted), when the PC has no prefix, when a same-user process on the PC is using that prefix (cheap `/proc` check of `STEAM_COMPAT_DATA_PATH`/`WINEPREFIX` and command line), or when space is insufficient (checked first).
+- Copies into a temporary sibling, preserves modes and mtimes, copies symlinks as symlinks without following them, skips sockets/FIFOs/devices with a warning, attempts reflinks (`FICLONE`) and never writes to the PC library. Interrupted copies leave the old state untouched; stale `.oc-import-<appid>-...` siblings are cleaned on the next import (a swap marker recovers old data after a crash during replace).
+- Other routes stay responsive; client disconnect does not cancel a running import. `ocd profile import-saves` prints that it is working and has no client timeout (a copy can take minutes).
+- This covers Steam Proton prefixes only: native Linux games keep saves in the profile HOME (not copied), and Steam Cloud games may sync by themselves.
 
 ## Writes, locking and permissions
 
@@ -111,6 +121,9 @@ The following test/development overrides are honored only in debug builds (`carg
 | `OCD_INSTANCE_ID`, `OCD_PORT_PROBE=free` | Deterministic instance id / port probe for tests |
 | `OCD_IP_LOCAL_PORT_RANGE_FILE` | Override path of `/proc/sys/net/ipv4/ip_local_port_range` for tests |
 | `OCD_TEST_LIBRARY_SCAN_DELAY_MS` | Artificial delay in the game-list scan for single-flight/flood tests |
+| `OCD_TEST_IMPORT_PAUSE_MARKER`, `OCD_TEST_IMPORT_PAUSE_STAGE` | Debug-only pause marker path and stage (`copy`, `after-copy`, `after-exchange`) for import interruption/disconnect tests |
+| `OCD_TEST_IMPORT_FAIL_AFTER_ENTRIES` | Debug-only simulated ENOSPC after that many copied entries |
+| `OCD_TEST_IMPORT_AVAILABLE_BYTES` | Debug-only override of available destination bytes for free-space tests |
 
 ## Commands
 
@@ -119,6 +132,8 @@ ocd serve
 ocd status
 ocd profile add <id> --name <name> --home <abs dir>
 ocd profile list
+ocd profile import-saves <profile> <source> <game> [--replace]
+ocd profile saves <profile>
 ocd console add [--name <name>]
 ocd console list
 ocd console remove <n>
@@ -132,6 +147,7 @@ ocd games
 ```
 
 - `profile list` prints tab-separated `id`, `name` and `home`.
+- `profile import-saves` prints `importing saves for profile ...` before waiting, then `imported <source>:<id> into profile ...` (and `previous data moved aside to <sibling>` on replace); skipped special files are warnings on stderr. `profile saves` prints tab-separated `name`, `source`, `id`, `size` and `yes`/`no` for PC import availability.
 - `console list` prints tab-separated `index`, `name` and base `port`, ordered by `index`.
 - `status`, `console start|stop|recheck`, `session pick|release|launch` and `games` talk to the running daemon over the admin socket (see `docs/API.md`).
 - `profile add`, `console add` and `console remove` go through the running daemon (which validates, writes and applies the change and reports refusals) and never write the file from the CLI while it runs; without a daemon they write the config file directly exactly as before.

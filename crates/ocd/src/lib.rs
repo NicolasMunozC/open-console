@@ -13,6 +13,7 @@ mod orchestrator;
 mod profile;
 mod registry;
 mod runtime;
+mod saves;
 mod server_handlers;
 mod store;
 mod test_overrides;
@@ -38,8 +39,8 @@ pub use orchestrator::{
 };
 pub use profile::{add_profile, AddedProfile};
 pub use registry::{
-    HeldProfile, LibraryAccess, ObservedSession, PickTicket, ProfileSnapshot, ProfileState,
-    RebuildConflict, RegistryError, RegistrySnapshot, ReleaseTicket, SessionRegistry,
+    HeldProfile, ImportTicket, LibraryAccess, ObservedSession, PickTicket, ProfileSnapshot,
+    ProfileState, RebuildConflict, RegistryError, RegistrySnapshot, ReleaseTicket, SessionRegistry,
     SessionSnapshot, SessionState, StartTicket, SwitchTicket,
 };
 pub use runtime::{
@@ -48,4 +49,5 @@ pub use runtime::{
     DEFAULT_CONTAINER_GONE_TIMEOUT_SECS, DEFAULT_CONTAINER_NAME_PREFIX,
     DEFAULT_CONTAINER_STOP_TIMEOUT_SECS, DEFAULT_IMAGE, DEFAULT_PROFILE_STOP_TIMEOUT_SECS,
 };
+pub use saves::{ImportReport, SavedGame, SavesError, SavesListing, SkippedEntry};
 pub use store::{update_config, write_config_atomic};

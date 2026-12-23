@@ -6,13 +6,14 @@ use crate::config::Config;
 use crate::error::OcdError;
 use crate::library::{LibrarySnapshot, LibraryWarning};
 use crate::registry::{
-    LibraryAccess, ObservedSession, ProfileState, RebuildConflict, RegistryError, RegistrySnapshot,
-    SessionRegistry, SessionState,
+    ImportTicket, LibraryAccess, ObservedSession, ProfileState, RebuildConflict, RegistryError,
+    RegistrySnapshot, SessionRegistry, SessionState,
 };
 use crate::runtime::{
     ConsoleStatus, ContainerLifecycle, PodmanRuntime, RuntimeError,
     DEFAULT_PROFILE_STOP_TIMEOUT_SECS,
 };
+use crate::saves::{self, ImportReport, SavesError, SavesListing};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
@@ -152,6 +153,11 @@ struct RunningConsole {
     lifecycle: ContainerLifecycle,
     pending: bool,
     conflict: Option<String>,
+}
+
+pub struct ImportReservation {
+    profile: String,
+    _ticket: ImportTicket,
 }
 
 impl Default for RunningConsole {
@@ -424,7 +430,11 @@ impl Orchestrator {
             || registry_snapshot
                 .sessions
                 .iter()
-                .any(|entry| !matches!(entry.state, SessionState::Idle));
+                .any(|entry| !matches!(entry.state, SessionState::Idle))
+            || registry_snapshot
+                .profiles
+                .iter()
+                .any(|entry| matches!(entry.state, ProfileState::Importing));
         if library_changed && any_in_use {
             return Err(OrchestratorError::ConfigReload(
                 "Steam library configuration is in use; stop all consoles and release profiles before changing it".to_string(),
@@ -459,6 +469,90 @@ impl Orchestrator {
 
     pub fn snapshot(&self) -> RegistrySnapshot {
         self.registry.snapshot()
+    }
+
+    /// Reserve a profile for a saves import. Refused while any console holds
+    /// or may hold the profile, while an operation is acquiring it, or while
+    /// another import holds it.
+    pub fn reserve_import_saves(&self, profile: &str) -> Result<ImportReservation, SavesError> {
+        self.begin_operation().map_err(|_| SavesError::NotReady)?;
+        let ticket = self.registry.begin_import(profile)?;
+        Ok(ImportReservation {
+            profile: profile.to_string(),
+            _ticket: ticket,
+        })
+    }
+
+    /// Copy one PC Proton prefix into a reserved profile. The reservation is
+    /// held for the whole copy and released when this returns or unwinds.
+    pub fn run_import_saves(
+        &self,
+        reservation: ImportReservation,
+        source: GameSource,
+        game: &str,
+        replace: bool,
+    ) -> Result<ImportReport, SavesError> {
+        let appid = saves::parse_appid(game)?;
+        match source {
+            GameSource::Steam => {}
+        }
+        let _lock = self
+            .rebuild_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config = self.config_snapshot();
+        if !config
+            .profiles
+            .iter()
+            .any(|entry| entry.id == reservation.profile)
+        {
+            return Err(SavesError::Registry(RegistryError::UnknownProfile {
+                profile: reservation.profile,
+            }));
+        }
+        let runtime = self.runtime();
+        let runtime_config = runtime.config();
+        saves::import_saves_prefix(
+            &runtime_config.data_dir,
+            &runtime_config.library_steamapps,
+            &reservation.profile,
+            appid,
+            replace,
+        )
+    }
+
+    /// Convenience wrapper for direct callers/tests.
+    pub fn import_saves(
+        &self,
+        profile: &str,
+        source: GameSource,
+        game: &str,
+        replace: bool,
+    ) -> Result<ImportReport, SavesError> {
+        let _ = saves::parse_appid(game)?;
+        let reservation = self.reserve_import_saves(profile)?;
+        self.run_import_saves(reservation, source, game, replace)
+    }
+
+    pub fn list_profile_saves(&self, profile: &str) -> Result<SavesListing, SavesError> {
+        self.begin_operation().map_err(|_| SavesError::NotReady)?;
+        let _lock = self
+            .rebuild_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config = self.config_snapshot();
+        if !config.profiles.iter().any(|entry| entry.id == profile) {
+            return Err(SavesError::Registry(RegistryError::UnknownProfile {
+                profile: profile.to_string(),
+            }));
+        }
+        let runtime = self.runtime();
+        let runtime_config = runtime.config();
+        saves::list_profile_saves(
+            &runtime_config.data_dir,
+            &runtime_config.library_steamapps,
+            profile,
+        )
     }
 
     pub fn running_consoles(&self) -> Vec<u32> {

@@ -1,0 +1,1358 @@
+//! Behavioural tests for profile saves: layout, import/export copy rules,
+//! reservations, CLI/API surface and interruption safety.
+
+mod common;
+
+use common::{FakePodman, TestEnv};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Output, Stdio};
+use std::time::{Duration, Instant};
+
+struct Response {
+    status: u16,
+    body: String,
+}
+
+impl Response {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body)
+            .unwrap_or_else(|err| panic!("invalid JSON response: {err}: {}", self.body))
+    }
+}
+
+struct OwnedChild(Option<Child>);
+
+impl OwnedChild {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn kill_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        self.kill_wait();
+    }
+}
+
+struct SavesDaemon {
+    world: TestEnv,
+    fake: FakePodman,
+    child: Option<Child>,
+    library: PathBuf,
+    data_dir: PathBuf,
+    hostdev: PathBuf,
+    uhid: PathBuf,
+    passwd: PathBuf,
+    group: PathBuf,
+    subgid: PathBuf,
+}
+
+impl SavesDaemon {
+    fn new() -> Self {
+        Self::new_with_env(&[])
+    }
+
+    fn new_with_env(extra: &[(&str, &str)]) -> Self {
+        let world = TestEnv::new();
+        let fake = FakePodman::new(world.temp.path());
+        let hostdev = world.temp.path().join("hostdev");
+        fs::create_dir_all(hostdev.join("input")).unwrap();
+        let uhid = world.temp.path().join("uhid");
+        fs::write(&uhid, "").unwrap();
+        let passwd = world.temp.path().join("passwd");
+        fs::write(&passwd, "tester:x:1000:1000:Test:/tmp:/bin/sh\n").unwrap();
+        let group = world.temp.path().join("group");
+        let mut groups = String::new();
+        for index in 1..=8 {
+            groups.push_str(&format!("oc-console-{index}:x:{}:\n", 103010 + index));
+        }
+        fs::write(&group, groups).unwrap();
+        let subgid = world.temp.path().join("subgid");
+        fs::write(&subgid, "tester:100000:65536\n").unwrap();
+        let library = world.temp.path().join("steamapps");
+        fs::create_dir_all(&library).unwrap();
+        write_manifest(&library, 100, "Game One");
+        write_manifest(&library, 200, "Game Two");
+        write_manifest(&library, 300, "Game Three");
+        let profiles_root = world.temp.path().join("profiles");
+        fs::create_dir_all(&profiles_root).unwrap();
+        let home_a = profiles_root.join("a");
+        let home_b = profiles_root.join("b");
+        fs::create_dir_all(&home_a).unwrap();
+        fs::create_dir_all(&home_b).unwrap();
+        fs::create_dir_all(world.config_dir()).unwrap();
+        fs::write(
+            world.config_path(),
+            format!(
+                "[[profiles]]\nid = \"a\"\nname = \"Profile A\"\nhome = \"{}\"\n\
+                 [[profiles]]\nid = \"b\"\nname = \"Profile B\"\nhome = \"{}\"\n\
+                 [[consoles]]\nindex = 1\nname = \"TV comedor\"\nport = 28989\n\
+                 [[consoles]]\nindex = 2\nname = \"Sala\"\nport = 29089\n\
+                 [library]\nsteamapps = \"{}\"\n",
+                home_a.display(),
+                home_b.display(),
+                library.display()
+            ),
+        )
+        .unwrap();
+        let data_dir = world.xdg_data_home.join("open-console");
+        let mut daemon = Self {
+            world,
+            fake,
+            child: None,
+            library,
+            data_dir,
+            hostdev,
+            uhid,
+            passwd,
+            group,
+            subgid,
+        };
+        daemon.start(extra);
+        daemon
+    }
+
+    fn spawn_serve(&mut self, extra: &[(&str, &str)]) {
+        let mut cmd = self.world.ocd_command(&["serve"]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env("OCD_PODMAN", &self.fake.script)
+            .env("OCD_HOST_DEV", &self.hostdev)
+            .env("OCD_UHID", &self.uhid)
+            .env("OCD_GPU_DEVICE", "")
+            .env("OCD_GROUP_FILE", &self.group)
+            .env("OCD_SUBGID_FILE", &self.subgid)
+            .env("OCD_PASSWD_FILE", &self.passwd)
+            .env("OCD_USER", "tester")
+            .env("OCD_LIB32_BINDS", "")
+            .env("OCD_INSTANCE_ID", "inst-test")
+            .env("OCD_PORT_PROBE", "free")
+            .env("OCD_RECHECK_INTERVAL_MS", "600000")
+            .env("OCD_REBUILD_BACKOFF_MS", "20")
+            .env("OCD_EVENTS_BACKOFF_MS", "20");
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().expect("spawn ocd serve");
+        self.child = Some(child);
+        wait_for_path(&self.world.admin_socket());
+        wait_until("daemon ready", || {
+            match raw_http(
+                &self.world.admin_socket(),
+                "GET",
+                "/status",
+                None,
+                Some(Duration::from_secs(1)),
+            ) {
+                Ok(response) if response.status == 200 => response
+                    .json()
+                    .get("ready")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                _ => false,
+            }
+        });
+    }
+
+    fn start(&mut self, extra: &[(&str, &str)]) {
+        self.spawn_serve(extra);
+    }
+
+    fn kill_daemon(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let pid = child.id();
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+            let _ = child.wait();
+        }
+    }
+
+    fn admin(&self, method: &str, target: &str, body: Option<&str>) -> Response {
+        raw_http(
+            &self.world.admin_socket(),
+            method,
+            target,
+            body,
+            Some(Duration::from_secs(10)),
+        )
+        .expect("admin request")
+    }
+
+    fn slot(&self, console: u32, method: &str, target: &str, body: Option<&str>) -> Response {
+        raw_http(
+            &self.world.slot_socket(console),
+            method,
+            target,
+            body,
+            Some(Duration::from_secs(10)),
+        )
+        .expect("slot request")
+    }
+
+    fn cli(&self, args: &[&str]) -> Output {
+        self.world.ocd(args)
+    }
+
+    fn profile_dir(&self, profile: &str) -> PathBuf {
+        self.data_dir.join("profiles").join(profile)
+    }
+
+    fn source_prefix(&self, appid: &str) -> PathBuf {
+        self.library.join("compatdata").join(appid)
+    }
+
+    fn dest_prefix(&self, profile: &str, appid: &str) -> PathBuf {
+        self.profile_dir(profile).join("compatdata").join(appid)
+    }
+
+    fn start_console(&self, console: u32) {
+        let response = self.admin("POST", &format!("/consoles/{console}/start"), None);
+        assert_eq!(response.status, 200, "start console: {}", response.body);
+    }
+
+    fn pick_admin(&self, console: u32, profile: &str) -> Response {
+        let body = json!({"profile": profile}).to_string();
+        self.admin("POST", &format!("/consoles/{console}/profile"), Some(&body))
+    }
+
+    fn import_admin(&self, profile: &str, source: &str, id: &str, replace: bool) -> Response {
+        let body = json!({"source": source, "id": id, "replace": replace}).to_string();
+        self.admin(
+            "POST",
+            &format!("/profiles/{profile}/import-saves"),
+            Some(&body),
+        )
+    }
+
+    fn import_cli(&self, profile: &str, source: &str, id: &str, replace: bool) -> Output {
+        let mut args = vec!["profile", "import-saves", profile, source, id];
+        if replace {
+            args.push("--replace");
+        }
+        self.cli(&args)
+    }
+}
+
+impl Drop for SavesDaemon {
+    fn drop(&mut self) {
+        self.kill_daemon();
+    }
+}
+
+fn wait_until(label: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {label}");
+}
+
+fn wait_for_path(path: &Path) {
+    wait_until(&format!("path {}", path.display()), || path.exists());
+}
+
+fn raw_http(
+    socket: &Path,
+    method: &str,
+    target: &str,
+    body: Option<&str>,
+    timeout: Option<Duration>,
+) -> std::io::Result<Response> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    let payload = body.unwrap_or("");
+    let request = format!(
+        "{method} {target} HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, rest) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed HTTP"))?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad status line"))?;
+    let chunked = head.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let body = if chunked {
+        decode_chunked(rest)?
+    } else {
+        rest.to_string()
+    };
+    Ok(Response { status, body })
+}
+
+fn decode_chunked(mut input: &str) -> std::io::Result<String> {
+    let mut out = String::new();
+    loop {
+        let (size_line, rest) = input.split_once("\r\n").ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed chunked body")
+        })?;
+        let size = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size")
+            })?;
+        if size == 0 {
+            break;
+        }
+        let chunk = rest.get(..size).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated chunk")
+        })?;
+        out.push_str(chunk);
+        input = rest
+            .get(size..)
+            .and_then(|rest| rest.strip_prefix("\r\n"))
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk terminator")
+            })?;
+    }
+    Ok(out)
+}
+
+fn assert_error(response: &Response, status: u16, code: &str) {
+    assert_eq!(response.status, status, "body: {}", response.body);
+    let value = response.json();
+    assert_eq!(
+        value.pointer("/error/code").and_then(Value::as_str),
+        Some(code),
+        "{}",
+        response.body
+    );
+}
+
+fn write_manifest(library: &Path, appid: u32, name: &str) {
+    fs::write(
+        library.join(format!("appmanifest_{appid}.acf")),
+        format!(
+            "\"AppState\"\n{{\n\t\"appid\"\t\"{appid}\"\n\t\"name\"\t\"{name}\"\n\t\"installdir\"\t\"App{appid}\"\n\t\"buildid\"\t\"1\"\n\t\"SizeOnDisk\"\t\"1\"\n\t\"StateFlags\"\t\"4\"\n}}\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn write_file(path: &Path, bytes: &[u8], mode: u32) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn c_path(path: &Path) -> CString {
+    CString::new(path.as_os_str().as_bytes()).expect("path NUL")
+}
+
+fn set_mtime(path: &Path, secs: i64, nsec: i64) {
+    let times = [
+        libc::timespec {
+            tv_sec: secs,
+            tv_nsec: nsec,
+        },
+        libc::timespec {
+            tv_sec: secs,
+            tv_nsec: nsec,
+        },
+    ];
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path(path).as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "utimensat {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+fn make_fifo(path: &Path) {
+    let rc = unsafe { libc::mkfifo(c_path(path).as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SnapshotKind {
+    Dir,
+    File(Vec<u8>),
+    Symlink(PathBuf),
+    Special(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotEntry {
+    kind: SnapshotKind,
+    mode: u32,
+    mtime: (i64, i64),
+}
+
+fn snapshot_tree(root: &Path) -> BTreeMap<String, SnapshotEntry> {
+    fn walk(base: &Path, path: &Path, out: &mut BTreeMap<String, SnapshotEntry>) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        let rel = path
+            .strip_prefix(base)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mode = meta.mode() & 0o7777;
+        let mtime = (meta.mtime(), meta.mtime_nsec());
+        let kind = if meta.file_type().is_symlink() {
+            SnapshotKind::Symlink(fs::read_link(path).unwrap())
+        } else if meta.is_dir() {
+            SnapshotKind::Dir
+        } else if meta.is_file() {
+            SnapshotKind::File(fs::read(path).unwrap())
+        } else {
+            SnapshotKind::Special(meta.mode() & libc::S_IFMT)
+        };
+        out.insert(
+            rel,
+            SnapshotEntry {
+                kind: kind.clone(),
+                mode,
+                mtime,
+            },
+        );
+        if matches!(kind, SnapshotKind::Dir) {
+            let mut names: Vec<_> = fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            for name in names {
+                walk(base, &path.join(name), out);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn build_source_prefix(library: &Path, appid: &str, outside: &Path) {
+    let prefix = library.join("compatdata").join(appid);
+    let pfx = prefix.join("pfx");
+    let save = pfx.join("drive_c/users/steamuser/Saved Games/Fake/save.dat");
+    write_file(&save, b"desktop save data\n", 0o640);
+    set_mtime(&save, 1_700_000_001, 123_456_789);
+    let config = pfx.join("drive_c/users/steamuser/config.dat");
+    write_file(&config, b"config bytes", 0o600);
+    set_mtime(&config, 1_700_000_002, 987_654_321);
+    let dir = pfx.join("drive_c/users/steamuser/Saved Games/Fake");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+    set_mtime(&dir, 1_700_000_003, 111_222_333);
+    let link_dir = pfx.join("dosdevices");
+    fs::create_dir_all(&link_dir).unwrap();
+    std::os::unix::fs::symlink("/", link_dir.join("z:")).unwrap();
+    std::os::unix::fs::symlink("../drive_c", link_dir.join("c:")).unwrap();
+    std::os::unix::fs::symlink(outside, link_dir.join("outside")).unwrap();
+    set_mtime(&link_dir.join("z:"), 1_700_000_004, 444_555_666);
+    make_fifo(&pfx.join("pipe.fifo"));
+    let _listener = UnixListener::bind(pfx.join("socket.sock")).unwrap();
+    let shader = library.join("shadercache").join(appid);
+    write_file(&shader.join("cache.bin"), b"pc shader cache", 0o644);
+}
+
+fn cli_stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn cli_stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn temp_siblings(dir: &Path, appid: &str) -> Vec<String> {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&format!(".oc-import-{appid}-")))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn copy_tree_test(from: &Path, to: &Path) {
+    let meta = fs::symlink_metadata(from).unwrap();
+    if meta.is_dir() {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            copy_tree_test(&entry.path(), &to.join(entry.file_name()));
+        }
+        fs::set_permissions(to, fs::Permissions::from_mode(meta.mode() & 0o7777)).unwrap();
+    } else if meta.file_type().is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(from).unwrap(), to).unwrap();
+    } else {
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::copy(from, to).unwrap();
+        fs::set_permissions(to, fs::Permissions::from_mode(meta.mode() & 0o7777)).unwrap();
+    }
+}
+
+#[test]
+fn prepare_host_layout_creates_private_prefix_dirs_without_symlinks() {
+    let daemon = SavesDaemon::new();
+    daemon.start_console(1);
+    let profile_dir = daemon.profile_dir("a");
+    for name in ["home", "lib-upper", "lib-work", "compatdata", "shadercache"] {
+        let path = profile_dir.join(name);
+        let meta = fs::symlink_metadata(&path).unwrap_or_else(|err| {
+            panic!("missing {}: {err}", path.display());
+        });
+        assert!(meta.is_dir(), "{} not dir", path.display());
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o700,
+            "{}",
+            path.display()
+        );
+    }
+
+    let daemon = SavesDaemon::new();
+    let outside = daemon.world.temp.path().join("outside-shadercache");
+    fs::create_dir_all(&outside).unwrap();
+    let victim = daemon.profile_dir("a");
+    fs::create_dir_all(&victim).unwrap();
+    std::os::unix::fs::symlink(&outside, victim.join("shadercache")).unwrap();
+    let response = daemon.admin("POST", "/consoles/1/start", None);
+    assert_ne!(response.status, 200, "{}", response.body);
+    let meta = fs::symlink_metadata(&outside).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+}
+
+#[test]
+fn import_saves_copies_prefix_preserving_files_symlinks_modes_and_mtimes() {
+    let daemon = SavesDaemon::new();
+    let outside = daemon.world.temp.path().join("outside-secret");
+    write_file(&outside, b"never copy or follow this\n", 0o600);
+    build_source_prefix(&daemon.library, "100", &outside);
+    let source = daemon.source_prefix("100");
+    let pc_before = snapshot_tree(&daemon.library);
+    let source_before = snapshot_tree(&source);
+
+    let out = daemon.import_cli("a", "steam", "100", false);
+    assert_eq!(out.status.code(), Some(0), "{}", cli_stderr(&out));
+    let stdout = cli_stdout(&out);
+    assert!(
+        stdout.contains("importing saves for profile 'a' from steam:100"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("imported steam:100 into profile 'a'"),
+        "{stdout}"
+    );
+    let stderr = cli_stderr(&out);
+    assert!(stderr.contains("skipped fifo 'pfx/pipe.fifo'"), "{stderr}");
+    assert!(
+        stderr.contains("skipped socket 'pfx/socket.sock'"),
+        "{stderr}"
+    );
+
+    assert_eq!(
+        snapshot_tree(&daemon.library),
+        pc_before,
+        "PC library changed"
+    );
+    assert_eq!(snapshot_tree(&source), source_before, "PC prefix changed");
+    assert_eq!(fs::read(&outside).unwrap(), b"never copy or follow this\n");
+
+    let dest = daemon.dest_prefix("a", "100");
+    let dest_snapshot = snapshot_tree(&dest);
+    let mut expected: BTreeMap<String, SnapshotEntry> = source_before
+        .into_iter()
+        .filter(|(_, entry)| !matches!(entry.kind, SnapshotKind::Special(_)))
+        .collect();
+    for skipped in ["pfx/pipe.fifo", "pfx/socket.sock"] {
+        expected.remove(skipped);
+    }
+    assert_eq!(dest_snapshot, expected, "imported tree differs");
+    assert!(fs::symlink_metadata(dest.join("pfx/dosdevices/z:"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read_link(dest.join("pfx/dosdevices/outside")).unwrap(),
+        outside
+    );
+    assert!(!dest.join("pfx/pipe.fifo").exists());
+    assert!(!dest.join("pfx/socket.sock").exists());
+    assert!(temp_siblings(&daemon.profile_dir("a").join("compatdata"), "100").is_empty());
+}
+
+#[test]
+fn import_saves_refuses_bad_input_missing_pc_data_and_existing_profile_data() {
+    let daemon = SavesDaemon::new();
+    let body = |source: &str, id: &str| json!({"source": source, "id": id}).to_string();
+
+    let response = daemon.admin(
+        "POST",
+        "/profiles/missing/import-saves",
+        Some(&body("steam", "100")),
+    );
+    assert_error(&response, 404, "profile_not_found");
+    let response = daemon.admin(
+        "POST",
+        "/profiles/a/import-saves",
+        Some(&body("xbox", "100")),
+    );
+    assert_error(&response, 400, "invalid_game_source");
+    let response = daemon.admin(
+        "POST",
+        "/profiles/a/import-saves",
+        Some(&body("steam", "../100")),
+    );
+    assert_error(&response, 400, "invalid_game_id");
+    let response = daemon.admin(
+        "POST",
+        "/profiles/a/import-saves",
+        Some(&body("steam", "abc")),
+    );
+    assert_error(&response, 400, "invalid_game_id");
+    let response = daemon.admin(
+        "POST",
+        "/profiles/a/import-saves",
+        Some(&body("steam", "200")),
+    );
+    assert_error(&response, 404, "saves_not_found");
+    assert!(!daemon.dest_prefix("a", "200").exists());
+
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let first = daemon.import_admin("a", "steam", "100", false);
+    assert_eq!(first.status, 200, "{}", first.body);
+    let before = snapshot_tree(&daemon.dest_prefix("a", "100"));
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_error(&response, 409, "saves_already_present");
+    assert_eq!(snapshot_tree(&daemon.dest_prefix("a", "100")), before);
+
+    let out = daemon.import_cli("a", "steam", "100", false);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        cli_stderr(&out).contains("already has data"),
+        "{}",
+        cli_stderr(&out)
+    );
+    assert!(temp_siblings(&daemon.profile_dir("a").join("compatdata"), "100").is_empty());
+}
+
+#[test]
+fn import_saves_replace_moves_old_data_aside_and_never_deletes_it() {
+    let daemon = SavesDaemon::new();
+    let appid = "100";
+    let old_dir = daemon.dest_prefix("a", appid);
+    write_file(&old_dir.join("pfx/old-save.dat"), b"old save kept\n", 0o640);
+    set_mtime(&old_dir.join("pfx/old-save.dat"), 1_600_000_000, 42);
+    let old_snapshot = snapshot_tree(&old_dir);
+    build_source_prefix(
+        &daemon.library,
+        appid,
+        &daemon.world.temp.path().join("outside"),
+    );
+    let source_before = snapshot_tree(&daemon.source_prefix(appid));
+
+    let out = daemon.import_cli("a", "steam", appid, true);
+    assert_eq!(out.status.code(), Some(0), "{}", cli_stderr(&out));
+    let stdout = cli_stdout(&out);
+    assert!(
+        stdout.contains("previous data moved aside to 100.old-"),
+        "{stdout}"
+    );
+    assert_eq!(snapshot_tree(&daemon.source_prefix(appid)), source_before);
+    assert!(daemon.dest_prefix("a", appid).join("pfx/drive_c").is_dir());
+
+    let compat = daemon.profile_dir("a").join("compatdata");
+    let backups: Vec<String> = fs::read_dir(&compat)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("100.old-"))
+        .collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    let backup = compat.join(&backups[0]);
+    assert_eq!(snapshot_tree(&backup), old_snapshot);
+    assert_eq!(
+        fs::read(backup.join("pfx/old-save.dat")).unwrap(),
+        b"old save kept\n"
+    );
+
+    let old_new_data = daemon.dest_prefix("a", appid).join("pfx/marker");
+    write_file(&old_new_data, b"second old state\n", 0o644);
+    let second_snapshot = snapshot_tree(&daemon.dest_prefix("a", appid));
+    let replacement = daemon.world.temp.path().join("replacement");
+    write_file(&replacement.join("pfx/new-save.dat"), b"newest\n", 0o600);
+    fs::remove_dir_all(daemon.source_prefix(appid)).unwrap();
+    fs::create_dir_all(daemon.source_prefix(appid).parent().unwrap()).unwrap();
+    copy_tree_test(&replacement, &daemon.source_prefix(appid));
+    let out = daemon.import_cli("a", "steam", appid, true);
+    assert_eq!(out.status.code(), Some(0), "{}", cli_stderr(&out));
+    let backups: Vec<String> = fs::read_dir(&compat)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("100.old-"))
+        .collect();
+    assert_eq!(backups.len(), 2, "{backups:?}");
+    assert!(backups
+        .iter()
+        .any(|name| snapshot_tree(&compat.join(name)) == second_snapshot));
+    assert!(backups
+        .iter()
+        .any(|name| snapshot_tree(&compat.join(name)) == old_snapshot));
+    assert_eq!(
+        fs::read(daemon.dest_prefix("a", appid).join("pfx/new-save.dat")).unwrap(),
+        b"newest\n"
+    );
+}
+
+#[test]
+fn import_saves_refuses_while_profile_in_use_or_reserved_and_reserves_during_copy() {
+    let mut daemon = SavesDaemon::new();
+    daemon.start_console(1);
+    daemon.start_console(2);
+    let picked = daemon.pick_admin(1, "a");
+    assert_eq!(picked.status, 200, "{}", picked.body);
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert!(!daemon.dest_prefix("a", "100").exists());
+    let released = daemon.admin("DELETE", "/consoles/1/profile", None);
+    assert_eq!(released.status, 200, "{}", released.body);
+
+    daemon.fake.set("oc-profile.pick.gate", "1");
+    let socket = daemon.world.admin_socket();
+    let pick_thread = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/consoles/2/profile",
+            Some(r#"{"profile":"a"}"#),
+            Some(Duration::from_secs(10)),
+        )
+    });
+    wait_for_path(&daemon.fake.control.join("oc-profile.pick.started"));
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_eq!(response.status, 409, "{}", response.body);
+    daemon.fake.clear("oc-profile.pick.gate");
+    let pick = pick_thread.join().unwrap().expect("pick");
+    assert_eq!(pick.status, 200, "{}", pick.body);
+    daemon.admin("DELETE", "/consoles/2/profile", None);
+
+    daemon.fake.set("ps.out", "1\n2\n");
+    daemon.kill_daemon();
+    let pause = daemon.world.temp.path().join("reserve.pause");
+    let release = pause.with_extension("release");
+    let pause_text = pause.to_string_lossy().into_owned();
+    daemon.start(&[("OCD_TEST_IMPORT_PAUSE_MARKER", &pause_text)]);
+    let admin_socket = daemon.world.admin_socket();
+    let import_thread = std::thread::spawn(move || {
+        raw_http(
+            &admin_socket,
+            "POST",
+            "/profiles/a/import-saves",
+            Some(r#"{"source":"steam","id":"100"}"#),
+            Some(Duration::from_secs(20)),
+        )
+    });
+    wait_for_path(&pause);
+
+    let status = daemon.admin("GET", "/status", None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let profiles = daemon.admin("GET", "/profiles", None).json();
+    let profile_a = profiles["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "a")
+        .unwrap();
+    assert_eq!(profile_a["state"], "in_use", "{profiles}");
+    assert_eq!(profile_a["message"], "importing saves", "{profiles}");
+    let slot_profiles = daemon.slot(1, "GET", "/profiles", None);
+    assert_eq!(slot_profiles.status, 200, "{}", slot_profiles.body);
+    let slot_value = slot_profiles.json();
+    let slot_a = slot_value["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "a")
+        .unwrap();
+    assert_eq!(slot_a["state"], "in_use", "{slot_value}");
+    assert_eq!(slot_a["message"], "importing saves", "{slot_value}");
+    assert!(!slot_profiles
+        .body
+        .contains(&daemon.world.home.display().to_string()));
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_eq!(response.status, 409, "{}", response.body);
+    let pick = daemon.pick_admin(2, "a");
+    assert_eq!(pick.status, 409, "{}", pick.body);
+    let original_config = fs::read_to_string(daemon.world.config_path()).unwrap();
+    let changed_config = original_config.replace("Profile A", "Renamed A");
+    fs::write(daemon.world.config_path(), &changed_config).unwrap();
+    let reload = daemon.admin("POST", "/config/reload", None);
+    assert_error(&reload, 409, "config_in_use");
+    fs::write(daemon.world.config_path(), &original_config).unwrap();
+    let reload = daemon.admin("POST", "/config/reload", None);
+    assert_eq!(reload.status, 200, "{}", reload.body);
+    assert!(!daemon.dest_prefix("a", "100").join("pfx").exists());
+
+    fs::write(&release, b"go\n").unwrap();
+    let completed = import_thread.join().unwrap().expect("import response");
+    assert_eq!(completed.status, 200, "{}", completed.body);
+    wait_until("import reservation released", || {
+        let profiles = daemon.admin("GET", "/profiles", None).json();
+        profiles["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == "a" && entry["state"] == "free")
+    });
+    let pick = daemon.pick_admin(2, "a");
+    assert_eq!(pick.status, 200, "{}", pick.body);
+}
+
+#[test]
+fn disconnected_import_client_does_not_cancel_copy() {
+    let mut daemon = SavesDaemon::new();
+    let pause = daemon.world.temp.path().join("disconnect.pause");
+    let release = pause.with_extension("release");
+    let pause_text = pause.to_string_lossy().into_owned();
+    daemon.kill_daemon();
+    daemon.start(&[("OCD_TEST_IMPORT_PAUSE_MARKER", &pause_text)]);
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+
+    let mut stream = UnixStream::connect(daemon.world.admin_socket()).unwrap();
+    let body = r#"{"source":"steam","id":"100"}"#;
+    let request = format!(
+        "POST /profiles/a/import-saves HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    wait_for_path(&pause);
+    let mut byte = [0u8; 1];
+    assert!(
+        stream.read(&mut byte).is_err(),
+        "request unexpectedly finished while paused"
+    );
+    drop(stream);
+
+    fs::write(&release, b"go\n").unwrap();
+    wait_until("copy finished after client disconnect", || {
+        daemon.dest_prefix("a", "100").join("pfx").is_dir()
+    });
+    wait_until("reservation released after disconnect", || {
+        let profiles = daemon.admin("GET", "/profiles", None).json();
+        profiles["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == "a" && entry["state"] == "free")
+    });
+    assert!(temp_siblings(&daemon.profile_dir("a").join("compatdata"), "100").is_empty());
+}
+
+#[test]
+fn cli_import_shows_working_before_completion() {
+    let mut daemon = SavesDaemon::new();
+    let pause = daemon.world.temp.path().join("cli.pause");
+    let release = pause.with_extension("release");
+    let pause_text = pause.to_string_lossy().into_owned();
+    daemon.kill_daemon();
+    daemon.start(&[("OCD_TEST_IMPORT_PAUSE_MARKER", &pause_text)]);
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+
+    let mut cmd = daemon
+        .world
+        .ocd_command(&["profile", "import-saves", "a", "steam", "100"]);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = OwnedChild::new(cmd.spawn().expect("spawn CLI import"));
+    let child_ref = child.0.as_mut().unwrap();
+    let stdout = child_ref.stdout.take().unwrap();
+    let mut stdout_reader = BufReader::new(stdout);
+    let mut first_line = String::new();
+    stdout_reader.read_line(&mut first_line).unwrap();
+    assert!(
+        first_line.contains("importing saves for profile 'a' from steam:100"),
+        "first line: {first_line:?}"
+    );
+    wait_for_path(&pause);
+    fs::write(&release, b"go\n").unwrap();
+    let mut rest = String::new();
+    stdout_reader.read_to_string(&mut rest).unwrap();
+    let status = child.0.as_mut().unwrap().wait().unwrap();
+    assert!(status.success(), "rest: {rest}");
+    assert!(
+        rest.contains("imported steam:100 into profile 'a'"),
+        "{rest}"
+    );
+    assert!(daemon.dest_prefix("a", "100").join("pfx").is_dir());
+}
+
+#[test]
+fn import_saves_refuses_while_pc_prefix_is_running() {
+    let daemon = SavesDaemon::new();
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let source = daemon.source_prefix("100");
+    let mut cmd = daemon.world.command("sleep");
+    cmd.arg("30")
+        .env("STEAM_COMPAT_DATA_PATH", &source)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut sleeper = OwnedChild::new(cmd.spawn().expect("spawn fake PC game"));
+    let pid = sleeper.0.as_ref().unwrap().id();
+    wait_until("fake game process visible with prefix env", || {
+        fs::read(format!("/proc/{pid}/environ"))
+            .map(|data| {
+                data.split(|byte| *byte == 0).any(|entry| {
+                    entry == format!("STEAM_COMPAT_DATA_PATH={}", source.display()).as_bytes()
+                })
+            })
+            .unwrap_or(false)
+    });
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_error(&response, 409, "game_running_on_pc");
+    assert!(!daemon.dest_prefix("a", "100").exists());
+    sleeper.kill_wait();
+
+    let out = daemon.import_cli("a", "steam", "100", false);
+    assert_eq!(out.status.code(), Some(0), "{}", cli_stderr(&out));
+    assert!(daemon.dest_prefix("a", "100").join("pfx").is_dir());
+}
+
+#[test]
+fn import_checks_space_first_and_cleans_interrupted_leftovers_on_next_import() {
+    let mut daemon = SavesDaemon::new_with_env(&[("OCD_TEST_IMPORT_AVAILABLE_BYTES", "10")]);
+    let appid = "100";
+    build_source_prefix(
+        &daemon.library,
+        appid,
+        &daemon.world.temp.path().join("outside"),
+    );
+    let old = daemon.dest_prefix("a", appid);
+    write_file(&old.join("pfx/old.dat"), b"old remains\n", 0o640);
+    let old_snapshot = snapshot_tree(&old);
+    let response = daemon.import_admin("a", "steam", appid, true);
+    assert_error(&response, 507, "insufficient_space");
+    assert_eq!(snapshot_tree(&old), old_snapshot);
+    let compat = daemon.profile_dir("a").join("compatdata");
+    assert!(temp_siblings(&compat, appid).is_empty());
+    assert!(!fs::read_dir(&compat).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("100.old-")));
+
+    daemon.kill_daemon();
+    daemon.start(&[("OCD_TEST_IMPORT_FAIL_AFTER_ENTRIES", "1")]);
+    let response = daemon.import_admin("a", "steam", appid, true);
+    assert_error(&response, 507, "insufficient_space");
+    assert_eq!(snapshot_tree(&old), old_snapshot);
+    assert!(!fs::read_dir(&compat).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("100.old-")));
+    let leftover = temp_siblings(&compat, appid);
+    assert_eq!(
+        leftover.len(),
+        1,
+        "expected one temp leftover: {leftover:?}"
+    );
+    daemon.kill_daemon();
+    daemon.start(&[]);
+    let response = daemon.import_admin("a", "steam", appid, true);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(temp_siblings(&compat, appid).is_empty());
+    assert!(fs::read_dir(&compat).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("100.old-")));
+    assert!(daemon.dest_prefix("a", appid).join("pfx").is_dir());
+
+    let mut daemon = SavesDaemon::new();
+    let appid = "200";
+    build_source_prefix(
+        &daemon.library,
+        appid,
+        &daemon.world.temp.path().join("outside"),
+    );
+    let old = daemon.dest_prefix("a", appid);
+    write_file(
+        &old.join("pfx/old-prefix.dat"),
+        b"old prefix intact\n",
+        0o640,
+    );
+    let old_snapshot = snapshot_tree(&old);
+    let pause = daemon.world.temp.path().join("after-copy.pause");
+    let pause_text = pause.to_string_lossy().into_owned();
+    daemon.kill_daemon();
+    daemon.start(&[
+        ("OCD_TEST_IMPORT_PAUSE_MARKER", &pause_text),
+        ("OCD_TEST_IMPORT_PAUSE_STAGE", "after-copy"),
+    ]);
+    let socket = daemon.world.admin_socket();
+    let import_thread = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/profiles/a/import-saves",
+            Some(r#"{"source":"steam","id":"200","replace":true}"#),
+            Some(Duration::from_secs(10)),
+        )
+    });
+    wait_for_path(&pause);
+    assert_eq!(snapshot_tree(&old), old_snapshot);
+    let compat = daemon.profile_dir("a").join("compatdata");
+    assert_eq!(temp_siblings(&compat, appid).len(), 1);
+    daemon.kill_daemon();
+    let _ = import_thread.join();
+    fs::remove_file(&pause).unwrap();
+    let _ = fs::remove_file(pause.with_extension("release"));
+    daemon.start(&[]);
+    assert_eq!(snapshot_tree(&old), old_snapshot);
+    let response = daemon.import_admin("a", "steam", appid, true);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(temp_siblings(&compat, appid).is_empty());
+    assert!(fs::symlink_metadata(&old).unwrap().is_dir());
+}
+
+#[test]
+fn symlink_tricks_in_source_and_destination_are_not_followed() {
+    let daemon = SavesDaemon::new();
+    let outside = daemon.world.temp.path().join("outside-dir");
+    write_file(&outside.join("secret.dat"), b"secret\n", 0o600);
+    fs::create_dir_all(daemon.library.join("compatdata")).unwrap();
+    std::os::unix::fs::symlink(&outside, daemon.source_prefix("200")).unwrap();
+    let response = daemon.import_admin("a", "steam", "200", false);
+    assert!(response.status >= 400, "{}", response.body);
+    assert!(!daemon.dest_prefix("a", "200").exists());
+    assert_eq!(fs::read(outside.join("secret.dat")).unwrap(), b"secret\n");
+
+    let outside_compat = daemon.world.temp.path().join("outside-compatdata");
+    fs::create_dir_all(&outside_compat).unwrap();
+    let profile_dir = daemon.profile_dir("a");
+    fs::create_dir_all(&profile_dir).unwrap();
+    std::os::unix::fs::symlink(&outside_compat, profile_dir.join("compatdata")).unwrap();
+    build_source_prefix(
+        &daemon.library,
+        "300",
+        &daemon.world.temp.path().join("outside-other"),
+    );
+    let response = daemon.import_admin("a", "steam", "300", false);
+    assert_error(&response, 409, "invalid_saves_path");
+    assert!(fs::read_dir(&outside_compat).unwrap().next().is_none());
+    fs::remove_file(profile_dir.join("compatdata")).unwrap();
+
+    let compat = profile_dir.join("compatdata");
+    fs::create_dir_all(&compat).unwrap();
+    let outside_prefix = daemon.world.temp.path().join("outside-prefix");
+    write_file(&outside_prefix.join("keep.dat"), b"keep outside\n", 0o600);
+    std::os::unix::fs::symlink(&outside_prefix, compat.join("300")).unwrap();
+    let response = daemon.import_admin("a", "steam", "300", false);
+    assert_error(&response, 409, "saves_already_present");
+    assert_eq!(
+        fs::read(outside_prefix.join("keep.dat")).unwrap(),
+        b"keep outside\n"
+    );
+    let response = daemon.import_admin("a", "steam", "300", true);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(fs::symlink_metadata(compat.join("300")).unwrap().is_dir());
+    let backups: Vec<String> = fs::read_dir(&compat)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("300.old-"))
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert!(fs::symlink_metadata(compat.join(&backups[0]))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read(outside_prefix.join("keep.dat")).unwrap(),
+        b"keep outside\n"
+    );
+
+    let outside_temp = daemon.world.temp.path().join("outside-temp");
+    fs::create_dir_all(&outside_temp).unwrap();
+    write_file(
+        &outside_temp.join("keep.dat"),
+        b"keep temp outside\n",
+        0o600,
+    );
+    let stale = compat.join(".oc-import-200-dead");
+    std::os::unix::fs::symlink(&outside_temp, &stale).unwrap();
+    fs::remove_file(daemon.source_prefix("200")).unwrap();
+    build_source_prefix(
+        &daemon.library,
+        "200",
+        &daemon.world.temp.path().join("outside-other"),
+    );
+    let out = daemon.import_cli("a", "steam", "200", false);
+    assert_eq!(out.status.code(), Some(0), "{}", cli_stderr(&out));
+    assert!(fs::symlink_metadata(&stale).is_err());
+    assert_eq!(
+        fs::read(outside_temp.join("keep.dat")).unwrap(),
+        b"keep temp outside\n"
+    );
+}
+
+#[test]
+fn profile_saves_lists_profile_data_and_pc_availability_and_is_admin_only() {
+    let daemon = SavesDaemon::new();
+    daemon.start_console(1);
+    let profile = daemon.profile_dir("a");
+    write_file(
+        &profile.join("compatdata/100/pfx/save.dat"),
+        b"1234567890",
+        0o640,
+    );
+    write_file(&profile.join("compatdata/999/pfx/other.dat"), b"abc", 0o600);
+    let outside = daemon.world.temp.path().join("outside-large");
+    write_file(&outside, &vec![b'x'; 4096], 0o600);
+    std::os::unix::fs::symlink(&outside, profile.join("compatdata/100/pfx/link")).unwrap();
+    write_file(
+        &daemon.source_prefix("100").join("pfx/pc-save.dat"),
+        b"pc data",
+        0o640,
+    );
+    write_file(
+        &daemon.source_prefix("200").join("pfx/pc2.dat"),
+        b"pc two",
+        0o640,
+    );
+    let pc_snapshot = snapshot_tree(&daemon.library);
+
+    let response = daemon.admin("GET", "/profiles/a/saves", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let value = response.json();
+    assert_eq!(value["profile"], "a");
+    let games = value["games"].as_array().unwrap();
+    let find = |id: &str| games.iter().find(|game| game["id"] == id).unwrap();
+    assert_eq!(find("100")["name"], "Game One");
+    assert_eq!(find("100")["source"], "steam");
+    assert_eq!(find("100")["in_profile"], true);
+    assert_eq!(find("100")["size"], 10);
+    assert_eq!(find("100")["pc_has_data"], true);
+    assert_eq!(find("200")["name"], "Game Two");
+    assert_eq!(find("200")["in_profile"], false);
+    assert_eq!(find("200")["size"], 0);
+    assert_eq!(find("200")["pc_has_data"], true);
+    assert_eq!(find("300")["in_profile"], false);
+    assert_eq!(find("300")["pc_has_data"], false);
+    assert_eq!(find("999")["in_profile"], true);
+    assert_eq!(find("999")["size"], 3);
+    assert_eq!(find("999")["pc_has_data"], false);
+
+    let out = daemon.cli(&["profile", "saves", "a"]);
+    assert_eq!(out.status.code(), Some(0), "{}", cli_stderr(&out));
+    let stdout = cli_stdout(&out);
+    assert!(
+        stdout.contains("Game One\tsteam\t100\t10\tyes"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("Game Two\tsteam\t200\t0\tyes"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("Game Three\tsteam\t300\t0\tno"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("\tsteam\t999\t3\tno"), "stdout: {stdout}");
+    assert_eq!(snapshot_tree(&daemon.library), pc_snapshot);
+
+    let body = r#"{"source":"steam","id":"100","replace":true}"#;
+    assert_error(
+        &daemon.slot(1, "POST", "/profiles/a/import-saves", Some(body)),
+        404,
+        "not_found",
+    );
+    assert_error(
+        &daemon.slot(1, "GET", "/profiles/a/saves", None),
+        404,
+        "not_found",
+    );
+
+    let mut daemon = daemon;
+    daemon.kill_daemon();
+    let out = daemon.cli(&["profile", "saves", "a"]);
+    assert_eq!(out.status.code(), Some(0), "{}", cli_stderr(&out));
+    assert!(cli_stdout(&out).contains("Game One\tsteam\t100\t10\tyes"));
+    let out = daemon.cli(&["profile", "import-saves", "a", "steam", "100"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        cli_stderr(&out).contains("no daemon"),
+        "{}",
+        cli_stderr(&out)
+    );
+}
+
+#[test]
+fn interrupted_copy_midway_and_after_exchange_preserve_old_data_and_clean_up() {
+    // Kill during the copy: partial temp remains, old prefix untouched; the
+    // next import cleans the leftover and succeeds.
+    let mut daemon = SavesDaemon::new();
+    let appid = "100";
+    build_source_prefix(
+        &daemon.library,
+        appid,
+        &daemon.world.temp.path().join("outside"),
+    );
+    let old = daemon.dest_prefix("a", appid);
+    write_file(&old.join("pfx/old.dat"), b"old midcopy\n", 0o640);
+    let old_snapshot = snapshot_tree(&old);
+    let pause = daemon.world.temp.path().join("midcopy.pause");
+    let pause_text = pause.to_string_lossy().into_owned();
+    daemon.kill_daemon();
+    daemon.start(&[("OCD_TEST_IMPORT_PAUSE_MARKER", &pause_text)]);
+    let socket = daemon.world.admin_socket();
+    let import_thread = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/profiles/a/import-saves",
+            Some(r#"{"source":"steam","id":"100","replace":true}"#),
+            Some(Duration::from_secs(10)),
+        )
+    });
+    wait_for_path(&pause);
+    assert_eq!(snapshot_tree(&old), old_snapshot);
+    let compat = daemon.profile_dir("a").join("compatdata");
+    assert_eq!(temp_siblings(&compat, appid).len(), 1);
+    daemon.kill_daemon();
+    let _ = import_thread.join();
+    fs::remove_file(&pause).unwrap();
+    let _ = fs::remove_file(pause.with_extension("release"));
+    daemon.start(&[]);
+    let response = daemon.import_admin("a", "steam", appid, true);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(temp_siblings(&compat, appid).is_empty());
+    assert!(fs::read_dir(&compat).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("100.old-")));
+
+    // Kill after RENAME_EXCHANGE but before the old prefix is moved to its
+    // backup name: final already has the complete new prefix, the old prefix
+    // is at the temp name, and the marker lets the next import move it aside.
+    let mut daemon = SavesDaemon::new();
+    let appid = "200";
+    build_source_prefix(
+        &daemon.library,
+        appid,
+        &daemon.world.temp.path().join("outside"),
+    );
+    let old = daemon.dest_prefix("a", appid);
+    write_file(&old.join("pfx/old-exchange.dat"), b"old exchange\n", 0o640);
+    let old_snapshot = snapshot_tree(&old);
+    let pause = daemon.world.temp.path().join("exchange.pause");
+    let pause_text = pause.to_string_lossy().into_owned();
+    daemon.kill_daemon();
+    daemon.start(&[
+        ("OCD_TEST_IMPORT_PAUSE_MARKER", &pause_text),
+        ("OCD_TEST_IMPORT_PAUSE_STAGE", "after-exchange"),
+    ]);
+    let socket = daemon.world.admin_socket();
+    let import_thread = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/profiles/a/import-saves",
+            Some(r#"{"source":"steam","id":"200","replace":true}"#),
+            Some(Duration::from_secs(10)),
+        )
+    });
+    wait_for_path(&pause);
+    let compat = daemon.profile_dir("a").join("compatdata");
+    assert!(daemon.dest_prefix("a", appid).join("pfx/drive_c").is_dir());
+    assert_eq!(temp_siblings(&compat, appid).len(), 1);
+    assert!(compat.join(".oc-import-200.swap").is_file());
+    daemon.kill_daemon();
+    let _ = import_thread.join();
+    fs::remove_file(&pause).unwrap();
+    let _ = fs::remove_file(pause.with_extension("release"));
+    daemon.start(&[]);
+    // Next import runs recovery even when it then refuses because final exists.
+    let response = daemon.import_admin("a", "steam", appid, false);
+    assert_error(&response, 409, "saves_already_present");
+    assert!(temp_siblings(&compat, appid).is_empty());
+    assert!(!compat.join(".oc-import-200.swap").exists());
+    let backups: Vec<String> = fs::read_dir(&compat)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("200.old-"))
+        .collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert_eq!(snapshot_tree(&compat.join(&backups[0])), old_snapshot);
+    assert!(daemon.dest_prefix("a", appid).join("pfx/drive_c").is_dir());
+}

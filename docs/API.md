@@ -50,12 +50,13 @@ Every error response has the same shape:
 
 | HTTP | Codes |
 | --- | --- |
-| 400 | `bad_request`, `invalid_json`, `invalid_config`, `invalid_console_index`, `invalid_game_source` |
-| 404 | `not_found`, `console_not_found`, `profile_not_found` |
+| 400 | `bad_request`, `invalid_json`, `invalid_config`, `invalid_console_index`, `invalid_game_source`, `invalid_game_id` |
+| 404 | `not_found`, `console_not_found`, `profile_not_found`, `saves_not_found` |
 | 405 | `method_not_allowed` |
 | 408 | `request_timeout` |
-| 409 | `console_busy`, `console_has_session`, `console_not_active`, `console_not_running`, `console_already_running`, `console_not_unknown`, `console_pending`, `profile_in_use`, `profile_may_be_in_use`, `profile_home_missing`, `profile_not_mounted`, `library_in_use`, `launch_requires_active`, `contract_mismatch`, `update_not_available`, `stale_operation`, `rebuild_already_done`, `config_in_use`, `port_busy`, `path_overlap`, `container_conflict`, `helper_usage_or_state`, `helper_profile_not_mounted` |
+| 409 | `console_busy`, `console_has_session`, `console_not_active`, `console_not_running`, `console_already_running`, `console_not_unknown`, `console_pending`, `profile_in_use`, `profile_may_be_in_use`, `profile_home_missing`, `profile_not_mounted`, `library_in_use`, `launch_requires_active`, `contract_mismatch`, `update_not_available`, `stale_operation`, `rebuild_already_done`, `config_in_use`, `port_busy`, `path_overlap`, `container_conflict`, `invalid_saves_path`, `saves_already_present`, `game_running_on_pc`, `helper_usage_or_state`, `helper_profile_not_mounted` |
 | 413 | `body_too_large` |
+| 507 | `insufficient_space` |
 | 500 | `internal_error`, `config_write_failed`, `helper_setup_failed`, `helper_stray_state`, `helper_unexpected_exit`, `invalid_port_block`, `port_probe_failed`, `invalid_mount_path`, `subgid_invalid`, `io_error`, `user_lookup_failed`, `container_not_removed`, `stop_unconfirmed` |
 | 502 | `podman_failed`, `podman_unexpected_output`, `invalid_helper_status`, `console_not_ready` |
 | 503 | `daemon_not_ready`, `podman_unavailable`, `library_unavailable`, `host_setup_missing`, `host_group_missing`, `image_missing`, `container_start_pending`, `socket_error` |
@@ -82,7 +83,7 @@ Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `Orche
 {"state":"stop_failed","profiles":["a"]}
 ```
 
-- Profile `state`: `free`, `in_use`, `conflict`, `unknown`. `message` is present when relevant; in-use text is always `en uso en <console display name>`.
+- Profile `state`: `free`, `in_use`, `conflict`, `unknown`. `message` is present when relevant; in-use text is always `en uso en <console display name>`. A profile reserved by a saves import is shown as `in_use` with message `importing saves` (no console fields) and is unavailable to picks and other imports.
 - Session `state`: `idle`, `starting`, `active`, `switching`, `stopping`, `stop_failed`, `start_failed`, `blocked`, `unknown`. `access` is `play` or `update`.
 - Console:
 
@@ -103,6 +104,41 @@ Available while rebuilding: `200` with `ready:false` and a `rebuild_error` strin
 ### `GET /profiles`
 
 `200 {"profiles":[<admin profile>, ...]}`.
+
+### `POST /profiles/{id}/import-saves`
+
+Admin only (not mounted on slot sockets: `404 not_found` there). Copies the PC's Steam Proton prefix `<library>/compatdata/<appid>` into profile `{id}`'s own `<data dir>/profiles/<id>/compatdata/<appid>`. Requires the daemon to be ready.
+
+Request: `{"source":"steam","id":"332310","replace":false}` (`{"game":"332310"}` is accepted as an alias for `id`; `replace` defaults to `false`). Only `source: "steam"` is supported now (`400 invalid_game_source` otherwise); `id` must be a positive decimal Steam appid (`400 invalid_game_id` otherwise).
+
+```json
+// 200
+{"profile":"a","imported":{
+  "source":"steam","id":"332310","bytes":123456,"files":42,"symlinks":3,
+  "skipped":[{"path":"pfx/pipe.fifo","kind":"fifo"}],
+  "replaced":true,"backup":"332310.old-1798000000-123456789"
+}}
+```
+
+- The profile is reserved synchronously for the whole copy: while held it reports `in_use`/`importing saves`, picks and switches to it return `409 profile_in_use` (including `profile_may_be_in_use` fail-closed cases), another import returns `409 profile_in_use`, and config changes/removals/library changes that need the profile are refused. Refusals: `404 profile_not_found`, `409 profile_in_use`/`profile_may_be_in_use`, `404 saves_not_found` (no PC prefix), `409 game_running_on_pc` (cheap Linux `/proc` check: any same-user process whose `STEAM_COMPAT_DATA_PATH` or `WINEPREFIX` names the PC prefix, or whose command line names it), `409 saves_already_present` (profile already has `<appid>` and `replace` is false), `409 invalid_saves_path` (symlink or non-directory in the source/destination path), `507 insufficient_space` (checked before creating the temporary copy). A second import of the same profile is refused with `409 profile_in_use` (message that the profile is already being imported).
+- With `replace: true` the existing prefix (directory, file or symlink itself, never its target) is moved to a timestamped sibling `<appid>.old-<timestamp>` in the same directory; old data is never deleted. A marker and `RENAME_EXCHANGE` keep the final prefix present atomically; if a crash leaves the old prefix under the temporary sibling, the next import moves it to its backup name before cleaning. A failed copy leaves the old prefix untouched and a temporary `.oc-import-<appid>-...` sibling that the next import removes (even if that import then refuses `saves_already_present`).
+- The PC side is read-only and stays byte-identical. Reflinks are attempted (`FICLONE`), falling back to a plain copy. Modes, mtimes (nanoseconds) and directory times are preserved; symlinks are recreated as symlinks without following their targets (never following `/` or home links). FIFOs, sockets and devices are skipped and reported in `skipped` (`kind`: `fifo`, `socket`, `device`, `unknown`). The copy runs in a blocking worker: other routes and consoles stay responsive, the HTTP response is sent when the copy finishes, and a disconnected client does not cancel it (reservation is released when the worker finishes or the daemon exits).
+- The CLI `ocd profile import-saves` prints `importing saves ...` before waiting, uses no client read timeout (copies may take minutes), reports skipped entries on stderr and never falls back to a local copy without a daemon.
+- This copies Proton prefixes only; native Linux games keep saves in the profile HOME (not copied) and Steam Cloud games may sync by themselves.
+
+### `GET /profiles/{id}/saves`
+
+Admin only (not on slot sockets). Lists the installed Steam games plus any game with profile prefix data, with profile prefix size and PC import availability.
+
+```json
+// 200
+{"profile":"a","games":[
+  {"name":"LEGO Worlds","source":"steam","id":"332310","size":1234,"in_profile":true,"pc_has_data":true},
+  {"name":"Other Game","source":"steam","id":"400","size":0,"in_profile":false,"pc_has_data":false}
+]}
+```
+
+- `size` is the profile's `compatdata/<appid>` regular-file bytes (symlinks are never followed). `in_profile` is true when that directory exists; `pc_has_data` is true when the PC's `compatdata/<appid>` is a real directory available to import. Games with profile data but no installed manifest appear with `Steam app <appid>` as name. `404 profile_not_found` for an unknown profile. `ocd profile saves <profile>` uses this route with a running daemon and computes the same listing locally from config/data dirs when no daemon is running.
 
 ### `GET /consoles`
 

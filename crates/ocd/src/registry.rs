@@ -89,6 +89,8 @@ pub enum ProfileState {
     Unknown {
         console: u32,
     },
+    /// A saves import holds the profile for the duration of the copy.
+    Importing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +120,7 @@ pub enum RegistryError {
     ConsoleNotActive { console: u32 },
     ProfileInUse { profile: String, console: u32 },
     ProfileMayBeInUse { profile: String, console: u32 },
+    ProfileImporting { profile: String },
     LibraryInUse { console: u32 },
     StaleOperation { console: u32 },
     ConsoleNotUnknown { console: u32 },
@@ -145,6 +148,9 @@ impl fmt::Display for RegistryError {
                 f,
                 "profile '{profile}' may be in use by console {console} (status unknown)"
             ),
+            Self::ProfileImporting { profile } => {
+                write!(f, "profile '{profile}' is already being imported")
+            }
             Self::LibraryInUse { console } => {
                 write!(f, "library is in use by console {console}")
             }
@@ -245,6 +251,7 @@ struct Inner {
     consoles: BTreeSet<u32>,
     sessions: BTreeMap<u32, SessionState>,
     in_flight: BTreeMap<u32, u64>,
+    imports: BTreeSet<String>,
     next_op: u64,
 }
 
@@ -290,6 +297,7 @@ impl SessionRegistry {
                     .collect(),
                 sessions: BTreeMap::new(),
                 in_flight: BTreeMap::new(),
+                imports: BTreeSet::new(),
                 next_op: 1,
             })),
         }
@@ -308,7 +316,8 @@ impl SessionRegistry {
         let mut inner = self.lock();
         let consoles: BTreeSet<u32> = config.consoles.iter().map(|c| c.index).collect();
         let profiles: BTreeSet<String> = config.profiles.iter().map(|p| p.id.clone()).collect();
-        inner.profiles = profiles;
+        inner.profiles = profiles.clone();
+        inner.imports.retain(|profile| profiles.contains(profile));
         inner.consoles = consoles.clone();
         inner
             .sessions
@@ -333,20 +342,24 @@ impl SessionRegistry {
             .profiles
             .iter()
             .map(|profile| {
-                let state = match holders.get(profile) {
-                    None if unknown_consoles.is_empty() => ProfileState::Free,
-                    None if unknown_consoles.len() == 1 => ProfileState::Unknown {
-                        console: unknown_consoles[0],
-                    },
-                    None => ProfileState::Conflict {
-                        consoles: unknown_consoles.clone(),
-                    },
-                    Some(consoles) if consoles.len() == 1 => ProfileState::InUse {
-                        console: *consoles.iter().next().expect("one console"),
-                    },
-                    Some(consoles) => ProfileState::Conflict {
-                        consoles: consoles.iter().copied().collect(),
-                    },
+                let state = if inner.imports.contains(profile) {
+                    ProfileState::Importing
+                } else {
+                    match holders.get(profile) {
+                        None if unknown_consoles.is_empty() => ProfileState::Free,
+                        None if unknown_consoles.len() == 1 => ProfileState::Unknown {
+                            console: unknown_consoles[0],
+                        },
+                        None => ProfileState::Conflict {
+                            consoles: unknown_consoles.clone(),
+                        },
+                        Some(consoles) if consoles.len() == 1 => ProfileState::InUse {
+                            console: *consoles.iter().next().expect("one console"),
+                        },
+                        Some(consoles) => ProfileState::Conflict {
+                            consoles: consoles.iter().copied().collect(),
+                        },
+                    }
                 };
                 ProfileSnapshot {
                     profile: profile.clone(),
@@ -368,6 +381,24 @@ impl SessionRegistry {
             })
             .collect();
         RegistrySnapshot { profiles, sessions }
+    }
+
+    /// Reserve `profile` for a saves import. Refused while any console holds,
+    /// may hold, or is acquiring the profile, or while another import holds it.
+    pub fn begin_import(&self, profile: &str) -> Result<ImportTicket, RegistryError> {
+        let mut inner = self.lock();
+        if !inner.profiles.contains(profile) {
+            return Err(RegistryError::UnknownProfile {
+                profile: profile.to_string(),
+            });
+        }
+        check_profile_available(&inner, profile, None)?;
+        inner.imports.insert(profile.to_string());
+        Ok(ImportTicket {
+            registry: self.clone(),
+            profile: profile.to_string(),
+            armed: true,
+        })
     }
 
     pub fn begin_pick(
@@ -566,6 +597,7 @@ impl SessionRegistry {
         });
         inner.sessions.clear();
         inner.in_flight.clear();
+        inner.imports.clear();
 
         let mut conflicts = Vec::new();
         let mut conflicted_consoles: BTreeSet<u32> = BTreeSet::new();
@@ -782,6 +814,11 @@ fn check_profile_available(
     profile: &str,
     ignore_console: Option<u32>,
 ) -> Result<(), RegistryError> {
+    if inner.imports.contains(profile) {
+        return Err(RegistryError::ProfileImporting {
+            profile: profile.to_string(),
+        });
+    }
     for (&console, state) in &inner.sessions {
         if Some(console) == ignore_console {
             continue;
@@ -905,6 +942,20 @@ fn check_access(inner: &Inner, console: u32, access: LibraryAccess) -> Result<()
         }
     }
     Ok(())
+}
+
+pub struct ImportTicket {
+    registry: SessionRegistry,
+    profile: String,
+    armed: bool,
+}
+
+impl Drop for ImportTicket {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.lock().imports.remove(&self.profile);
+        }
+    }
 }
 
 pub struct PickTicket {

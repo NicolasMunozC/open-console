@@ -8,6 +8,7 @@ use crate::error::OcdError;
 use crate::orchestrator::OrchestratorError;
 use crate::registry::RegistryError;
 use crate::runtime::{HelperError, RuntimeError};
+use crate::saves::SavesError;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
@@ -97,6 +98,9 @@ impl From<RegistryError> for ApiError {
             RegistryError::ProfileMayBeInUse { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "profile_may_be_in_use", message)
             }
+            RegistryError::ProfileImporting { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "profile_in_use", message)
+            }
             RegistryError::LibraryInUse { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "library_in_use", message)
             }
@@ -105,6 +109,41 @@ impl From<RegistryError> for ApiError {
             }
             RegistryError::ConsoleNotUnknown { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "console_not_unknown", message)
+            }
+        }
+    }
+}
+
+impl From<SavesError> for ApiError {
+    fn from(err: SavesError) -> Self {
+        let message = err.to_string();
+        match err {
+            SavesError::NotReady => {
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "daemon_not_ready", message)
+            }
+            SavesError::Registry(inner) => ApiError::from(inner),
+            SavesError::InvalidGameId(_) => {
+                ApiError::new(StatusCode::BAD_REQUEST, "invalid_game_id", message)
+            }
+            SavesError::PcSavesMissing { .. } => {
+                ApiError::new(StatusCode::NOT_FOUND, "saves_not_found", message)
+            }
+            SavesError::AlreadyPresent { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "saves_already_present", message)
+            }
+            SavesError::PrefixInUse { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "game_running_on_pc", message)
+            }
+            SavesError::InsufficientSpace { .. } => ApiError::new(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "insufficient_space",
+                message,
+            ),
+            SavesError::InvalidPath(_) => {
+                ApiError::new(StatusCode::CONFLICT, "invalid_saves_path", message)
+            }
+            SavesError::Io { .. } => {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "io_error", message)
             }
         }
     }

@@ -874,6 +874,10 @@ fn profile_json(
                         .unwrap_or_else(|| format!("console {console}")));
             }
         }
+        ProfileState::Importing => {
+            obj["state"] = json!("in_use");
+            obj["message"] = json!("importing saves");
+        }
     }
     obj
 }

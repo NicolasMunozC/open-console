@@ -1,5 +1,5 @@
-use crate::client::{admin_call, admin_call_if_running};
-use crate::config::{config_path_from_env, load_config};
+use crate::client::{admin_call, admin_call_if_running, admin_call_unbounded};
+use crate::config::{config_path_from_env, data_dir_from_env, load_config};
 use crate::console::{
     add_console, base_port, block_for_base, ephemeral_range_note_for_block, remove_console,
     SystemPortProbe,
@@ -8,6 +8,7 @@ use crate::daemon::run_serve;
 use crate::error::OcdError;
 use crate::profile::add_profile;
 use serde_json::{json, Value};
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -21,6 +22,10 @@ commands:\n\
 \x20 profile add <id> --name <name> --home <dir>\n\
 \x20             register an existing directory as a profile\n\
 \x20 profile list\n\
+\x20 profile import-saves <profile> <source> <game> [--replace]\n\
+\x20             copy the PC's Proton prefix for one game into a profile\n\
+\x20 profile saves <profile>\n\
+\x20             list profile save data and PC import availability\n\
 \x20 console add [--name <name>]\n\
 \x20 console list\n\
 \x20 console remove <n>\n\
@@ -103,6 +108,8 @@ fn run_profile(args: &[String]) -> Result<(), OcdError> {
             }
             Ok(())
         }
+        Some("import-saves") => profile_import_saves(&args[1..]),
+        Some("saves") => profile_saves(&args[1..]),
         None => Err(OcdError::usage("missing profile subcommand")),
         Some(other) => Err(OcdError::usage(format!(
             "unknown profile subcommand '{other}'"
@@ -159,6 +166,125 @@ fn profile_add(args: &[String]) -> Result<(), OcdError> {
     let added = add_profile(&config_path, &id, &name, Path::new(&home))?;
     println!("added profile '{}'", added.profile.id);
     Ok(())
+}
+
+fn profile_import_saves(args: &[String]) -> Result<(), OcdError> {
+    let mut replace = false;
+    let mut positional = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--replace" => {
+                if replace {
+                    return Err(OcdError::usage("option '--replace' given twice"));
+                }
+                replace = true;
+            }
+            other if other.starts_with("--") => {
+                return Err(OcdError::usage(format!("unknown option '{other}'")));
+            }
+            other => positional.push(other.to_string()),
+        }
+    }
+    if positional.len() != 3 {
+        return Err(OcdError::usage(
+            "usage: ocd profile import-saves <profile> <source> <game> [--replace]",
+        ));
+    }
+    let profile = &positional[0];
+    let source = &positional[1];
+    let game = &positional[2];
+    let body = json!({"source": source, "id": game, "replace": replace}).to_string();
+    println!("importing saves for profile '{profile}' from {source}:{game}...");
+    let _ = std::io::stdout().flush();
+    let value = admin_call_unbounded(
+        "POST",
+        &format!("/profiles/{profile}/import-saves"),
+        Some(&body),
+    )?;
+    let imported = value.get("imported").cloned().unwrap_or(Value::Null);
+    let id = imported.get("id").and_then(Value::as_str).unwrap_or(game);
+    let imported_source = imported
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or(source);
+    let files = imported.get("files").and_then(Value::as_u64).unwrap_or(0);
+    let symlinks = imported
+        .get("symlinks")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let bytes = imported.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+    println!(
+        "imported {imported_source}:{id} into profile '{profile}' ({files} files, {symlinks} symlinks, {bytes} bytes)"
+    );
+    if let Some(backup) = imported.get("backup").and_then(Value::as_str) {
+        println!("previous data moved aside to {backup}");
+    }
+    if let Some(skipped) = imported.get("skipped").and_then(Value::as_array) {
+        for entry in skipped {
+            let kind = entry
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("special");
+            let path = entry.get("path").and_then(Value::as_str).unwrap_or("");
+            eprintln!("ocd: warning: skipped {kind} '{path}'");
+        }
+    }
+    Ok(())
+}
+
+fn profile_saves(args: &[String]) -> Result<(), OcdError> {
+    if args.len() != 1 {
+        return Err(OcdError::usage("usage: ocd profile saves <profile>"));
+    }
+    let profile = &args[0];
+    let value = match admin_call_if_running("GET", &format!("/profiles/{profile}/saves"), None)? {
+        Some(value) => value,
+        None => local_profile_saves(profile)?,
+    };
+    if let Some(games) = value.get("games").and_then(Value::as_array) {
+        for game in games {
+            let name = game.get("name").and_then(Value::as_str).unwrap_or("");
+            let source = game.get("source").and_then(Value::as_str).unwrap_or("");
+            let id = game.get("id").and_then(Value::as_str).unwrap_or("");
+            let size = game.get("size").and_then(Value::as_u64).unwrap_or(0);
+            let pc = if game
+                .get("pc_has_data")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "yes"
+            } else {
+                "no"
+            };
+            println!("{name}\t{source}\t{id}\t{size}\t{pc}");
+        }
+    }
+    Ok(())
+}
+
+fn local_profile_saves(profile: &str) -> Result<Value, OcdError> {
+    let path = config_path_from_env()?;
+    let config = load_config(&path)?;
+    if !config.profiles.iter().any(|entry| entry.id == profile) {
+        return Err(OcdError::failure(format!(
+            "profile '{profile}' does not exist"
+        )));
+    }
+    let data_dir = data_dir_from_env()?;
+    let library = config.steamapps_path()?;
+    let listing = crate::saves::list_profile_saves(&data_dir, &library, profile)
+        .map_err(|err| OcdError::failure(err.to_string()))?;
+    Ok(json!({
+        "profile": listing.profile,
+        "games": listing.games.iter().map(|game| json!({
+            "name": game.name,
+            "source": game.source,
+            "id": game.id,
+            "size": game.size,
+            "in_profile": game.in_profile,
+            "pc_has_data": game.pc_has_data,
+        })).collect::<Vec<_>>(),
+    }))
 }
 
 fn run_console(args: &[String]) -> Result<(), OcdError> {

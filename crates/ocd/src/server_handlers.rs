@@ -152,6 +152,8 @@ pub fn build_admin_router(daemon: Arc<DaemonState>) -> Router {
     Router::new()
         .route("/status", get(status))
         .route("/profiles", get(admin_profiles))
+        .route("/profiles/{id}/import-saves", post(profile_import_saves))
+        .route("/profiles/{id}/saves", get(profile_saves))
         .route("/consoles", get(admin_consoles))
         .route("/consoles/{n}/start", post(admin_start))
         .route("/consoles/{n}/stop", post(admin_stop))
@@ -207,6 +209,103 @@ async fn admin_profiles(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError>
 async fn slot_profiles(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
     Ok(Json(ctx.daemon.profiles_json(true)))
+}
+
+#[derive(Deserialize)]
+struct ImportSavesRequest {
+    source: String,
+    #[serde(alias = "game")]
+    id: String,
+    #[serde(default)]
+    replace: bool,
+}
+
+fn import_report_json(report: &crate::saves::ImportReport) -> Value {
+    json!({
+        "profile": report.profile,
+        "imported": {
+            "source": report.source,
+            "id": report.id,
+            "bytes": report.bytes,
+            "files": report.files,
+            "symlinks": report.symlinks,
+            "skipped": report.skipped.iter().map(|entry| json!({
+                "path": entry.path,
+                "kind": entry.kind,
+            })).collect::<Vec<_>>(),
+            "replaced": report.replaced,
+            "backup": report.backup,
+        }
+    })
+}
+
+fn saves_listing_json(listing: &crate::saves::SavesListing) -> Value {
+    json!({
+        "profile": listing.profile,
+        "games": listing.games.iter().map(|game| json!({
+            "name": game.name,
+            "source": game.source,
+            "id": game.id,
+            "size": game.size,
+            "in_profile": game.in_profile,
+            "pc_has_data": game.pc_has_data,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+async fn profile_import_saves(
+    State(ctx): State<Ctx>,
+    AxumPath(profile): AxumPath<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    let request: ImportSavesRequest = parse_json(&body)?;
+    let source = parse_source(&request.source)?;
+    let appid = crate::saves::parse_appid(&request.id).map_err(ApiError::from)?;
+    let game = appid.to_string();
+    let orchestrator = ctx.daemon.orchestrator.clone();
+    // Reserve synchronously before handing the copy to the blocking pool so
+    // the profile is held from the moment the request is accepted.
+    let reservation = orchestrator
+        .reserve_import_saves(&profile)
+        .map_err(ApiError::from)?;
+    ctx.daemon.publish_state();
+    let publish_daemon = ctx.daemon.clone();
+    let replace = request.replace;
+    let joined = tokio::task::spawn_blocking(move || {
+        let result = orchestrator.run_import_saves(reservation, source, &game, replace);
+        publish_daemon.publish_state();
+        result
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "import task failed",
+        )
+    })?;
+    let report = joined.map_err(ApiError::from)?;
+    Ok(Json(import_report_json(&report)))
+}
+
+async fn profile_saves(
+    State(ctx): State<Ctx>,
+    AxumPath(profile): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    let orchestrator = ctx.daemon.orchestrator.clone();
+    let listing = tokio::task::spawn_blocking(move || orchestrator.list_profile_saves(&profile))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "saves listing task failed",
+            )
+        })?
+        .map_err(ApiError::from)?;
+    Ok(Json(saves_listing_json(&listing)))
 }
 
 async fn admin_consoles(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {

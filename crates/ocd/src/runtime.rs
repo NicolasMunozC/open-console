@@ -729,6 +729,8 @@ impl PodmanRuntime {
             validate_mount_path(&self.profile_layer_dir(&profile.id, "home"))?;
             validate_mount_path(&self.profile_layer_dir(&profile.id, "lib-upper"))?;
             validate_mount_path(&self.profile_layer_dir(&profile.id, "lib-work"))?;
+            validate_mount_path(&self.profile_layer_dir(&profile.id, "compatdata"))?;
+            validate_mount_path(&self.profile_layer_dir(&profile.id, "shadercache"))?;
         }
         let lib32_binds = match &self.config.lib32_binds {
             Some(binds) => {
@@ -1747,6 +1749,8 @@ impl PodmanRuntime {
             ensure_private_dir(&self.profile_layer_dir(&profile.id, "home"))?;
             ensure_private_dir(&self.profile_layer_dir(&profile.id, "lib-upper"))?;
             ensure_private_dir(&self.profile_layer_dir(&profile.id, "lib-work"))?;
+            ensure_private_dir(&self.profile_layer_dir(&profile.id, "compatdata"))?;
+            ensure_private_dir(&self.profile_layer_dir(&profile.id, "shadercache"))?;
         }
         Ok(())
     }
@@ -1976,7 +1980,13 @@ fn validate_mount_path(path: &Path) -> Result<(), RuntimeError> {
 }
 
 fn ensure_private_dir(path: &Path) -> Result<(), RuntimeError> {
-    match fs::metadata(path) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(RuntimeError::Io {
+                context: format!("cannot create private directory '{}'", path.display()),
+                message: "path exists and is a symlink".to_string(),
+            })
+        }
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => {
             return Err(RuntimeError::Io {

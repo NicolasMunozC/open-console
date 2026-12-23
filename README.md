@@ -34,6 +34,8 @@ ocd status
 # Register an existing directory in place as a profile.
 ocd profile add <id> --name <name> --home <abs dir>
 ocd profile list
+ocd profile import-saves <profile> <source> <game> [--replace]
+ocd profile saves <profile>
 
 # Consoles get a fixed Sunshine base port, 28989 + 100*(n-1), stored at creation.
 # Creation takes the lowest index whose whole port block is free on the host.
@@ -50,6 +52,12 @@ ocd session release <n>
 ocd session launch <n> <source> <id>
 ocd games
 ```
+
+### Saves per profile
+
+Every profile owns its Proton prefixes (`<data dir>/profiles/<id>/compatdata/<appid>`) and shader cache (`<data dir>/profiles/<id>/shadercache`); it never sees the PC's `compatdata` or `shadercache`. `ocd profile import-saves <profile> <source> <game> [--replace]` copies the PC's Proton prefix for one Steam game into the profile on request, through the running daemon (`POST /profiles/{id}/import-saves`). It refuses while the profile is held by a console or another operation, while the game is running on the PC with that prefix, when the PC has no data, or when the profile already has data unless `--replace` moves the old prefix aside to a timestamped sibling (never deleted). The copy is verified for free space, uses reflinks where available, preserves modes and mtimes, copies symlinks as symlinks without following them, and skips sockets/FIFOs/devices with a warning; an interrupted copy leaves the old state untouched and its temporary sibling is cleaned on the next import. The CLI prints that it is working and waits without a timeout; disconnecting or killing the CLI does not cancel the daemon's copy. `ocd profile saves <profile>` lists installed games and profile data with sizes and whether the PC has data to import.
+
+This copies **Proton prefixes only**. Native Linux games keep their saves in the profile HOME, which is not copied for individual games, and Steam Cloud games may sync their saves by themselves.
 
 With a daemon running it is the only writer of `config.toml`: config-changing CLI commands (`profile add`, `console add`, `console remove`) send the change to the daemon, which validates it, writes atomically and applies it under one lock, and reports a refusal; without a daemon they behave exactly as before. `XDG_RUNTIME_DIR` must be owned by the user with mode `0700`. A profile in use elsewhere is shown in the slot API as `en uso en <console display name>` so the launcher can lock it (for example `en uso en TV comedor`).
 
