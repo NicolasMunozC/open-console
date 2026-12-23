@@ -13,6 +13,7 @@ RUNTIME="${XDG_RUNTIME_DIR:-/tmp/xdg-player}"
 LOGDIR="$HOME/.local/state/open-console"
 STEAMDIR="$HOME/.local/share/Steam"
 PIDFILE="$RUNTIME/steam.pid"
+PENDING_FILE="$RUNTIME/steam.pending"
 STEAM_PIPE="$HOME/.steam/steam.pipe"
 CONSOLE_LOG="$STEAMDIR/logs/console_log.txt"
 REQUEST_TIMEOUT=5
@@ -227,6 +228,7 @@ watch_mode() { # appid pid start logfile offset identity
     SCAN_ID=$id
     case "$SCAN_OFF" in ''|*[!0-9]*) SCAN_OFF=0 ;; esac
     SCAN_BASE=$SCAN_OFF
+    trap 'rm -f -- "$PENDING_FILE" 2>/dev/null || true' EXIT
     local deadline=$(( $(date +%s) + WATCH_TIMEOUT )) resent=0 up_seen=0 rc now
     while [ "$(date +%s)" -le "$deadline" ]; do
         if ! alive_identity "$pid" "$pstart"; then exit 0; fi
@@ -314,8 +316,58 @@ if [ -z "$steam_pid" ]; then
     setsid "$SELF" --watch "$game" "$steam_pid" "$steam_start" \
         "$CONSOLE_LOG" "$SCAN_OFF" "$SCAN_ID" \
         </dev/null >>"$LOGDIR/steam-watch.log" 2>&1 &
+    watcher_pid=$!
+    watcher_start=""
+    for _ in $(seq 1 50); do
+        watcher_start=$(starttime "$watcher_pid")
+        [ -n "$watcher_start" ] && break
+        sleep 0.05
+    done
+    if [ -n "$watcher_start" ]; then
+        safe_log "$PENDING_FILE"
+        printf '%s %s %s %s %s %s %s\n' "$game" "$steam_pid" "$steam_start" \
+            "$watcher_pid" "$watcher_start" "${SCAN_ID:--}" "$SCAN_OFF" > "$PENDING_FILE" \
+            || die "cannot record pending launch state"
+    fi
     printf 'Steam is starting, launch queued\n'
     exit 0
+fi
+
+# A cold launch still booting has a pending record with the watcher identity
+# and the log position before the request. If it was already delivered (the
+# watcher may not have noticed yet), drop the record and continue as warm;
+# while it is still undelivered, answer honestly instead of resending or
+# failing on a Steam that has not logged anything yet.
+pending_game=""
+if [ -f "$PENDING_FILE" ] && [ ! -L "$PENDING_FILE" ]; then
+    p_game="" p_pid="" p_start="" p_wpid="" p_wstart="" p_lid="" p_off=""
+    IFS=' ' read -r p_game p_pid p_start p_wpid p_wstart p_lid p_off \
+        < <(timeout 1 cat -- "$PENDING_FILE" 2>/dev/null) || true
+    if [[ "${p_game:-}" =~ ^[0-9]+$ && "${p_pid:-}" =~ ^[0-9]+$ \
+        && "${p_start:-}" =~ ^[0-9]+$ && "${p_wpid:-}" =~ ^[0-9]+$ \
+        && "${p_wstart:-}" =~ ^[0-9]+$ && "${p_off:-}" =~ ^[0-9]+$ ]] \
+        && { [ "${p_lid:-}" = "-" ] || [[ "${p_lid:-}" =~ ^[0-9]+:[0-9]+$ ]]; }; then
+        if [ "$p_pid" = "$steam_pid" ] && [ "$p_start" = "$steam_start" ] \
+            && alive_identity "$p_pid" "$p_start" && alive_identity "$p_wpid" "$p_wstart"; then
+            SCAN_ID=$p_lid
+            [ "$SCAN_ID" = "-" ] && SCAN_ID=""
+            SCAN_OFF=$p_off
+            SCAN_BASE=$SCAN_OFF
+            scan_log "$p_game"
+            if [ $? = 0 ]; then
+                rm -f -- "$PENDING_FILE" 2>/dev/null || true
+            else
+                pending_game=$p_game
+            fi
+        fi
+    fi
+fi
+if [ -n "$pending_game" ]; then
+    if [ "$pending_game" = "$game" ]; then
+        printf 'Steam is starting, launch already queued\n'
+        exit 0
+    fi
+    die "Steam is still starting for a pending launch (appid $pending_game); launch of $game not queued yet"
 fi
 
 # Warm Steam: send the URL, confirm a new ExecuteSteamURL/GameAction line,

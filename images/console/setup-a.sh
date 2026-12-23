@@ -13,7 +13,28 @@
 # Private /tmp has a fresh runtime dir with only the session's Wayland,
 # X11, PipeWire and pulse sockets bind-mounted (via the symlink-safe helper).
 set -eu
-name=$1
+mode=setup
+case "${1:-}" in
+    --check-legacy)
+        if [ $# -ne 2 ]; then
+            echo "[profile-a] usage: setup-a.sh <id> | --check-legacy <id>" >&2
+            exit 1
+        fi
+        mode=check-legacy
+        name=$2
+        ;;
+    *)
+        if [ $# -ne 1 ]; then
+            echo "[profile-a] usage: setup-a.sh <id> | --check-legacy <id>" >&2
+            exit 1
+        fi
+        name=$1
+        ;;
+esac
+if ! [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
+    echo "[profile-a] invalid profile id" >&2
+    exit 1
+fi
 P=/run/oc-profiles/$name
 OL=/run/oc-library
 SESSION_RT=/run/oc-session/run
@@ -38,6 +59,36 @@ check_no_symlink_path() {
     done
     return 0
 }
+
+# One shared legacy-layer rule: oc-profile runs it as `--check-legacy` before
+# stopping the active profile or cleaning the layer, so a refused legacy layer
+# is left untouched; setup runs the same check again just before mounting, as
+# a guard against the layer changing between the early check and setup.
+check_legacy_layer() { # profile dir
+    local P=$1 UPPER=$1/lib-upper MARKER=$1/.steamapps-v2 old legacy=0
+    check_no_symlink_path "$P"
+    check_no_symlink_path "$UPPER"
+    check_no_symlink_path "$MARKER"
+    if [ ! -d "$P" ] || [ -L "$P" ]; then fail "profile path missing: $P"; fi
+    if [ ! -d "$UPPER" ] || [ -L "$UPPER" ]; then fail "profile path missing: $UPPER"; fi
+    if [ -e "$MARKER" ] && { [ -L "$MARKER" ] || [ ! -f "$MARKER" ]; }; then
+        fail "refusing non-regular $MARKER"
+    fi
+    if [ -e "$MARKER" ]; then return 0; fi
+    if [ -n "$(ls -A "$UPPER" 2>/dev/null)" ]; then legacy=1; fi
+    for old in compatdata shadercache; do
+        if [ -n "$(ls -A "$P/$old" 2>/dev/null)" ]; then legacy=1; fi
+    done
+    if [ "$legacy" = 1 ]; then
+        fail "legacy lib-upper contains PC-derived files; archive $UPPER and $P/compatdata, $P/shadercache before using the private-lower layout"
+    fi
+    return 0
+}
+
+if [ "$mode" = check-legacy ]; then
+    check_legacy_layer "$P"
+    exit 0
+fi
 
 # Safe mkdir for a directory under the profile store: every existing component
 # is checked not to be a symlink, missing dirs are created one level at a time,
@@ -103,20 +154,8 @@ mount --bind "$P/home" /home/player || fail "bind $P/home -> /home/player failed
 # them never cross mounts. The PC's common/ is a separate read-only bind.
 UPPER=$P/lib-upper
 MARKER=$P/.steamapps-v2
-check_no_symlink_path "$UPPER"
-check_no_symlink_path "$MARKER"
-if [ -e "$MARKER" ] && { [ -L "$MARKER" ] || [ ! -f "$MARKER" ]; }; then
-    fail "refusing non-regular $MARKER"
-fi
+check_legacy_layer "$P"
 if [ ! -e "$MARKER" ]; then
-    legacy=0
-    if [ -n "$(ls -A "$UPPER" 2>/dev/null)" ]; then legacy=1; fi
-    for old in compatdata shadercache; do
-        if [ -n "$(ls -A "$P/$old" 2>/dev/null)" ]; then legacy=1; fi
-    done
-    if [ "$legacy" = 1 ]; then
-        fail "legacy lib-upper contains PC-derived files; archive $UPPER and $P/compatdata, $P/shadercache before using the private-lower layout"
-    fi
     : > "$MARKER" || fail "cannot create $MARKER"
     chown 0:0 "$MARKER" 2>/dev/null || true
     chmod 0600 "$MARKER" || fail "cannot chmod $MARKER"

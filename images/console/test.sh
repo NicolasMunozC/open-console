@@ -252,6 +252,12 @@ lib_snapshot() {
         && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2)
 }
 
+layer_snapshot() { # directory: tree, contents and xattrs
+    (cd "$1" && find . -mindepth 0 -printf '%y %m %s %T@ %p -> %l\n' | LC_ALL=C sort \
+        && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2 \
+        && getfattr --absolute-names -R -d -m - "$1" 2>/dev/null | LC_ALL=C sort)
+}
+
 gen_file() { # path pattern size
     yes "$2" 2>/dev/null | head -c "$3" > "$1" || true
 }
@@ -433,6 +439,9 @@ for p in w s s2 a_b m; do
     mkdir -p "$PROFILES/$p/home" "$PROFILES/$p/lib-upper" "$PROFILES/$p/lib-work"
     printf 'profile %s\n' "$p" > "$PROFILES/$p/home/IDENTITY"
 done
+# w and s exercise cleanup/refusal in the private-lower layout, so they carry
+# the marker; an unmarked non-empty layer is legacy and refused untouched.
+: > "$PROFILES/w/.steamapps-v2"
 for p in cs sh ls; do
     mkdir -p "$PROFILES/$p/home" "$PROFILES/$p/lib-upper" "$PROFILES/$p/lib-work"
     printf 'profile %s\n' "$p" > "$PROFILES/$p/home/IDENTITY"
@@ -443,6 +452,7 @@ ln -s /etc "$PROFILES/sh/lib-upper/shadercache"
 ln -s /etc "$PROFILES/ls/lib-upper/compatdata"
 # D7 symlink components in lib-upper and lib-work.
 mkdir -p "$PROFILES/s/lib-upper/common"
+: > "$PROFILES/s/.steamapps-v2"
 ln -s ../../../b/home "$PROFILES/s/lib-upper/common/Steamworks Shared"
 mkdir -p "$PROFILES/s2/lib-work"
 ln -s ../../../b/home "$PROFILES/s2/lib-work/main"
@@ -979,6 +989,25 @@ assert_grep "$LAST_ERR" 'Steam exited' "Steam exit during cold start not reporte
 rm -f "$HOME_A/.oc-test-steam-exit"
 run_ok "$C1" oc-profile stop --timeout 5
 
+# V7: a second launch while a cold Steam is still booting reports the pending
+# launch quickly instead of failing before the game is delivered.
+run_ok "$C1" oc-profile pick a
+rm -f "$HOME_A/.oc-test/report.txt" "$HOME_A/fake-steam.log" "$HOME_A/.local/share/Steam/logs/console_log.txt"
+printf '10\n' > "$HOME_A/.oc-test-boot-delay"
+run_ok "$C1" oc-profile launch steam 100
+assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "V7: cold launch did not report queued"
+t0=$(date +%s)
+run_ok "$C1" oc-profile launch steam 100
+t1=$(date +%s)
+assert_grep "$LAST_OUT" 'Steam is starting, launch already queued' "V7: pending second launch not reported as queued"
+[ $((t1 - t0)) -le 3 ] || fail "V7: second launch waited for the cold Steam (${t0}-${t1}s)"
+wait_report "$HOME_A/.oc-test/report.txt" "V7: cold launch report missing"
+rm -f "$HOME_A/.oc-test-boot-delay"
+assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/100' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "V7: pending launch delivered wrong count"
+assert_eq "$(grep -c '^invoke steam://rungameid/100$' "$HOME_A/fake-steam.log" || true)" "0" "V7: second launch sent a warm request while Steam was cold"
+run_ok "$C1" oc-profile stop --timeout 10
+pass "V7: second launch during a slow cold boot reports the pending launch"
+
 # Cold command-line URL lost: the bounded background watcher resends once
 # after Steam logs it is up, delivering exactly once.
 run_ok "$C1" oc-profile pick a
@@ -1053,6 +1082,33 @@ assert_eq "$(cat "$PROFILES/legacy/lib-upper/compatdata/100/pfx/old-pc-save.dat"
 assert_eq "$(cat "$PROFILES/legacy/lib-upper/shadercache/100/old-pc-cache.dat")" "old PC-derived cache" "legacy cache changed"
 [ ! -e "$PROFILES/legacy/.steamapps-v2" ] || fail "legacy profile was marked as converted"
 pass "legacy lib-upper fails closed instead of mixing old PC-derived files"
+
+# V3: a refused legacy layer is left byte-for-byte untouched (manifest,
+# common file, opaque marker, whiteout and xattrs).
+mkdir -p "$PROFILES/legacy2/home" "$PROFILES/legacy2/lib-upper/common" \
+    "$PROFILES/legacy2/lib-upper/compatdata/100" "$PROFILES/legacy2/lib-work"
+printf 'profile legacy2\n' > "$PROFILES/legacy2/home/IDENTITY"
+printf 'legacy manifest\n' > "$PROFILES/legacy2/lib-upper/appmanifest_100.acf"
+printf 'legacy dll\n' > "$PROFILES/legacy2/lib-upper/common/Steam.dll"
+printf 'legacy save\n' > "$PROFILES/legacy2/lib-upper/compatdata/100/save.dat"
+podman exec -u 0 "$C1" sh -euc '
+    P=/run/oc-profiles/legacy2
+    mknod "$P/lib-upper/common/oc-whiteout" c 0 0
+    setfattr -n user.overlay.opaque -v y "$P/lib-upper/compatdata"
+    setfattr -n user.overlay.opaque -v y "$P/lib-upper/common"
+'
+LEGACY2_BEFORE=$(layer_snapshot "$PROFILES/legacy2/lib-upper")
+expect_rc 4 "$C1" oc-profile pick legacy2
+assert_grep "$LAST_ERR" 'legacy lib-upper' "V3: legacy layer not refused clearly"
+[ ! -e "$PROFILES/legacy2/.steamapps-v2" ] || fail "V3: legacy profile was marked as converted"
+LEGACY2_AFTER=$(layer_snapshot "$PROFILES/legacy2/lib-upper")
+[ "$LEGACY2_BEFORE" = "$LEGACY2_AFTER" ] \
+    || fail "V3: refused legacy layer changed: $(diff <(printf '%s\n' "$LEGACY2_BEFORE") <(printf '%s\n' "$LEGACY2_AFTER") || true)"
+assert_eq "$(cat "$PROFILES/legacy2/lib-upper/appmanifest_100.acf")" "legacy manifest" "V3: legacy manifest changed"
+assert_eq "$(cat "$PROFILES/legacy2/lib-upper/common/Steam.dll")" "legacy dll" "V3: legacy common file changed"
+[ -c "$PROFILES/legacy2/lib-upper/common/oc-whiteout" ] || fail "V3: legacy whiteout removed"
+assert_grep "$(getfattr --absolute-names -R -d -m - "$PROFILES/legacy2/lib-upper" 2>/dev/null)" 'user.overlay.opaque="y"' "V3: legacy opaque xattr removed"
+pass "V3: refused legacy layer left byte-for-byte untouched including xattrs"
 
 # --- switching profiles keeps session PIDs ---------------------------------
 run_ok "$C1" oc-profile pick a

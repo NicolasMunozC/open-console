@@ -219,6 +219,17 @@ setup_failed() { # name rc
     die "profile '$1' setup failed (rc $2); no profile process started" 4
 }
 
+# Run setup-a.sh's shared legacy-layer rule before stopping the active profile
+# or cleaning the layer, so a refused legacy layer stays byte-for-byte intact.
+check_layer_before_cleanup() { # name
+    local name=$1 out rc=0 msg
+    out=$(timeout 5 "$LIB/setup-a.sh" --check-legacy "$name" 2>&1) || rc=$?
+    if [ "$rc" != 0 ]; then
+        msg=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1 | tr '\n\r' '  ')
+        die "profile '$name' setup failed (rc $rc): ${msg:-layer check failed}" 4
+    fi
+}
+
 cleanup_profile_pins() {
     local f rc=0
     for f in "$PROFILE_MNT" "$PROFILE_PIDNS"; do
@@ -505,6 +516,7 @@ pick() {
     fi
     [ -d "$P/home" ] && [ -d "$P/lib-upper" ] && [ -d "$P/lib-work" ] \
         || die "profile '$name' not mounted: missing home/, lib-upper/ or lib-work/ in the profile store" 3
+    check_layer_before_cleanup "$name"
     stop_profile 20
     assert_clean
     clean_profile_layer "$P"
