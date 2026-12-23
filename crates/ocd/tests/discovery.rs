@@ -124,12 +124,17 @@ struct DiscoveryDaemon {
     child: Option<Child>,
     group: PathBuf,
     library: PathBuf,
+    lan_file: PathBuf,
     bus_address: Option<String>,
     stderr_path: PathBuf,
 }
 
 impl DiscoveryDaemon {
     fn new(name: &str, enabled: bool) -> Self {
+        Self::with_consoles(&[(1, name)], enabled)
+    }
+
+    fn with_consoles(consoles: &[(u32, &str)], enabled: bool) -> Self {
         let world = TestEnv::new();
         let fake = FakePodman::new(world.temp.path());
         let hostdev = world.temp.path().join("hostdev");
@@ -155,17 +160,23 @@ impl DiscoveryDaemon {
         } else {
             "\n[discovery]\nenabled = false\n".to_string()
         };
-        fs::write(
-            world.config_path(),
-            format!(
-                "[[profiles]]\nid = \"a\"\nname = \"Profile A\"\nhome = \"{}\"\n\
-                 [[consoles]]\nindex = 1\nname = \"{name}\"\nport = 28989\n\
-                 [library]\nsteamapps = \"{}\"\n{discovery}",
-                home_a.display(),
-                library.display()
-            ),
-        )
-        .unwrap();
+        let mut config = format!(
+            "[[profiles]]\nid = \"a\"\nname = \"Profile A\"\nhome = \"{}\"\n",
+            home_a.display()
+        );
+        for (index, name) in consoles {
+            let port = 28989 + 100 * (*index as u16 - 1);
+            config.push_str(&format!(
+                "[[consoles]]\nindex = {index}\nname = \"{name}\"\nport = {port}\n"
+            ));
+        }
+        config.push_str(&format!(
+            "[library]\nsteamapps = \"{}\"\n{discovery}",
+            library.display()
+        ));
+        fs::write(world.config_path(), config).unwrap();
+        let lan_file = world.temp.path().join("lan-interfaces");
+        fs::write(&lan_file, "7,9").unwrap();
         let stderr_path = world.temp.path().join("daemon-stderr.log");
         Self {
             world,
@@ -173,6 +184,7 @@ impl DiscoveryDaemon {
             child: None,
             group,
             library,
+            lan_file,
             bus_address: None,
             stderr_path,
         }
@@ -209,7 +221,8 @@ impl DiscoveryDaemon {
             .env("OCD_EVENTS_BACKOFF_MS", "20")
             .env("OCD_DISCOVERY_TICK_MS", "25")
             .env("OCD_DISCOVERY_BACKOFF_MS", "25")
-            .env("OCD_TEST_LAN_INTERFACES", "7,9");
+            .env("OCD_DISCOVERY_DBUS_TIMEOUT_MS", "100")
+            .env("OCD_TEST_LAN_INTERFACES_FILE", &self.lan_file);
         if let Some(address) = &self.bus_address {
             cmd.env("OCD_TEST_AVAHI_BUS_ADDRESS", address);
         }
@@ -259,8 +272,21 @@ impl DiscoveryDaemon {
     }
 
     fn start_console(&self) {
-        let response = self.admin("POST", "/consoles/1/start", None);
+        self.start_console_at(1);
+    }
+
+    fn start_console_at(&self, console: u32) {
+        let response = self.admin("POST", &format!("/consoles/{console}/start"), None);
         assert_eq!(response.status, 200, "start console: {}", response.body);
+    }
+
+    fn stop_console_at(&self, console: u32) {
+        let response = self.admin("POST", &format!("/consoles/{console}/stop"), None);
+        assert_eq!(response.status, 200, "stop console: {}", response.body);
+    }
+
+    fn set_lan(&self, spec: &str) {
+        fs::write(&self.lan_file, spec).unwrap();
     }
 
     fn discovery(&self) -> Value {
@@ -621,4 +647,222 @@ fn discovery_omits_slot_api_and_preserves_existing_fields() {
     assert!(!slot.body.contains("discovery"), "{}", slot.body);
     assert!(!slot.body.contains("Avahi"), "{}", slot.body);
     assert!(daemon.library.is_dir());
+}
+
+#[test]
+fn discovery_announces_two_consoles_with_the_same_name_and_stops_each_independently() {
+    let bus = PrivateBus::start();
+    let fake = FakeAvahi::start(&bus);
+    let mut daemon = DiscoveryDaemon::with_consoles(&[(1, "TV"), (2, "TV")], true).with_bus(&bus);
+    daemon.start();
+    daemon.start_console_at(1);
+    daemon.wait_discovery("console 1 announced as TV", |discovery| {
+        discovery["state"] == "announced"
+            && discovery["consoles"][0]["console"] == 1
+            && discovery["consoles"][0]["announced_name"] == "TV"
+    });
+    daemon.start_console_at(2);
+    wait_until("both consoles announced", || fake.services().len() == 4);
+    let services = fake.services();
+    let mut names: Vec<(String, u16)> = services
+        .iter()
+        .map(|service| (service.name.clone(), service.port))
+        .collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(
+        names,
+        vec![("TV".to_string(), 28989), ("TV #2".to_string(), 29089)]
+    );
+    daemon.wait_discovery("both consoles announced with distinct names", |discovery| {
+        discovery["state"] == "announced"
+            && discovery["consoles"].as_array().is_some_and(|entries| {
+                entries.len() == 2
+                    && entries[0]["console"] == 1
+                    && entries[0]["announced_name"] == "TV"
+                    && entries[1]["console"] == 2
+                    && entries[1]["announced_name"] == "TV #2"
+            })
+    });
+    let out = daemon.cli(&["status"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("discovery_console\t1\tTV\tannounced\tTV"),
+        "{text}"
+    );
+    assert!(
+        text.contains("discovery_console\t2\tTV\tannounced\tTV #2"),
+        "{text}"
+    );
+
+    let freed_before = fake.free_count();
+    daemon.stop_console_at(1);
+    wait_until("console 1 service withdrawn", || {
+        let services = fake.services();
+        services.len() == 2
+            && services
+                .iter()
+                .all(|service| service.name == "TV #2" && service.port == 29089)
+    });
+    assert!(
+        fake.free_count() > freed_before,
+        "stopped console group was not freed"
+    );
+    daemon.wait_discovery("console 1 no longer listed", |discovery| {
+        discovery["consoles"].as_array().is_some_and(|entries| {
+            entries.len() == 1
+                && entries[0]["console"] == 2
+                && entries[0]["announced_name"] == "TV #2"
+        })
+    });
+
+    daemon.stop_console_at(2);
+    wait_until("all services withdrawn", || fake.services().is_empty());
+    daemon.wait_discovery("discovery idle", |discovery| discovery["state"] == "idle");
+}
+
+#[test]
+fn discovery_bounds_retries_under_a_persistent_error_and_isolates_other_consoles() {
+    let bus = PrivateBus::start();
+    let fake = FakeAvahi::start(&bus);
+    // One console uses 3 objects (group + two interfaces); console 2 can
+    // create its group but not add a service while the limit stays at 4.
+    fake.set_object_limit(4);
+    let mut daemon = DiscoveryDaemon::with_consoles(&[(1, "TV"), (2, "TV")], true).with_bus(&bus);
+    daemon.start();
+    daemon.start_console_at(1);
+    wait_until("first console announced", || fake.services().len() == 2);
+    daemon.start_console_at(2);
+    daemon.wait_discovery("console 2 reports an error", |discovery| {
+        discovery["consoles"].as_array().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry["console"] == 2 && entry["state"] == "error")
+        })
+    });
+    let calls_at_error = fake.entry_group_calls();
+    let freed_at_error = fake.free_count();
+    std::thread::sleep(Duration::from_millis(350));
+    let retry_delta = fake.entry_group_calls() - calls_at_error;
+    assert!(
+        retry_delta <= 8,
+        "persistent error retried without bounded backoff: {retry_delta} calls in 350 ms"
+    );
+    assert!(
+        fake.free_count() > freed_at_error,
+        "failed console groups were dropped without Free"
+    );
+    assert_eq!(
+        fake.active_groups(),
+        1,
+        "failed retries leaked entry groups"
+    );
+    let services = fake.services();
+    assert_eq!(
+        services.len(),
+        2,
+        "other console was affected: {services:?}"
+    );
+    assert!(services
+        .iter()
+        .all(|service| service.name == "TV" && service.port == 28989));
+    daemon.wait_discovery("mixed discovery state is truthful", |discovery| {
+        discovery["state"] == "partial"
+            && discovery["consoles"].as_array().is_some_and(|entries| {
+                entries.len() == 2
+                    && entries[0]["state"] == "announced"
+                    && entries[1]["state"] == "error"
+            })
+    });
+
+    fake.set_object_limit(64);
+    wait_until("console 2 announced after the error clears", || {
+        fake.services().len() == 4
+    });
+    daemon.wait_discovery("both consoles announced after recovery", |discovery| {
+        discovery["state"] == "announced"
+            && discovery["consoles"].as_array().is_some_and(|entries| {
+                entries.len() == 2
+                    && entries[0]["announced_name"] == "TV"
+                    && entries[1]["announced_name"] == "TV #2"
+            })
+    });
+}
+
+#[test]
+fn discovery_recovers_after_a_hanging_avahi_and_reports_running_consoles() {
+    let bus = PrivateBus::start();
+    let fake = FakeAvahi::start(&bus);
+    fake.set_hang(true);
+    let mut daemon = DiscoveryDaemon::new(DEFAULT_CONSOLE_NAME, true).with_bus(&bus);
+    daemon.start();
+    daemon.start_console();
+    daemon.wait_discovery("running console reported while Avahi hangs", |discovery| {
+        discovery["state"] == "unavailable"
+            && discovery["consoles"].as_array().is_some_and(|entries| {
+                entries.len() == 1
+                    && entries[0]["console"] == 1
+                    && entries[0]["name"] == DEFAULT_CONSOLE_NAME
+            })
+            && discovery["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("timed out") || reason.contains("Avahi"))
+    });
+    let consoles = daemon.admin("GET", "/consoles", None).json();
+    assert_eq!(consoles["consoles"][0]["running"], true);
+    let out = daemon.cli(&["status"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(!text.contains("discovery\tidle"), "{text}");
+    assert!(
+        text.contains(&format!("discovery_console\t1\t{DEFAULT_CONSOLE_NAME}")),
+        "{text}"
+    );
+
+    fake.set_hang(false);
+    wait_until("console announced after Avahi answers again", || {
+        fake.services().len() == 2
+    });
+    expect_single_service(&fake, DEFAULT_CONSOLE_NAME, 28989);
+    daemon.wait_discovery("announced after recovery", |discovery| {
+        discovery["state"] == "announced"
+            && discovery["consoles"][0]["announced_name"] == DEFAULT_CONSOLE_NAME
+    });
+}
+
+#[test]
+fn discovery_withdraws_a_stopped_console_even_without_lan_interfaces() {
+    let bus = PrivateBus::start();
+    let fake = FakeAvahi::start(&bus);
+    let mut daemon = DiscoveryDaemon::with_consoles(&[(1, DEFAULT_CONSOLE_NAME), (2, "TV")], true)
+        .with_bus(&bus);
+    daemon.start();
+    daemon.start_console_at(1);
+    daemon.start_console_at(2);
+    wait_until("both consoles announced", || fake.services().len() == 4);
+
+    daemon.set_lan("none");
+    daemon.wait_discovery("no LAN interface reported", |discovery| {
+        discovery["state"] == "unavailable"
+            && discovery["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("LAN"))
+    });
+    daemon.stop_console_at(1);
+    wait_until("stopped console withdrawn without LAN", || {
+        let services = fake.services();
+        services.len() == 2 && services.iter().all(|service| service.port == 29089)
+    });
+    daemon.wait_discovery("only running console listed without LAN", |discovery| {
+        discovery["consoles"]
+            .as_array()
+            .is_some_and(|entries| entries.len() == 1 && entries[0]["console"] == 2)
+    });
+
+    daemon.stop_console_at(2);
+    wait_until("remaining console withdrawn", || fake.services().is_empty());
+    daemon.wait_discovery("discovery idle after both stop", |discovery| {
+        discovery["state"] == "idle"
+    });
 }

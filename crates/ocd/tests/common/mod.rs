@@ -566,31 +566,44 @@ pub struct FakeServiceCall {
     pub txt: Vec<Vec<u8>>,
 }
 
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.Avahi")]
+enum FakeAvahiError {
+    CollisionError(String),
+    TooManyObjectsError(String),
+    Failed(String),
+}
+
 #[derive(Default)]
 struct FakeGroupData {
     owner: Option<String>,
+    active: bool,
     services: Vec<FakeServiceCall>,
     committed: Vec<FakeServiceCall>,
     state: i32,
-    commit_calls: usize,
-    reset_calls: usize,
-    free_calls: usize,
 }
 
 #[derive(Default)]
 struct FakeAvahiState {
     groups: std::collections::BTreeMap<String, FakeGroupData>,
-    next_group: usize,
     groups_created: usize,
+    entry_group_calls: usize,
+    add_service_calls: usize,
+    commit_calls: usize,
+    reset_calls: usize,
+    free_calls: usize,
     alternative_calls: Vec<String>,
     force_collision_once: bool,
+    object_limit: Option<usize>,
+    hang: bool,
 }
 
 impl FakeAvahiState {
     fn remove_groups_owned_by(&mut self, owner: &str) {
         for group in self.groups.values_mut() {
-            if group.owner.as_deref() == Some(owner) {
+            if group.active && group.owner.as_deref() == Some(owner) {
                 group.owner = None;
+                group.active = false;
                 group.services.clear();
                 group.committed.clear();
                 group.state = 0;
@@ -601,7 +614,7 @@ impl FakeAvahiState {
     fn established_services(&self) -> Vec<FakeServiceCall> {
         let mut calls = Vec::new();
         for group in self.groups.values() {
-            if group.state == 2 {
+            if group.active && group.state == 2 {
                 calls.extend(group.committed.iter().cloned());
             }
         }
@@ -611,9 +624,36 @@ impl FakeAvahiState {
     fn all_added_services(&self) -> Vec<FakeServiceCall> {
         let mut calls = Vec::new();
         for group in self.groups.values() {
-            calls.extend(group.services.iter().cloned());
+            if group.active {
+                calls.extend(group.services.iter().cloned());
+            }
         }
         calls
+    }
+
+    fn active_client_objects(&self, owner: &str) -> usize {
+        self.groups
+            .values()
+            .filter(|group| group.active && group.owner.as_deref() == Some(owner))
+            .map(|group| 1 + group.services.len())
+            .sum()
+    }
+
+    fn object_limit(&self) -> usize {
+        self.object_limit.unwrap_or(64)
+    }
+}
+
+async fn wait_while_hanging(state: &Arc<Mutex<FakeAvahiState>>) {
+    loop {
+        let hanging = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .hang;
+        if !hanging {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
 
@@ -624,43 +664,62 @@ struct FakeAvahiServer {
 
 #[zbus::interface(name = "org.freedesktop.Avahi.Server")]
 impl FakeAvahiServer {
-    fn entry_group_new(
+    async fn entry_group_new(
         &self,
         #[zbus(header)] header: zbus::message::Header<'_>,
-    ) -> zbus::fdo::Result<zbus::zvariant::OwnedObjectPath> {
+    ) -> Result<zbus::zvariant::OwnedObjectPath, FakeAvahiError> {
+        wait_while_hanging(&self.state).await;
         let owner = header.sender().map(|sender| sender.to_string());
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.next_group += 1;
-        if state.next_group > 64 {
-            return Err(zbus::fdo::Error::Failed(
+        state.entry_group_calls += 1;
+        if let Some(owner) = owner.as_deref() {
+            if state.active_client_objects(owner) + 1 > state.object_limit() {
+                return Err(FakeAvahiError::TooManyObjectsError(
+                    "entry group limit exceeded".to_string(),
+                ));
+            }
+        }
+        let mut chosen = None;
+        for index in 1..=64 {
+            let path = format!("/EntryGroup/{index}");
+            if !state.groups.get(&path).is_some_and(|group| group.active) {
+                chosen = Some(path);
+                break;
+            }
+        }
+        let Some(path) = chosen else {
+            return Err(FakeAvahiError::TooManyObjectsError(
                 "fake Avahi entry group pool exhausted".to_string(),
             ));
-        }
-        let path = format!("/EntryGroup/{}", state.next_group);
+        };
         state.groups_created += 1;
         state.groups.insert(
             path.clone(),
             FakeGroupData {
                 owner,
+                active: true,
                 ..FakeGroupData::default()
             },
         );
         zbus::zvariant::OwnedObjectPath::try_from(path)
-            .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
+            .map_err(|err| FakeAvahiError::Failed(err.to_string()))
     }
 
-    fn get_state(&self) -> i32 {
+    async fn get_state(&self) -> i32 {
+        wait_while_hanging(&self.state).await;
         2
     }
 
-    fn get_version_string(&self) -> String {
+    async fn get_version_string(&self) -> String {
+        wait_while_hanging(&self.state).await;
         "fake-avahi".to_string()
     }
 
-    fn get_alternative_service_name(&self, name: String) -> String {
+    async fn get_alternative_service_name(&self, name: String) -> String {
+        wait_while_hanging(&self.state).await;
         let mut state = self
             .state
             .lock()
@@ -687,7 +746,7 @@ impl FakeEntryGroup {
         conn: &zbus::Connection,
         state: i32,
         error: &str,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), FakeAvahiError> {
         conn.emit_signal(
             None::<&str>,
             self.path.as_str(),
@@ -696,13 +755,13 @@ impl FakeEntryGroup {
             &(state, error),
         )
         .await
-        .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
+        .map_err(|err| FakeAvahiError::Failed(err.to_string()))
     }
 }
 
 #[zbus::interface(name = "org.freedesktop.Avahi.EntryGroup")]
 impl FakeEntryGroup {
-    fn add_service(
+    async fn add_service(
         &self,
         interface: i32,
         protocol: i32,
@@ -713,15 +772,16 @@ impl FakeEntryGroup {
         host: String,
         port: u16,
         txt: Vec<Vec<u8>>,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), FakeAvahiError> {
+        wait_while_hanging(&self.state).await;
         if name.is_empty() || name.len() > 63 {
-            return Err(zbus::fdo::Error::InvalidArgs(format!(
+            return Err(FakeAvahiError::Failed(format!(
                 "invalid service name length: {}",
                 name.len()
             )));
         }
         if kind != "_nvstream._tcp" {
-            return Err(zbus::fdo::Error::InvalidArgs(format!(
+            return Err(FakeAvahiError::Failed(format!(
                 "unexpected service type: {kind}"
             )));
         }
@@ -729,10 +789,35 @@ impl FakeEntryGroup {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.add_service_calls += 1;
+        let active_group = state.groups.get(&self.path).filter(|group| group.active);
+        let Some(group) = active_group else {
+            return Err(FakeAvahiError::Failed("entry group was freed".to_string()));
+        };
+        let owner = group.owner.clone().unwrap_or_default();
+        if state.active_client_objects(&owner) + 1 > state.object_limit() {
+            return Err(FakeAvahiError::TooManyObjectsError(
+                "object limit exceeded".to_string(),
+            ));
+        }
+        let conflict = state.groups.iter().any(|(path, group)| {
+            path != &self.path
+                && group.active
+                && (group.state == 1 || group.state == 2)
+                && group
+                    .committed
+                    .iter()
+                    .any(|existing| existing.name == name && existing.kind == kind)
+        });
+        if conflict {
+            return Err(FakeAvahiError::CollisionError(format!(
+                "name \"{name}\" is already held"
+            )));
+        }
         let group = state
             .groups
             .get_mut(&self.path)
-            .ok_or_else(|| zbus::fdo::Error::Failed("entry group was freed".to_string()))?;
+            .expect("active group exists");
         group.services.push(FakeServiceCall {
             interface,
             protocol,
@@ -747,46 +832,50 @@ impl FakeEntryGroup {
         Ok(())
     }
 
-    async fn commit(&self, #[zbus(connection)] conn: &zbus::Connection) -> zbus::fdo::Result<()> {
+    async fn commit(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> Result<(), FakeAvahiError> {
+        wait_while_hanging(&self.state).await;
         let emissions: Vec<(i32, &'static str)> = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.commit_calls += 1;
             let forced_collision = state.force_collision_once;
             if forced_collision {
                 state.force_collision_once = false;
             }
-            let services = state
-                .groups
-                .get(&self.path)
-                .map(|group| group.services.clone())
-                .ok_or_else(|| zbus::fdo::Error::Failed("entry group was freed".to_string()))?;
+            let services = match state.groups.get(&self.path) {
+                Some(group) if group.active => group.services.clone(),
+                _ => return Err(FakeAvahiError::Failed("entry group was freed".to_string())),
+            };
             if services.is_empty() {
-                return Err(zbus::fdo::Error::InvalidArgs(
+                return Err(FakeAvahiError::Failed(
                     "cannot commit an empty entry group".to_string(),
                 ));
             }
-            let conflict = state.groups.iter().any(|(path, group)| {
-                path != &self.path
-                    && (group.state == 1 || group.state == 2)
-                    && group.committed.iter().any(|existing| {
-                        services.iter().any(|service| {
-                            existing.name == service.name && existing.kind == service.kind
+            let conflict = forced_collision
+                || state.groups.iter().any(|(path, group)| {
+                    path != &self.path
+                        && group.active
+                        && (group.state == 1 || group.state == 2)
+                        && group.committed.iter().any(|existing| {
+                            services.iter().any(|service| {
+                                existing.name == service.name && existing.kind == service.kind
+                            })
                         })
-                    })
-            });
+                });
             let group = state.groups.get_mut(&self.path).expect("group exists");
-            group.commit_calls += 1;
-            if forced_collision || conflict {
+            if conflict {
                 group.state = 3;
                 group.committed.clear();
-                vec![(3, "name collision")]
-            } else {
-                group.committed = services;
-                group.state = 2;
-                vec![(1, ""), (2, "")]
+                return Err(FakeAvahiError::CollisionError("name collision".to_string()));
             }
+            group.committed = services;
+            group.state = 2;
+            vec![(1, ""), (2, "")]
         };
         for (state, error) in emissions {
             self.emit_state(conn, state, error).await?;
@@ -794,35 +883,46 @@ impl FakeEntryGroup {
         Ok(())
     }
 
-    fn reset(&self) -> zbus::fdo::Result<()> {
+    async fn reset(&self) -> Result<(), FakeAvahiError> {
+        wait_while_hanging(&self.state).await;
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(group) = state.groups.get_mut(&self.path) {
-            group.reset_calls += 1;
-            group.services.clear();
-            group.committed.clear();
-            group.state = 0;
+        state.reset_calls += 1;
+        let Some(group) = state.groups.get_mut(&self.path) else {
+            return Err(FakeAvahiError::Failed("entry group was freed".to_string()));
+        };
+        if !group.active {
+            return Err(FakeAvahiError::Failed("entry group was freed".to_string()));
         }
+        group.services.clear();
+        group.committed.clear();
+        group.state = 0;
         Ok(())
     }
 
-    fn free(&self) -> zbus::fdo::Result<()> {
+    async fn free(&self) -> Result<(), FakeAvahiError> {
+        wait_while_hanging(&self.state).await;
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.free_calls += 1;
         if let Some(group) = state.groups.get_mut(&self.path) {
-            group.free_calls += 1;
-            group.services.clear();
-            group.committed.clear();
-            group.state = 0;
+            if group.active {
+                group.active = false;
+                group.owner = None;
+                group.services.clear();
+                group.committed.clear();
+                group.state = 0;
+            }
         }
         Ok(())
     }
 
-    fn get_state(&self) -> i32 {
+    async fn get_state(&self) -> i32 {
+        wait_while_hanging(&self.state).await;
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -943,6 +1043,51 @@ impl FakeAvahi {
             .groups_created
     }
 
+    pub fn entry_group_calls(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry_group_calls
+    }
+
+    pub fn add_service_calls(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .add_service_calls
+    }
+
+    pub fn commit_calls(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .commit_calls
+    }
+
+    pub fn active_groups(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .groups
+            .values()
+            .filter(|group| group.active)
+            .count()
+    }
+
+    pub fn set_object_limit(&self, limit: usize) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .object_limit = Some(limit);
+    }
+
+    pub fn set_hang(&self, hang: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .hang = hang;
+    }
+
     pub fn alternative_calls(&self) -> Vec<String> {
         self.state
             .lock()
@@ -962,20 +1107,14 @@ impl FakeAvahi {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .groups
-            .values()
-            .map(|group| group.reset_calls)
-            .sum()
+            .reset_calls
     }
 
     pub fn free_count(&self) -> usize {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .groups
-            .values()
-            .map(|group| group.free_calls)
-            .sum()
+            .free_calls
     }
 }
 

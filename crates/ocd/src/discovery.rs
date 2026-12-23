@@ -29,6 +29,7 @@ const AVAHI_ENTRY_GROUP_ESTABLISHED: i32 = 2;
 const AVAHI_ENTRY_GROUP_COLLISION: i32 = 3;
 const AVAHI_ENTRY_GROUP_FAILURE: i32 = 4;
 const MAX_NAME_COLLISIONS: u32 = 8;
+const EVENT_QUEUE_CAPACITY: usize = 64;
 
 #[zbus::proxy(
     interface = "org.freedesktop.Avahi.Server",
@@ -174,10 +175,6 @@ fn max_backoff(initial: Duration) -> Duration {
     initial.max(Duration::from_secs(30))
 }
 
-fn blocked_retry() -> Duration {
-    initial_backoff().max(Duration::from_secs(5))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
     console: u32,
@@ -196,7 +193,6 @@ struct GroupSignature {
 enum GroupPhase {
     Announcing,
     Announced,
-    Error,
 }
 
 impl GroupPhase {
@@ -204,7 +200,6 @@ impl GroupPhase {
         match self {
             Self::Announcing => "announcing",
             Self::Announced => "announced",
-            Self::Error => "error",
         }
     }
 }
@@ -222,11 +217,18 @@ struct PublishedGroup {
     watcher: JoinHandle<()>,
 }
 
-impl PublishedGroup {
-    async fn withdraw(&mut self, conn: &zbus::Connection) {
+impl Drop for PublishedGroup {
+    fn drop(&mut self) {
         self.watcher.abort();
-        if let Ok(proxy) = entry_group_proxy(conn, self.group_path.as_str()).await {
-            let _ = proxy.free().await;
+    }
+}
+
+impl PublishedGroup {
+    async fn withdraw(&mut self, conn: &zbus::Connection) -> bool {
+        self.watcher.abort();
+        match entry_group_proxy(conn, self.group_path.as_str()).await {
+            Ok(proxy) => bounded("Avahi Free", proxy.free()).await.is_ok(),
+            Err(_) => false,
         }
     }
 }
@@ -241,20 +243,47 @@ struct Bus {
     groups: BTreeMap<u32, PublishedGroup>,
 }
 
-impl Bus {
-    async fn withdraw_all(&mut self) {
-        for (_, mut group) in std::mem::take(&mut self.groups) {
-            group.withdraw(&self.conn).await;
-        }
-        for watcher in self.watchers.drain(..) {
+impl Drop for Bus {
+    fn drop(&mut self) {
+        for watcher in &self.watchers {
             watcher.abort();
         }
     }
+}
 
-    fn clear_groups_without_calls(&mut self) {
-        for (_, group) in std::mem::take(&mut self.groups) {
-            group.watcher.abort();
+impl Bus {
+    async fn withdraw_groups(&mut self) -> bool {
+        let mut all_freed = true;
+        for (_, mut group) in std::mem::take(&mut self.groups) {
+            if !group.withdraw(&self.conn).await {
+                all_freed = false;
+            }
         }
+        all_freed
+    }
+
+    async fn withdraw_console(&mut self, console: u32) -> bool {
+        match self.groups.remove(&console) {
+            Some(mut group) => group.withdraw(&self.conn).await,
+            None => true,
+        }
+    }
+
+    async fn withdraw_all(&mut self) -> bool {
+        let all_freed = self.withdraw_groups().await;
+        for watcher in self.watchers.drain(..) {
+            watcher.abort();
+        }
+        all_freed
+    }
+}
+
+fn close_bus(bus: &mut Option<Bus>) {
+    if let Some(mut active) = bus.take() {
+        for watcher in active.watchers.drain(..) {
+            watcher.abort();
+        }
+        active.groups.clear();
     }
 }
 
@@ -275,19 +304,83 @@ enum Event {
     },
 }
 
+fn dbus_timeout() -> Duration {
+    env_duration("OCD_DISCOVERY_DBUS_TIMEOUT_MS", 3000, 10)
+}
+
+#[derive(Debug)]
+enum CallError {
+    Timeout { what: &'static str, after: Duration },
+    Zbus(zbus::Error),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout { what, after } => {
+                write!(f, "{what} timed out after {} ms", after.as_millis())
+            }
+            Self::Zbus(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl CallError {
+    fn is_collision(&self) -> bool {
+        match self {
+            Self::Zbus(err) => is_collision_error(err),
+            Self::Timeout { .. } => false,
+        }
+    }
+
+    fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout { .. })
+    }
+}
+
+fn is_collision_error(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, detail, _) => {
+            let name = name.as_str();
+            name == "org.freedesktop.Avahi.CollisionError"
+                || name.ends_with(".CollisionError")
+                || detail
+                    .as_deref()
+                    .is_some_and(|text| text.to_ascii_lowercase().contains("collision"))
+        }
+        _ => err.to_string().to_ascii_lowercase().contains("collision"),
+    }
+}
+
+async fn bounded<T, Fut>(what: &'static str, fut: Fut) -> Result<T, CallError>
+where
+    Fut: std::future::Future<Output = zbus::Result<T>>,
+{
+    let limit = dbus_timeout();
+    match tokio::time::timeout(limit, fut).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(CallError::Zbus(err)),
+        Err(_) => Err(CallError::Timeout { what, after: limit }),
+    }
+}
+
+async fn server_proxy(conn: &zbus::Connection) -> Result<AvahiServerProxy<'_>, CallError> {
+    bounded("Avahi server proxy", AvahiServerProxy::new(conn)).await
+}
+
 async fn entry_group_proxy<'a>(
     conn: &'a zbus::Connection,
     path: &'a str,
-) -> zbus::Result<AvahiEntryGroupProxy<'a>> {
-    AvahiEntryGroupProxy::builder(conn)
-        .path(path)?
-        .build()
-        .await
+) -> Result<AvahiEntryGroupProxy<'a>, CallError> {
+    let builder = AvahiEntryGroupProxy::builder(conn)
+        .path(path)
+        .map_err(CallError::Zbus)?;
+    bounded("Avahi EntryGroup proxy", builder.build()).await
 }
 
 async fn connect_bus(
     session_id: u64,
-    tx: mpsc::UnboundedSender<Event>,
+    tx: mpsc::Sender<Event>,
 ) -> Result<(zbus::Connection, Vec<JoinHandle<()>>), String> {
     let builder = if let Some(address) = test_overrides::nonempty("OCD_TEST_AVAHI_BUS_ADDRESS") {
         let parsed: zbus::Address = address
@@ -299,30 +392,42 @@ async fn connect_bus(
         zbus::connection::Builder::system()
             .map_err(|err| format!("cannot connect to system D-Bus: {err}"))?
     };
-    let conn = builder
-        .build()
-        .await
-        .map_err(|err| format!("cannot connect to system D-Bus: {err}"))?;
+    let conn = match tokio::time::timeout(dbus_timeout(), builder.build()).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(err)) => return Err(format!("cannot connect to system D-Bus: {err}")),
+        Err(_) => {
+            return Err(format!(
+                "cannot connect to system D-Bus: timed out after {} ms",
+                dbus_timeout().as_millis()
+            ))
+        }
+    };
 
     let mut watchers = Vec::new();
     let closed_conn = conn.clone();
     let closed_tx = tx.clone();
     watchers.push(tokio::spawn(async move {
         closed_conn.closed().await;
-        let _ = closed_tx.send(Event::BusClosed {
-            session: session_id,
-        });
+        let _ = closed_tx
+            .send(Event::BusClosed {
+                session: session_id,
+            })
+            .await;
     }));
 
     let owner_conn = conn.clone();
     let owner_tx = tx;
     watchers.push(tokio::spawn(async move {
-        let Ok(proxy) = zbus::fdo::DBusProxy::new(&owner_conn).await else {
+        let Ok(Ok(proxy)) =
+            tokio::time::timeout(dbus_timeout(), zbus::fdo::DBusProxy::new(&owner_conn)).await
+        else {
             return;
         };
-        let Ok(mut stream) = proxy
-            .receive_name_owner_changed_with_args(&[(0, AVAHI_SERVICE)])
-            .await
+        let Ok(Ok(mut stream)) = tokio::time::timeout(
+            dbus_timeout(),
+            proxy.receive_name_owner_changed_with_args(&[(0, AVAHI_SERVICE)]),
+        )
+        .await
         else {
             return;
         };
@@ -336,6 +441,7 @@ async fn connect_bus(
                     session: session_id,
                     present,
                 })
+                .await
                 .is_err()
             {
                 break;
@@ -346,13 +452,12 @@ async fn connect_bus(
 }
 
 async fn check_avahi(conn: &zbus::Connection) -> Result<(), String> {
-    let server = AvahiServerProxy::new(conn)
+    let server = server_proxy(conn)
         .await
-        .map_err(|_| "Avahi is not available on the system bus".to_string())?;
-    let state = server
-        .get_state()
+        .map_err(|err| format!("Avahi is not available on the system bus: {err}"))?;
+    let state = bounded("Avahi GetState", server.get_state())
         .await
-        .map_err(|_| "Avahi is not available on the system bus".to_string())?;
+        .map_err(|err| format!("Avahi is not available on the system bus: {err}"))?;
     if state != AVAHI_SERVER_RUNNING {
         return Err("Avahi is not running on the system bus".to_string());
     }
@@ -380,28 +485,80 @@ async fn add_service_call(
         .await
 }
 
+async fn configure_group(
+    proxy: &AvahiEntryGroupProxy<'_>,
+    interface_indices: &[i32],
+    name: &str,
+    port: u16,
+) -> Result<(), CallError> {
+    for interface in interface_indices {
+        bounded(
+            "Avahi AddService",
+            add_service_call(proxy, *interface, name, port),
+        )
+        .await?;
+    }
+    bounded("Avahi Commit", proxy.commit()).await?;
+    Ok(())
+}
+
+struct CreateGroupError {
+    message: String,
+    reset_bus: bool,
+}
+
+impl CreateGroupError {
+    fn new(message: String, reset_bus: bool) -> Self {
+        Self { message, reset_bus }
+    }
+}
+
 async fn create_group(
     conn: &zbus::Connection,
     session_id: u64,
     console: u32,
     target: &Target,
     interfaces: &[LanInterface],
-    tx: &mpsc::UnboundedSender<Event>,
-) -> Result<PublishedGroup, String> {
-    let server = AvahiServerProxy::new(conn)
+    tx: &mpsc::Sender<Event>,
+) -> Result<PublishedGroup, CreateGroupError> {
+    let server = server_proxy(conn).await.map_err(|err| {
+        CreateGroupError::new(
+            format!("Avahi is not available on the system bus: {err}"),
+            false,
+        )
+    })?;
+    let path = bounded("Avahi EntryGroupNew", server.entry_group_new())
         .await
-        .map_err(|err| format!("Avahi is not available on the system bus: {err}"))?;
-    let path = server
-        .entry_group_new()
-        .await
-        .map_err(|err| format!("Avahi EntryGroupNew failed: {err}"))?;
-    let proxy = entry_group_proxy(conn, path.as_str())
-        .await
-        .map_err(|err| format!("Avahi EntryGroup proxy failed: {err}"))?;
-    let mut signals = proxy
-        .receive_state_changed()
-        .await
-        .map_err(|err| format!("Avahi StateChanged subscription failed: {err}"))?;
+        .map_err(|err| {
+            CreateGroupError::new(
+                format!("Avahi EntryGroupNew failed: {err}"),
+                err.is_timeout(),
+            )
+        })?;
+    let proxy = match entry_group_proxy(conn, path.as_str()).await {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            return Err(CreateGroupError::new(
+                format!("Avahi EntryGroup proxy failed: {err}"),
+                true,
+            ))
+        }
+    };
+    let mut signals = match bounded(
+        "Avahi StateChanged subscription",
+        proxy.receive_state_changed(),
+    )
+    .await
+    {
+        Ok(signals) => signals,
+        Err(err) => {
+            let freed = bounded("Avahi Free", proxy.free()).await.is_ok();
+            return Err(CreateGroupError::new(
+                format!("Avahi StateChanged subscription failed: {err}"),
+                !freed,
+            ));
+        }
+    };
     let path_text = path.as_str().to_string();
     let event_tx = tx.clone();
     let watcher = tokio::spawn(async move {
@@ -419,42 +576,70 @@ async fn create_group(
                     state,
                     error,
                 })
+                .await
                 .is_err()
             {
                 break;
             }
         }
     });
-    let effective_name = service_name(&target.name, console);
+    let mut effective_name = service_name(&target.name, console);
     let interface_indices: Vec<i32> = interfaces.iter().map(|iface| iface.index).collect();
-    for interface in &interface_indices {
-        if let Err(err) = add_service_call(&proxy, *interface, &effective_name, target.port).await {
-            watcher.abort();
-            let _ = proxy.free().await;
-            return Err(format!("Avahi AddService failed: {err}"));
+    let mut collisions = 0u32;
+    loop {
+        match configure_group(&proxy, &interface_indices, &effective_name, target.port).await {
+            Ok(()) => {
+                return Ok(PublishedGroup {
+                    group_path: path,
+                    effective_name,
+                    announced_name: None,
+                    port: target.port,
+                    interface_indices,
+                    signature: GroupSignature {
+                        raw_name: target.name.clone(),
+                        port: target.port,
+                        interfaces: interfaces.iter().map(|iface| iface.index).collect(),
+                    },
+                    phase: GroupPhase::Announcing,
+                    reason: None,
+                    attempts: collisions,
+                    watcher,
+                });
+            }
+            Err(err) if err.is_collision() => {
+                collisions += 1;
+                if collisions > MAX_NAME_COLLISIONS {
+                    watcher.abort();
+                    let freed = bounded("Avahi Free", proxy.free()).await.is_ok();
+                    return Err(CreateGroupError::new(
+                        format!("Avahi name collision limit reached for \"{effective_name}\""),
+                        !freed,
+                    ));
+                }
+                if let Err(reset_err) = bounded("Avahi Reset", proxy.reset()).await {
+                    watcher.abort();
+                    let freed = bounded("Avahi Free", proxy.free()).await.is_ok();
+                    return Err(CreateGroupError::new(
+                        format!("Avahi collision reset failed: {reset_err}"),
+                        !freed,
+                    ));
+                }
+                let alternative = match server.get_alternative_service_name(&effective_name).await {
+                    Ok(name) => name,
+                    Err(_) => alternative_name_fallback(&effective_name, collisions),
+                };
+                effective_name = fit_service_name(&alternative, console);
+            }
+            Err(err) => {
+                watcher.abort();
+                let freed = bounded("Avahi Free", proxy.free()).await.is_ok();
+                return Err(CreateGroupError::new(
+                    format!("Avahi announce failed for \"{effective_name}\": {err}"),
+                    !freed,
+                ));
+            }
         }
     }
-    if let Err(err) = proxy.commit().await {
-        watcher.abort();
-        let _ = proxy.free().await;
-        return Err(format!("Avahi Commit failed: {err}"));
-    }
-    Ok(PublishedGroup {
-        group_path: path,
-        effective_name: effective_name.clone(),
-        announced_name: None,
-        port: target.port,
-        interface_indices,
-        signature: GroupSignature {
-            raw_name: target.name.clone(),
-            port: target.port,
-            interfaces: interfaces.iter().map(|iface| iface.index).collect(),
-        },
-        phase: GroupPhase::Announcing,
-        reason: None,
-        attempts: 0,
-        watcher,
-    })
 }
 
 /// DNS-SD instance names are limited to 63 UTF-8 bytes. The configured console
@@ -729,23 +914,33 @@ fn read_default_route_interface() -> Option<String> {
     best.map(|(_, name)| name)
 }
 
-fn scan_lan_interfaces() -> Vec<LanInterface> {
-    #[cfg(debug_assertions)]
-    if let Some(spec) = test_overrides::var("OCD_TEST_LAN_INTERFACES") {
-        let trimmed = spec.trim();
-        if trimmed.is_empty() || trimmed == "none" {
-            return Vec::new();
-        }
-        let mut seen = BTreeSet::new();
-        let mut interfaces = Vec::new();
-        for part in trimmed.split(',') {
-            if let Ok(index) = part.trim().parse::<i32>() {
-                if index > 0 && seen.insert(index) {
-                    interfaces.push(LanInterface { index });
-                }
+#[cfg(debug_assertions)]
+fn parse_interface_spec(spec: &str) -> Vec<LanInterface> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed == "none" {
+        return Vec::new();
+    }
+    let mut seen = BTreeSet::new();
+    let mut interfaces = Vec::new();
+    for part in trimmed.split(',') {
+        if let Ok(index) = part.trim().parse::<i32>() {
+            if index > 0 && seen.insert(index) {
+                interfaces.push(LanInterface { index });
             }
         }
-        return interfaces;
+    }
+    interfaces
+}
+
+fn scan_lan_interfaces() -> Vec<LanInterface> {
+    #[cfg(debug_assertions)]
+    if let Some(path) = test_overrides::path("OCD_TEST_LAN_INTERFACES_FILE") {
+        let spec = std::fs::read_to_string(path).unwrap_or_default();
+        return parse_interface_spec(&spec);
+    }
+    #[cfg(debug_assertions)]
+    if let Some(spec) = test_overrides::var("OCD_TEST_LAN_INTERFACES") {
+        return parse_interface_spec(&spec);
     }
     let mut raw: Vec<RawIface> = Vec::new();
     unsafe {
@@ -815,6 +1010,7 @@ fn build_snapshot(
     targets: &BTreeMap<u32, Target>,
     interfaces: &[LanInterface],
     connect_error: Option<&str>,
+    failures: &BTreeMap<u32, String>,
 ) -> DiscoverySnapshot {
     if !enabled {
         return DiscoverySnapshot {
@@ -877,6 +1073,16 @@ fn build_snapshot(
                 announced_name: group.announced_name.clone(),
                 state: group.phase.label().to_string(),
                 reason: group.reason.clone().or_else(|| unavailable_reason.clone()),
+            });
+        } else if let Some(failure) = failures.get(console) {
+            all_announced = false;
+            consoles.push(ConsoleDiscovery {
+                console: *console,
+                name: target.name.clone(),
+                port: target.port,
+                announced_name: None,
+                state: "error".to_string(),
+                reason: Some(failure.clone()),
             });
         } else {
             all_announced = false;
@@ -945,12 +1151,33 @@ fn log_state(snapshot: &DiscoverySnapshot, last_unavailable: &mut Option<String>
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RetryState {
+    next_attempt: Instant,
+    backoff: Duration,
+}
+
+fn schedule_retry(retries: &mut BTreeMap<u32, RetryState>, console: u32, now: Instant) {
+    let delay = retries
+        .get(&console)
+        .map(|state| state.backoff)
+        .unwrap_or_else(initial_backoff);
+    let next_backoff = (delay * 2).min(max_backoff(initial_backoff()));
+    retries.insert(
+        console,
+        RetryState {
+            next_attempt: now + delay,
+            backoff: next_backoff,
+        },
+    );
+}
+
 pub async fn run(
     discovery: Arc<Discovery>,
     orchestrator: Arc<Orchestrator>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
+    let (tx, mut rx) = mpsc::channel::<Event>(EVENT_QUEUE_CAPACITY);
     let mut bus: Option<Bus> = None;
     let mut session_counter: u64 = 0;
     let mut connect_error: Option<String> = None;
@@ -959,13 +1186,14 @@ pub async fn run(
     let mut avahi_backoff = initial_backoff();
     let mut next_avahi_attempt = Instant::now();
     let mut next_tick = Instant::now() + tick_interval();
-    let mut blocked_until: BTreeMap<u32, Instant> = BTreeMap::new();
+    let mut retries: BTreeMap<u32, RetryState> = BTreeMap::new();
+    let mut failures: BTreeMap<u32, String> = BTreeMap::new();
     let mut last_unavailable: Option<String> = None;
 
     loop {
         if *shutdown.borrow() {
             if let Some(mut active) = bus.take() {
-                active.withdraw_all().await;
+                let _ = active.withdraw_all().await;
             }
             return;
         }
@@ -976,19 +1204,22 @@ pub async fn run(
             Vec::new()
         };
         let now = Instant::now();
+        let mut close_bus_now = false;
 
         if !enabled || targets.is_empty() {
             if let Some(mut active) = bus.take() {
-                active.withdraw_all().await;
+                let _ = active.withdraw_all().await;
             }
             connect_error = None;
             connect_backoff = initial_backoff();
             next_connect_attempt = now;
             avahi_backoff = initial_backoff();
             next_avahi_attempt = now;
-            blocked_until.clear();
+            retries.clear();
+            failures.clear();
         } else {
-            blocked_until.retain(|_, deadline| *deadline > now);
+            retries.retain(|console, _| targets.contains_key(console));
+            failures.retain(|console, _| targets.contains_key(console));
             if bus.is_none() && now >= next_connect_attempt {
                 session_counter += 1;
                 match connect_bus(session_counter, tx.clone()).await {
@@ -1006,13 +1237,13 @@ pub async fn run(
                         });
                         connect_error = None;
                         connect_backoff = initial_backoff();
-                        next_connect_attempt = now;
+                        next_connect_attempt = Instant::now();
                         avahi_backoff = initial_backoff();
-                        next_avahi_attempt = now;
+                        next_avahi_attempt = Instant::now();
                     }
                     Err(err) => {
                         connect_error = Some(err);
-                        next_connect_attempt = now + connect_backoff;
+                        next_connect_attempt = Instant::now() + connect_backoff;
                         connect_backoff = (connect_backoff * 2).min(max_backoff(initial_backoff()));
                     }
                 }
@@ -1031,27 +1262,31 @@ pub async fn run(
                         }
                         Err(reason) => {
                             active.avahi_reason = Some(reason);
-                            next_avahi_attempt = Instant::now() + avahi_backoff;
+                            let delay = avahi_backoff;
+                            next_avahi_attempt = Instant::now() + delay;
                             avahi_backoff = (avahi_backoff * 2).min(max_backoff(initial_backoff()));
                         }
                     }
                 }
-                if active.avahi_present && !interfaces.is_empty() {
-                    let remove: Vec<u32> = active
-                        .groups
-                        .keys()
-                        .filter(|console| !targets.contains_key(console))
-                        .copied()
-                        .collect();
-                    for console in remove {
-                        if let Some(mut group) = active.groups.remove(&console) {
-                            group.withdraw(&active.conn).await;
-                        }
+                // A console that stopped is withdrawn immediately, even while
+                // no LAN interface exists or Avahi is unavailable.
+                let removed: Vec<u32> = active
+                    .groups
+                    .keys()
+                    .filter(|console| !targets.contains_key(console))
+                    .copied()
+                    .collect();
+                for console in removed {
+                    if !active.withdraw_console(console).await {
+                        close_bus_now = true;
+                        break;
                     }
+                }
+                if !close_bus_now && active.avahi_present && !interfaces.is_empty() {
                     for (console, target) in &targets {
-                        if blocked_until
+                        if retries
                             .get(console)
-                            .is_some_and(|deadline| Instant::now() < *deadline)
+                            .is_some_and(|state| Instant::now() < state.next_attempt)
                         {
                             continue;
                         }
@@ -1060,39 +1295,50 @@ pub async fn run(
                             port: target.port,
                             interfaces: interfaces.iter().map(|iface| iface.index).collect(),
                         };
-                        let needs_new = active
+                        if active
                             .groups
                             .get(console)
-                            .is_none_or(|group| group.signature != signature);
-                        if needs_new {
-                            if let Some(mut old) = active.groups.remove(console) {
-                                old.withdraw(&active.conn).await;
+                            .is_some_and(|group| group.signature == signature)
+                        {
+                            continue;
+                        }
+                        if active.groups.contains_key(console)
+                            && !active.withdraw_console(*console).await
+                        {
+                            close_bus_now = true;
+                            break;
+                        }
+                        match create_group(
+                            &active.conn,
+                            active.session_id,
+                            *console,
+                            target,
+                            &interfaces,
+                            &tx,
+                        )
+                        .await
+                        {
+                            Ok(group) => {
+                                active.groups.insert(*console, group);
+                                retries.remove(console);
+                                failures.remove(console);
                             }
-                            match create_group(
-                                &active.conn,
-                                active.session_id,
-                                *console,
-                                target,
-                                &interfaces,
-                                &tx,
-                            )
-                            .await
-                            {
-                                Ok(group) => {
-                                    active.groups.insert(*console, group);
-                                }
-                                Err(err) => {
-                                    active.avahi_present = false;
-                                    active.avahi_reason = Some(err);
-                                    active.clear_groups_without_calls();
-                                    avahi_backoff = initial_backoff();
-                                    next_avahi_attempt = Instant::now();
+                            Err(err) => {
+                                failures.insert(*console, err.message);
+                                schedule_retry(&mut retries, *console, Instant::now());
+                                if err.reset_bus {
+                                    close_bus_now = true;
                                     break;
                                 }
                             }
                         }
                     }
                 }
+            }
+            if close_bus_now {
+                close_bus(&mut bus);
+                connect_error = Some("discovery D-Bus connection was reset".to_string());
+                next_connect_attempt = Instant::now() + initial_backoff();
             }
         }
 
@@ -1102,6 +1348,7 @@ pub async fn run(
             &targets,
             &interfaces,
             connect_error.as_deref(),
+            &failures,
         );
         log_state(&snapshot, &mut last_unavailable);
         discovery.set_snapshot(snapshot);
@@ -1113,10 +1360,8 @@ pub async fn run(
             } else if !bus.as_ref().is_some_and(|active| active.avahi_present) {
                 deadline = deadline.min(next_avahi_attempt);
             }
-        }
-        if let Some(next_blocked) = blocked_until.values().min().copied() {
-            if next_blocked < deadline {
-                deadline = next_blocked.max(next_tick);
+            if let Some(next_retry) = retries.values().map(|state| state.next_attempt).min() {
+                deadline = deadline.min(next_retry);
             }
         }
 
@@ -1126,7 +1371,7 @@ pub async fn run(
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     if let Some(mut active) = bus.take() {
-                        active.withdraw_all().await;
+                        let _ = active.withdraw_all().await;
                     }
                     return;
                 }
@@ -1134,14 +1379,22 @@ pub async fn run(
             _ = discovery.wake.notified() => {}
             event = rx.recv() => {
                 if let Some(event) = event {
+                    let mut drop_bus = false;
                     handle_event(
                         event,
                         &mut bus,
                         &mut next_avahi_attempt,
                         &mut avahi_backoff,
-                        &mut blocked_until,
-                        &tx,
+                        &mut retries,
+                        &mut failures,
+                        &mut drop_bus,
                     ).await;
+                    if drop_bus {
+                        close_bus(&mut bus);
+                        connect_error =
+                            Some("Avahi is not available on the system bus".to_string());
+                        next_connect_attempt = Instant::now() + initial_backoff();
+                    }
                 }
             }
             _ = sleep => {
@@ -1158,8 +1411,9 @@ async fn handle_event(
     bus: &mut Option<Bus>,
     next_avahi_attempt: &mut Instant,
     avahi_backoff: &mut Duration,
-    blocked_until: &mut BTreeMap<u32, Instant>,
-    tx: &mpsc::UnboundedSender<Event>,
+    retries: &mut BTreeMap<u32, RetryState>,
+    failures: &mut BTreeMap<u32, String>,
+    drop_bus: &mut bool,
 ) {
     let Some(active) = bus.as_mut() else {
         return;
@@ -1167,7 +1421,7 @@ async fn handle_event(
     match event {
         Event::BusClosed { session } => {
             if session == active.session_id {
-                active.clear_groups_without_calls();
+                active.groups.clear();
                 for watcher in active.watchers.drain(..) {
                     watcher.abort();
                 }
@@ -1184,7 +1438,9 @@ async fn handle_event(
             } else {
                 active.avahi_present = false;
                 active.avahi_reason = Some("Avahi is not available on the system bus".to_string());
-                active.clear_groups_without_calls();
+                if !active.withdraw_groups().await {
+                    *drop_bus = true;
+                }
                 *next_avahi_attempt = Instant::now() + initial_backoff();
                 *avahi_backoff = initial_backoff();
             }
@@ -1199,35 +1455,51 @@ async fn handle_event(
             if session != active.session_id {
                 return;
             }
-            let Some(group) = active.groups.get_mut(&console) else {
-                return;
-            };
-            if group.group_path.as_str() != path {
+            let matches = active
+                .groups
+                .get(&console)
+                .is_some_and(|group| group.group_path.as_str() == path);
+            if !matches {
                 return;
             }
             match state {
                 AVAHI_ENTRY_GROUP_REGISTERING => {
-                    group.phase = GroupPhase::Announcing;
-                    group.reason = None;
+                    if let Some(group) = active.groups.get_mut(&console) {
+                        group.phase = GroupPhase::Announcing;
+                        group.reason = None;
+                    }
                 }
                 AVAHI_ENTRY_GROUP_ESTABLISHED => {
-                    group.phase = GroupPhase::Announced;
-                    group.announced_name = Some(group.effective_name.clone());
-                    group.reason = None;
+                    if let Some(group) = active.groups.get_mut(&console) {
+                        group.phase = GroupPhase::Announced;
+                        group.announced_name = Some(group.effective_name.clone());
+                        group.reason = None;
+                    }
                 }
                 AVAHI_ENTRY_GROUP_COLLISION => {
+                    let Some(mut group) = active.groups.remove(&console) else {
+                        return;
+                    };
                     group.attempts += 1;
                     if group.attempts > MAX_NAME_COLLISIONS {
-                        let mut failed = active.groups.remove(&console).expect("group exists");
-                        failed.withdraw(&active.conn).await;
-                        blocked_until.insert(console, Instant::now() + blocked_retry());
+                        let reason = format!(
+                            "Avahi name collision limit reached for \"{}\"",
+                            group.effective_name
+                        );
+                        if !group.withdraw(&active.conn).await {
+                            *drop_bus = true;
+                        }
+                        failures.insert(console, reason);
+                        schedule_retry(retries, console, Instant::now());
                         return;
                     }
-                    let alternative = match AvahiServerProxy::new(&active.conn).await {
-                        Ok(server) => server
-                            .get_alternative_service_name(&group.effective_name)
-                            .await
-                            .ok(),
+                    let alternative = match server_proxy(&active.conn).await {
+                        Ok(server) => bounded(
+                            "Avahi GetAlternativeServiceName",
+                            server.get_alternative_service_name(&group.effective_name),
+                        )
+                        .await
+                        .ok(),
                         Err(_) => None,
                     }
                     .unwrap_or_else(|| {
@@ -1237,50 +1509,61 @@ async fn handle_event(
                     let Ok(proxy) =
                         entry_group_proxy(&active.conn, group.group_path.as_str()).await
                     else {
-                        active.avahi_present = false;
-                        active.avahi_reason =
-                            Some("Avahi is not available on the system bus".to_string());
-                        active.clear_groups_without_calls();
+                        let reason = "Avahi EntryGroup proxy failed during collision retry";
+                        if !group.withdraw(&active.conn).await {
+                            *drop_bus = true;
+                        }
+                        failures.insert(console, reason.to_string());
+                        schedule_retry(retries, console, Instant::now());
                         return;
                     };
-                    if proxy.reset().await.is_err() {
-                        active.avahi_present = false;
-                        active.avahi_reason =
-                            Some("Avahi is not available on the system bus".to_string());
-                        active.clear_groups_without_calls();
+                    if let Err(err) = bounded("Avahi Reset", proxy.reset()).await {
+                        let reason = format!("Avahi collision reset failed: {err}");
+                        if !group.withdraw(&active.conn).await {
+                            *drop_bus = true;
+                        }
+                        failures.insert(console, reason);
+                        schedule_retry(retries, console, Instant::now());
                         return;
                     }
-                    let mut add_error = None;
-                    for interface in &group.interface_indices {
-                        if let Err(err) =
-                            add_service_call(&proxy, *interface, &alternative, group.port).await
-                        {
-                            add_error = Some(err);
-                            break;
+                    match configure_group(
+                        &proxy,
+                        &group.interface_indices,
+                        &alternative,
+                        group.port,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            group.effective_name = alternative;
+                            group.announced_name = None;
+                            group.phase = GroupPhase::Announcing;
+                            group.reason = None;
+                            active.groups.insert(console, group);
                         }
-                    }
-                    if add_error.is_none() {
-                        if let Err(err) = proxy.commit().await {
-                            add_error = Some(err);
+                        Err(err) => {
+                            let reason = format!("Avahi collision retry failed: {err}");
+                            if !group.withdraw(&active.conn).await {
+                                *drop_bus = true;
+                            }
+                            failures.insert(console, reason);
+                            schedule_retry(retries, console, Instant::now());
                         }
-                    }
-                    if let Some(err) = add_error {
-                        group.phase = GroupPhase::Error;
-                        group.reason = Some(format!("Avahi collision retry failed: {err}"));
-                    } else {
-                        group.effective_name = alternative;
-                        group.announced_name = None;
-                        group.phase = GroupPhase::Announcing;
-                        group.reason = None;
                     }
                 }
                 AVAHI_ENTRY_GROUP_FAILURE => {
-                    group.phase = GroupPhase::Error;
-                    group.reason = Some(format!("Avahi entry group failed: {error}"));
+                    let Some(mut group) = active.groups.remove(&console) else {
+                        return;
+                    };
+                    let reason = format!("Avahi entry group failed: {error}");
+                    if !group.withdraw(&active.conn).await {
+                        *drop_bus = true;
+                    }
+                    failures.insert(console, reason);
+                    schedule_retry(retries, console, Instant::now());
                 }
                 _ => {}
             }
-            let _ = tx;
         }
     }
 }
