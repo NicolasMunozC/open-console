@@ -25,6 +25,7 @@ fn test_config(profiles: &[&str], consoles: &[u32]) -> Config {
             })
             .collect(),
         library: Default::default(),
+        discovery: Default::default(),
     }
 }
 

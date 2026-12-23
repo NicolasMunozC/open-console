@@ -258,6 +258,7 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
         library: LibraryConfig {
             steamapps: Some(library.clone()),
         },
+        discovery: Default::default(),
     };
     let runtime_config = RuntimeConfig {
         podman: PathBuf::from("podman"),
@@ -805,6 +806,7 @@ fn real_podman_import_saves_then_pick_sees_imported_save_and_isolates_profiles()
         library: LibraryConfig {
             steamapps: Some(library.clone()),
         },
+        discovery: Default::default(),
     };
     let runtime_config = RuntimeConfig {
         podman: PathBuf::from("podman"),

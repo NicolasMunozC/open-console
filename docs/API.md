@@ -25,6 +25,7 @@ Contract for phase 1 (`ocd serve`, T5e2). The daemon speaks HTTP/1.1 with JSON o
 - A slow periodic safety pass remains: every 30 s by default for `Active` and running idle consoles, and faster with backoff for `Unknown` consoles (2 s doubling to 30 s). A vanished idle console stops showing as running and can be started again. Library change checks only read Steam manifests, at the 30 s pass and after a pick. State changes and library change warnings are published as events.
 - Container lifecycle reads both Podman `State.Running` and `State.Status` on rebuild, adoption, recheck, start, stop and failed-start cleanup. Only definitely ended states (`exited`, `dead`, `created` that never ran, or absence) count as stopped leftovers; `stopping`, `removing`, `paused`, `restarting`, `initialized` and any unknown/missing status are `Unknown`: profiles stay held, start refuses without removing the container, and recheck/events/backoff resolve the console once the container is gone. In particular, `podman stop` reports `Running=false`, `Status=stopping` while Steam is still closing, so a daemon restarted mid-stop cannot free the profile early. If no container is tracked yet, start and stop inspect by name and adopt a container carrying our labels (a late `podman run` after a restart).
 - Events publish the state when a reservation is taken (for example `starting` with the profile `in_use`) and again when it ends, whatever the outcome, so a subscriber that connects mid-pick receives the final correction. Library warnings are sent to a slot only for its own console.
+- LAN discovery is host-side: `ocd serve` publishes each running console whose Sunshine session is ready as `_nvstream._tcp` (console `name`, stored base `port`, empty TXT) through Avahi on the system D-Bus (`org.freedesktop.Avahi`) and withdraws it on stop, crash, removal or daemon exit; a restarted daemon re-announces running consoles. Nothing from Avahi or D-Bus is mounted into slots. Only up, non-loopback LAN interfaces with usable IPv4 are announced (physical Ethernet/Wi-Fi or its bridge/bond/VLAN; container bridges, loopback and VPN/tunnel interfaces excluded; default-route interface ordered first). Names over 63 UTF-8 bytes are truncated for the announced label; Avahi's alternative-name flow resolves collisions (the console's configured name is unchanged). A missing Avahi or system bus never blocks start/stop: discovery reports the reason, retries with backoff and logs one line per outage. `[discovery] enabled = false` disables it.
 - With a daemon running, the daemon is the only writer of `config.toml`: CLI config commands send the change to the daemon, which validates, writes atomically and applies it under one lock. A refused or interrupted CLI change never reaches the file; a client killed mid-request may still complete on the daemon. Before the first successful rebuild, additions are accepted and removals/changes are refused. Config reload validates the whole file and applies it atomically or rejects it leaving the current configuration untouched; external edits of the file followed by `POST /config/reload` still work. Added profiles and consoles appear; removing or changing a profile/console in use, or the library while any console uses it, is refused with `409 config_in_use`. While a console operation is in progress, additions are still accepted and removals/changes are refused with `409 config_in_use` (busy).
 
 ## Limits
@@ -93,13 +94,22 @@ Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `Orche
 ```
 
 - Game: `{"source":"steam","id":"332310","name":"LEGO Worlds","fully_installed":true}`. Games are identified by `source` + `id`; other sources fit later.
-- Status: `{"ready":true,"rebuild_error":null,"version":"0.1.0","recheck_interval_ms":30000}`.
+- Status: `{"ready":true,"rebuild_error":null,"version":"0.1.0","recheck_interval_ms":30000,"discovery":<discovery>}`. `discovery` is additive and admin-only (never present on a slot socket):
+
+```json
+{"enabled":true,"state":"announced","reason":null,"consoles":[
+  {"console":1,"name":"TV comedor","port":28989,"state":"announced",
+   "announced_name":"TV comedor","reason":null}
+]}
+```
+
+  Global discovery `state`: `disabled` (`[discovery] enabled = false`), `idle` (no running consoles), `unavailable` (reason, for example no Avahi/system bus or no LAN interface), `announcing`, `partial` or `announced`. Per-console `state`: `announcing`, `announced`, `error` or `unavailable`; `announced_name` is the effective DNS-SD name (may differ after an Avahi collision) and `reason` explains a non-announced entry.
 
 ## Admin API
 
 ### `GET /status`
 
-Available while rebuilding: `200` with `ready:false` and a `rebuild_error` string (other routes return `503 daemon_not_ready` until ready).
+Available while rebuilding: `200` with `ready:false` and a `rebuild_error` string (other routes return `503 daemon_not_ready` until ready). Includes the additive admin-only `discovery` object described under Common objects.
 
 ### `GET /profiles`
 

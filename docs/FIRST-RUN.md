@@ -19,9 +19,10 @@ What this test proves (specs covered: **S1**, **S2** partially, **S6**, **S8**,
   read-only into the console and the game files are read-only inside profiles.
 
 What this test does **not** cover yet: the in-console launcher (T6, so games are
-launched from the terminal here), the automatic firewall/mDNS helper (T8, so the
-ufw rules and the manual IP in Moonlight are step d/e), and the one-hour TV run
-(T7). Nothing here writes to the real Steam library
+launched from the terminal here), the automatic firewall helper (T8c, so the
+ufw rules are still step d; LAN discovery by `ocd` now works by itself and
+adding the console by IP stays as the fallback), and the one-hour TV run (T7).
+Nothing here writes to the real Steam library
 (`~/.local/share/Steam/steamapps`) and nothing runs the host's `steam`.
 
 Commands are run from the repository root unless said otherwise. `ocd` is
@@ -270,11 +271,17 @@ Expected: `started console 1` (up to ~30 s), then `ocd status` shows
 
 ```text
 console	1	Open Console 1	28989	running	idle
+discovery	announced
+discovery_console	1	Open Console 1	announced	Open Console 1
 ```
 
 and Podman lists `open-console-1 Up …`. `running idle` means the console is up
 and no profile is picked yet (the last column is the session state; it becomes
-`active` in step f).
+`active` in step f). `discovery announced` means the host's Avahi is publishing
+`Open Console 1` (`_nvstream._tcp`, port 28989) on the LAN through D-Bus; if it
+says `unavailable` the reason is printed on the same line (for example no
+Avahi daemon on the system bus, or `[discovery] enabled = false` in
+`config.toml`).
 
 If it fails, the message names the cause:
 
@@ -308,7 +315,13 @@ in as `slot` with that password.
 
 Pair Moonlight (phone or other client on the same LAN):
 
-1. Add the PC manually as `<PC LAN IP>:28989` (the base port; not 28990).
+1. Moonlight should list **`Open Console 1`** automatically on the LAN: `ocd`
+   on the PC publishes it through the host's Avahi over D-Bus, and nothing
+   from Avahi or D-Bus is mounted into the console. If it does not appear,
+   check that `ocd status` says `discovery	announced`, that the PC's Avahi
+   daemon is running and that the firewall allows mDNS (`5353/udp`) from the
+   LAN; then use the fallback: add the PC manually as `<PC LAN IP>:28989` (the
+   base port; not 28990).
 2. Moonlight shows a 4-digit PIN.
 3. On the PC, open **`https://127.0.0.1:28990/pin`** and enter the PIN. Open
    the PIN page *before* asking Moonlight for the PIN; if Moonlight closes on
@@ -318,10 +331,10 @@ Pair Moonlight (phone or other client on the same LAN):
    `Open Console`.
 
 Connect to the app. Expected: a stream of the console session — an empty dark
-desktop for now, because the in-session launcher is T6. The console has no mDNS
-until T8, so it will not appear automatically in Moonlight; adding it by IP and
-port is the documented path. `Failed to create client: Daemon not running` in
-the Sunshine log (no Avahi inside the console) is expected and harmless.
+desktop for now, because the in-session launcher is T6. `Failed to create
+client: Daemon not running` in the Sunshine log (no Avahi inside the console)
+is expected and harmless: discovery is published by `ocd` on the host, not by
+Sunshine in the slot.
 
 Keep the stream connected for the next step.
 

@@ -6,6 +6,7 @@ mod client;
 mod config;
 mod console;
 mod daemon;
+mod discovery;
 mod error;
 mod games;
 mod library;
@@ -22,8 +23,8 @@ pub use cli::{run_cli, USAGE};
 pub use config::{
     admin_socket_path_from_env, config_dir_from_env, config_path_from_env, data_dir_from_env,
     default_steamapps_dir_for_home, load_config, runtime_dir_from_env, serialize_config,
-    user_home_from_env, validate_profile_id, Config, Console, LibraryConfig, Profile,
-    CONFIG_DIR_NAME, CONFIG_FILE_NAME,
+    user_home_from_env, validate_profile_id, Config, Console, DiscoveryConfig, LibraryConfig,
+    Profile, CONFIG_DIR_NAME, CONFIG_FILE_NAME,
 };
 pub use console::{
     add_console, base_port, block_for_base, port_block_fits, remove_console, PortProbe,

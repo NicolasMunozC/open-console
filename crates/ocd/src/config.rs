@@ -20,6 +20,28 @@ pub struct Config {
     pub consoles: Vec<Console>,
     #[serde(skip_serializing_if = "LibraryConfig::is_empty")]
     pub library: LibraryConfig,
+    #[serde(skip_serializing_if = "DiscoveryConfig::is_default")]
+    pub discovery: DiscoveryConfig,
+}
+
+/// Optional `[discovery]` section. LAN discovery (Avahi/mDNS) is on by default;
+/// `enabled = false` opts out without affecting the running consoles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DiscoveryConfig {
+    pub enabled: bool,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl DiscoveryConfig {
+    pub fn is_default(&self) -> bool {
+        self.enabled
+    }
 }
 
 /// Optional `[library]` section. The Steam library is only ever mounted

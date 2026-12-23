@@ -1,11 +1,12 @@
 #![allow(dead_code)]
+#![allow(clippy::too_many_arguments)]
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -125,6 +126,13 @@ impl TestEnv {
         ]
     }
 
+    pub fn dead_bus_address(&self) -> String {
+        format!(
+            "unix:path={}",
+            self.temp.path().join("no-system-bus").display()
+        )
+    }
+
     fn inherited_path() -> OsString {
         std::env::var_os("PATH")
             .filter(|path| !path.is_empty())
@@ -137,6 +145,9 @@ impl TestEnv {
         cmd.env_clear();
         cmd.env("PATH", Self::inherited_path());
         cmd.env("USER", "tester");
+        let dead_bus = self.dead_bus_address();
+        cmd.env("DBUS_SYSTEM_BUS_ADDRESS", &dead_bus);
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", &dead_bus);
         for (key, value) in self.env_paths() {
             cmd.env(key, value);
         }
@@ -403,5 +414,506 @@ impl FakePodman {
             }
         }
         calls
+    }
+}
+
+/// A private D-Bus daemon in a temp directory. Never touches the real system
+/// bus or the host's Avahi.
+pub struct PrivateBus {
+    temp: TempDir,
+    pub address: String,
+    pid: i32,
+}
+
+impl PrivateBus {
+    pub fn start() -> Self {
+        let temp = TempDir::new();
+        let socket = temp.path().join("bus");
+        let address = format!("unix:path={}", socket.display());
+        let output = Command::new("dbus-daemon")
+            .args([
+                "--session",
+                &format!("--address={address}"),
+                "--fork",
+                "--nopidfile",
+                "--print-address=1",
+                "--print-pid=1",
+            ])
+            .output()
+            .expect("spawn private dbus-daemon");
+        assert!(
+            output.status.success(),
+            "dbus-daemon failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut pid = None;
+        let mut printed_address = None;
+        for line in stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            if line.starts_with("unix:") {
+                printed_address = Some(line.to_string());
+            } else if let Ok(value) = line.parse::<i32>() {
+                pid = Some(value);
+            }
+        }
+        let pid = pid.unwrap_or_else(|| panic!("dbus-daemon did not print a pid: {stdout:?}"));
+        let address = printed_address.unwrap_or(address);
+        Self { temp, address, pid }
+    }
+}
+
+impl Drop for PrivateBus {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(self.pid, libc::SIGTERM);
+        }
+        for _ in 0..100 {
+            if !Path::new(&format!("/proc/{}", self.pid)).exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        unsafe {
+            libc::kill(self.pid, libc::SIGKILL);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeServiceCall {
+    pub interface: i32,
+    pub protocol: i32,
+    pub flags: u32,
+    pub name: String,
+    pub kind: String,
+    pub domain: String,
+    pub host: String,
+    pub port: u16,
+    pub txt: Vec<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct FakeGroupData {
+    owner: Option<String>,
+    services: Vec<FakeServiceCall>,
+    committed: Vec<FakeServiceCall>,
+    state: i32,
+    commit_calls: usize,
+    reset_calls: usize,
+    free_calls: usize,
+}
+
+#[derive(Default)]
+struct FakeAvahiState {
+    groups: std::collections::BTreeMap<String, FakeGroupData>,
+    next_group: usize,
+    groups_created: usize,
+    alternative_calls: Vec<String>,
+    force_collision_once: bool,
+}
+
+impl FakeAvahiState {
+    fn remove_groups_owned_by(&mut self, owner: &str) {
+        for group in self.groups.values_mut() {
+            if group.owner.as_deref() == Some(owner) {
+                group.owner = None;
+                group.services.clear();
+                group.committed.clear();
+                group.state = 0;
+            }
+        }
+    }
+
+    fn established_services(&self) -> Vec<FakeServiceCall> {
+        let mut calls = Vec::new();
+        for group in self.groups.values() {
+            if group.state == 2 {
+                calls.extend(group.committed.iter().cloned());
+            }
+        }
+        calls
+    }
+
+    fn all_added_services(&self) -> Vec<FakeServiceCall> {
+        let mut calls = Vec::new();
+        for group in self.groups.values() {
+            calls.extend(group.services.iter().cloned());
+        }
+        calls
+    }
+}
+
+#[derive(Clone)]
+struct FakeAvahiServer {
+    state: Arc<Mutex<FakeAvahiState>>,
+}
+
+#[zbus::interface(name = "org.freedesktop.Avahi.Server")]
+impl FakeAvahiServer {
+    fn entry_group_new(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<zbus::zvariant::OwnedObjectPath> {
+        let owner = header.sender().map(|sender| sender.to_string());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.next_group += 1;
+        if state.next_group > 64 {
+            return Err(zbus::fdo::Error::Failed(
+                "fake Avahi entry group pool exhausted".to_string(),
+            ));
+        }
+        let path = format!("/EntryGroup/{}", state.next_group);
+        state.groups_created += 1;
+        state.groups.insert(
+            path.clone(),
+            FakeGroupData {
+                owner,
+                ..FakeGroupData::default()
+            },
+        );
+        zbus::zvariant::OwnedObjectPath::try_from(path)
+            .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
+    }
+
+    fn get_state(&self) -> i32 {
+        2
+    }
+
+    fn get_version_string(&self) -> String {
+        "fake-avahi".to_string()
+    }
+
+    fn get_alternative_service_name(&self, name: String) -> String {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.alternative_calls.push(name.clone());
+        if let Some((prefix, suffix)) = name.rsplit_once(" #") {
+            if let Ok(number) = suffix.parse::<u32>() {
+                return format!("{prefix} #{}", number + 1);
+            }
+        }
+        format!("{name} #2")
+    }
+}
+
+#[derive(Clone)]
+struct FakeEntryGroup {
+    state: Arc<Mutex<FakeAvahiState>>,
+    path: String,
+}
+
+impl FakeEntryGroup {
+    async fn emit_state(
+        &self,
+        conn: &zbus::Connection,
+        state: i32,
+        error: &str,
+    ) -> zbus::fdo::Result<()> {
+        conn.emit_signal(
+            None::<&str>,
+            self.path.as_str(),
+            "org.freedesktop.Avahi.EntryGroup",
+            "StateChanged",
+            &(state, error),
+        )
+        .await
+        .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.Avahi.EntryGroup")]
+impl FakeEntryGroup {
+    fn add_service(
+        &self,
+        interface: i32,
+        protocol: i32,
+        flags: u32,
+        name: String,
+        kind: String,
+        domain: String,
+        host: String,
+        port: u16,
+        txt: Vec<Vec<u8>>,
+    ) -> zbus::fdo::Result<()> {
+        if name.is_empty() || name.len() > 63 {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "invalid service name length: {}",
+                name.len()
+            )));
+        }
+        if kind != "_nvstream._tcp" {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "unexpected service type: {kind}"
+            )));
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let group = state
+            .groups
+            .get_mut(&self.path)
+            .ok_or_else(|| zbus::fdo::Error::Failed("entry group was freed".to_string()))?;
+        group.services.push(FakeServiceCall {
+            interface,
+            protocol,
+            flags,
+            name,
+            kind,
+            domain,
+            host,
+            port,
+            txt,
+        });
+        Ok(())
+    }
+
+    async fn commit(&self, #[zbus(connection)] conn: &zbus::Connection) -> zbus::fdo::Result<()> {
+        let emissions: Vec<(i32, &'static str)> = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let forced_collision = state.force_collision_once;
+            if forced_collision {
+                state.force_collision_once = false;
+            }
+            let services = state
+                .groups
+                .get(&self.path)
+                .map(|group| group.services.clone())
+                .ok_or_else(|| zbus::fdo::Error::Failed("entry group was freed".to_string()))?;
+            if services.is_empty() {
+                return Err(zbus::fdo::Error::InvalidArgs(
+                    "cannot commit an empty entry group".to_string(),
+                ));
+            }
+            let conflict = state.groups.iter().any(|(path, group)| {
+                path != &self.path
+                    && (group.state == 1 || group.state == 2)
+                    && group.committed.iter().any(|existing| {
+                        services.iter().any(|service| {
+                            existing.name == service.name && existing.kind == service.kind
+                        })
+                    })
+            });
+            let group = state.groups.get_mut(&self.path).expect("group exists");
+            group.commit_calls += 1;
+            if forced_collision || conflict {
+                group.state = 3;
+                group.committed.clear();
+                vec![(3, "name collision")]
+            } else {
+                group.committed = services;
+                group.state = 2;
+                vec![(1, ""), (2, "")]
+            }
+        };
+        for (state, error) in emissions {
+            self.emit_state(conn, state, error).await?;
+        }
+        Ok(())
+    }
+
+    fn reset(&self) -> zbus::fdo::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(group) = state.groups.get_mut(&self.path) {
+            group.reset_calls += 1;
+            group.services.clear();
+            group.committed.clear();
+            group.state = 0;
+        }
+        Ok(())
+    }
+
+    fn free(&self) -> zbus::fdo::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(group) = state.groups.get_mut(&self.path) {
+            group.free_calls += 1;
+            group.services.clear();
+            group.committed.clear();
+            group.state = 0;
+        }
+        Ok(())
+    }
+
+    fn get_state(&self) -> i32 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .groups
+            .get(&self.path)
+            .map(|group| group.state)
+            .unwrap_or(0)
+    }
+}
+
+/// Fake Avahi service on a private bus. Mirrors the Avahi D-Bus API needed by
+/// `ocd` and records calls for assertions; it never publishes anything on the
+/// network.
+pub struct FakeAvahi {
+    conn: Option<zbus::Connection>,
+    rt: Option<tokio::runtime::Runtime>,
+    state: Arc<Mutex<FakeAvahiState>>,
+}
+
+impl FakeAvahi {
+    pub fn start(bus: &PrivateBus) -> Self {
+        let state = Arc::new(Mutex::new(FakeAvahiState::default()));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("fake avahi runtime");
+        let state_for_start = state.clone();
+        let address = bus.address.clone();
+        let conn = rt.block_on(async move {
+            let parsed: zbus::Address = address.parse().expect("bus address");
+            let conn = zbus::connection::Builder::address(parsed)
+                .expect("address builder")
+                .build()
+                .await
+                .expect("connect fake avahi to private bus");
+            conn.object_server()
+                .at(
+                    "/",
+                    FakeAvahiServer {
+                        state: state_for_start.clone(),
+                    },
+                )
+                .await
+                .expect("register fake Avahi server");
+            for index in 1..=64 {
+                let path = format!("/EntryGroup/{index}");
+                conn.object_server()
+                    .at(
+                        path.as_str(),
+                        FakeEntryGroup {
+                            state: state_for_start.clone(),
+                            path: path.clone(),
+                        },
+                    )
+                    .await
+                    .expect("register fake entry group");
+            }
+            let mut requested = false;
+            for _ in 0..50 {
+                if conn.request_name("org.freedesktop.Avahi").await.is_ok() {
+                    requested = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(requested, "fake Avahi could not own org.freedesktop.Avahi");
+            let conn_watch = conn.clone();
+            let state_watch = state_for_start.clone();
+            tokio::spawn(async move {
+                let Ok(proxy) = zbus::fdo::DBusProxy::new(&conn_watch).await else {
+                    return;
+                };
+                let Ok(mut stream) = proxy.receive_name_owner_changed().await else {
+                    return;
+                };
+                use futures_util::StreamExt;
+                while let Some(signal) = stream.next().await {
+                    let Ok(args) = signal.args() else {
+                        continue;
+                    };
+                    let name = args.name().to_string();
+                    if name.starts_with(':') && args.new_owner().as_ref().is_none() {
+                        state_watch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .remove_groups_owned_by(&name);
+                    }
+                }
+            });
+            conn
+        });
+        Self {
+            conn: Some(conn),
+            rt: Some(rt),
+            state,
+        }
+    }
+
+    pub fn services(&self) -> Vec<FakeServiceCall> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .established_services()
+    }
+
+    pub fn all_added_services(&self) -> Vec<FakeServiceCall> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .all_added_services()
+    }
+
+    pub fn groups_created(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .groups_created
+    }
+
+    pub fn alternative_calls(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .alternative_calls
+            .clone()
+    }
+
+    pub fn collide_next_commit(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .force_collision_once = true;
+    }
+
+    pub fn reset_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .groups
+            .values()
+            .map(|group| group.reset_calls)
+            .sum()
+    }
+
+    pub fn free_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .groups
+            .values()
+            .map(|group| group.free_calls)
+            .sum()
+    }
+}
+
+impl Drop for FakeAvahi {
+    fn drop(&mut self) {
+        drop(self.conn.take());
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_timeout(std::time::Duration::from_millis(500));
+        }
     }
 }

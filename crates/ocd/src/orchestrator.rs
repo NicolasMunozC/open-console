@@ -151,6 +151,7 @@ struct RunningConsole {
     mounted_profiles: BTreeSet<String>,
     contract_compatible: bool,
     lifecycle: ContainerLifecycle,
+    sunshine_ready: bool,
     pending: bool,
     conflict: Option<String>,
 }
@@ -167,6 +168,7 @@ impl Default for RunningConsole {
             mounted_profiles: BTreeSet::new(),
             contract_compatible: false,
             lifecycle: ContainerLifecycle::Unknown,
+            sunshine_ready: false,
             pending: false,
             conflict: None,
         }
@@ -559,6 +561,25 @@ impl Orchestrator {
         self.lock_state().running.keys().copied().collect()
     }
 
+    /// Running consoles whose Sunshine session is up, for LAN announcement.
+    pub fn announceable_consoles(&self) -> Vec<(u32, String, u16)> {
+        let config = self.config_snapshot();
+        let state = self.lock_state();
+        let mut result = Vec::new();
+        for console in &config.consoles {
+            if state.running.get(&console.index).is_some_and(|entry| {
+                entry.lifecycle == ContainerLifecycle::Running
+                    && entry.sunshine_ready
+                    && !entry.pending
+                    && entry.conflict.is_none()
+            }) {
+                result.push((console.index, console.name.clone(), console.port));
+            }
+        }
+        result.sort_by_key(|(index, _, _)| *index);
+        result
+    }
+
     fn ensure_rebuilt(&self) -> Result<(), OrchestratorError> {
         if self.lock_state().rebuilt {
             Ok(())
@@ -642,6 +663,7 @@ impl Orchestrator {
                         mounted_profiles: started.mounted_profiles.into_iter().collect(),
                         contract_compatible: true,
                         lifecycle: ContainerLifecycle::Running,
+                        sunshine_ready: true,
                         pending: false,
                         conflict: None,
                     },
@@ -662,6 +684,7 @@ impl Orchestrator {
                                 mounted_profiles: mounted_profiles.iter().cloned().collect(),
                                 contract_compatible: true,
                                 lifecycle: ContainerLifecycle::Unknown,
+                                sunshine_ready: false,
                                 pending: false,
                                 conflict: None,
                             },
@@ -679,6 +702,7 @@ impl Orchestrator {
                                 mounted_profiles: mounted_profiles.iter().cloned().collect(),
                                 contract_compatible: true,
                                 lifecycle: ContainerLifecycle::Unknown,
+                                sunshine_ready: false,
                                 pending: true,
                                 conflict: None,
                             },
@@ -1060,10 +1084,12 @@ impl Orchestrator {
             ContainerLifecycle::Unknown => {
                 // Stopping/removing/paused/unknown: keep profiles held and
                 // wait for events/backoff to observe the container gone.
+                self.set_sunshine_ready(console, false);
                 return Ok(RecheckOutcome::Unknown);
             }
             ContainerLifecycle::Stopped => {
                 // Definitely ended container: no profile can be active.
+                self.set_sunshine_ready(console, false);
                 if was_active {
                     let ticket = self.registry.begin_release(console)?;
                     self.notify_state_observer();
@@ -1092,54 +1118,63 @@ impl Orchestrator {
             None => self.runtime().status(console, &entry.instance),
         };
         match status_result {
-            Ok(status) => match classify_status(&status) {
-                StatusClass::Unknown => Ok(RecheckOutcome::Unknown),
-                StatusClass::Idle => {
-                    if was_active {
-                        // Fail closed: an Active console reporting no profile
-                        // stays reserved until release.
-                        Ok(RecheckOutcome::Unknown)
-                    } else if was_unknown {
-                        self.registry
-                            .resolve_unknown(console, None, LibraryAccess::Play)?;
-                        self.remove_snapshot(console);
-                        Ok(RecheckOutcome::Idle)
-                    } else {
-                        Ok(RecheckOutcome::Idle)
-                    }
-                }
-                StatusClass::Observed(profile) => {
-                    if was_active {
-                        let same_profile = matches!(
-                            &state,
-                            SessionState::Active(held) if held.profile == profile
-                        );
-                        if same_profile {
-                            return Ok(RecheckOutcome::Active { profile });
+            Ok(status) => {
+                self.set_sunshine_ready(console, status.session_ready);
+                match classify_status(&status) {
+                    StatusClass::Unknown => Ok(RecheckOutcome::Unknown),
+                    StatusClass::Idle => {
+                        if was_active {
+                            // Fail closed: an Active console reporting no profile
+                            // stays reserved until release.
+                            Ok(RecheckOutcome::Unknown)
+                        } else if was_unknown {
+                            self.registry
+                                .resolve_unknown(console, None, LibraryAccess::Play)?;
+                            self.remove_snapshot(console);
+                            Ok(RecheckOutcome::Idle)
+                        } else {
+                            Ok(RecheckOutcome::Idle)
                         }
-                        return Ok(RecheckOutcome::Unknown);
                     }
-                    if !was_unknown {
-                        return Ok(RecheckOutcome::Unknown);
+                    StatusClass::Observed(profile) => {
+                        if was_active {
+                            let same_profile = matches!(
+                                &state,
+                                SessionState::Active(held) if held.profile == profile
+                            );
+                            if same_profile {
+                                return Ok(RecheckOutcome::Active { profile });
+                            }
+                            return Ok(RecheckOutcome::Unknown);
+                        }
+                        if !was_unknown {
+                            return Ok(RecheckOutcome::Unknown);
+                        }
+                        if !entry.mounted_profiles.contains(&profile) {
+                            return Ok(RecheckOutcome::Unknown);
+                        }
+                        self.registry.resolve_unknown(
+                            console,
+                            Some(&profile),
+                            LibraryAccess::Play,
+                        )?;
+                        self.capture_library_snapshot(console);
+                        Ok(RecheckOutcome::Active { profile })
                     }
-                    if !entry.mounted_profiles.contains(&profile) {
-                        return Ok(RecheckOutcome::Unknown);
+                    StatusClass::StartFailed(profile) => {
+                        if was_idle_running {
+                            return Ok(RecheckOutcome::Unknown);
+                        }
+                        self.registry.apply_interrupted_pick(
+                            console,
+                            &profile,
+                            LibraryAccess::Play,
+                        )?;
+                        self.ensure_library_baseline(console);
+                        Ok(RecheckOutcome::StartFailed { profile })
                     }
-                    self.registry
-                        .resolve_unknown(console, Some(&profile), LibraryAccess::Play)?;
-                    self.capture_library_snapshot(console);
-                    Ok(RecheckOutcome::Active { profile })
                 }
-                StatusClass::StartFailed(profile) => {
-                    if was_idle_running {
-                        return Ok(RecheckOutcome::Unknown);
-                    }
-                    self.registry
-                        .apply_interrupted_pick(console, &profile, LibraryAccess::Play)?;
-                    self.ensure_library_baseline(console);
-                    Ok(RecheckOutcome::StartFailed { profile })
-                }
-            },
+            }
             Err(_) => {
                 if abort() {
                     return Err(recheck_aborted());
@@ -1232,6 +1267,7 @@ impl Orchestrator {
                                 mounted_profiles: mounted_profiles.into_iter().collect(),
                                 contract_compatible: info.contract_compatible(),
                                 lifecycle: info.lifecycle,
+                                sunshine_ready: false,
                                 pending: false,
                                 conflict: Some(detail),
                             },
@@ -1244,6 +1280,7 @@ impl Orchestrator {
                         mounted_profiles: mounted_profiles.iter().cloned().collect(),
                         contract_compatible: info.contract_compatible(),
                         lifecycle: info.lifecycle,
+                        sunshine_ready: false,
                         pending: false,
                         conflict: None,
                     };
@@ -1265,34 +1302,40 @@ impl Orchestrator {
                         ContainerLifecycle::Running => {}
                     }
                     match self.runtime().status(console, &instance) {
-                        Ok(status) => match classify_status(&status) {
-                            StatusClass::Idle => {}
-                            StatusClass::Observed(profile) => {
-                                if mounted_profiles.contains(&profile) {
-                                    observed.push(ObservedSession {
+                        Ok(status) => {
+                            if let Some(entry) = running.get_mut(&console) {
+                                entry.sunshine_ready = status.session_ready
+                                    && entry.lifecycle == ContainerLifecycle::Running;
+                            }
+                            match classify_status(&status) {
+                                StatusClass::Idle => {}
+                                StatusClass::Observed(profile) => {
+                                    if mounted_profiles.contains(&profile) {
+                                        observed.push(ObservedSession {
+                                            console,
+                                            profile,
+                                            access: LibraryAccess::Play,
+                                        });
+                                    } else {
+                                        conflicts.push(RebuildConflict::InvalidContainerLabels {
+                                            console,
+                                            detail: format!(
+                                                "active profile '{profile}' is not in the mounted profiles label"
+                                            ),
+                                        });
+                                        unreadable.push(console);
+                                    }
+                                }
+                                StatusClass::StartFailed(profile) => {
+                                    start_failed.push(ObservedSession {
                                         console,
                                         profile,
                                         access: LibraryAccess::Play,
                                     });
-                                } else {
-                                    conflicts.push(RebuildConflict::InvalidContainerLabels {
-                                        console,
-                                        detail: format!(
-                                            "active profile '{profile}' is not in the mounted profiles label"
-                                        ),
-                                    });
-                                    unreadable.push(console);
                                 }
+                                StatusClass::Unknown => unreadable.push(console),
                             }
-                            StatusClass::StartFailed(profile) => {
-                                start_failed.push(ObservedSession {
-                                    console,
-                                    profile,
-                                    access: LibraryAccess::Play,
-                                });
-                            }
-                            StatusClass::Unknown => unreadable.push(console),
-                        },
+                        }
                         Err(_) => match self.runtime().container_exists(console) {
                             Ok(false) => {
                                 vanished.push(console);
@@ -1439,6 +1482,13 @@ impl Orchestrator {
                 },
             ));
         };
+        let previous_ready = self
+            .lock_state()
+            .running
+            .get(&console)
+            .is_some_and(|entry| {
+                entry.lifecycle == ContainerLifecycle::Running && entry.sunshine_ready
+            });
         let entry = RunningConsole {
             instance,
             mounted_profiles: info
@@ -1448,6 +1498,7 @@ impl Orchestrator {
                 .collect(),
             contract_compatible: info.contract_compatible(),
             lifecycle: info.lifecycle,
+            sunshine_ready: info.lifecycle == ContainerLifecycle::Running && previous_ready,
             pending: false,
             conflict: None,
         };
@@ -1557,6 +1608,12 @@ impl Orchestrator {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_sunshine_ready(&self, console: u32, ready: bool) {
+        if let Some(entry) = self.lock_state().running.get_mut(&console) {
+            entry.sunshine_ready = ready && entry.lifecycle == ContainerLifecycle::Running;
+        }
     }
 
     fn capture_library_snapshot(&self, console: u32) {

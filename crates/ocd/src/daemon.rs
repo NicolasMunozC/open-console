@@ -3,6 +3,7 @@
 
 use crate::api::ApiError;
 use crate::config::{config_path_from_env, load_config, runtime_dir_from_env, Config};
+use crate::discovery::Discovery;
 use crate::error::OcdError;
 use crate::games::GamesCache;
 use crate::library::LibraryWarning;
@@ -154,6 +155,7 @@ pub struct DaemonState {
     last_warnings: Mutex<Option<String>>,
     console_ops: Mutex<HashMap<u32, ConsoleGate>>,
     pub games_cache: Arc<GamesCache>,
+    pub discovery: Arc<Discovery>,
     slot_request_limits: Vec<Arc<Semaphore>>,
     library_check_inflight: AtomicBool,
     recheck_wake: Notify,
@@ -217,6 +219,7 @@ impl DaemonState {
             last_warnings: Mutex::new(None),
             console_ops: Mutex::new(HashMap::new()),
             games_cache: GamesCache::new(),
+            discovery: Arc::new(Discovery::new()),
             slot_request_limits: (0..=crate::console::MAX_CONSOLE_INDEX)
                 .map(|_| Arc::new(Semaphore::new(MAX_CONCURRENT_SLOT_REQUESTS)))
                 .collect(),
@@ -264,6 +267,7 @@ impl DaemonState {
             "rebuild_error": error,
             "version": env!("CARGO_PKG_VERSION"),
             "recheck_interval_ms": self.recheck_interval.as_millis() as u64,
+            "discovery": self.discovery.status_json(),
         })
     }
 
@@ -357,6 +361,7 @@ impl DaemonState {
     }
 
     pub fn publish_state(&self) {
+        self.discovery.notify();
         let mut inner = self.event_lock();
         let admin_snapshot = self.snapshot_value(EventScope::Admin);
         let key = admin_snapshot.to_string();
@@ -1271,12 +1276,19 @@ async fn serve_async(
     let events_handle = tokio::spawn(async move {
         events_loop(events_state, events_shutdown).await;
     });
+    let discovery_state = state.discovery.clone();
+    let discovery_orchestrator = state.orchestrator.clone();
+    let discovery_shutdown = shutdown.clone();
+    let discovery_handle = tokio::spawn(async move {
+        crate::discovery::run(discovery_state, discovery_orchestrator, discovery_shutdown).await;
+    });
 
     let mut wait_shutdown = shutdown.clone();
     let _ = wait_shutdown.changed().await;
     admin_handle.abort();
     recheck_handle.abort();
     let _ = tokio::time::timeout(Duration::from_millis(400), events_handle).await;
+    let _ = tokio::time::timeout(Duration::from_millis(800), discovery_handle).await;
     state.abort_listeners().await;
     let _ = fs::remove_file(&admin_path);
     for console in config.consoles {

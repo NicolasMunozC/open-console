@@ -480,6 +480,36 @@ fn cli_status() -> Result<(), OcdError> {
     if let Some(version) = status.get("version").and_then(Value::as_str) {
         println!("version\t{version}");
     }
+    if let Some(discovery) = status.get("discovery") {
+        let state = discovery
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        match discovery.get("reason").and_then(Value::as_str) {
+            Some(reason) if !reason.is_empty() => println!("discovery\t{state}\t{reason}"),
+            _ => println!("discovery\t{state}"),
+        }
+        if let Some(consoles) = discovery.get("consoles").and_then(Value::as_array) {
+            for entry in consoles {
+                let index = entry.get("console").and_then(Value::as_u64).unwrap_or(0);
+                let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+                let state = entry
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let announced = entry
+                    .get("announced_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                match entry.get("reason").and_then(Value::as_str) {
+                    Some(reason) if !reason.is_empty() => println!(
+                        "discovery_console\t{index}\t{name}\t{state}\t{announced}\t{reason}"
+                    ),
+                    _ => println!("discovery_console\t{index}\t{name}\t{state}\t{announced}"),
+                }
+            }
+        }
+    }
     if ready {
         let profiles = admin_call("GET", "/profiles", None)?;
         if let Some(entries) = profiles.get("profiles").and_then(Value::as_array) {

@@ -90,6 +90,7 @@ fn fixture(env: &TestEnv, command_timeout: Duration) -> Fixture {
         library: LibraryConfig {
             steamapps: Some(library.clone()),
         },
+        discovery: Default::default(),
     };
     let runtime_config = RuntimeConfig {
         podman: fake.script.clone(),
@@ -898,6 +899,7 @@ fn registry_unknown_state_is_fail_closed_for_library_and_releasable() {
             },
         ],
         library: LibraryConfig::default(),
+        discovery: Default::default(),
     };
     let reg = SessionRegistry::new(&config);
     let conflicts = reg.rebuild_with_unreadable(Vec::new(), vec![1]);

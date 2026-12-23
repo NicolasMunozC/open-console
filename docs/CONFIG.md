@@ -32,6 +32,9 @@ port = 29089
 
 [library]
 steamapps = "/home/example/.local/share/Steam/steamapps"
+
+[discovery]
+enabled = true
 ```
 
 - `profiles`: registered in place. A profile is an existing directory used as the sandbox `HOME`; `ocd` never copies, moves or writes to it. Its per-profile data lives under `$XDG_DATA_HOME/open-console/profiles/<id>/`: `ocd` creates/validates `home`, `lib-upper`, `lib-work` and the image contract's `<id>/.steamapps-v2` marker, all private with no symlink components (`0700` directories owned by the host user, which the container's keep-id user namespace maps to uid/gid 1000 just like the directories the image creates; marker is an empty `0600` regular file). The profile's Steam library data lives in `lib-upper` (`compatdata/<appid>` is its own Proton prefix, `shadercache`, `workshop`, `temp`, `downloading`, `sourcemods`, `libraryfolders.vdf`); the PC's `compatdata`/`shadercache` are not visible inside profiles. The old `<id>/compatdata` and `<id>/shadercache` directories are unused: `ocd` never creates or deletes them; without the marker, a non-empty old `compatdata` or `shadercache` (the image's `ls -A` rule; empty directories are not legacy) is refused as `legacy_profile_layer` before writing anything, and with the marker present they are ignored. Console pick creates the marker for a fresh profile if the image touches it first; a save import creates it durably before `lib-upper` becomes non-empty. A non-empty `lib-upper` without the marker is an old-format layer and is refused by save import and `profile saves` (`legacy_profile_layer`) instead of being marked as current; a marker that is a symlink or not a regular file is also refused.
@@ -45,6 +48,7 @@ steamapps = "/home/example/.local/share/Steam/steamapps"
   - `name`: non-empty, no control characters. Defaults to `Open Console <index>`.
   - `port`: stored Sunshine base port. Assigned once at creation and used as stored; `ocd` never recalculates it. Removing or adding other consoles never changes it.
 - `library`: optional. `steamapps`: absolute path to the PC's Steam `steamapps` directory; defaults to `~/.local/share/Steam/steamapps`. `ocd` only mounts this directory read-only into consoles (`/run/oc-library:ro`) and never writes there.
+- `discovery`: optional. `enabled`: default `true`; `enabled = false` opts out of LAN announcement without affecting running consoles. When enabled, `ocd serve` publishes every running console whose Sunshine session is ready as a DNS-SD service `_nvstream._tcp` (name = the console's `name`, port = the console's stored base port, empty TXT) through the host's Avahi over the system D-Bus (`org.freedesktop.Avahi`); it is withdrawn when the console stops, crashes, is removed, or `ocd` exits, and re-announced after an `ocd` restart. Avahi or the system bus being absent never blocks a console: discovery reports `unavailable` with a reason in `ocd status` and retries with backoff. Only up, non-loopback LAN interfaces with a usable IPv4 address are announced: physical Ethernet/Wi-Fi (or a bridge/bond/VLAN backed by one), excluding container bridges, loopback, and VPN/tunnel interfaces; the default route interface is ordered first. Names longer than 63 UTF-8 bytes are truncated for the announced label only; Avahi's alternative-name flow handles collisions. Nothing from Avahi or D-Bus is mounted into a console, and the `[discovery]` change is applied by config reload.
 
 Unknown fields, duplicate profile ids, duplicate console indexes, duplicate or overlapping console port blocks, equal or nested or host-overlapping profile homes and invalid values are all rejected on load with an `ocd: invalid config <path>: ...` message. An invalid file is never overwritten.
 
@@ -124,6 +128,8 @@ The following test/development overrides are honored only in debug builds (`carg
 | `OCD_TEST_IMPORT_PAUSE_MARKER`, `OCD_TEST_IMPORT_PAUSE_STAGE` | Debug-only pause marker path and stage (`copy`, `after-copy`, `after-exchange`) for import interruption/disconnect tests |
 | `OCD_TEST_IMPORT_FAIL_AFTER_ENTRIES` | Debug-only simulated ENOSPC after that many copied entries |
 | `OCD_TEST_IMPORT_AVAILABLE_BYTES` | Debug-only override of available destination bytes for free-space tests |
+| `OCD_DISCOVERY_TICK_MS`, `OCD_DISCOVERY_BACKOFF_MS` | Discovery reconcile tick and initial retry backoff in ms (defaults `5000` and `250`, minimum `10`) |
+| `OCD_TEST_AVAHI_BUS_ADDRESS`, `OCD_TEST_LAN_INTERFACES` | Debug-only discovery test overrides: private D-Bus address and comma-separated LAN ifindexes (release builds ignore them; tests always point at a private bus or a dead socket) |
 
 ## Commands
 
@@ -149,6 +155,7 @@ ocd games
 - `profile list` prints tab-separated `id`, `name` and `home`.
 - `profile import-saves` prints `importing saves for profile ...` before waiting, then `imported <source>:<id> into profile ...` (and `previous data moved aside to <sibling>` on replace); skipped special files are warnings on stderr. `profile saves` prints tab-separated `name`, `source`, `id`, `size` and `yes`/`no` for PC import availability.
 - `console list` prints tab-separated `index`, `name` and base `port`, ordered by `index`.
+- `status` prints the existing `ready`, `rebuild_error`, `version`, profile and console lines, then additive discovery lines: `discovery\t<state>` (with the reason as a third field when unavailable) and `discovery_console\t<index>\t<name>\t<state>\t<announced name or ->` per running console. Discovery states: `disabled`, `idle`, `unavailable`, `announcing`, `partial`, `announced`.
 - `status`, `console start|stop|recheck`, `session pick|release|launch` and `games` talk to the running daemon over the admin socket (see `docs/API.md`).
 - `profile add`, `console add` and `console remove` go through the running daemon (which validates, writes and applies the change and reports refusals) and never write the file from the CLI while it runs; without a daemon they write the config file directly exactly as before.
 

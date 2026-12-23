@@ -18,3 +18,4 @@ libc = "0.2"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tower = { version = "0.5", features = ["util"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
