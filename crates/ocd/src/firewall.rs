@@ -97,6 +97,14 @@ fn exit_reason(code: Option<i32>, detail: String) -> String {
         ),
         Some(3) => ("unmanaged firewall (helper exit 3)".to_string(), true),
         Some(4) => ("partial firewall change (helper exit 4)".to_string(), true),
+        Some(5) => (
+            "conflict with a user firewall rule (helper exit 5)".to_string(),
+            true,
+        ),
+        Some(6) => (
+            "root is required for the firewall helper (helper exit 6)".to_string(),
+            true,
+        ),
         Some(other) => (format!("helper failed (exit {other})"), true),
         None => ("helper terminated by signal".to_string(), true),
     };
@@ -198,6 +206,60 @@ fn run_pkexec_inherited(verb: FirewallVerb, index: u32) -> Result<(), OcdError> 
     }
 }
 
+fn write_captured_output(stdout: &[u8], stderr: &[u8], extra_stderr: Option<&str>) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(stdout);
+    let _ = out.flush();
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(stderr);
+    if let Some(extra) = extra_stderr {
+        let _ = err.write_all(extra.as_bytes());
+    }
+    let _ = err.flush();
+}
+
+fn state_note(index: u32, stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout);
+    if text.lines().any(|line| line.trim_end() == "state\tblocked") {
+        return Some(format!(
+            "ocd: console {index} firewall is blocked by a conflicting firewall rule\n"
+        ));
+    }
+    None
+}
+
+fn run_pkexec_status(index: u32) -> Result<(), OcdError> {
+    let mut command = Command::new(pkexec_path());
+    command
+        .arg(helper_path())
+        .arg(FirewallVerb::Status.as_str())
+        .arg(index.to_string());
+    command
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match command.output() {
+        Ok(output) if output.status.success() => {
+            let note = state_note(index, &output.stdout);
+            write_captured_output(&output.stdout, &output.stderr, note.as_deref());
+            Ok(())
+        }
+        Ok(output) => {
+            let detail = collapse_detail(&output.stdout, &output.stderr);
+            Err(explicit_failure(
+                FirewallVerb::Status,
+                index,
+                exit_reason(output.status.code(), detail),
+            ))
+        }
+        Err(err) => Err(explicit_failure(
+            FirewallVerb::Status,
+            index,
+            format!("cannot run pkexec: {err}"),
+        )),
+    }
+}
+
 fn run_status(index: u32) -> Result<(), OcdError> {
     let mut direct = Command::new(helper_path());
     direct.arg("status").arg(index.to_string());
@@ -207,22 +269,13 @@ fn run_status(index: u32) -> Result<(), OcdError> {
         .stderr(Stdio::piped());
     match direct.output() {
         Ok(output) if output.status.success() => {
-            let mut stdout = std::io::stdout().lock();
-            let _ = stdout.write_all(&output.stdout);
-            let _ = stdout.flush();
-            if !output.stderr.is_empty() {
-                let mut stderr = std::io::stderr().lock();
-                let _ = stderr.write_all(&output.stderr);
-                let _ = stderr.flush();
-            }
+            let note = state_note(index, &output.stdout);
+            write_captured_output(&output.stdout, &output.stderr, note.as_deref());
             Ok(())
         }
-        // The helper is honest: a read-only status that needs root exits 1.
-        // Ask pkexec for the authoritative answer; any other exit is reported
-        // as-is without prompting for a password.
-        Ok(output) if output.status.code() == Some(1) => {
-            run_pkexec_inherited(FirewallVerb::Status, index)
-        }
+        // Exit 6 means only root is missing; ask pkexec for the authoritative
+        // answer. Any other non-zero exit is reported without prompting.
+        Ok(output) if output.status.code() == Some(6) => run_pkexec_status(index),
         Ok(output) => {
             let detail = collapse_detail(&output.stdout, &output.stderr);
             Err(explicit_failure(

@@ -1,40 +1,31 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use crate::backend::{run_checked, OpFailure, OpOutcome, RuleKey};
+use crate::backend::{expected_keys, run_checked, OpFailure, OpOutcome, RuleKey};
 use crate::net::{validate_lan_subnet, LanSubnet, Subnet};
-use crate::ports::{published_ports, Proto};
-use crate::runner::{command_timeout, run_tool};
+use crate::ports::{published_ports, tag, Proto};
+
+type OwnedSet = BTreeSet<(bool, RuleKey)>;
 
 pub struct FirewalldBackend {
     pub tool: PathBuf,
 }
 
-struct RichRule {
-    zone: String,
+#[derive(Clone, Debug)]
+struct DirectRule {
     permanent: bool,
+    tokens: Vec<String>,
     raw: String,
-    key: RuleKey,
 }
 
-enum Inverse {
-    Remove {
-        zone: String,
-        permanent: bool,
-        raw: String,
-    },
-    Add {
-        zone: String,
-        permanent: bool,
-        raw: String,
-    },
+#[derive(Clone, Debug)]
+struct RichRule {
+    raw: String,
 }
 
-fn rich_rule(key: &RuleKey) -> String {
-    format!(
-        "rule family=\"ipv4\" source address=\"{}\" port port=\"{}\" protocol=\"{}\" accept",
-        key.subnet, key.port, key.proto
-    )
+fn run_args(tool: &std::path::Path, args: &[String], what: &str) -> Result<String, String> {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_checked(tool, &refs, what)
 }
 
 fn valid_zone_name(zone: &str) -> bool {
@@ -44,9 +35,293 @@ fn valid_zone_name(zone: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
-fn run_args(tool: &std::path::Path, args: &[String], what: &str) -> Result<String, String> {
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_checked(tool, &refs, what)
+fn split_shell(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_token = false;
+    let mut single = false;
+    let mut double = false;
+    while let Some(ch) = chars.next() {
+        if single {
+            if ch == '\'' {
+                single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if double {
+            if ch == '"' {
+                double = false;
+            } else if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                single = true;
+                in_token = true;
+            }
+            '"' => {
+                double = true;
+                in_token = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                    in_token = true;
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    out.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        out.push(current);
+    }
+    out
+}
+
+fn canonical_direct_tokens(key: &RuleKey, rule_tag: &str) -> Vec<String> {
+    vec![
+        "ipv4".to_string(),
+        "filter".to_string(),
+        "INPUT".to_string(),
+        "0".to_string(),
+        "-s".to_string(),
+        key.subnet.clone(),
+        "-p".to_string(),
+        key.proto.as_str().to_string(),
+        "--dport".to_string(),
+        key.port.to_string(),
+        "-m".to_string(),
+        "comment".to_string(),
+        "--comment".to_string(),
+        rule_tag.to_string(),
+        "-j".to_string(),
+        "ACCEPT".to_string(),
+    ]
+}
+
+fn published_set(console: u32) -> BTreeSet<(u16, Proto)> {
+    published_ports(console)
+        .map(|ports| ports.into_iter().map(|p| (p.port, p.proto)).collect())
+        .unwrap_or_default()
+}
+
+fn direct_is_ours(rule: &DirectRule, console: u32, wanted_tag: &str) -> Option<RuleKey> {
+    let tokens = &rule.tokens;
+    if tokens.len() != 16 {
+        return None;
+    }
+    if tokens[0] != "ipv4"
+        || tokens[1] != "filter"
+        || tokens[2] != "INPUT"
+        || tokens[3] != "0"
+        || tokens[4] != "-s"
+        || tokens[6] != "-p"
+        || tokens[8] != "--dport"
+        || tokens[10] != "-m"
+        || tokens[11] != "comment"
+        || tokens[12] != "--comment"
+        || tokens[13] != wanted_tag
+        || tokens[14] != "-j"
+        || tokens[15] != "ACCEPT"
+    {
+        return None;
+    }
+    let subnet = Subnet::parse(&tokens[5]).ok()?;
+    if validate_lan_subnet(subnet).is_err() {
+        return None;
+    }
+    let proto = Proto::parse(&tokens[7])?;
+    let port = tokens[9].parse::<u16>().ok()?;
+    if !published_set(console).contains(&(port, proto)) {
+        return None;
+    }
+    Some(RuleKey {
+        subnet: subnet.to_string(),
+        port,
+        proto,
+    })
+}
+
+fn direct_has_our_tag(rule: &DirectRule, wanted_tag: &str) -> bool {
+    rule.tokens
+        .windows(2)
+        .any(|pair| pair[0] == "--comment" && pair[1] == wanted_tag)
+}
+
+fn token_value<'a>(tokens: &'a [String], names: &[&str]) -> Option<&'a str> {
+    for pair in tokens.windows(2) {
+        if names.contains(&pair[0].as_str()) {
+            return Some(pair[1].as_str());
+        }
+    }
+    None
+}
+
+fn rich_blocking(rule: &RichRule, key: &RuleKey) -> bool {
+    let tokens: Vec<&str> = rule.raw.split_whitespace().collect();
+    if tokens.first() != Some(&"rule") {
+        return false;
+    }
+    let Some(last) = tokens.last() else {
+        return false;
+    };
+    if *last != "drop" && *last != "reject" {
+        return false;
+    }
+    let Some(subnet) = Subnet::parse(&key.subnet).ok() else {
+        return false;
+    };
+    let mut family = None;
+    let mut source: Option<Subnet> = None;
+    let mut port: Option<u16> = None;
+    let mut proto: Option<Proto> = None;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if let Some(value) = tok.strip_prefix("family=") {
+            family = Some(value.trim_matches('"').to_string());
+        } else if tok == "source" && i + 1 < tokens.len() {
+            if let Some(value) = tokens[i + 1].strip_prefix("address=") {
+                let value = value.trim_matches('"');
+                if let Ok(parsed) = Subnet::parse(value) {
+                    source = Some(parsed);
+                } else if let Ok(ip) = value.parse() {
+                    source = Some(Subnet {
+                        network: ip,
+                        prefix: 32,
+                    });
+                } else {
+                    return false;
+                }
+            }
+            i += 1;
+        } else if tok == "port" && i + 1 < tokens.len() {
+            if let Some(value) = tokens[i + 1].strip_prefix("port=") {
+                port = value.trim_matches('"').parse::<u16>().ok();
+            }
+            i += 1;
+        } else if let Some(value) = tok.strip_prefix("protocol=") {
+            proto = Proto::parse(value.trim_matches('"'));
+        }
+        i += 1;
+    }
+    if family.as_deref().is_some_and(|family| family != "ipv4") {
+        return false;
+    }
+    if let Some(source) = source {
+        if !subnet_covers(source, subnet) {
+            return false;
+        }
+    }
+    if let Some(port) = port {
+        if port != key.port {
+            return false;
+        }
+    }
+    if let Some(proto) = proto {
+        if proto != key.proto {
+            return false;
+        }
+    }
+    true
+}
+
+fn subnet_covers(outer: Subnet, inner: Subnet) -> bool {
+    if outer.prefix > inner.prefix {
+        return false;
+    }
+    let mask = if outer.prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(outer.prefix))
+    };
+    (u32::from(inner.network) & mask) == u32::from(outer.network)
+}
+
+fn direct_blocking(rule: &DirectRule, key: &RuleKey) -> bool {
+    let tokens = &rule.tokens;
+    if tokens.first().map(String::as_str) != Some("ipv4")
+        || tokens.get(1).map(String::as_str) != Some("filter")
+        || tokens.get(2).map(String::as_str) != Some("INPUT")
+    {
+        return false;
+    }
+    let jump = token_value(tokens, &["-j", "--jump", "-g", "--goto"]);
+    if !matches!(
+        jump,
+        Some("DROP") | Some("REJECT") | Some("drop") | Some("reject")
+    ) {
+        return false;
+    }
+    let Some(subnet) = Subnet::parse(&key.subnet).ok() else {
+        return false;
+    };
+    if let Some(source) = token_value(tokens, &["-s", "--source"]) {
+        let source = if let Ok(parsed) = Subnet::parse(source) {
+            parsed
+        } else if let Ok(ip) = source.parse() {
+            Subnet {
+                network: ip,
+                prefix: 32,
+            }
+        } else {
+            return false;
+        };
+        if !subnet_covers(source, subnet) {
+            return false;
+        }
+    }
+    if let Some(proto) = token_value(tokens, &["-p", "--protocol"]) {
+        if Proto::parse(proto) != Some(key.proto) {
+            return false;
+        }
+    }
+    let mut dest_port = None;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if (tokens[i] == "--dport" || tokens[i] == "--destination-port" || tokens[i] == "--dports")
+            && i + 1 < tokens.len()
+        {
+            let value = &tokens[i + 1];
+            if let Ok(port) = value.parse::<u16>() {
+                dest_port = Some(port);
+            } else {
+                let ports: Vec<u16> = value
+                    .split(',')
+                    .filter_map(|part| part.parse::<u16>().ok())
+                    .collect();
+                if !ports.contains(&key.port) {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    if let Some(dest_port) = dest_port {
+        if dest_port != key.port {
+            return false;
+        }
+    }
+    true
 }
 
 impl FirewalldBackend {
@@ -77,51 +352,43 @@ impl FirewalldBackend {
         Ok(zone)
     }
 
-    fn zone_of_interface(&self, iface: &str) -> Option<String> {
-        if !valid_iface(iface) {
-            return None;
-        }
-        let arg = format!("--get-zone-of-interface={iface}");
-        let out = run_tool(&self.tool, &[&arg], command_timeout()).ok()?;
-        if out.code != Some(0) {
-            return None;
-        }
-        let zone = out.stdout.trim();
-        if valid_zone_name(zone) {
-            Some(zone.to_string())
-        } else {
-            None
-        }
-    }
-
-    fn desired_by_zone(
-        &self,
-        console: u32,
-        subnets: &[LanSubnet],
-    ) -> Result<BTreeMap<String, BTreeSet<RuleKey>>, String> {
-        let default = self.get_default_zone()?;
-        let ports = published_ports(console).ok_or_else(|| "invalid console number".to_string())?;
-        let mut by_zone: BTreeMap<String, BTreeSet<RuleKey>> = BTreeMap::new();
-        for lan in subnets {
-            let zone = match &lan.interface {
-                Some(iface) => self
-                    .zone_of_interface(iface)
-                    .unwrap_or_else(|| default.clone()),
-                None => default.clone(),
-            };
-            let entry = by_zone.entry(zone.clone()).or_default();
-            for port in ports {
-                entry.insert(RuleKey {
-                    subnet: lan.subnet.to_string(),
-                    port: port.port,
-                    proto: port.proto,
+    fn list_direct(&self) -> Result<Vec<DirectRule>, String> {
+        let mut rules = Vec::new();
+        for permanent in [false, true] {
+            let mut args: Vec<String> = Vec::new();
+            if permanent {
+                args.push("--permanent".to_string());
+            }
+            args.push("--direct".to_string());
+            args.push("--get-all-rules".to_string());
+            let out = run_args(
+                &self.tool,
+                &args,
+                &format!(
+                    "firewall-cmd --direct --get-all-rules ({} mode)",
+                    if permanent { "permanent" } else { "runtime" }
+                ),
+            )?;
+            for line in out.lines() {
+                let raw = line.trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                let tokens = split_shell(raw);
+                if tokens.is_empty() {
+                    continue;
+                }
+                rules.push(DirectRule {
+                    permanent,
+                    tokens,
+                    raw: raw.to_string(),
                 });
             }
         }
-        Ok(by_zone)
+        Ok(rules)
     }
 
-    fn list_rules(&self, console: u32) -> Result<Vec<RichRule>, String> {
+    fn list_rich(&self) -> Result<Vec<RichRule>, String> {
         let zones = self.get_zones()?;
         let mut rules = Vec::new();
         for zone in zones {
@@ -146,135 +413,260 @@ impl FirewalldBackend {
                     if raw.is_empty() {
                         continue;
                     }
-                    if let Some(key) = parse_canonical_rich(raw, console) {
-                        rules.push(RichRule {
-                            zone: zone.clone(),
-                            permanent,
-                            raw: raw.to_string(),
-                            key,
-                        });
-                    }
+                    rules.push(RichRule {
+                        raw: raw.to_string(),
+                    });
                 }
             }
         }
         Ok(rules)
     }
 
-    fn add_rule(&self, zone: &str, permanent: bool, raw: &str) -> Result<(), String> {
-        let zone_arg = format!("--zone={zone}");
-        let rule_arg = format!("--add-rich-rule={raw}");
-        let args: Vec<&str> = if permanent {
-            vec!["--permanent", &zone_arg, &rule_arg]
-        } else {
-            vec![&zone_arg, &rule_arg]
-        };
-        run_checked(
+    fn add_direct(&self, permanent: bool, tokens: &[String]) -> Result<(), String> {
+        let mut args: Vec<String> = Vec::new();
+        if permanent {
+            args.push("--permanent".to_string());
+        }
+        args.push("--direct".to_string());
+        args.push("--add-rule".to_string());
+        args.extend(tokens.iter().cloned());
+        run_args(
             &self.tool,
             &args,
             &format!(
-                "firewall-cmd add rich rule ({} zone '{zone}')",
+                "firewall-cmd --direct --add-rule ({} mode)",
                 if permanent { "permanent" } else { "runtime" }
             ),
         )
         .map(|_| ())
     }
 
-    fn remove_rule(&self, zone: &str, permanent: bool, raw: &str) -> Result<(), String> {
-        let zone_arg = format!("--zone={zone}");
-        let rule_arg = format!("--remove-rich-rule={raw}");
-        let args: Vec<&str> = if permanent {
-            vec!["--permanent", &zone_arg, &rule_arg]
-        } else {
-            vec![&zone_arg, &rule_arg]
-        };
-        run_checked(
+    fn remove_direct(&self, permanent: bool, tokens: &[String]) -> Result<(), String> {
+        let mut args: Vec<String> = Vec::new();
+        if permanent {
+            args.push("--permanent".to_string());
+        }
+        args.push("--direct".to_string());
+        args.push("--remove-rule".to_string());
+        args.extend(tokens.iter().cloned());
+        run_args(
             &self.tool,
             &args,
             &format!(
-                "firewall-cmd remove rich rule ({} zone '{zone}')",
+                "firewall-cmd --direct --remove-rule ({} mode)",
                 if permanent { "permanent" } else { "runtime" }
             ),
         )
         .map(|_| ())
     }
 
-    fn rollback(&self, console: u32, inverses: &[Inverse], cause: &str) -> OpFailure {
-        let mut failures = Vec::new();
-        for inverse in inverses.iter().rev() {
-            match inverse {
-                Inverse::Remove {
-                    zone,
-                    permanent,
-                    raw,
-                } => {
-                    if let Err(err) = self.remove_rule(zone, *permanent, raw) {
-                        failures.push(format!(
-                            "could not remove rule '{raw}' from zone '{zone}' ({}): {err}",
-                            if *permanent { "permanent" } else { "runtime" }
-                        ));
-                    }
+    fn observed_ours(
+        &self,
+        console: u32,
+        rule_tag: &str,
+    ) -> Result<(Vec<DirectRule>, OwnedSet), String> {
+        let rules = self.list_direct()?;
+        let mut ours = BTreeSet::new();
+        for rule in &rules {
+            if let Some(key) = direct_is_ours(rule, console, rule_tag) {
+                ours.insert((rule.permanent, key));
+            }
+        }
+        Ok((rules, ours))
+    }
+
+    fn verify_entry_present(
+        &self,
+        console: u32,
+        rule_tag: &str,
+        permanent: bool,
+        key: &RuleKey,
+    ) -> Result<(), String> {
+        let (_, ours) = self.observed_ours(console, rule_tag)?;
+        if !ours.contains(&(permanent, key.clone())) {
+            return Err(format!(
+                "firewalld {} rule for {} was not observed after add",
+                if permanent { "permanent" } else { "runtime" },
+                key.port
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_entry_absent(
+        &self,
+        console: u32,
+        rule_tag: &str,
+        permanent: bool,
+        key: &RuleKey,
+    ) -> Result<(), String> {
+        let (_, ours) = self.observed_ours(console, rule_tag)?;
+        if ours.contains(&(permanent, key.clone())) {
+            return Err(format!(
+                "firewalld {} rule for {} was not observed removed",
+                if permanent { "permanent" } else { "runtime" },
+                key.port
+            ));
+        }
+        Ok(())
+    }
+
+    fn blocking_messages(
+        &self,
+        console: u32,
+        rule_tag: &str,
+        keys: &BTreeSet<RuleKey>,
+    ) -> Result<Vec<String>, String> {
+        let direct = self.list_direct()?;
+        let rich = self.list_rich()?;
+        let mut conflicts = Vec::new();
+        for key in keys {
+            for rule in &direct {
+                if direct_is_ours(rule, console, rule_tag).is_some() {
+                    continue;
                 }
-                Inverse::Add {
-                    zone,
-                    permanent,
-                    raw,
-                } => {
-                    if let Err(err) = self.add_rule(zone, *permanent, raw) {
-                        failures.push(format!(
-                            "could not restore rule '{raw}' to zone '{zone}' ({}): {err}",
-                            if *permanent { "permanent" } else { "runtime" }
-                        ));
-                    }
+                if direct_blocking(rule, key) {
+                    conflicts.push(format!("conflict with a user rule: {}", rule.raw));
+                }
+            }
+            for rule in &rich {
+                if rich_blocking(rule, key) {
+                    conflicts.push(format!("conflict with a user rule: {}", rule.raw));
                 }
             }
         }
-        if failures.is_empty() {
-            OpFailure {
-                code: 1,
-                message: format!(
-                    "failed to open console {console}: {cause}; rolled back (no changes remain)"
-                ),
+        conflicts.sort();
+        conflicts.dedup();
+        Ok(conflicts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rollback(
+        &self,
+        console: u32,
+        rule_tag: &str,
+        initial_ours: &OwnedSet,
+        applied_adds: &[(bool, RuleKey)],
+        applied_removes: &[(bool, RuleKey)],
+        cause: &str,
+    ) -> OpFailure {
+        let mut failures = Vec::new();
+        for (permanent, key) in applied_adds.iter().rev() {
+            let tokens = canonical_direct_tokens(key, rule_tag);
+            if let Err(err) = self.remove_direct(*permanent, &tokens) {
+                failures.push(format!(
+                    "could not remove rule for {} ({}): {err}",
+                    key.port,
+                    if *permanent { "permanent" } else { "runtime" }
+                ));
             }
-        } else {
-            OpFailure {
+        }
+        for (permanent, key) in applied_removes.iter().rev() {
+            let tokens = canonical_direct_tokens(key, rule_tag);
+            if let Err(err) = self.add_direct(*permanent, &tokens) {
+                failures.push(format!(
+                    "could not restore rule for {} ({}): {err}",
+                    key.port,
+                    if *permanent { "permanent" } else { "runtime" }
+                ));
+            }
+        }
+        match self.observed_ours(console, rule_tag) {
+            Ok((_, final_ours)) => {
+                if final_ours == *initial_ours {
+                    OpFailure {
+                        code: 1,
+                        message: format!(
+                            "failed to open console {console}: {cause}; rolled back (no changes remain)"
+                        ),
+                    }
+                } else {
+                    let mut diff = Vec::new();
+                    let missing: Vec<String> = initial_ours
+                        .difference(&final_ours)
+                        .map(|(perm, key)| {
+                            format!(
+                                "{}{}:{}/{}",
+                                if *perm { "permanent " } else { "runtime " },
+                                key.subnet,
+                                key.port,
+                                key.proto
+                            )
+                        })
+                        .collect();
+                    let extra: Vec<String> = final_ours
+                        .difference(initial_ours)
+                        .map(|(perm, key)| {
+                            format!(
+                                "{}{}:{}/{}",
+                                if *perm { "permanent " } else { "runtime " },
+                                key.subnet,
+                                key.port,
+                                key.proto
+                            )
+                        })
+                        .collect();
+                    if !missing.is_empty() {
+                        diff.push(format!("missing rules: {}", missing.join(", ")));
+                    }
+                    if !extra.is_empty() {
+                        diff.push(format!("extra rules: {}", extra.join(", ")));
+                    }
+                    if !failures.is_empty() {
+                        diff.push(failures.join("; "));
+                    }
+                    OpFailure {
+                        code: 4,
+                        message: format!(
+                            "failed to open console {console}: {cause}; rollback failed, partially applied rules remain (observed: {})",
+                            diff.join("; ")
+                        ),
+                    }
+                }
+            }
+            Err(err) => OpFailure {
                 code: 4,
                 message: format!(
-                    "failed to open console {console}: {cause}; rollback failed, partially applied rules remain: {}",
-                    failures.join("; ")
+                    "failed to open console {console}: {cause}; rollback could not be verified (observed state unavailable: {err}){}",
+                    if failures.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", failures.join("; "))
+                    }
                 ),
-            }
+            },
         }
     }
 
     pub fn open(&self, console: u32, subnets: &[LanSubnet]) -> Result<OpOutcome, OpFailure> {
+        let rule_tag = tag(console);
         let fail = |message: String| OpFailure {
             code: 1,
             message: format!("failed to open console {console}: {message}"),
         };
-        let desired = self.desired_by_zone(console, subnets).map_err(fail)?;
-        let _zones = self.get_zones().map_err(fail)?;
-        let current = self.list_rules(console).map_err(fail)?;
-
-        let mut stale: Vec<RichRule> = Vec::new();
-        let mut present: BTreeSet<(String, bool, RuleKey)> = BTreeSet::new();
-        for rule in current {
-            let wanted = desired
-                .get(&rule.zone)
-                .is_some_and(|keys| keys.contains(&rule.key));
-            if wanted {
-                present.insert((rule.zone.clone(), rule.permanent, rule.key.clone()));
-            } else {
-                stale.push(rule);
+        let _ = self.get_default_zone().map_err(fail)?;
+        let expected = expected_keys(console, subnets);
+        let conflicts = self
+            .blocking_messages(console, &rule_tag, &expected)
+            .map_err(fail)?;
+        if !conflicts.is_empty() {
+            return Err(OpFailure {
+                code: 5,
+                message: format!("failed to open console {console}: {}", conflicts.join("; ")),
+            });
+        }
+        let (_, initial_ours) = self.observed_ours(console, &rule_tag).map_err(fail)?;
+        let mut stale: Vec<(bool, RuleKey)> = Vec::new();
+        let mut missing: Vec<(bool, RuleKey)> = Vec::new();
+        for (permanent, key) in &initial_ours {
+            if !expected.contains(key) {
+                stale.push((*permanent, key.clone()));
             }
         }
-        let mut missing: Vec<(String, bool, RuleKey)> = Vec::new();
-        for (zone, keys) in &desired {
-            for key in keys {
-                for permanent in [true, false] {
-                    let entry = (zone.clone(), permanent, key.clone());
-                    if !present.contains(&entry) {
-                        missing.push(entry);
-                    }
+        for key in &expected {
+            for permanent in [true, false] {
+                if !initial_ours.contains(&(permanent, key.clone())) {
+                    missing.push((permanent, key.clone()));
                 }
             }
         }
@@ -282,108 +674,208 @@ impl FirewalldBackend {
             return Ok(OpOutcome {
                 added: 0,
                 removed: 0,
+                satisfied: 0,
             });
         }
+        let stale_keys: BTreeSet<RuleKey> = stale.iter().map(|(_, key)| key.clone()).collect();
+        let missing_keys: BTreeSet<RuleKey> = missing.iter().map(|(_, key)| key.clone()).collect();
+        let mut applied_adds: Vec<(bool, RuleKey)> = Vec::new();
+        let mut applied_removes: Vec<(bool, RuleKey)> = Vec::new();
 
-        stale.sort_by(|a, b| (&a.zone, &a.raw, a.permanent).cmp(&(&b.zone, &b.raw, b.permanent)));
-
-        let mut inverses: Vec<Inverse> = Vec::new();
-        let mut added_keys: BTreeSet<(String, RuleKey)> = BTreeSet::new();
-        let mut removed_keys: BTreeSet<(String, RuleKey)> = BTreeSet::new();
-
-        for rule in &stale {
-            if let Err(err) = self.remove_rule(&rule.zone, rule.permanent, &rule.raw) {
+        stale.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        for (permanent, key) in &stale {
+            let tokens = canonical_direct_tokens(key, &rule_tag);
+            if let Err(err) = self.remove_direct(*permanent, &tokens) {
                 let cause = format!(
-                    "cannot remove rule '{}' from zone '{}' ({}): {err}",
-                    rule.raw,
-                    rule.zone,
-                    if rule.permanent {
-                        "permanent"
-                    } else {
-                        "runtime"
-                    }
+                    "cannot remove stale {} rule for {}: {err}",
+                    if *permanent { "permanent" } else { "runtime" },
+                    key.port
                 );
-                return Err(self.rollback(console, &inverses, &cause));
+                return Err(self.rollback(
+                    console,
+                    &rule_tag,
+                    &initial_ours,
+                    &applied_adds,
+                    &applied_removes,
+                    &cause,
+                ));
             }
-            removed_keys.insert((rule.zone.clone(), rule.key.clone()));
-            inverses.push(Inverse::Add {
-                zone: rule.zone.clone(),
-                permanent: rule.permanent,
-                raw: rule.raw.clone(),
-            });
-        }
-
-        for (zone, permanent, key) in &missing {
-            let raw = rich_rule(key);
-            if let Err(err) = self.add_rule(zone, *permanent, &raw) {
+            applied_removes.push((*permanent, key.clone()));
+            if let Err(err) = self.verify_entry_absent(console, &rule_tag, *permanent, key) {
                 let cause = format!(
-                    "cannot add rule '{raw}' to zone '{zone}' ({}): {err}",
-                    if *permanent { "permanent" } else { "runtime" }
+                    "cannot remove stale {} rule for {}: {err}",
+                    if *permanent { "permanent" } else { "runtime" },
+                    key.port
                 );
-                return Err(self.rollback(console, &inverses, &cause));
+                return Err(self.rollback(
+                    console,
+                    &rule_tag,
+                    &initial_ours,
+                    &applied_adds,
+                    &applied_removes,
+                    &cause,
+                ));
             }
-            added_keys.insert((zone.clone(), key.clone()));
-            inverses.push(Inverse::Remove {
-                zone: zone.clone(),
-                permanent: *permanent,
-                raw,
-            });
         }
 
+        for (permanent, key) in &missing {
+            let tokens = canonical_direct_tokens(key, &rule_tag);
+            if let Err(err) = self.add_direct(*permanent, &tokens) {
+                let cause = format!(
+                    "cannot add {} rule for {}: {err}",
+                    if *permanent { "permanent" } else { "runtime" },
+                    key.port
+                );
+                return Err(self.rollback(
+                    console,
+                    &rule_tag,
+                    &initial_ours,
+                    &applied_adds,
+                    &applied_removes,
+                    &cause,
+                ));
+            }
+            applied_adds.push((*permanent, key.clone()));
+            if let Err(err) = self.verify_entry_present(console, &rule_tag, *permanent, key) {
+                let cause = format!(
+                    "cannot add {} rule for {}: {err}",
+                    if *permanent { "permanent" } else { "runtime" },
+                    key.port
+                );
+                return Err(self.rollback(
+                    console,
+                    &rule_tag,
+                    &initial_ours,
+                    &applied_adds,
+                    &applied_removes,
+                    &cause,
+                ));
+            }
+        }
+
+        let conflicts = self
+            .blocking_messages(console, &rule_tag, &expected)
+            .map_err(fail)?;
+        if !conflicts.is_empty() {
+            let cause = conflicts.join("; ");
+            return Err(self.rollback(
+                console,
+                &rule_tag,
+                &initial_ours,
+                &applied_adds,
+                &applied_removes,
+                &cause,
+            ));
+        }
+        let (_, final_ours) = self.observed_ours(console, &rule_tag).map_err(|err| {
+            self.rollback(
+                console,
+                &rule_tag,
+                &initial_ours,
+                &applied_adds,
+                &applied_removes,
+                &format!("cannot verify final state: {err}"),
+            )
+        })?;
+        let mut complete = true;
+        for key in &expected {
+            for permanent in [true, false] {
+                if !final_ours.contains(&(permanent, key.clone())) {
+                    complete = false;
+                }
+            }
+        }
+        if !complete || final_ours.iter().any(|(_, key)| !expected.contains(key)) {
+            let cause = "final firewalld state does not match the expected rules".to_string();
+            return Err(self.rollback(
+                console,
+                &rule_tag,
+                &initial_ours,
+                &applied_adds,
+                &applied_removes,
+                &cause,
+            ));
+        }
+        let added_observed = missing_keys
+            .iter()
+            .filter(|key| {
+                final_ours.contains(&(true, (*key).clone()))
+                    || final_ours.contains(&(false, (*key).clone()))
+            })
+            .count();
+        let removed_observed = stale_keys
+            .iter()
+            .filter(|key| {
+                !final_ours.contains(&(true, (*key).clone()))
+                    && !final_ours.contains(&(false, (*key).clone()))
+            })
+            .count();
         Ok(OpOutcome {
-            added: added_keys.len(),
-            removed: removed_keys.len(),
+            added: added_observed,
+            removed: removed_observed,
+            satisfied: 0,
         })
     }
 
     pub fn close(&self, console: u32) -> Result<OpOutcome, OpFailure> {
+        let rule_tag = tag(console);
         let fail = |message: String| OpFailure {
             code: 1,
             message: format!("failed to close console {console}: {message}"),
         };
-        let current = self.list_rules(console).map_err(fail)?;
-        if current.is_empty() {
+        let (_, initial_ours) = self.observed_ours(console, &rule_tag).map_err(fail)?;
+        if initial_ours.is_empty() {
             return Ok(OpOutcome {
                 added: 0,
                 removed: 0,
+                satisfied: 0,
             });
         }
-        let mut groups: BTreeMap<(String, RuleKey), Vec<RichRule>> = BTreeMap::new();
-        for rule in current {
-            groups
-                .entry((rule.zone.clone(), rule.key.clone()))
-                .or_default()
-                .push(rule);
-        }
-        let mut removed = 0usize;
+        let keys: BTreeSet<RuleKey> = initial_ours.iter().map(|(_, key)| key.clone()).collect();
         let mut failures = Vec::new();
-        for ((zone, _key), rules) in groups {
-            let mut group_failed = false;
-            for rule in rules {
-                if let Err(err) = self.remove_rule(&zone, rule.permanent, &rule.raw) {
-                    group_failed = true;
+        for key in &keys {
+            for permanent in [true, false] {
+                if !initial_ours.contains(&(permanent, key.clone())) {
+                    continue;
+                }
+                let tokens = canonical_direct_tokens(key, &rule_tag);
+                if let Err(err) = self.remove_direct(permanent, &tokens) {
                     failures.push(format!(
-                        "could not remove rule '{}' from zone '{zone}' ({}): {err}",
-                        rule.raw,
-                        if rule.permanent {
-                            "permanent"
-                        } else {
-                            "runtime"
-                        }
+                        "could not remove {} rule for {}: {err}",
+                        if permanent { "permanent" } else { "runtime" },
+                        key.port
+                    ));
+                    continue;
+                }
+                if let Err(err) = self.verify_entry_absent(console, &rule_tag, permanent, key) {
+                    failures.push(format!(
+                        "could not remove {} rule for {}: {err}",
+                        if permanent { "permanent" } else { "runtime" },
+                        key.port
                     ));
                 }
             }
-            if !group_failed {
-                removed += 1;
-            }
         }
-        if failures.is_empty() {
-            Ok(OpOutcome { added: 0, removed })
+        let (_, final_ours) = self.observed_ours(console, &rule_tag).map_err(fail)?;
+        // Report removals from the observed state, not from our intentions.
+        let removed = keys
+            .iter()
+            .filter(|key| !final_ours.iter().any(|(_, final_key)| final_key == *key))
+            .count();
+        let remaining_keys: BTreeSet<RuleKey> =
+            final_ours.iter().map(|(_, key)| key.clone()).collect();
+        if remaining_keys.is_empty() && failures.is_empty() {
+            Ok(OpOutcome {
+                added: 0,
+                removed,
+                satisfied: 0,
+            })
         } else if removed > 0 {
             Err(OpFailure {
                 code: 4,
                 message: format!(
-                    "partially closed console {console}: removed {removed} rule(s), failed {}: {}",
+                    "partially closed console {console}: removed {removed} rule(s), {} rule(s) remain, failed {}: {}",
+                    remaining_keys.len(),
                     failures.len(),
                     failures.join("; ")
                 ),
@@ -391,135 +883,46 @@ impl FirewalldBackend {
         } else {
             Err(OpFailure {
                 code: 1,
-                message: format!("failed to close console {console}: {}", failures.join("; ")),
+                message: format!(
+                    "failed to close console {console}: {} rule(s) remain: {}",
+                    remaining_keys.len(),
+                    failures.join("; ")
+                ),
             })
         }
     }
 
     pub fn status(&self, console: u32, subnets: &[LanSubnet]) -> Result<&'static str, String> {
-        let desired = self.desired_by_zone(console, subnets)?;
-        let _zones = self.get_zones()?;
-        let current = self.list_rules(console)?;
-        if current.is_empty() {
+        let rule_tag = tag(console);
+        let expected = expected_keys(console, subnets);
+        let conflicts = self.blocking_messages(console, &rule_tag, &expected)?;
+        if !conflicts.is_empty() {
+            return Ok("blocked");
+        }
+        let (rules, ours) = self.observed_ours(console, &rule_tag)?;
+        let mut foreign_tagged = false;
+        for rule in &rules {
+            if direct_has_our_tag(rule, &rule_tag)
+                && direct_is_ours(rule, console, &rule_tag).is_none()
+            {
+                foreign_tagged = true;
+            }
+        }
+        let mut stale = false;
+        for (_, key) in &ours {
+            if !expected.contains(key) {
+                stale = true;
+            }
+        }
+        let complete = expected
+            .iter()
+            .all(|key| ours.contains(&(true, key.clone())) && ours.contains(&(false, key.clone())));
+        if complete && !stale && !foreign_tagged && ours.len() == expected.len() * 2 {
+            return Ok("open");
+        }
+        if ours.is_empty() && !foreign_tagged {
             return Ok("closed");
         }
-        let mut expected: BTreeSet<(String, bool, RuleKey)> = BTreeSet::new();
-        for (zone, keys) in &desired {
-            for key in keys {
-                expected.insert((zone.clone(), true, key.clone()));
-                expected.insert((zone.clone(), false, key.clone()));
-            }
-        }
-        let actual: BTreeSet<(String, bool, RuleKey)> = current
-            .iter()
-            .map(|rule| (rule.zone.clone(), rule.permanent, rule.key.clone()))
-            .collect();
-        if actual == expected && current.len() == expected.len() {
-            Ok("open")
-        } else {
-            Ok("partial")
-        }
+        Ok("partial")
     }
-}
-
-fn valid_iface(iface: &str) -> bool {
-    !iface.is_empty()
-        && iface
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-}
-
-fn strip_quotes(value: &str) -> &str {
-    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-        &value[1..value.len() - 1]
-    } else {
-        value
-    }
-}
-
-fn parse_kv(token: &str) -> Option<(&str, &str)> {
-    let (key, value) = token.split_once('=')?;
-    Some((key, strip_quotes(value)))
-}
-
-/// Recognize only the simple canonical rule this helper generates:
-/// `rule family="ipv4" source address="<private subnet>" port port="<p>"
-/// protocol="<tcp|udp>" accept`. Any extra feature (log, limit, reject, ...)
-/// makes it a user rule that the helper never deletes.
-fn parse_canonical_rich(raw: &str, console: u32) -> Option<RuleKey> {
-    let tokens: Vec<&str> = raw.split_whitespace().collect();
-    if tokens.first() != Some(&"rule") {
-        return None;
-    }
-    let ports = published_ports(console)?;
-    let mut family: Option<&str> = None;
-    let mut source: Option<Subnet> = None;
-    let mut port: Option<u16> = None;
-    let mut proto: Option<Proto> = None;
-    let mut accept = false;
-    let mut i = 1usize;
-    while i < tokens.len() {
-        let tok = tokens[i];
-        if tok == "source" {
-            if source.is_some() || i + 1 >= tokens.len() {
-                return None;
-            }
-            let (key, value) = parse_kv(tokens[i + 1])?;
-            if key != "address" {
-                return None;
-            }
-            let subnet = Subnet::parse(value).ok()?;
-            validate_lan_subnet(subnet).ok()?;
-            source = Some(subnet);
-            i += 2;
-        } else if tok == "port" {
-            if port.is_some() || i + 1 >= tokens.len() {
-                return None;
-            }
-            let (key, value) = parse_kv(tokens[i + 1])?;
-            if key != "port" {
-                return None;
-            }
-            port = Some(value.parse::<u16>().ok()?);
-            i += 2;
-        } else if tok == "accept" {
-            if accept {
-                return None;
-            }
-            accept = true;
-            i += 1;
-        } else if let Some((key, value)) = parse_kv(tok) {
-            match key {
-                "family" => {
-                    if family.is_some() || value != "ipv4" {
-                        return None;
-                    }
-                    family = Some(value);
-                }
-                "protocol" => {
-                    if proto.is_some() {
-                        return None;
-                    }
-                    proto = Some(Proto::parse(value)?);
-                }
-                _ => return None,
-            }
-            i += 1;
-        } else {
-            return None;
-        }
-    }
-    let (Some("ipv4"), Some(subnet), Some(port), Some(proto), true) =
-        (family, source, port, proto, accept)
-    else {
-        return None;
-    };
-    if !ports.iter().any(|p| p.port == port && p.proto == proto) {
-        return None;
-    }
-    Some(RuleKey {
-        subnet: subnet.to_string(),
-        port,
-        proto,
-    })
 }

@@ -76,9 +76,16 @@ anything inside a console) runs the installed helper
 absolute paths, exact argv (`<helper> <verb> <n>`) and the inherited terminal
 so that a text polkit agent can prompt for the system password. There is no
 firewall endpoint in the local API (admin or slot); see `docs/API.md`.
-The helper accepts only console numbers `1..=8`, computes the published ports
-itself and edits only its own tagged rules; install it and its polkit policy
-once with the commands in `crates/oc-firewall/README.md`.
+The helper accepts only console numbers `1..=8`, computes the seven published
+ports itself and edits only its own exact tagged rules; install it and its
+polkit policy once with the commands in `crates/oc-firewall/README.md`. The
+policy uses `auth_admin` for every session (no `auth_admin_keep`, since each
+CLI invocation is a separate process). Its complete contract, backend rules
+(ufw specification deletes and stored/live verification, firewalld tagged
+direct rules that never touch rich rules, raw nftables/iptables reported
+unmanaged), network detection (physical devices and bridges/bonds/VLANs with a
+physical member; container/VM/tunnel/VPN/USB-tethering exclusions) and exit
+codes live in `crates/oc-firewall/README.md` and ADR 0004.
 
 - `ocd console add` opens the new console's ports after the console is created;
   `ocd console remove <n>` closes them after the console is removed. Both
@@ -92,19 +99,29 @@ once with the commands in `crates/oc-firewall/README.md`.
   config (existing consoles created before the helper was installed are opened
   with it). `close` and `status` accept any valid console number `1..=8`,
   including a console that no longer exists, so cleanup works from the CLI.
-- `status` first runs the helper directly without root (read-only). If it
-  succeeds, its output is shown. If it exits `1` (the helper is honest when the
-  firewall tool needs root to read its rules), `ocd` reruns it through `pkexec`
-  for the authoritative answer, which may prompt for a password. Any other
-  non-zero exit is reported as a failure without prompting. Output is the
-  helper's stable tab-separated `console`, `backend` and `state` lines.
+- `open` refuses to replace or delete conflicting user firewall rules: a same
+  tuple deny/reject/limit or earlier blocking rule (ufw), a drop/reject rich
+  rule (firewalld), or a tagged rule that only applies to `lo` makes the helper
+  exit `5` naming the rule, changing nothing. Equivalent user ufw allows are
+  left in place and reported as already allowed; `close` leaves them too.
+  Foreign tagged lines (source `Anywhere`, `LIMIT`, other interface/port) are
+  tolerated and reported (`partial`/`blocked`), never a parse failure.
+- `status` first runs the helper directly without root (read-only). If it exits
+  `6` (the only reason is "status requires root"), `ocd` reruns it through
+  `pkexec` for the authoritative answer, which may prompt for a password. Any
+  other non-zero exit (including `1`, a real tool failure) is reported as a
+  failure without prompting. Output is the helper's stable tab-separated
+  `console`, `backend` and `state` lines; a `state	blocked` result is also
+  explained with a clear stderr line naming the console.
 - Explicit `console firewall` failures exit `1` (`0` success, `2` usage);
   cancelled authentication (`pkexec` 126), no authorization/agent (`pkexec` 127),
-  helper exit `3` (unmanaged firewall), `4` (partial change) and other failures
-  are named in stderr with the retry command.
-- Rules added by hand with the old `open-console console <n>` comment tag are
-  recognised by the helper: `open` reuses them, `status` reports `open`, and
-  `close` removes them.
+  helper exit `3` (unmanaged firewall), `4` (partial change), `5` (conflict with
+  a user firewall rule), `6` (root required) and other failures are named in
+  stderr with the retry command.
+- Rules added by hand following `docs/FIRST-RUN.md` section d with the
+  `open-console console <n>` comment tag and exact expected form are recognised
+  by the helper: `open` reuses them, `status` reports `open`, and `close`
+  removes them.
 
 ## Profile saves and imports
 

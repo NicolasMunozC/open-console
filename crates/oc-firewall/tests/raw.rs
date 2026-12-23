@@ -248,3 +248,50 @@ fn inactive_ufw_alone_with_no_raw_firewall_is_none() {
     let out = env.run_ok(&["open", "1"]);
     assert_eq!(stdout(&out), "console 1: no firewall, nothing to do\n");
 }
+
+const NFT_ACCEPT_WITH_DROP: &str = "table inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\ttcp dport 28984 drop\n\t}\n}\n";
+
+#[test]
+fn raw_nft_accept_policy_with_drop_or_reject_rule_is_unmanaged() {
+    for ruleset in [
+        NFT_ACCEPT_WITH_DROP.to_string(),
+        NFT_ACCEPT_WITH_DROP.replace("drop", "reject"),
+        "table inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tjump deny_all\n\t}\n\tchain deny_all {\n\t\treject\n\t}\n}\n".to_string(),
+    ] {
+        let env = TestEnv::new();
+        env.install_fake("nft");
+        env.install_fake("iptables");
+        env.write_state("nft", &ruleset);
+        env.write_state("iptables", "-P INPUT ACCEPT\n");
+        let out = env.run(&["open", "1"]);
+        assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("unmanaged"), "{err}");
+        assert!(err.contains("drop/reject"), "{err}");
+        let out = env.run_ok(&["status", "1"]);
+        assert_eq!(
+            stdout(&out),
+            "console\t1\nbackend\tnftables\nstate\tunmanaged\n"
+        );
+    }
+}
+
+#[test]
+fn raw_iptables_accept_policy_with_drop_rule_is_unmanaged() {
+    let env = TestEnv::new();
+    env.install_fake("nft");
+    env.install_fake("iptables");
+    env.write_state("nft", "");
+    env.write_state(
+        "iptables",
+        "-P INPUT ACCEPT\n-A INPUT -p tcp --dport 28984 -j DROP\n",
+    );
+    let out = env.run(&["open", "1"]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(stderr(&out).contains("unmanaged"));
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(
+        stdout(&out),
+        "console\t1\nbackend\tiptables\nstate\tunmanaged\n"
+    );
+}

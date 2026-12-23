@@ -213,7 +213,7 @@ helper `/usr/lib/open-console/oc-firewall` through `pkexec` (system password
 prompt) to allow exactly console `n`'s published Sunshine ports from the
 local LAN subnet. `console add` and `console remove` do this automatically
 after creating or removing a console (skip with `--no-firewall`); existing
-consoles created before the helper were installed are opened with
+consoles created before the helper was installed are opened with
 `ocd console firewall <n> open`.
 
 Install the helper and its polkit policy once (needs sudo; agents never run
@@ -226,6 +226,9 @@ sudo install -Dm755 target/release/oc-firewall /usr/lib/open-console/oc-firewall
 sudo install -Dm644 packaging/polkit/io.github.nicolasmunozc.open-console.firewall.policy \
   /usr/share/polkit-1/actions/io.github.nicolasmunozc.open-console.firewall.policy
 ```
+
+The policy asks for `auth_admin` on every invocation (no short-lived cached
+grant, because each CLI call is a separate process).
 
 Optional checks that the policy parses:
 
@@ -246,16 +249,21 @@ Enter your password at the pkexec prompt. Check the state with:
 ocd console firewall 1 status
 ```
 
-`status` is read-only and first tries the helper without root. When the
-firewall tool needs root to read its rules, the helper exits `1`; `ocd` then
-reruns it through `pkexec` for the authoritative answer, so `status` may
-prompt once. Expected output:
+`status` is read-only. As your normal user the helper exits `6` meaning only
+root is missing; `ocd` then reruns it through `pkexec` for the authoritative
+answer, so `status` may prompt once. A real failure (exit `1`, `3`, ...) is
+reported without prompting. Expected output:
 
 ```text
 console	1
 backend	ufw
 state	open
 ```
+
+Possible states are `open`, `closed`, `partial`, `blocked` (an earlier
+deny/reject, a firewalld drop rule or a tagged rule that only applies to `lo`
+blocks a published port; `ocd` also prints a clear warning line) and `unmanaged`
+(raw nftables/iptables filtering or drop/reject rules detected).
 
 To close the rules (for example after removing a console; `console remove`
 does it automatically):
@@ -265,25 +273,34 @@ ocd console firewall 1 close
 ```
 
 `close` and `status` also accept a valid number of a console that no longer
-exists, so cleanup works from the CLI; `open` requires the console to exist.
+exists and `close` works even with no LAN subnet configured, so cleanup works
+from the CLI; `open` requires the console to exist and a LAN subnet.
 
 Any firewall failure never undoes or fails a console add/remove: its stdout
 and exit code stay exactly as before, and one stderr line says what happened
 and the exact `ocd console firewall <n> open|close` command to retry. A
 cancelled password (`pkexec` 126), no authorization or authentication agent
 (`127`), an unmanaged raw nftables/iptables firewall (helper `3`, which prints
-suggested rules), a partial change (`4`) and other errors all work that way.
+suggested rules), a partial change (`4`), a conflict with a user rule (`5`,
+which names the rule and changes nothing) and other errors all work that way.
 When the helper is not installed there is no password prompt, only the exact
 install commands above.
 
 The helper computes the ports itself: `base-5`, `base` and `base+21` TCP and
 `base+9`, `+10`, `+11`, `+13` UDP (for console 1: 28984, 28989, 29010 TCP and
-28998, 28999, 29000, 29002 UDP). It allows only the local LAN subnet and tags
-its ufw rules `open-console console <n>`. `28990` (Sunshine web UI, `base+1`)
-is published on `127.0.0.1` only and is never opened. Rules you added by hand
-following the old section d carry the same tag (`open-console console <n>`),
-so the helper recognises them: `open` reuses them instead of duplicating,
-`status` reports `open`, and `close` removes them.
+28998, 28999, 29000, 29002 UDP). It allows only the local LAN subnet (including
+a LAN on a bridge, bond or VLAN with a physical member), tags its ufw rules and
+firewalld direct rules `open-console console <n>`, and checks for a same-tuple
+user rule before changing anything. An equivalent user allow is left in place
+and `close` leaves it too; a deny/reject/limit or blocking rule refuses `open`
+with exit `5` and is left untouched. `28990` (Sunshine web UI, `base+1`) is
+published on `127.0.0.1` only and is never opened. Rules you added by hand
+following the old section d carry the same exact tag (`open-console console
+<n>`) and form, so the helper recognises them: `open` reuses them instead of
+duplicating, `status` reports `open`, and `close` removes them. On firewalld
+the helper uses tagged direct rules and never modifies rich rules (including
+yours for other subnets); firewalld rich rules cannot carry a comment, so they
+are never guessed to be ours.
 
 ### Manual ufw fallback
 
@@ -311,6 +328,9 @@ sudo ufw status numbered
 
 Expected: seven new `ALLOW IN` rules from your subnet with the comment
 `open-console console 1` (three `tcp`, four `udp`), and no rule for 28990.
+If a same-tuple rule already exists, `ufw allow` replaces it and changes its
+comment, so check `ufw status numbered` first and remove/replace deliberately
+if the existing rule is yours.
 
 To remove them manually (repeat `status numbered` after each delete, numbers
 shift; replace `NUMBER` with the rule number):

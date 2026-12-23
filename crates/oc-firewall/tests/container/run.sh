@@ -44,7 +44,7 @@ run_case() {
   backend=$1
   name="oc-firewall-test-${backend}-$$"
   container_names="$container_names $name"
-  podman run --rm --name "$name" --cap-add NET_ADMIN \
+  podman run --rm --name "$name" --cap-add NET_ADMIN --cap-add SYS_RESOURCE \
     --entrypoint /usr/sbin/python3 \
     -v "$bin:/usr/lib/open-console/oc-firewall:ro" \
     -v "$here/check.py:/test/check.py:ro" \
@@ -54,4 +54,5 @@ run_case() {
 
 run_case ufw
 run_case firewalld
+run_case raw
 echo "container firewall test: all checks passed"

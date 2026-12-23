@@ -26,7 +26,7 @@ if sys.argv[1:] == ["status"]:
         ),
     );
     env.write_state("ufw", "active\n");
-    let mut cmd = env.command(&["open", "1"]);
+    let mut cmd = env.command(&["status", "1"]);
     cmd.env("LD_PRELOAD", "/evil/lib.so")
         .env("HOME", "/evil/home")
         .env("LANG", "es_ES.UTF-8")

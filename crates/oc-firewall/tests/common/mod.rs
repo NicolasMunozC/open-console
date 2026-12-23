@@ -78,6 +78,7 @@ impl TestEnv {
     }
 
     pub fn write_state(&self, tool: &str, text: &str) {
+        let _ = fs::remove_file(self.path(&format!("{tool}.live")));
         fs::write(self.state(tool), text).expect("write fake state");
     }
 
@@ -238,9 +239,10 @@ pub fn write_file(path: &Path, text: &str) {
 }
 
 const FAKE_UFW: &str = r#"#!/usr/bin/python3
-import os, sys
+import os, sys, time
 base = "@BASE@"
 state_path = os.path.join(base, "ufw.state")
+live_path = os.path.join(base, "ufw.live")
 control_path = os.path.join(base, "ufw.control")
 log_path = os.path.join(base, "ufw.log")
 
@@ -249,7 +251,7 @@ def log():
         f.write("\t".join(sys.argv[1:]) + "\n")
 
 def control():
-    data = {"fail_status": False, "fail_add": [], "fail_delete": set()}
+    data = {"fail_status": False, "fail_add": [], "fail_delete": set(), "fail_save": False, "fail_live": False, "slow_add": set()}
     if os.path.exists(control_path):
         for line in open(control_path):
             parts = line.strip().split("\t")
@@ -261,31 +263,78 @@ def control():
                 data["fail_add"].append((parts[1], src))
             elif parts[0] == "fail_delete" and len(parts) > 1:
                 data["fail_delete"].add(parts[1])
+            elif parts[0] == "fail_save":
+                data["fail_save"] = True
+            elif parts[0] == "fail_live":
+                data["fail_live"] = True
+            elif parts[0] == "slow_add" and len(parts) > 1:
+                data["slow_add"].add(parts[1])
     return data
 
-def read_state():
+def parse_rules(text):
     active = False
     rules = []
-    if os.path.exists(state_path):
-        lines = open(state_path).read().splitlines()
-        for i, line in enumerate(lines):
-            if i == 0:
-                active = line.strip() == "active"
-            elif line.strip():
-                parts = line.split("\t")
-                while len(parts) < 4: parts.append("")
-                rules.append({"port": parts[0], "proto": parts[1], "source": parts[2], "tag": parts[3]})
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if i == 0:
+            active = line.strip() == "active"
+        elif line.strip():
+            parts = line.split("\t")
+            while len(parts) < 4: parts.append("")
+            action = parts[4] if len(parts) > 4 and parts[4] else "allow"
+            iface = parts[5] if len(parts) > 5 else ""
+            rules.append({"port": parts[0], "proto": parts[1], "source": parts[2], "tag": parts[3], "action": action, "iface": iface})
     return active, rules
 
-def write_state(active, rules):
-    with open(state_path, "w") as f:
+def write_rules(path, active, rules):
+    with open(path, "w") as f:
         f.write("active\n" if active else "inactive\n")
         for r in rules:
-            f.write("\t".join([r["port"], r["proto"], r["source"], r["tag"]]) + "\n")
+            base_fields = [r["port"], r["proto"], r["source"], r["tag"]]
+            if r["action"] == "allow" and not r["iface"]:
+                f.write("\t".join(base_fields) + "\n")
+            else:
+                f.write("\t".join(base_fields + [r["action"], r["iface"]]) + "\n")
+
+def read_state():
+    if not os.path.exists(state_path):
+        return False, []
+    return parse_rules(open(state_path).read())
+
+def read_live(stored_active, stored_rules):
+    if not os.path.exists(live_path):
+        return stored_active, [dict(r) for r in stored_rules]
+    return parse_rules(open(live_path).read())
+
+def tuple_matches(r, src, port, proto, iface=""):
+    return r["source"] == src and r["port"] == port and r["proto"] == proto and r["iface"] == iface
+
+def apply_allow(rules, src, port, proto, tag, iface=""):
+    for r in rules:
+        if tuple_matches(r, src, port, proto, iface):
+            r["action"] = "allow"
+            r["tag"] = tag
+            return "updated"
+    rules.append({"port": port, "proto": proto, "source": src, "tag": tag, "action": "allow", "iface": iface})
+    return "added"
+
+def apply_remove(rules, src, port, proto, tag, iface="", require_tag=True):
+    for i, r in enumerate(rules):
+        if tuple_matches(r, src, port, proto, iface) and r["action"] == "allow" and (not require_tag or r["tag"] == tag):
+            del rules[i]
+            return True
+    return False
+
+def display_source(source):
+    if source in ("any", "Anywhere", "0.0.0.0/0"):
+        return "Anywhere"
+    return source
 
 log()
 args = sys.argv[1:]
 active, rules = read_state()
+orig_rules = [dict(r) for r in rules]
+live_active, live_rules = read_live(active, orig_rules)
 ctl = control()
 if args == ["status"]:
     if ctl["fail_status"]:
@@ -299,12 +348,32 @@ if args == ["status", "numbered"]:
         sys.exit(1)
     print("Status: active" if active else "Status: inactive")
     print()
+    action_names = {"allow": "ALLOW", "deny": "DENY", "reject": "REJECT", "limit": "LIMIT"}
     for i, r in enumerate(rules, 1):
+        target = r["port"] + "/" + r["proto"] + ((" on " + r["iface"]) if r["iface"] else "")
+        action = action_names.get(r["action"], r["action"].upper()) + " IN"
         tag = (" # " + r["tag"]) if r["tag"] else ""
-        print("[%2d] %-26s %-12s%-26s%s" % (i, r["port"] + "/" + r["proto"], "ALLOW IN", r["source"], tag))
+        print("[%2d] %-28s %-12s%-26s%s" % (i, target, action, display_source(r["source"]), tag))
+    sys.exit(0)
+if args == ["show", "raw"]:
+    print("IPV4 (raw):")
+    print()
+    print("Chain INPUT (policy DROP 0 packets, 0 bytes)")
+    print()
+    print("Chain ufw-user-input (%d references)" % len(live_rules))
+    print("    pkts      bytes target     prot opt in     out     source               destination")
+    targets = {"allow": "ACCEPT", "deny": "DROP", "reject": "REJECT", "limit": "ufw-user-limit"}
+    for r in live_rules:
+        target = targets.get(r["action"], "ACCEPT")
+        source = "0.0.0.0/0" if r["source"] in ("any", "Anywhere") else r["source"]
+        in_iface = r["iface"] if r["iface"] else "*"
+        extra = ""
+        if r["proto"] in ("tcp", "udp") and r["port"]:
+            extra = r["proto"] + " dpt:" + r["port"]
+        print("       0        0 %-10s %-4s --  %-6s *       %-20s 0.0.0.0/0            %s" % (target, r["proto"], in_iface, source, extra))
+    print()
     sys.exit(0)
 if len(args) >= 2 and args[0] == "allow":
-    # allow from SRC to any port PORT proto PROTO comment TAG
     try:
         src = args[2]
         port = args[6]
@@ -316,27 +385,69 @@ if len(args) >= 2 and args[0] == "allow":
     if not ok:
         print("ERROR: bad allow argv", file=sys.stderr)
         sys.exit(1)
+    if port in ctl["slow_add"]:
+        time.sleep(5)
     if any(p == port and (s is None or s == src) for p, s in ctl["fail_add"]):
         print("ERROR: simulated add failure " + port, file=sys.stderr)
         sys.exit(1)
-    rules.append({"port": port, "proto": proto, "source": src, "tag": tag})
-    write_state(active, rules)
-    print("Rule added")
+    stored_rules = [dict(r) for r in orig_rules] if ctl["fail_save"] else rules
+    result_stored = apply_allow(stored_rules, src, port, proto, tag)
+    if not ctl["fail_save"]:
+        write_rules(state_path, active, stored_rules)
+    if not ctl["fail_live"]:
+        live_copy = [dict(r) for r in live_rules]
+        apply_allow(live_copy, src, port, proto, tag)
+        write_rules(live_path, live_active, live_copy)
+    else:
+        write_rules(live_path, live_active, live_rules)
+    print("Rule " + ("updated" if result_stored == "updated" else "added"))
     sys.exit(0)
-if len(args) == 3 and args[0] == "--force" and args[1] == "delete":
-    try:
+if len(args) >= 3 and args[0] == "--force" and args[1] == "delete":
+    if args[2].isdigit():
         n = int(args[2])
-    except ValueError:
-        print("ERROR: bad delete number", file=sys.stderr)
+        if n < 1 or n > len(rules):
+            print("ERROR: Could not find rule '%d'" % n, file=sys.stderr)
+            sys.exit(1)
+        port = rules[n-1]["port"]
+        if port in ctl["fail_delete"]:
+            print("ERROR: simulated delete failure " + port, file=sys.stderr)
+            sys.exit(1)
+        del rules[n-1]
+        if not ctl["fail_save"]:
+            write_rules(state_path, active, rules)
+        if not ctl["fail_live"]:
+            write_rules(live_path, live_active, live_rules)
+        print("Rule deleted")
+        sys.exit(0)
+    # delete by specification: delete allow from SRC to any port PORT proto PROTO comment TAG
+    rest = args[2:]
+    try:
+        ok = (rest[0] == "allow" and rest[1] == "from" and rest[3] == "to" and rest[4] == "any"
+              and rest[5] == "port" and rest[7] == "proto" and rest[9] == "comment")
+        src = rest[2]
+        port = rest[6]
+        proto = rest[8]
+        tag = rest[10]
+    except IndexError:
+        ok = False
+    if not ok:
+        print("ERROR: bad delete argv " + repr(args), file=sys.stderr)
         sys.exit(1)
-    if n < 1 or n > len(rules):
-        print("ERROR: Could not find rule '%d'" % n, file=sys.stderr)
+    found = any(tuple_matches(r, src, port, proto, "") and r["action"] == "allow" and r["tag"] == tag for r in rules)
+    if not found:
+        print("Could not delete non-existent rule")
+        sys.exit(0)
+    if port in ctl["fail_delete"]:
+        print("ERROR: simulated delete failure " + port, file=sys.stderr)
         sys.exit(1)
-    if rules[n-1]["port"] in ctl["fail_delete"]:
-        print("ERROR: simulated delete failure " + rules[n-1]["port"], file=sys.stderr)
-        sys.exit(1)
-    del rules[n-1]
-    write_state(active, rules)
+    if not ctl["fail_save"]:
+        apply_remove(rules, src, port, proto, tag)
+        write_rules(state_path, active, rules)
+    if not ctl["fail_live"]:
+        apply_remove(live_rules, src, port, proto, tag)
+        write_rules(live_path, live_active, live_rules)
+    else:
+        write_rules(live_path, live_active, live_rules)
     print("Rule deleted")
     sys.exit(0)
 print("ERROR: unsupported fake ufw argv " + repr(args), file=sys.stderr)
@@ -344,7 +455,7 @@ sys.exit(1)
 "#;
 
 const FAKE_FIREWALLD: &str = r#"#!/usr/bin/python3
-import os, sys
+import os, sys, shlex
 base = "@BASE@"
 state_path = os.path.join(base, "firewalld.state")
 control_path = os.path.join(base, "firewalld.control")
@@ -372,7 +483,8 @@ def read_state():
     active = False
     default = "public"
     zones = ["public"]
-    rules = []
+    rich = []
+    direct = []
     if os.path.exists(state_path):
         for i, line in enumerate(open(state_path).read().splitlines()):
             if i == 0:
@@ -383,24 +495,33 @@ def read_state():
                 zones = line.split("\t")[1:]
             elif line.startswith("rule\t"):
                 parts = line.split("\t")
-                if len(parts) >= 5:
-                    rules.append({"zone": parts[1], "perm": parts[2], "rule": parts[3]})
-                elif len(parts) == 4:
-                    # classify mode in field 2
-                    rules.append({"zone": parts[1], "perm": parts[2], "rule": parts[3]})
-    return active, default, zones, rules
+                if len(parts) >= 4:
+                    rich.append({"zone": parts[1], "perm": parts[2], "rule": parts[3]})
+            elif line.startswith("direct\t"):
+                parts = line.split("\t")
+                if len(parts) >= 3:
+                    direct.append({"perm": parts[1], "tokens": parts[2:]})
+    return active, default, zones, rich, direct
 
-def write_state(active, default, zones, rules):
+def write_state(active, default, zones, rich, direct):
     with open(state_path, "w") as f:
         f.write("active\n" if active else "inactive\n")
         f.write("default\t" + default + "\n")
         f.write("zones\t" + "\t".join(zones) + "\n")
-        for r in rules:
+        for r in rich:
             f.write("rule\t" + r["zone"] + "\t" + r["perm"] + "\t" + r["rule"] + "\n")
+        for r in direct:
+            f.write("direct\t" + r["perm"] + "\t" + "\t".join(r["tokens"]) + "\n")
+
+def rule_port(tokens):
+    for i, tok in enumerate(tokens):
+        if tok in ("--dport", "--destination-port") and i + 1 < len(tokens):
+            return tokens[i + 1]
+    return ""
 
 log()
 args = sys.argv[1:]
-active, default, zones, rules = read_state()
+active, default, zones, rich, direct = read_state()
 ctl = control()
 if args == ["--state"]:
     if active:
@@ -418,7 +539,44 @@ if args == ["--get-zones"]:
     print(" ".join(zones))
     sys.exit(0)
 perm = "--permanent" in args
-zone = None
+mode = "permanent" if perm else "runtime"
+is_direct = "--direct" in args
+if is_direct:
+    if "--get-all-rules" in args:
+        for r in direct:
+            if r["perm"] == mode:
+                print(" ".join(shlex.quote(t) for t in r["tokens"]))
+        sys.exit(0)
+    if "--add-rule" in args:
+        idx = args.index("--add-rule")
+        tokens = args[idx + 1:]
+        port = rule_port(tokens)
+        if any(p == port and m in ("both", mode) for p, m in ctl["fail_add"]):
+            print("Error: simulated add failure", file=sys.stderr)
+            sys.exit(1)
+        if any(r["perm"] == mode and r["tokens"] == tokens for r in direct):
+            print("Warning: ALREADY_ENABLED", file=sys.stderr)
+            sys.exit(0)
+        direct.append({"perm": mode, "tokens": tokens})
+        write_state(active, default, zones, rich, direct)
+        print("success")
+        sys.exit(0)
+    if "--remove-rule" in args:
+        idx = args.index("--remove-rule")
+        tokens = args[idx + 1:]
+        port = rule_port(tokens)
+        if any(p == port and m in ("both", mode) for p, m in ctl["fail_remove"]):
+            print("Error: simulated remove failure", file=sys.stderr)
+            sys.exit(1)
+        for i, r in enumerate(direct):
+            if r["perm"] == mode and r["tokens"] == tokens:
+                del direct[i]
+                write_state(active, default, zones, rich, direct)
+                print("success")
+                sys.exit(0)
+        print("Warning: NOT_ENABLED", file=sys.stderr)
+        sys.exit(0)
+zone = default
 action = None
 rule_arg = None
 for a in args:
@@ -435,23 +593,14 @@ for a in args:
         rule_arg = a[len("--remove-rich-rule="):]
     elif a == "--list-rich-rules":
         action = "list"
-    elif a in ("--permanent",):
-        pass
-    elif a.startswith("--zone="):
-        pass
-    else:
-        pass
-if zone is None:
-    zone = default
 if action == "zone-of-interface":
     if rule_arg in ctl["zone_of_interface"]:
         print(ctl["zone_of_interface"][rule_arg])
         sys.exit(0)
     print("no zone", file=sys.stderr)
     sys.exit(1)
-mode = "permanent" if perm else "runtime"
 if action == "list":
-    for r in rules:
+    for r in rich:
         if r["zone"] == zone and r["perm"] == mode:
             print(r["rule"])
     sys.exit(0)
@@ -463,8 +612,11 @@ if action == "add":
     if any(p == port and m in ("both", mode) for p, m in ctl["fail_add"]):
         print("Error: simulated add failure", file=sys.stderr)
         sys.exit(1)
-    rules.append({"zone": zone, "perm": mode, "rule": rule_arg})
-    write_state(active, default, zones, rules)
+    if any(r["zone"] == zone and r["perm"] == mode and r["rule"] == rule_arg for r in rich):
+        print("Warning: ALREADY_ENABLED", file=sys.stderr)
+        sys.exit(0)
+    rich.append({"zone": zone, "perm": mode, "rule": rule_arg})
+    write_state(active, default, zones, rich, direct)
     print("success")
     sys.exit(0)
 if action == "remove":
@@ -475,14 +627,14 @@ if action == "remove":
     if any(p == port and m in ("both", mode) for p, m in ctl["fail_remove"]):
         print("Error: simulated remove failure", file=sys.stderr)
         sys.exit(1)
-    for i, r in enumerate(rules):
+    for i, r in enumerate(rich):
         if r["zone"] == zone and r["perm"] == mode and r["rule"] == rule_arg:
-            del rules[i]
-            write_state(active, default, zones, rules)
+            del rich[i]
+            write_state(active, default, zones, rich, direct)
             print("success")
             sys.exit(0)
-    print("Warning: NOT_ENABLED simulated missing rule", file=sys.stderr)
-    sys.exit(1)
+    print("Warning: NOT_ENABLED", file=sys.stderr)
+    sys.exit(0)
 print("ERROR: unsupported fake firewalld argv " + repr(args), file=sys.stderr)
 sys.exit(1)
 "#;

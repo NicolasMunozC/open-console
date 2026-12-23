@@ -1,4 +1,7 @@
 fn main() {
+    if !oc_firewall::init_process() {
+        std::process::exit(1);
+    }
     unsafe {
         libc::umask(0o077);
     }

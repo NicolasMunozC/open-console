@@ -4,16 +4,24 @@ use common::{log_contains, stderr, stdout, TestEnv};
 
 const NET: &str = "192.168.1.0/24";
 const OLD_NET: &str = "192.168.0.0/24";
+const TAG1: &str = "open-console console 1";
 
-fn rich(net: &str, port: u16, proto: &str) -> String {
+fn rich(net: &str, port: u16, proto: &str, action: &str) -> String {
     format!(
-        "rule family=\"ipv4\" source address=\"{net}\" port port=\"{port}\" protocol=\"{proto}\" accept"
+        "rule family=\"ipv4\" source address=\"{net}\" port port=\"{port}\" protocol=\"{proto}\" {action}"
     )
 }
 
-fn all_rich(n: u32, net: &str) -> Vec<(u16, String, String)> {
+fn direct_line(mode: &str, net: &str, port: u16, proto: &str, tag: &str) -> String {
+    format!(
+        "direct\t{mode}\tipv4\tfilter\tINPUT\t0\t-s\t{net}\t-p\t{proto}\t--dport\t{port}\t-m\tcomment\t--comment\t{tag}\t-j\tACCEPT\n"
+    )
+}
+
+fn all_direct(n: u32, net: &str, tag: &str) -> String {
     let base = 28989 + 100 * (n - 1);
-    [
+    let mut s = String::new();
+    for (off, proto) in [
         (-5i32, "tcp"),
         (0, "tcp"),
         (21, "tcp"),
@@ -21,24 +29,55 @@ fn all_rich(n: u32, net: &str) -> Vec<(u16, String, String)> {
         (10, "udp"),
         (11, "udp"),
         (13, "udp"),
-    ]
-    .into_iter()
-    .map(|(off, proto)| {
+    ] {
         let port = (base as i32 + off) as u16;
-        (port, proto.to_string(), rich(net, port, proto))
-    })
-    .collect()
-}
-
-fn base_state(rules: &[(&str, &str, String)]) -> String {
-    let mut s = String::from("active\ndefault\tpublic\nzones\tpublic\n");
-    for (zone, perm, rule) in rules {
-        s.push_str(&format!("rule\t{zone}\t{perm}\t{rule}\n"));
+        for mode in ["runtime", "permanent"] {
+            s.push_str(&direct_line(mode, net, port, proto, tag));
+        }
     }
     s
 }
 
-fn rules_in(state: &str) -> Vec<(String, String, String)> {
+fn base_state(extra: &str) -> String {
+    format!("active\ndefault\tpublic\nzones\tpublic\n{extra}")
+}
+
+fn direct_rules(state: &str) -> Vec<Vec<String>> {
+    state
+        .lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.first() == Some(&"direct") && parts.len() > 2 {
+                Some(parts[1..].iter().map(|p| p.to_string()).collect())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn has_direct(state: &str, mode: &str, net: &str, port: u16, proto: &str, tag: &str) -> bool {
+    let mut tokens: Vec<String> = vec!["ipv4".into(), "filter".into(), "INPUT".into(), "0".into()];
+    tokens.extend([
+        "-s".into(),
+        net.into(),
+        "-p".into(),
+        proto.into(),
+        "--dport".into(),
+        port.to_string(),
+        "-m".into(),
+        "comment".into(),
+        "--comment".into(),
+        tag.into(),
+        "-j".into(),
+        "ACCEPT".into(),
+    ]);
+    direct_rules(state).iter().any(|parts| {
+        parts.len() == tokens.len() + 1 && parts[0] == mode && parts[1..] == tokens[..]
+    })
+}
+
+fn rich_rules(state: &str) -> Vec<(String, String, String)> {
     state
         .lines()
         .filter_map(|line| {
@@ -60,17 +99,21 @@ fn rules_in(state: &str) -> Vec<(String, String, String)> {
 fn firewalld_open_is_idempotent_and_preserves_user_rules() {
     let env = TestEnv::new();
     env.install_fake("firewalld");
-    let manual = rich(NET, 28989, "tcp");
-    let user = rich(NET, 30000, "tcp");
-    env.write_state(
-        "firewalld",
-        &base_state(&[
-            ("public", "runtime", manual.clone()),
-            ("public", "permanent", manual.clone()),
-            ("public", "runtime", user.clone()),
-            ("public", "permanent", user.clone()),
-        ]),
-    );
+    let mut initial = String::new();
+    for mode in ["runtime", "permanent"] {
+        initial.push_str(&direct_line(mode, NET, 30000, "tcp", "user rule"));
+    }
+    initial.push_str(&format!(
+        "rule\tpublic\truntime\t{}\n",
+        rich(NET, 30000, "tcp", "accept")
+    ));
+    initial.push_str(&format!(
+        "rule\tpublic\tpermanent\t{}\n",
+        rich(OLD_NET, 28984, "tcp", "accept")
+    ));
+    initial.push_str(&direct_line("runtime", NET, 28989, "tcp", TAG1));
+    initial.push_str(&direct_line("permanent", NET, 28989, "tcp", TAG1));
+    env.write_state("firewalld", &base_state(&initial));
 
     let out = env.run_ok(&["open", "1"]);
     assert_eq!(
@@ -80,24 +123,31 @@ fn firewalld_open_is_idempotent_and_preserves_user_rules() {
         stderr(&out)
     );
     let state = env.read_state("firewalld");
-    let rules = rules_in(&state);
-    let console_rules: Vec<_> = rules
-        .iter()
-        .filter(|(_, _, r)| r.contains("28989") || r.contains("28984") || r.contains("290"))
-        .collect();
-    assert!(!console_rules.is_empty());
-    for (port, proto, rule) in all_rich(1, NET) {
-        let count = rules
-            .iter()
-            .filter(|(z, _, r)| z == "public" && r == &rule)
-            .count();
-        assert_eq!(count, 2, "port {port}/{proto}: {state}");
+    for (port, proto) in [
+        (28984u16, "tcp"),
+        (28989, "tcp"),
+        (29010, "tcp"),
+        (28998, "udp"),
+        (28999, "udp"),
+        (29000, "udp"),
+        (29002, "udp"),
+    ] {
+        for mode in ["runtime", "permanent"] {
+            assert!(
+                has_direct(&state, mode, NET, port, proto, TAG1),
+                "{port}/{proto} {mode}\n{state}"
+            );
+        }
     }
-    assert_eq!(
-        rules.iter().filter(|(_, _, r)| r == &user).count(),
-        2,
-        "{state}"
-    );
+    assert!(has_direct(
+        &state,
+        "runtime",
+        NET,
+        30000,
+        "tcp",
+        "user rule"
+    ));
+    assert_eq!(rich_rules(&state).len(), 2, "{state}");
 
     let before = env.read_state("firewalld");
     env.clear_log("firewalld");
@@ -105,8 +155,8 @@ fn firewalld_open_is_idempotent_and_preserves_user_rules() {
     assert_eq!(stdout(&out), "console 1: open (firewalld, unchanged)\n");
     assert_eq!(env.read_state("firewalld"), before);
     let log = env.read_log("firewalld");
-    assert!(!log_contains(&log, "add-rich-rule"), "{log}");
-    assert!(!log_contains(&log, "remove-rich-rule"), "{log}");
+    assert!(!log_contains(&log, "--add-rule"), "{log}");
+    assert!(!log_contains(&log, "--remove-rule"), "{log}");
 
     let out = env.run_ok(&["status", "1"]);
     assert_eq!(
@@ -116,26 +166,21 @@ fn firewalld_open_is_idempotent_and_preserves_user_rules() {
 }
 
 #[test]
-fn firewalld_open_replaces_previous_subnet_and_close_only_removes_console_rules() {
+fn firewalld_open_replaces_previous_subnet_and_close_only_removes_our_tag() {
     let env = TestEnv::new();
     env.install_fake("firewalld");
-    let mut initial: Vec<(&str, &str, String)> = Vec::new();
-    for (_, _, rule) in all_rich(1, OLD_NET) {
-        initial.push(("public", "runtime", rule.clone()));
-        initial.push(("public", "permanent", rule));
-    }
-    // Console 10 neighbour rules must survive close of console 1.
-    let (_, _, neighbor_rule) = all_rich(10, OLD_NET).remove(0);
-    initial.push(("public", "runtime", neighbor_rule.clone()));
-    initial.push(("public", "permanent", neighbor_rule.clone()));
-    // User rich rule on a console-1 port but not our canonical accept shape.
-    let user_reject = format!(
-        "rule family=\"ipv4\" source address=\"{NET}\" port port=\"28989\" protocol=\"tcp\" reject"
-    );
-    initial.push(("public", "runtime", user_reject.clone()));
-    // Canonical-looking but public source must not be treated as ours.
-    let public_rule = rich("203.0.113.0/24", 28984, "tcp");
-    initial.push(("public", "permanent", public_rule.clone()));
+    let mut initial = all_direct(1, OLD_NET, TAG1);
+    initial.push_str(&all_direct(10, OLD_NET, "open-console console 10"));
+    initial.push_str(&direct_line("runtime", NET, 28984, "tcp", "other tag"));
+    // User rich rule for another subnet on a console-1 port must survive untouched.
+    initial.push_str(&format!(
+        "rule\tpublic\truntime\t{}\n",
+        rich("192.168.70.0/24", 28984, "tcp", "accept")
+    ));
+    initial.push_str(&format!(
+        "rule\tpublic\tpermanent\t{}\n",
+        rich("192.168.70.0/24", 28984, "tcp", "accept")
+    ));
     env.write_state("firewalld", &base_state(&initial));
 
     let out = env.run_ok(&["open", "1"]);
@@ -144,37 +189,68 @@ fn firewalld_open_replaces_previous_subnet_and_close_only_removes_console_rules(
         "console 1: open (firewalld, added 7, removed 7)\n"
     );
     let state = env.read_state("firewalld");
-    let rules = rules_in(&state);
-    assert!(!rules
-        .iter()
-        .any(|(_, _, r)| *r == rich(OLD_NET, 28984, "tcp")));
-    for (_, _, rule) in all_rich(1, NET) {
-        assert_eq!(
-            rules
-                .iter()
-                .filter(|(z, _, r)| z == "public" && r == &rule)
-                .count(),
-            2,
+    assert!(!state.contains(OLD_NET) || state.contains("open-console console 10"));
+    for mode in ["runtime", "permanent"] {
+        assert!(
+            !has_direct(&state, mode, OLD_NET, 28984, "tcp", TAG1),
             "{state}"
         );
+        assert!(has_direct(&state, mode, NET, 28984, "tcp", TAG1), "{state}");
+        assert!(has_direct(
+            &state,
+            mode,
+            OLD_NET,
+            29889,
+            "tcp",
+            "open-console console 10"
+        ));
     }
-    assert!(rules.iter().any(|(_, _, r)| r == &neighbor_rule));
-    assert!(rules.iter().any(|(_, _, r)| r == &user_reject));
-    assert!(rules.iter().any(|(_, _, r)| r == &public_rule));
+    assert_eq!(rich_rules(&state).len(), 2, "{state}");
+    assert!(rich_rules(&state)
+        .iter()
+        .any(|(_, _, r)| r == &rich("192.168.70.0/24", 28984, "tcp", "accept")));
 
     let out = env.run_ok(&["close", "1"]);
     assert_eq!(stdout(&out), "console 1: closed (firewalld, removed 7)\n");
     let state = env.read_state("firewalld");
-    let rules = rules_in(&state);
-    for (_, _, rule) in all_rich(1, NET) {
-        assert!(
-            !rules.iter().any(|(_, _, r)| r == &rule),
-            "{rule} survived\n{state}"
-        );
+    for (port, proto) in [
+        (28984u16, "tcp"),
+        (28989, "tcp"),
+        (29010, "tcp"),
+        (28998, "udp"),
+        (28999, "udp"),
+        (29000, "udp"),
+        (29002, "udp"),
+    ] {
+        for mode in ["runtime", "permanent"] {
+            assert!(!has_direct(&state, mode, NET, port, proto, TAG1), "{state}");
+        }
     }
-    assert!(rules.iter().any(|(_, _, r)| r == &neighbor_rule));
-    assert!(rules.iter().any(|(_, _, r)| r == &user_reject));
-    assert!(rules.iter().any(|(_, _, r)| r == &public_rule));
+    assert!(has_direct(
+        &state,
+        "runtime",
+        OLD_NET,
+        29889,
+        "tcp",
+        "open-console console 10"
+    ));
+    assert!(has_direct(
+        &state,
+        "permanent",
+        OLD_NET,
+        29889,
+        "tcp",
+        "open-console console 10"
+    ));
+    assert!(has_direct(
+        &state,
+        "runtime",
+        NET,
+        28984,
+        "tcp",
+        "other tag"
+    ));
+    assert_eq!(rich_rules(&state).len(), 2, "{state}");
     let out = env.run_ok(&["status", "1"]);
     assert_eq!(
         stdout(&out),
@@ -183,11 +259,37 @@ fn firewalld_open_replaces_previous_subnet_and_close_only_removes_console_rules(
 }
 
 #[test]
+fn firewalld_drop_or_reject_rich_rule_blocks_status_and_open() {
+    for action in ["drop", "reject"] {
+        let env = TestEnv::new();
+        env.install_fake("firewalld");
+        let initial = format!(
+            "rule\tpublic\tpermanent\t{}\n",
+            rich(NET, 28984, "tcp", action)
+        );
+        env.write_state("firewalld", &base_state(&initial));
+        let out = env.run_ok(&["status", "1"]);
+        assert_eq!(
+            stdout(&out),
+            "console\t1\nbackend\tfirewalld\nstate\tblocked\n"
+        );
+        let before = env.read_state("firewalld");
+        let out = env.run(&["open", "1"]);
+        assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("conflict with a user rule"), "{err}");
+        assert!(err.contains(action), "{err}");
+        assert!(err.contains("28984"), "{err}");
+        assert_eq!(env.read_state("firewalld"), before);
+        assert!(!env.read_log("firewalld").contains("--add-rule"));
+    }
+}
+
+#[test]
 fn firewalld_open_partial_failure_rolls_back_both_modes_and_retry_converges() {
     let env = TestEnv::new();
     env.install_fake("firewalld");
-    let initial = base_state(&[]);
-    env.write_state("firewalld", &initial);
+    env.write_state("firewalld", &base_state(""));
     env.set_control("firewalld", "fail_add\t29010\truntime\n");
 
     let out = env.run(&["open", "1"]);
@@ -196,7 +298,7 @@ fn firewalld_open_partial_failure_rolls_back_both_modes_and_retry_converges() {
     assert!(err.contains("failed to open console 1"), "{err}");
     assert!(err.contains("29010"), "{err}");
     assert!(err.contains("rolled back"), "{err}");
-    assert!(rules_in(&env.read_state("firewalld")).is_empty());
+    assert!(direct_rules(&env.read_state("firewalld")).is_empty());
 
     env.clear_control("firewalld");
     let out = env.run_ok(&["open", "1"]);
@@ -204,14 +306,14 @@ fn firewalld_open_partial_failure_rolls_back_both_modes_and_retry_converges() {
         stdout(&out),
         "console 1: open (firewalld, added 7, removed 0)\n"
     );
-    assert_eq!(rules_in(&env.read_state("firewalld")).len(), 14);
+    assert_eq!(direct_rules(&env.read_state("firewalld")).len(), 14);
 }
 
 #[test]
 fn firewalld_open_rollback_failure_reports_partial_exit4_and_retry_converges() {
     let env = TestEnv::new();
     env.install_fake("firewalld");
-    env.write_state("firewalld", &base_state(&[]));
+    env.write_state("firewalld", &base_state(""));
     env.set_control(
         "firewalld",
         "fail_add\t29010\truntime\nfail_remove\t28989\truntime\n",
@@ -221,10 +323,11 @@ fn firewalld_open_rollback_failure_reports_partial_exit4_and_retry_converges() {
     let err = stderr(&out);
     assert!(err.contains("partially applied"), "{err}");
     assert!(err.contains("28989"), "{err}");
-    let rules = rules_in(&env.read_state("firewalld"));
-    assert!(rules
-        .iter()
-        .any(|(_, perm, r)| perm == "runtime" && r.contains("port=\"28989\"")));
+    let state = env.read_state("firewalld");
+    assert!(
+        has_direct(&state, "runtime", NET, 28989, "tcp", TAG1),
+        "{state}"
+    );
 
     env.clear_control("firewalld");
     let out = env.run_ok(&["open", "1"]);
@@ -233,7 +336,7 @@ fn firewalld_open_rollback_failure_reports_partial_exit4_and_retry_converges() {
         "{}",
         stdout(&out)
     );
-    assert_eq!(rules_in(&env.read_state("firewalld")).len(), 14);
+    assert_eq!(direct_rules(&env.read_state("firewalld")).len(), 14);
     let out = env.run_ok(&["status", "1"]);
     assert_eq!(
         stdout(&out),
@@ -245,12 +348,7 @@ fn firewalld_open_rollback_failure_reports_partial_exit4_and_retry_converges() {
 fn firewalld_close_partial_failure_reports_changes_exit4_and_retry_converges() {
     let env = TestEnv::new();
     env.install_fake("firewalld");
-    let mut initial: Vec<(&str, &str, String)> = Vec::new();
-    for (_, _, rule) in all_rich(1, NET) {
-        initial.push(("public", "runtime", rule.clone()));
-        initial.push(("public", "permanent", rule));
-    }
-    env.write_state("firewalld", &base_state(&initial));
+    env.write_state("firewalld", &base_state(&all_direct(1, NET, TAG1)));
     env.set_control("firewalld", "fail_remove\t28999\tboth\n");
 
     let out = env.run(&["close", "1"]);
@@ -259,31 +357,44 @@ fn firewalld_close_partial_failure_reports_changes_exit4_and_retry_converges() {
     assert!(err.contains("partially closed console 1"), "{err}");
     assert!(err.contains("removed 6"), "{err}");
     assert!(err.contains("28999"), "{err}");
-    let rules = rules_in(&env.read_state("firewalld"));
-    assert_eq!(rules.len(), 2, "{rules:?}");
-    assert!(rules.iter().all(|(_, _, r)| r.contains("port=\"28999\"")));
+    let state = env.read_state("firewalld");
+    assert!(has_direct(&state, "runtime", NET, 28999, "udp", TAG1));
+    assert!(has_direct(&state, "permanent", NET, 28999, "udp", TAG1));
 
     env.clear_control("firewalld");
     let out = env.run_ok(&["close", "1"]);
     assert_eq!(stdout(&out), "console 1: closed (firewalld, removed 1)\n");
-    assert!(rules_in(&env.read_state("firewalld")).is_empty());
+    assert!(direct_rules(&env.read_state("firewalld")).is_empty());
 }
 
 #[test]
 fn firewalld_status_detects_partial_runtime_or_permanent_and_stale_rules() {
     let env = TestEnv::new();
     env.install_fake("firewalld");
-    env.write_state("firewalld", &base_state(&[]));
+    env.write_state("firewalld", &base_state(""));
     let out = env.run_ok(&["status", "1"]);
     assert_eq!(
         stdout(&out),
         "console\t1\nbackend\tfirewalld\nstate\tclosed\n"
     );
 
-    // Runtime only => partial.
-    let mut runtime_only: Vec<(&str, &str, String)> = Vec::new();
-    for (_, _, rule) in all_rich(1, NET) {
-        runtime_only.push(("public", "runtime", rule));
+    let mut runtime_only = String::new();
+    for (off, proto) in [
+        (-5i32, "tcp"),
+        (0, "tcp"),
+        (21, "tcp"),
+        (9, "udp"),
+        (10, "udp"),
+        (11, "udp"),
+        (13, "udp"),
+    ] {
+        runtime_only.push_str(&direct_line(
+            "runtime",
+            NET,
+            (28989 + off) as u16,
+            proto,
+            TAG1,
+        ));
     }
     env.write_state("firewalld", &base_state(&runtime_only));
     let out = env.run_ok(&["status", "1"]);
@@ -292,30 +403,21 @@ fn firewalld_status_detects_partial_runtime_or_permanent_and_stale_rules() {
         "console\t1\nbackend\tfirewalld\nstate\tpartial\n"
     );
 
-    // One permanent rule missing => partial.
-    let mut one_missing: Vec<(&str, &str, String)> = Vec::new();
-    for (i, (_, _, rule)) in all_rich(1, NET).into_iter().enumerate() {
-        one_missing.push(("public", "runtime", rule.clone()));
-        if i != 0 {
-            one_missing.push(("public", "permanent", rule));
-        }
-    }
-    env.write_state("firewalld", &base_state(&one_missing));
+    let mut missing_one = all_direct(1, NET, TAG1);
+    missing_one = missing_one
+        .lines()
+        .filter(|line| !line.contains("--dport\t28984"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    env.write_state("firewalld", &base_state(&(missing_one + "\n")));
     let out = env.run_ok(&["status", "1"]);
     assert_eq!(
         stdout(&out),
         "console\t1\nbackend\tfirewalld\nstate\tpartial\n"
     );
 
-    // Extra stale subnet rule => partial.
-    let mut stale: Vec<(&str, &str, String)> = Vec::new();
-    for (_, _, rule) in all_rich(1, NET) {
-        stale.push(("public", "runtime", rule.clone()));
-        stale.push(("public", "permanent", rule));
-    }
-    let old = rich(OLD_NET, 28984, "tcp");
-    stale.push(("public", "runtime", old.clone()));
-    stale.push(("public", "permanent", old));
+    let mut stale = all_direct(1, NET, TAG1);
+    stale.push_str(&direct_line("runtime", OLD_NET, 28984, "tcp", TAG1));
     env.write_state("firewalld", &base_state(&stale));
     let out = env.run_ok(&["status", "1"]);
     assert_eq!(
@@ -333,4 +435,15 @@ fn firewalld_status_detects_partial_runtime_or_permanent_and_stale_rules() {
         stdout(&out),
         "console\t1\nbackend\tfirewalld\nstate\topen\n"
     );
+}
+
+#[test]
+fn firewalld_close_works_without_lan() {
+    let env = TestEnv::new();
+    env.install_fake("firewalld");
+    env.write_state("firewalld", &base_state(&all_direct(1, NET, TAG1)));
+    let out = env.run_with(&["close", "1"], &[("OCF_TEST_SUBNETS", "")]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "console 1: closed (firewalld, removed 7)\n");
+    assert!(direct_rules(&env.read_state("firewalld")).is_empty());
 }

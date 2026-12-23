@@ -1,6 +1,7 @@
 mod common;
 
 use common::{log_contains, stderr, stdout, TestEnv};
+use std::os::unix::process::CommandExt;
 
 const TAG1: &str = "open-console console 1";
 const NET: &str = "192.168.1.0/24";
@@ -8,6 +9,17 @@ const OLD_NET: &str = "192.168.0.0/24";
 
 fn rule(port: u16, proto: &str, net: &str, tag: &str) -> String {
     format!("{port}\t{proto}\t{net}\t{tag}\n")
+}
+
+fn action_rule(
+    port: u16,
+    proto: &str,
+    source: &str,
+    tag: &str,
+    action: &str,
+    iface: &str,
+) -> String {
+    format!("{port}\t{proto}\t{source}\t{tag}\t{action}\t{iface}\n")
 }
 
 fn all_rules(n: u32, net: &str, tag: &str) -> String {
@@ -35,6 +47,7 @@ fn parsed_rules(text: &str) -> Vec<(u16, String, String, String)> {
     text.lines()
         .skip(1)
         .filter(|line| !line.is_empty())
+        .filter(|line| line.split('\t').count() == 4)
         .map(|line| {
             let fields: Vec<&str> = line.split('\t').collect();
             assert_eq!(fields.len(), 4, "rule line: {line:?}");
@@ -54,16 +67,26 @@ fn sorted_rules(text: &str) -> Vec<(u16, String, String, String)> {
     rules
 }
 
+fn assert_no_numeric_delete(log: &str) {
+    for line in log.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() >= 3 && fields[0] == "--force" && fields[1] == "delete" {
+            assert!(fields[2] == "allow", "delete by rule number used: {line}");
+        }
+    }
+}
+
 #[test]
 fn ufw_open_is_idempotent_and_compatible_with_manual_rules() {
     let env = TestEnv::new();
     env.install_fake("ufw");
-    let mut initial = all_rules(1, NET, TAG1); // reuse as a base then keep only one manual rule
-    initial.clear();
-    initial.push_str(&rule(28989, "tcp", NET, TAG1));
-    initial.push_str(&rule(28989, "tcp", NET, "")); // user rule, no tag
-    initial.push_str(&rule(29889, "tcp", NET, "open-console console 10"));
-    initial.push_str(&rule(29989, "tcp", NET, "open-console console 11"));
+    let initial = format!(
+        "{}{}{}{}",
+        rule(28989, "tcp", NET, TAG1),
+        rule(30000, "tcp", NET, ""),
+        rule(29889, "tcp", NET, "open-console console 10"),
+        rule(29989, "tcp", NET, "open-console console 11"),
+    );
     env.write_state("ufw", &state(&initial));
 
     let out = env.run_ok(&["open", "1"]);
@@ -88,7 +111,7 @@ fn ufw_open_is_idempotent_and_compatible_with_manual_rules() {
         ]
     );
     assert!(tagged.iter().all(|r| r.2 == NET));
-    assert_eq!(rules.iter().filter(|r| r.3.is_empty()).count(), 1);
+    assert!(rules.iter().any(|r| r.0 == 30000 && r.3.is_empty()));
     assert_eq!(
         rules
             .iter()
@@ -105,7 +128,6 @@ fn ufw_open_is_idempotent_and_compatible_with_manual_rules() {
     );
     assert!(tagged.iter().all(|r| r.0 != 28990));
 
-    // A second open must not duplicate anything and makes no mutating calls.
     let before_second = env.read_state("ufw");
     env.clear_log("ufw");
     let out = env.run_ok(&["open", "1"]);
@@ -117,6 +139,21 @@ fn ufw_open_is_idempotent_and_compatible_with_manual_rules() {
 
     let out = env.run_ok(&["status", "1"]);
     assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\topen\n");
+}
+
+#[test]
+fn ufw_manual_seven_rules_are_ours_and_left_unchanged() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    env.write_state("ufw", &state(&all_rules(1, NET, TAG1)));
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\topen\n");
+    let out = env.run_ok(&["open", "1"]);
+    assert_eq!(stdout(&out), "console 1: open (ufw, unchanged)\n");
+    assert_eq!(env.read_state("ufw"), state(&all_rules(1, NET, TAG1)));
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (ufw, removed 7)\n");
+    assert!(parsed_rules(&env.read_state("ufw")).is_empty());
 }
 
 #[test]
@@ -140,25 +177,22 @@ fn ufw_close_removes_only_exact_tagged_rules_across_subnets() {
     initial.push_str(&all_rules(1, OLD_NET, TAG1));
     initial.push_str(&rule(29889, "tcp", NET, "open-console console 10"));
     initial.push_str(&rule(29989, "tcp", NET, "open-console console 11"));
-    initial.push_str(&rule(28989, "tcp", NET, "")); // untagged user rule
-    initial.push_str(&rule(28984, "tcp", NET, "open-console console 1 extra"));
-    initial.push_str(&rule(28989, "tcp", NET, "open-console console 1 extra"));
+    initial.push_str(&rule(30000, "tcp", NET, "")); // untagged user rule on another port
+    initial.push_str(&rule(28985, "tcp", NET, "open-console console 1 extra"));
+    initial.push_str(&rule(28986, "tcp", NET, "open-console console 1 extra"));
     env.write_state("ufw", &state(&initial));
 
     let out = env.run_ok(&["close", "1"]);
     assert_eq!(stdout(&out), "console 1: closed (ufw, removed 14)\n");
+    assert_no_numeric_delete(&env.read_log("ufw"));
     let remaining = sorted_rules(&env.read_state("ufw"));
     assert!(!remaining.iter().any(|r| r.3 == TAG1), "{remaining:?}");
     assert!(remaining.iter().any(|r| r.3 == "open-console console 10"));
     assert!(remaining.iter().any(|r| r.3 == "open-console console 11"));
+    assert!(remaining
+        .iter()
+        .any(|r| r.3 == "open-console console 1 extra"));
     assert!(remaining.iter().any(|r| r.3.is_empty()));
-    assert_eq!(
-        remaining
-            .iter()
-            .filter(|r| r.3 == "open-console console 1 extra")
-            .count(),
-        2
-    );
 
     let out = env.run_ok(&["status", "1"]);
     assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tclosed\n");
@@ -213,7 +247,7 @@ fn ufw_open_rollback_failure_reports_partial_exit4_and_retry_converges() {
     assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
     let err = stderr(&out);
     assert!(err.contains("partially applied"), "{err}");
-    assert!(err.contains("open-console console 1"), "{err}");
+    assert!(err.contains(TAG1), "{err}");
     assert!(err.contains("28989"), "{err}");
     assert!(stdout(&out).is_empty());
     let left = parsed_rules(&env.read_state("ufw"));
@@ -255,18 +289,22 @@ fn ufw_close_partial_failure_reports_changes_exit4_and_retry_converges() {
 }
 
 #[test]
-fn ufw_status_reports_closed_partial_and_open() {
+fn ufw_status_reports_closed_partial_blocked_and_open() {
     let env = TestEnv::new();
     env.install_fake("ufw");
-    // only ungated user rules => closed for console 1
-    env.write_state("ufw", &state(&format!("{}\n", rule(28989, "tcp", NET, ""))));
+    env.write_state("ufw", "active\n");
     let out = env.run_ok(&["status", "1"]);
     assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tclosed\n");
+
+    // An untagged user allow satisfies one published port.
+    env.write_state("ufw", &state(&rule(28989, "tcp", NET, "")));
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tpartial\n");
 
     // subset => partial
     let mut subset = String::new();
     subset.push_str(&rule(28984, "tcp", NET, TAG1));
-    subset.push_str(&rule(28989, "tcp", NET, TAG1));
+    subset.push_str(&rule(28990, "tcp", NET, TAG1)); // foreign port, never ours
     env.write_state("ufw", &state(&subset));
     let out = env.run_ok(&["status", "1"]);
     assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tpartial\n");
@@ -287,6 +325,13 @@ fn ufw_status_reports_closed_partial_and_open() {
     env.write_state("ufw", &state(&all_rules(1, NET, TAG1)));
     let out = env.run_ok(&["status", "1"]);
     assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\topen\n");
+
+    // an earlier deny from Anywhere blocks a published port
+    let mut blocked = action_rule(28984, "tcp", "any", "user deny", "deny", "");
+    blocked.push_str(&all_rules(1, NET, TAG1));
+    env.write_state("ufw", &state(&blocked));
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tblocked\n");
 }
 
 #[test]
@@ -305,4 +350,256 @@ fn ufw_status_failure_is_reported_not_guessed() {
     assert_eq!(out.status.code(), Some(1));
     assert!(stdout(&out).is_empty());
     assert_eq!(env.read_state("ufw"), "active\n");
+}
+
+#[test]
+fn ufw_open_refuses_conflicting_user_rule_exit5_and_close_leaves_it() {
+    for action in ["deny", "reject", "limit"] {
+        let env = TestEnv::new();
+        env.install_fake("ufw");
+        let initial = state(&action_rule(28989, "tcp", NET, "user rule", action, ""));
+        env.write_state("ufw", &initial);
+        let out = env.run(&["open", "1"]);
+        assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+        assert!(stdout(&out).is_empty());
+        let err = stderr(&out);
+        assert!(err.contains("conflict with a user rule"), "{err}");
+        assert!(
+            err.to_uppercase().contains(action.to_uppercase().as_str()),
+            "{err}"
+        );
+        assert!(err.contains("28989"), "{err}");
+        assert_eq!(env.read_state("ufw"), initial, "{action}");
+        let log = env.read_log("ufw");
+        assert!(!log_contains(&log, "allow"), "{log}");
+
+        let out = env.run_ok(&["status", "1"]);
+        assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tblocked\n");
+
+        let out = env.run_ok(&["close", "1"]);
+        assert_eq!(stdout(&out), "console 1: closed (ufw, unchanged)\n");
+        assert_eq!(env.read_state("ufw"), initial);
+    }
+}
+
+#[test]
+fn ufw_open_leaves_equivalent_user_allow_and_close_keeps_it() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    let initial = format!(
+        "{}{}",
+        rule(28989, "tcp", NET, ""),
+        rule(28984, "tcp", NET, "my allow"),
+    );
+    env.write_state("ufw", &state(&initial));
+
+    let out = env.run_ok(&["open", "1"]);
+    assert_eq!(
+        stdout(&out),
+        "console 1: open (ufw, added 5, removed 0, 2 already allowed by a user rule)\n"
+    );
+    assert!(stderr(&out).is_empty());
+    let after = env.read_state("ufw");
+    assert!(!after.contains("28989\ttcp\t192.168.1.0/24\topen-console console 1"));
+    assert!(!after.contains("28984\ttcp\t192.168.1.0/24\topen-console console 1"));
+    assert!(after.contains("28989\ttcp\t192.168.1.0/24\t\n"));
+    assert!(after.contains("28984\ttcp\t192.168.1.0/24\tmy allow"));
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\topen\n");
+
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (ufw, removed 5)\n");
+    let remaining = env.read_state("ufw");
+    assert!(remaining.contains("28989\ttcp\t192.168.1.0/24\t\n"));
+    assert!(remaining.contains("28984\ttcp\t192.168.1.0/24\tmy allow"));
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (ufw, unchanged)\n");
+    assert_eq!(env.read_state("ufw"), remaining);
+}
+
+#[test]
+fn ufw_all_seven_user_allows_mean_open_is_already_satisfied() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    env.write_state("ufw", &state(&all_rules(1, NET, "")));
+    let out = env.run_ok(&["open", "1"]);
+    assert_eq!(
+        stdout(&out),
+        "console 1: open (ufw, unchanged, 7 already allowed by a user rule)\n"
+    );
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\topen\n");
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (ufw, unchanged)\n");
+    assert_eq!(env.read_state("ufw"), state(&all_rules(1, NET, "")));
+}
+
+#[test]
+fn ufw_rollback_preserves_user_rules() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    let initial = format!(
+        "{}{}{}",
+        rule(28984, "tcp", NET, ""),
+        action_rule(30000, "tcp", NET, "user deny", "deny", ""),
+        action_rule(30001, "udp", NET, "user limit", "limit", ""),
+    );
+    env.write_state("ufw", &state(&initial));
+    env.set_control("ufw", "fail_add\t29010\n");
+    let out = env.run(&["open", "1"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("rolled back"), "{}", stderr(&out));
+    assert_eq!(env.read_state("ufw"), state(&initial));
+}
+
+#[test]
+fn ufw_close_works_without_lan() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    env.write_state("ufw", &state(&all_rules(1, NET, TAG1)));
+    let out = env.run_with(&["close", "1"], &[("OCF_TEST_SUBNETS", "")]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "console 1: closed (ufw, removed 7)\n");
+    assert!(parsed_rules(&env.read_state("ufw")).is_empty());
+
+    let out = env.run_with(&["open", "1"], &[("OCF_TEST_SUBNETS", "")]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("no private LAN IPv4 subnet"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn ufw_foreign_tagged_lines_are_tolerated_and_reported() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    let initial = format!(
+        "{}{}",
+        action_rule(28989, "tcp", "any", TAG1, "allow", ""),
+        action_rule(29020, "tcp", NET, TAG1, "limit", ""),
+    );
+    env.write_state("ufw", &state(&initial));
+
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tpartial\n");
+
+    let out = env.run_ok(&["open", "1"]);
+    assert_eq!(stdout(&out), "console 1: open (ufw, added 7, removed 0)\n");
+    let after = env.read_state("ufw");
+    assert!(after.contains("28989\ttcp\tany\topen-console console 1"));
+    assert!(after.contains("29020\ttcp\t192.168.1.0/24\topen-console console 1\tlimit"));
+
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (ufw, removed 7)\n");
+    let remaining = env.read_state("ufw");
+    assert!(remaining.contains("28989\ttcp\tany\topen-console console 1"));
+    assert!(remaining.contains("29020\ttcp\t192.168.1.0/24\topen-console console 1\tlimit"));
+
+    // A tagged LIMIT on a published tuple is refused as a conflict, not a parse error.
+    env.write_state(
+        "ufw",
+        &state(&action_rule(28984, "tcp", NET, TAG1, "limit", "")),
+    );
+    let out = env.run(&["open", "1"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    assert!(stderr(&out).contains("conflict with a user rule"));
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tblocked\n");
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (ufw, unchanged)\n");
+}
+
+#[test]
+fn ufw_tagged_loopback_only_rule_is_not_ours_and_blocks_open() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    let initial = state(&action_rule(28989, "tcp", NET, TAG1, "allow", "lo"));
+    env.write_state("ufw", &initial);
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tblocked\n");
+    let out = env.run(&["open", "1"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("only applies to interface 'lo'"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(env.read_state("ufw"), initial);
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (ufw, unchanged)\n");
+    assert_eq!(env.read_state("ufw"), initial);
+}
+
+#[test]
+fn ufw_live_and_stored_divergence_is_detected() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    env.write_state("ufw", "active\n");
+    env.set_control("ufw", "fail_save\n");
+    let out = env.run(&["open", "1"]);
+    assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("live rules differ from stored rules"), "{err}");
+    assert!(parsed_rules(&env.read_state("ufw")).is_empty());
+
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    env.write_state("ufw", "active\n");
+    env.set_control("ufw", "fail_live\n");
+    let out = env.run(&["open", "1"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("rolled back"), "{}", stderr(&out));
+    assert!(parsed_rules(&env.read_state("ufw")).is_empty());
+}
+
+#[test]
+fn ufw_inherited_file_size_limit_is_reset() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    env.write_state("ufw", "active\n");
+    let mut cmd = env.command(&["open", "1"]);
+    unsafe {
+        cmd.pre_exec(|| {
+            let limit = extern_rlimit {
+                rlim_cur: 0,
+                rlim_max: u64::MAX,
+            };
+            if extern_setrlimit(1, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().expect("run helper with low fsize");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(parsed_rules(&env.read_state("ufw")).len(), 7);
+    let raw = env.read_log("ufw");
+    assert!(raw.contains("show\traw"), "{raw}");
+}
+
+#[repr(C)]
+struct extern_rlimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+extern "C" {
+    #[link_name = "setrlimit"]
+    fn extern_setrlimit(resource: i32, limit: *const extern_rlimit) -> i32;
+}
+
+#[test]
+fn ufw_tool_timeout_rolls_back_from_observed_state() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    env.write_state("ufw", "active\n");
+    env.set_control("ufw", "slow_add\t29010\n");
+    let out = env.run_with(&["open", "1"], &[("OCF_TEST_TIMEOUT_MS", "200")]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("timed out"), "{err}");
+    assert!(err.contains("rolled back"), "{err}");
+    assert!(parsed_rules(&env.read_state("ufw")).is_empty());
 }

@@ -139,22 +139,98 @@ fn excluded_interface_name(name: &str) -> bool {
         "calico",
         "dummy",
         "ifb",
-        "bond",
-        "team",
         "ppp",
         "sit",
         "gre",
         "ipip",
         "vxlan",
         "geneve",
+        // USB tethering and modem interfaces. Heuristic by name: these are
+        // the kernel/driver names used by Android/iPhone tethering and mobile
+        // modems; a USB Ethernet LAN dongle usually uses enx*/eth*, not usb*.
+        "usb",
+        "rndis",
+        "wwan",
+        "wwp",
+        "rmnet",
+        "ccmni",
+        "pdp",
+        "bnep",
     ];
     prefixes.iter().any(|p| lower.starts_with(p))
 }
 
+fn valid_iface_name(name: &str) -> bool {
+    !name.is_empty() && !name.bytes().any(|b| b == 0 || b == b'/')
+}
+
+fn member_names(sysfs_net_root: &Path, name: &str) -> Vec<String> {
+    let dir = sysfs_net_root.join(name);
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(text) = file_name.to_str() else {
+                continue;
+            };
+            if let Some(rest) = text.strip_prefix("lower_") {
+                if valid_iface_name(rest) {
+                    out.push(rest.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(dir.join("brif")) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(text) = file_name.to_str() else {
+                continue;
+            };
+            if valid_iface_name(text) {
+                out.push(text.to_string());
+            }
+        }
+    }
+    if let Ok(slaves) = std::fs::read_to_string(dir.join("bonding").join("slaves")) {
+        for slave in slaves.split_whitespace() {
+            if valid_iface_name(slave) {
+                out.push(slave.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn has_physical_member(
+    sysfs_net_root: &Path,
+    name: &str,
+    visited: &mut Vec<String>,
+    depth: u8,
+) -> bool {
+    if depth > 8 || visited.iter().any(|seen| seen == name) {
+        return false;
+    }
+    visited.push(name.to_string());
+    let dir = sysfs_net_root.join(name);
+    if dir.join("device").exists() {
+        return true;
+    }
+    for member in member_names(sysfs_net_root, name) {
+        if member == name || excluded_interface_name(&member) {
+            continue;
+        }
+        if has_physical_member(sysfs_net_root, &member, visited, depth + 1) {
+            return true;
+        }
+    }
+    false
+}
+
 /// A usable LAN interface is up, not loopback or point-to-point, not in the
-/// container/tunnel denylist, and backed by a physical device in sysfs
-/// (`/sys/class/net/<if>/device` exists), which excludes virtual interfaces
-/// such as container veths and bridges.
+/// container/tunnel denylist, and either backed directly by a physical device
+/// in sysfs (`/sys/class/net/<if>/device`) or a bridge, bond or VLAN whose
+/// members trace to a physical device. Pure container/VM bridges, veths,
+/// tunnels and VPNs therefore stay excluded.
 pub fn interface_is_candidate(
     name: &str,
     flags: u32,
@@ -172,8 +248,8 @@ pub fn interface_is_candidate(
     if excluded_interface_name(name) {
         return Ok(false);
     }
-    let device = sysfs_net_root.join(name).join("device");
-    Ok(device.exists())
+    let mut visited = Vec::new();
+    Ok(has_physical_member(sysfs_net_root, name, &mut visited, 0))
 }
 
 struct IfaceV4 {
@@ -344,12 +420,35 @@ mod tests {
             assert!(!interface_is_candidate(name, up, sysfs).unwrap(), "{name}");
         }
         // A physical interface requires /sys/class/net/<if>/device to exist.
+        for name in ["usb0", "rndis0", "wwan0", "bnep0", "rmnet_data0"] {
+            assert!(!interface_is_candidate(name, up, sysfs).unwrap(), "{name}");
+        }
+        // A physical interface requires /sys/class/net/<if>/device to exist.
         let temp = std::env::temp_dir().join(format!("ocf-net-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(temp.join("eth0")).unwrap();
         assert!(!interface_is_candidate("eth0", up, &temp).unwrap());
         std::fs::create_dir_all(temp.join("eth0/device")).unwrap();
         assert!(interface_is_candidate("eth0", up, &temp).unwrap());
+        // Bridge, bond and VLAN with a physical member are LAN candidates.
+        std::fs::create_dir_all(temp.join("br0/brif")).unwrap();
+        assert!(!interface_is_candidate("br0", up, &temp).unwrap());
+        std::fs::create_dir_all(temp.join("br0/brif/eth0")).unwrap();
+        assert!(interface_is_candidate("br0", up, &temp).unwrap());
+        std::fs::create_dir_all(temp.join("bond0/lower_eth0")).unwrap();
+        assert!(interface_is_candidate("bond0", up, &temp).unwrap());
+        std::fs::create_dir_all(temp.join("bond1/bonding")).unwrap();
+        std::fs::write(temp.join("bond1/bonding/slaves"), "eth0\n").unwrap();
+        assert!(interface_is_candidate("bond1", up, &temp).unwrap());
+        std::fs::create_dir_all(temp.join("eth0.20/lower_eth0")).unwrap();
+        assert!(interface_is_candidate("eth0.20", up, &temp).unwrap());
+        // Pure container/VM bridges with only veth members stay excluded.
+        std::fs::create_dir_all(temp.join("br2/brif")).unwrap();
+        std::fs::create_dir_all(temp.join("br2/brif/veth12")).unwrap();
+        assert!(!interface_is_candidate("br2", up, &temp).unwrap());
+        // A bond with no physical member stays excluded.
+        std::fs::create_dir_all(temp.join("bond2")).unwrap();
+        assert!(!interface_is_candidate("bond2", up, &temp).unwrap());
         let _ = std::fs::remove_dir_all(&temp);
     }
 }

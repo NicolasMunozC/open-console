@@ -8,6 +8,7 @@ mod net;
 mod ports;
 mod raw;
 mod runner;
+mod sanitize;
 mod test_overrides;
 mod ufw;
 
@@ -15,6 +16,10 @@ use std::collections::HashSet;
 
 use backend::{detect_backend, Backend, OpFailure, OpOutcome};
 use ports::parse_console;
+
+pub fn init_process() -> bool {
+    sanitize::init_or_report()
+}
 
 pub const USAGE: &str = "usage: oc-firewall <command>\n\
 \n\
@@ -155,6 +160,12 @@ pub fn run_args(args: &[String]) -> i32 {
 }
 
 fn run_status(console: u32) -> i32 {
+    if !is_root() && !allow_nonroot_debug() {
+        return runtime_error_code(
+            "status requires root; run through pkexec (pkexec /usr/lib/open-console/oc-firewall status ...)",
+            6,
+        );
+    }
     let subnets = match net::discover_lan_subnets() {
         Ok(subnets) => subnets,
         Err(message) => return runtime_error(&message),
@@ -187,6 +198,25 @@ fn run_status(console: u32) -> i32 {
     0
 }
 
+fn runtime_error_code(message: &str, code: i32) -> i32 {
+    write_stderr(&format!("oc-firewall: {message}\n"));
+    code
+}
+
+enum Output {
+    Stdout(String),
+    Stderr(String),
+}
+
+fn write_outputs(outputs: Vec<Output>) {
+    for output in outputs {
+        match output {
+            Output::Stdout(text) => write_stdout(&text),
+            Output::Stderr(text) => write_stderr(&text),
+        }
+    }
+}
+
 fn run_change(open: bool, consoles: &[u32]) -> i32 {
     let action = if open { "open" } else { "close" };
     if !is_root() && !allow_nonroot_debug() {
@@ -194,41 +224,57 @@ fn run_change(open: bool, consoles: &[u32]) -> i32 {
             "{action} requires root; run through pkexec (pkexec /usr/lib/open-console/oc-firewall {action} ...)"
         ));
     }
-    let subnets = match net::discover_lan_subnets() {
-        Ok(subnets) => subnets,
-        Err(message) => return runtime_error(&message),
+    sanitize::block_during_change();
+    let subnets = if open {
+        match net::discover_lan_subnets() {
+            Ok(subnets) => Some(subnets),
+            Err(message) => return runtime_error(&message),
+        }
+    } else {
+        // `close` must work with no LAN configured.
+        net::discover_lan_subnets().ok()
     };
-    let _lock = match lock::acquire() {
+    let lock = match lock::acquire() {
         Ok(lock) => lock,
         Err(message) => return runtime_error(&message),
     };
     let backend = match detect_backend() {
         Ok(backend) => backend,
-        Err(message) => return runtime_error(&message),
+        Err(message) => {
+            drop(lock);
+            return runtime_error(&message);
+        }
     };
-    match backend {
+    let (code, outputs) = match backend {
         Backend::None => {
+            let mut outputs = Vec::new();
             for console in consoles {
-                write_stdout(&format!("console {console}: no firewall, nothing to do\n"));
+                outputs.push(Output::Stdout(format!(
+                    "console {console}: no firewall, nothing to do\n"
+                )));
             }
-            0
+            (0, outputs)
         }
         Backend::Unmanaged(raw) => {
             let mut combined = String::new();
+            let subnets_slice: &[net::LanSubnet] = subnets.as_deref().unwrap_or(&[]);
             for (i, console) in consoles.iter().enumerate() {
                 if i > 0 {
                     combined.push('\n');
                 }
-                combined.push_str(&raw::unmanaged_message(raw, *console, &subnets));
+                combined.push_str(&raw::unmanaged_message(raw, *console, subnets_slice));
             }
-            write_stderr(&format!("oc-firewall: {combined}\n"));
-            3
+            (
+                3,
+                vec![Output::Stderr(format!("oc-firewall: {combined}\n"))],
+            )
         }
         Backend::Ufw(ufw) => {
             let kind = "ufw";
             run_console_loop(kind, consoles, |console| {
                 if open {
-                    ufw.open(console, &subnets).map(|outcome| (outcome, true))
+                    let subnets = subnets.as_deref().unwrap_or(&[]);
+                    ufw.open(console, subnets).map(|outcome| (outcome, true))
                 } else {
                     ufw.close(console).map(|outcome| (outcome, false))
                 }
@@ -236,25 +282,32 @@ fn run_change(open: bool, consoles: &[u32]) -> i32 {
         }
         Backend::Firewalld(firewalld) => {
             let kind = "firewalld";
+            let subnets_slice: &[net::LanSubnet] = subnets.as_deref().unwrap_or(&[]);
             run_console_loop(kind, consoles, |console| {
                 if open {
                     firewalld
-                        .open(console, &subnets)
+                        .open(console, subnets_slice)
                         .map(|outcome| (outcome, true))
                 } else {
                     firewalld.close(console).map(|outcome| (outcome, false))
                 }
             })
         }
-    }
+    };
+    // Release the lock before writing output, so a caller holding a full
+    // stdout pipe cannot block another oc-firewall run.
+    drop(lock);
+    write_outputs(outputs);
+    code
 }
 
-fn run_console_loop<F>(kind: &str, consoles: &[u32], mut apply: F) -> i32
+fn run_console_loop<F>(kind: &str, consoles: &[u32], mut apply: F) -> (i32, Vec<Output>)
 where
     F: FnMut(u32) -> Result<(OpOutcome, bool), OpFailure>,
 {
     let mut exit_code = 0;
     let mut any_changed = false;
+    let mut outputs = Vec::new();
     for console in consoles {
         match apply(*console) {
             Ok((outcome, is_open)) => {
@@ -262,26 +315,37 @@ where
                     any_changed = true;
                 }
                 if is_open {
-                    if outcome.added == 0 && outcome.removed == 0 {
-                        write_stdout(&format!("console {console}: open ({kind}, unchanged)\n"));
+                    let mut detail = if outcome.added == 0 && outcome.removed == 0 {
+                        "unchanged".to_string()
                     } else {
-                        write_stdout(&format!(
-                            "console {console}: open ({kind}, added {}, removed {})\n",
-                            outcome.added, outcome.removed
+                        format!("added {}, removed {}", outcome.added, outcome.removed)
+                    };
+                    if outcome.satisfied > 0 {
+                        detail.push_str(&format!(
+                            ", {} already allowed by a user rule",
+                            outcome.satisfied
                         ));
                     }
+                    outputs.push(Output::Stdout(format!(
+                        "console {console}: open ({kind}, {detail})\n"
+                    )));
                 } else if outcome.removed == 0 {
-                    write_stdout(&format!("console {console}: closed ({kind}, unchanged)\n"));
+                    outputs.push(Output::Stdout(format!(
+                        "console {console}: closed ({kind}, unchanged)\n"
+                    )));
                 } else {
-                    write_stdout(&format!(
+                    outputs.push(Output::Stdout(format!(
                         "console {console}: closed ({kind}, removed {})\n",
                         outcome.removed
-                    ));
+                    )));
                 }
             }
             Err(failure) => {
-                write_stderr(&format!("oc-firewall: {}\n", failure.message));
-                let code = if failure.code == 4 || (any_changed && failure.code != 2) {
+                outputs.push(Output::Stderr(format!(
+                    "oc-firewall: {}\n",
+                    failure.message
+                )));
+                let code = if failure.code == 4 || (any_changed && !matches!(failure.code, 2 | 5)) {
                     4
                 } else {
                     failure.code
@@ -292,5 +356,5 @@ where
             }
         }
     }
-    exit_code
+    (exit_code, outputs)
 }

@@ -19,6 +19,7 @@ pub struct RuleKey {
 pub struct OpOutcome {
     pub added: usize,
     pub removed: usize,
+    pub satisfied: usize,
 }
 
 pub struct OpFailure {

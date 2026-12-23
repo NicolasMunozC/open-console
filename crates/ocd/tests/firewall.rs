@@ -110,9 +110,9 @@ fn close_and_status_accept_a_removed_console_and_status_falls_back_to_pkexec() {
 
     env.fake_firewall_helper.clear_output();
     env.fake_firewall_helper.clear_log();
-    env.fake_firewall_helper.set_exit(1);
+    env.fake_firewall_helper.set_exit(6);
     env.fake_firewall_helper
-        .set_stderr("oc-firewall: ufw status failed (exit 1): permission denied\n");
+        .set_stderr("oc-firewall: status requires root; run through pkexec\n");
     env.fake_pkexec.clear_log();
     env.fake_pkexec
         .set_stdout("console\t3\nbackend\tufw\nstate\topen\n");
@@ -133,8 +133,22 @@ fn close_and_status_accept_a_removed_console_and_status_falls_back_to_pkexec() {
         ]]
     );
 
-    // The unprivileged answer is authoritative unless it says it needs root
-    // (exit 1); other helper failures are reported without prompting.
+    // Only exit 6 means root is what is missing and triggers pkexec; a real
+    // helper failure (exit 1) is reported without prompting for a password.
+    env.fake_pkexec.clear_log();
+    env.fake_firewall_helper.clear_output();
+    env.fake_firewall_helper.clear_log();
+    env.fake_firewall_helper.set_exit(1);
+    env.fake_firewall_helper
+        .set_stderr("oc-firewall: ufw status failed (exit 1): permission denied\n");
+    let out = env.ocd(&["console", "firewall", "3", "status"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).is_empty());
+    let err = stderr(&out);
+    assert!(err.contains("helper failed (helper exit 1)"), "{err}");
+    assert!(err.contains("permission denied"), "{err}");
+    assert!(env.fake_pkexec.invocations().is_empty());
+
     env.fake_pkexec.clear_log();
     env.fake_firewall_helper.clear_output();
     env.fake_firewall_helper.clear_log();
@@ -151,6 +165,19 @@ fn close_and_status_accept_a_removed_console_and_status_falls_back_to_pkexec() {
     );
     assert!(err.contains("ocd console firewall 3 status"), "{err}");
     assert!(env.fake_pkexec.invocations().is_empty());
+}
+
+#[test]
+fn status_maps_blocked_state_to_a_clear_message() {
+    let env = TestEnv::new();
+    env.fake_firewall_helper
+        .set_stdout("console\t3\nbackend\tufw\nstate\tblocked\n");
+    let out = env.ocd(&["console", "firewall", "3", "status"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "console\t3\nbackend\tufw\nstate\tblocked\n");
+    let err = stderr(&out);
+    assert!(err.contains("console 3 firewall is blocked"), "{err}");
+    assert_eq!(env.fake_pkexec.invocations().len(), 0);
 }
 
 #[test]
@@ -277,8 +304,9 @@ fn failure_cases() -> Vec<FailureCase> {
         },
         FailureCase {
             code: 5,
-            detail: None,
-            reason: "helper failed (exit 5)",
+            detail: Some("oc-firewall: conflict with a user rule: DENY IN 28989\n"),
+            reason:
+                "conflict with a user firewall rule (helper exit 5): oc-firewall: conflict with a user rule: DENY IN 28989",
         },
     ]
 }
@@ -505,8 +533,9 @@ fn explicit_firewall_failures_exit_1_with_clear_reason_and_retry_command() {
     }
 
     let env = TestEnv::new();
-    env.fake_firewall_helper.set_exit(1);
-    env.fake_firewall_helper.set_stderr("needs root\n");
+    env.fake_firewall_helper.set_exit(6);
+    env.fake_firewall_helper
+        .set_stderr("oc-firewall: status requires root\n");
     env.fake_pkexec.set_exit(126);
     let out = env.ocd(&["console", "firewall", "2", "status"]);
     assert_eq!(out.status.code(), Some(1));

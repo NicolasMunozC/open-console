@@ -88,6 +88,23 @@ fn invalid_invocations_exit_2_and_change_nothing() {
 }
 
 #[test]
+fn status_without_root_exits_6_so_ocd_prompts_only_for_root() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    env.write_state("ufw", "active\n");
+    let mut cmd = env.command(&["status", "1"]);
+    cmd.env_remove("OCF_TEST_ALLOW_NONROOT");
+    let out = cmd.output().expect("run helper");
+    assert_eq!(out.status.code(), Some(6), "{}", stderr(&out));
+    assert!(stdout(&out).is_empty());
+    let err = stderr(&out);
+    assert!(err.contains("status requires root"), "{err}");
+    assert!(err.contains("pkexec"), "{err}");
+    assert_empty_log(&env, "ufw");
+    assert!(!env.lock_path().exists());
+}
+
+#[test]
 fn open_and_close_require_root_without_debug_override() {
     let env = TestEnv::new();
     env.install_fake("ufw");
