@@ -119,7 +119,7 @@ id inside the container).
 | Command | Behaviour |
 | --- | --- |
 | `oc-profile pick <id>` | Stop the active profile (if any), clean its Play layer, create the profile's fresh mount+PID namespace and private runtime dir, self-check the view, drop to uid 1000 (`no_new_privs`, empty bounding set) and start the idle profile session (own D-Bus session + reaper, no Steam). |
-| `oc-profile launch <source> <game>` | Refuse with no active profile; first source `steam <appid>` (numeric appid). Root `nsenter`s the profile's pinned mount+PID namespaces, executes `launch.sh` as uid 1000 with the profile groups, clean env, no caps and no inherited root fds, under a timeout. That script seeds `libraryfolders.vdf` with `/library`, sets `PRESSURE_VESSEL_VARIABLE_DIR` under the profile HOME, starts Steam detached if needed, waits (bounded, 10 s) for the running instance to accept Steam URLs (`~/.steam/steam.pipe`), then runs the `steam://rungameid/<appid>` request to completion (bounded, 5 s). It fails if Steam exits, the request process fails, or the request hangs. Success means the request was **handed to Steam**, not that the game started. A new source adds one validation branch and one launch-script case. |
+| `oc-profile launch <source> <game>` | Refuse with no active profile; first source `steam <appid>` (numeric appid). Root `nsenter`s the profile's pinned mount+PID namespaces, executes `launch.sh` as uid 1000 with the profile groups, clean env, no caps and no inherited root fds, under a timeout. That script seeds `libraryfolders.vdf` with `/library` and sets `PRESSURE_VESSEL_VARIABLE_DIR` under the profile HOME. **Cold Steam:** passes the URL on Steam's own command line (`steam -gamepadui steam://rungameid/<appid>`), records `~/.local/share/Steam/logs/console_log.txt` position/identity, checks Steam stays alive briefly, starts a bounded background watcher inside the profile namespaces and returns the distinct success `Steam is starting, launch queued` without holding the helper lock through a slow boot. The watcher records rotation/missing files, waits up to 180 s for a new `ExecuteSteamURL` or `GameAction [AppID <appid>` line, and if the log says Steam is up (with a 3 s grace) but no URL arrived resends once. **Warm Steam:** sends `steam steam://rungameid/<appid>` to completion (bounded, 5 s), waits 3 s for a new confirmation line, resends once if absent, and waits 4 s more; failure/exits/hang fail closed. Log reads are bounded, regular-file-only, non-symlink and timeout-guarded. Success means **handed to Steam** (or queued for cold Steam), not that the game started, and the game is never launched twice. A new source adds one validation branch and one launch-script case. |
 | `oc-profile stop [--timeout <s>]` | `--timeout` is decimal seconds (leading zeros like `09` work), range 0..3600, validated before locking or changing state. Ask Steam to shut down via the same nsenter+uid-1000 path (`stop.sh`), wait up to `<s>` (default 20), then kill the profile PID namespace and confirm nothing survives. A survivor fails closed (rc 5) and the profile stays active. |
 | `oc-profile status --json` | Valid JSON with required keys: `{"profile":<id|null>,"running":<bool>,"session_ready":<bool>,"busy":<bool>}`. `busy` is true while another `pick`/`launch`/`stop` holds the helper lock; status tries the lock without waiting, never blocks and never makes a concurrent operation fail. While a `pick` is in flight or after the helper was killed mid-pick before `active` was written, the pending profile is reported as `profile=<id>`, `running=false` and `busy=false` when the lock is free; `stop` cleans its processes, mounts and pins so the next `pick` works. |
 
@@ -189,8 +189,10 @@ mount root ownership/chmod/second start/legacy state; P2 helper kills at
 pending/ready/pinned; P3 session reaper orphan reaping and prompt container
 stop; P4 newline-path whiteout cleanup staying inside the layer; T5e1
 slot-API visibility/read-only/connectivity to the session, hiding from
-profiles and host socket recreation; launch readiness wait, request failure,
-Steam exit and bounded timeout errors; supervised restart backoff, strict
+profiles and host socket recreation; cold command-line URL with slow boot and
+queued return, warm confirmation with one resend and no duplicate launch,
+cold lost-URL background resend, request failure, Steam exit and bounded
+confirmation timeouts; supervised restart backoff, strict
 live log cap under a noisy service and logger-death drain/no-orphan checks;
 broker refusal of non-devtmpfs and broker supervision; crashed-session
 non-zero exit versus TERM/INT exit 0; and repeated real-pixman kills of labwc
@@ -206,10 +208,12 @@ container stays prompt.
 
 ## What stays unproven until a human runs it
 
-- Real Steam creating `~/.steam/steam.pipe` before `rungameid` and its
-  URL-request exit status (the stand-in models both); real Steam launching a
-  game, pressure-vessel/Proton inside the profile namespace, and Steam's own
-  `-shutdown` behaviour with a game running.
+- Real Steam honoring a cold command-line URL after boot and writing the
+  expected `ExecuteSteamURL`/`GameAction` lines in `console_log.txt`, plus its
+  warm URL-request exit status and slow boot/update timing (the stand-in
+  models these); real Steam launching a game, pressure-vessel/Proton inside
+  the profile namespace, and Steam's own `-shutdown` behaviour with a game
+  running.
 - Real `ocd` talking on `/run/oc-api` (the tests use a host Unix-socket
   server) and real Podman slot-API mount/lifecycle behavior.
 - Broker stale-bind cleanup and supervised restarts against a real

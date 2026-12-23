@@ -14,24 +14,15 @@ LOGDIR="$HOME/.local/state/open-console"
 STEAMDIR="$HOME/.local/share/Steam"
 PIDFILE="$RUNTIME/steam.pid"
 STEAM_PIPE="$HOME/.steam/steam.pipe"
-READY_TIMEOUT=10
+CONSOLE_LOG="$STEAMDIR/logs/console_log.txt"
 REQUEST_TIMEOUT=5
+WARM_CONFIRM_TIMEOUT=3
+WARM_RESEND_TIMEOUT=4
+WATCH_TIMEOUT=180
+UP_RESEND_GRACE=3
+SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 
 die() { printf '[profile-launch] %s\n' "$*" >&2; exit 1; }
-
-case "$source" in
-    steam)
-        [[ "$game" =~ ^[0-9]+$ ]] || die "invalid Steam appid '$game'"
-        ;;
-    *)
-        die "unknown launch source '$source' (supported: steam)"
-        ;;
-esac
-
-mkdir -p "$LOGDIR" "$HOME/.local/share/open-console/pressure-vessel" \
-    || die "cannot create profile directories"
-export PRESSURE_VESSEL_VARIABLE_DIR="$HOME/.local/share/open-console/pressure-vessel"
-[ -S "$RUNTIME/bus" ] || die "profile D-Bus socket is missing"
 
 starttime() { # pid
     sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'
@@ -60,7 +51,7 @@ seed_libraryfolders() {
         fi
     done
     if [ ! -f "$STEAMDIR/steamapps/libraryfolders.vdf" ]; then
-        if ! cat > "$STEAMDIR/steamapps/libraryfolders.vdf" <<'EOF'
+        if ! cat > "$STEAMDIR/steamapps/libraryfolders.vdf" <<'EOL'
 "libraryfolders"
 {
 	"0"
@@ -84,62 +75,13 @@ seed_libraryfolders() {
 		}
 	}
 }
-EOF
+EOL
         then
             return 1
         fi
         cp "$STEAMDIR/steamapps/libraryfolders.vdf" "$STEAMDIR/config/libraryfolders.vdf" || return 1
     fi
 }
-
-# Read the daemon pidfile only if it is a regular non-symlink file, with a
-# timeout so a planted FIFO can never hang launch.
-steam_pid=""
-steam_start=""
-if [ -f "$PIDFILE" ] && [ ! -L "$PIDFILE" ]; then
-    IFS=' ' read -r steam_pid steam_start < <(timeout 1 cat -- "$PIDFILE" 2>/dev/null) || true
-    if ! [[ "${steam_pid:-}" =~ ^[0-9]+$ && "${steam_start:-}" =~ ^[0-9]+$ ]] \
-        || ! alive_identity "$steam_pid" "$steam_start"; then
-        steam_pid=""
-        steam_start=""
-    fi
-fi
-
-if [ -z "$steam_pid" ]; then
-    rm -f -- "$PIDFILE" 2>/dev/null || true
-    rm -f -- "$STEAM_PIPE" 2>/dev/null || true
-    command -v steam >/dev/null 2>&1 || die "steam binary not found"
-    seed_libraryfolders || die "cannot seed libraryfolders.vdf"
-    safe_log "$LOGDIR/steam.log"
-    setsid steam -gamepadui >>"$LOGDIR/steam.log" 2>&1 </dev/null &
-    steam_pid=$!
-    steam_start=""
-    for _ in $(seq 1 50); do
-        steam_start=$(starttime "$steam_pid")
-        [ -n "$steam_start" ] && break
-        sleep 0.05
-    done
-    [ -n "$steam_start" ] || die "Steam did not start"
-    printf '%s %s\n' "$steam_pid" "$steam_start" > "$PIDFILE" \
-        || die "cannot write Steam pidfile"
-fi
-
-# Wait (bounded) for the running Steam instance to accept Steam URLs. Steam
-# creates ~/.steam/steam.pipe once its IPC is ready; do not hand the URL to a
-# half-started daemon. Fail if Steam exits meanwhile.
-deadline=$(( $(date +%s) + READY_TIMEOUT ))
-while ! { [ -p "$STEAM_PIPE" ] && [ ! -L "$STEAM_PIPE" ]; }; do
-    if ! alive_identity "$steam_pid" "$steam_start"; then
-        die "Steam exited before accepting URLs"
-    fi
-    if [ "$(date +%s)" -ge "$deadline" ]; then
-        die "Steam did not accept URLs within ${READY_TIMEOUT}s"
-    fi
-    sleep 0.1
-done
-if ! alive_identity "$steam_pid" "$steam_start"; then
-    die "Steam exited before handling the launch request"
-fi
 
 # Request helper: bound waits after TERM/KILL and stop the request's process
 # group so a hung child cannot keep the request or a helper alive.
@@ -163,43 +105,234 @@ req_reap() { # pid: wait only after gone/zombie, bounded by KILL
     return 0
 }
 
-# Launch path for source "steam". A new source (non-Steam launcher, L13) adds
-# a validation branch here and in oc-profile launch. Success means the request
-# was handed to Steam, not that the game started: the request process must
-# exit 0 and Steam must still be alive throughout.
-safe_log "$LOGDIR/steam.log"
-setsid steam "steam://rungameid/$game" >>"$LOGDIR/steam.log" 2>&1 </dev/null &
-req_pid=$!
-req_rc=0
-req_deadline=$(( $(date +%s) + REQUEST_TIMEOUT ))
-while :; do
-    state=$(awk '/^State:/{print $2; exit}' "/proc/$req_pid/status" 2>/dev/null || true)
-    if [ -z "$state" ] || [ "$state" = Z ]; then
-        wait "$req_pid" || req_rc=$?
-        break
+# Bounded read of the profile-owned Steam console log. Never follows a symlink
+# or reads a non-regular file; at most 1 MiB per scan and a 2 s timeout.
+log_meta() { # file; sets LOG_META_ID / LOG_META_SIZE
+    LOG_META_ID=""
+    LOG_META_SIZE=0
+    [ -L "$1" ] && return 1
+    [ -f "$1" ] || return 1
+    local meta
+    meta=$(stat -c '%d:%i %s' -- "$1" 2>/dev/null) || return 1
+    LOG_META_ID=${meta%% *}
+    LOG_META_SIZE=${meta#* }
+    case "$LOG_META_SIZE" in ''|*[!0-9]*) LOG_META_ID=""; LOG_META_SIZE=0; return 1 ;; esac
+    return 0
+}
+
+record_log_state() {
+    SCAN_ID=""
+    SCAN_OFF=0
+    if log_meta "$CONSOLE_LOG"; then
+        SCAN_ID=$LOG_META_ID
+        SCAN_OFF=$LOG_META_SIZE
+    fi
+    SCAN_BASE=$SCAN_OFF
+}
+
+region_match() { # file start regex
+    local f=$1 start=$2 re=$3
+    timeout 2 tail -c +$((start + 1)) -- "$f" 2>/dev/null \
+        | head -c 1048576 \
+        | grep -aqE -- "$re"
+}
+
+scan_log() { # appid; returns 0 delivered, 2 Steam up, 1 nothing new
+    local f=$CONSOLE_LOG appid=$1 id size start next marker_re up_re
+    if ! log_meta "$f"; then return 1; fi
+    id=$LOG_META_ID
+    size=$LOG_META_SIZE
+    if [ "$id" != "$SCAN_ID" ] || [ "$size" -lt "$SCAN_OFF" ]; then
+        SCAN_OFF=0
+        SCAN_BASE=0
+        SCAN_ID=$id
+    fi
+    start=$SCAN_OFF
+    if [ $((size - start)) -gt 1048576 ]; then
+        start=$((size - 1048576))
+        [ "$start" -lt "$SCAN_BASE" ] && start=$SCAN_BASE
+    fi
+    if [ "$size" -gt "$start" ]; then
+        marker_re="ExecuteSteamURL:.*steam://rungameid/$appid([^0-9]|$)|GameAction \\[AppID $appid(,|\\])"
+        if region_match "$f" "$start" "$marker_re"; then
+            return 0
+        fi
+        up_re='Steam is up|SteamUI ready|Steam is ready|Steam client ready|Steam client is ready|steamwebhelper.*ready|\[fake\] Steam up'
+        if region_match "$f" "$start" "$up_re"; then
+            return 2
+        fi
+        next=$((size - 4096))
+        [ "$next" -lt "$SCAN_BASE" ] && next=$SCAN_BASE
+        [ "$next" -lt 0 ] && next=0
+        SCAN_OFF=$next
+    fi
+    return 1
+}
+
+wait_confirm() { # seconds appid
+    local ticks=$(( $1 * 10 )) i rc
+    for i in $(seq 1 "$ticks"); do
+        scan_log "$2"
+        rc=$?
+        if [ "$rc" = 0 ]; then return 0; fi
+        sleep 0.1
+    done
+    return 1
+}
+
+run_request_process() { # appid
+    local appid=$1 rc=0 req_pid state deadline
+    safe_log "$LOGDIR/steam.log"
+    setsid steam "steam://rungameid/$appid" >>"$LOGDIR/steam.log" 2>&1 </dev/null &
+    req_pid=$!
+    deadline=$(( $(date +%s) + REQUEST_TIMEOUT ))
+    while :; do
+        state=$(awk '/^State:/{print $2; exit}' "/proc/$req_pid/status" 2>/dev/null || true)
+        if [ -z "$state" ] || [ "$state" = Z ]; then
+            wait "$req_pid" || rc=$?
+            break
+        fi
+        if ! alive_identity "$steam_pid" "$steam_start"; then
+            req_kill TERM "$req_pid"
+            for _ in $(seq 1 20); do
+                state=$(awk '/^State:/{print $2; exit}' "/proc/$req_pid/status" 2>/dev/null || true)
+                [ -z "$state" ] || [ "$state" = Z ] && break
+                sleep 0.05
+            done
+            req_kill KILL "$req_pid"
+            req_reap "$req_pid"
+            die "Steam exited while handling the launch request for $appid"
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            req_kill KILL "$req_pid"
+            req_reap "$req_pid"
+            die "Steam launch request for $appid timed out"
+        fi
+        sleep 0.05
+    done
+    if [ "$rc" != 0 ]; then
+        die "Steam launch request for $appid failed (rc $rc)"
     fi
     if ! alive_identity "$steam_pid" "$steam_start"; then
-        req_kill TERM "$req_pid"
-        for _ in $(seq 1 20); do
-            state=$(awk '/^State:/{print $2; exit}' "/proc/$req_pid/status" 2>/dev/null || true)
-            [ -z "$state" ] || [ "$state" = Z ] && break
-            sleep 0.05
-        done
-        req_kill KILL "$req_pid"
-        req_reap "$req_pid"
-        die "Steam exited while handling the launch request for $game"
+        die "Steam exited after the launch request for $appid"
     fi
-    if [ "$(date +%s)" -ge "$req_deadline" ]; then
-        req_kill KILL "$req_pid"
-        req_reap "$req_pid"
-        die "Steam launch request for $game timed out"
+    return 0
+}
+
+watch_mode() { # appid pid start logfile offset identity
+    local appid=${1:-} pid=${2:-} pstart=${3:-} logf=${4:-} off=${5:-0} id=${6:-}
+    [ -n "$appid" ] && [ -n "$pid" ] && [ -n "$pstart" ] || exit 2
+    CONSOLE_LOG=$logf
+    SCAN_OFF=$off
+    SCAN_ID=$id
+    case "$SCAN_OFF" in ''|*[!0-9]*) SCAN_OFF=0 ;; esac
+    SCAN_BASE=$SCAN_OFF
+    local deadline=$(( $(date +%s) + WATCH_TIMEOUT )) resent=0 up_seen=0 rc now
+    while [ "$(date +%s)" -le "$deadline" ]; do
+        if ! alive_identity "$pid" "$pstart"; then exit 0; fi
+        scan_log "$appid"
+        rc=$?
+        if [ "$rc" = 0 ]; then exit 0; fi
+        if [ "$rc" = 2 ] && [ "$resent" = 0 ]; then
+            now=$(date +%s)
+            [ "$up_seen" = 0 ] && up_seen=$now
+            if [ $((now - up_seen)) -ge "$UP_RESEND_GRACE" ]; then
+                resent=1
+                safe_log "$LOGDIR/steam.log"
+                timeout --kill-after=1 5 steam "steam://rungameid/$appid" \
+                    >>"$LOGDIR/steam.log" 2>&1 </dev/null || true
+                continue
+            fi
+        fi
+        sleep 0.5
+    done
+    exit 1
+}
+
+case "$source" in
+    steam)
+        [[ "$game" =~ ^[0-9]+$ ]] || die "invalid Steam appid '$game'"
+        ;;
+    --watch)
+        shift
+        watch_mode "$@"
+        exit $?
+        ;;
+    *)
+        die "unknown launch source '$source' (supported: steam)"
+        ;;
+esac
+
+mkdir -p "$LOGDIR" "$HOME/.local/share/open-console/pressure-vessel" \
+    || die "cannot create profile directories"
+export PRESSURE_VESSEL_VARIABLE_DIR="$HOME/.local/share/open-console/pressure-vessel"
+[ -S "$RUNTIME/bus" ] || die "profile D-Bus socket is missing"
+
+# Read the daemon pidfile only if it is a regular non-symlink file, with a
+# timeout so a planted FIFO can never hang launch.
+steam_pid=""
+steam_start=""
+if [ -f "$PIDFILE" ] && [ ! -L "$PIDFILE" ]; then
+    IFS=' ' read -r steam_pid steam_start < <(timeout 1 cat -- "$PIDFILE" 2>/dev/null) || true
+    if ! [[ "${steam_pid:-}" =~ ^[0-9]+$ && "${steam_start:-}" =~ ^[0-9]+$ ]] \
+        || ! alive_identity "$steam_pid" "$steam_start"; then
+        steam_pid=""
+        steam_start=""
     fi
-    sleep 0.05
-done
-if [ "$req_rc" != 0 ]; then
-    die "Steam launch request for $game failed (rc $req_rc)"
+fi
+
+if [ -z "$steam_pid" ]; then
+    rm -f -- "$PIDFILE" 2>/dev/null || true
+    rm -f -- "$STEAM_PIPE" 2>/dev/null || true
+    command -v steam >/dev/null 2>&1 || die "steam binary not found"
+    seed_libraryfolders || die "cannot seed libraryfolders.vdf"
+    safe_log "$LOGDIR/steam.log"
+    # Record the log position before the request; the URL is on Steam's own
+    # command line so the cold bootstrap honors it once Steam is up.
+    record_log_state
+    setsid steam -gamepadui "steam://rungameid/$game" >>"$LOGDIR/steam.log" 2>&1 </dev/null &
+    steam_pid=$!
+    steam_start=""
+    for _ in $(seq 1 50); do
+        steam_start=$(starttime "$steam_pid")
+        [ -n "$steam_start" ] && break
+        sleep 0.05
+    done
+    [ -n "$steam_start" ] || die "Steam did not start"
+    printf '%s %s\n' "$steam_pid" "$steam_start" > "$PIDFILE" \
+        || die "cannot write Steam pidfile"
+    for _ in $(seq 1 5); do
+        if ! alive_identity "$steam_pid" "$steam_start"; then
+            die "Steam exited before launch could be queued"
+        fi
+        sleep 0.1
+    done
+    if ! alive_identity "$steam_pid" "$steam_start"; then
+        die "Steam exited before launch could be queued"
+    fi
+    safe_log "$LOGDIR/steam-watch.log"
+    setsid "$SELF" --watch "$game" "$steam_pid" "$steam_start" \
+        "$CONSOLE_LOG" "$SCAN_OFF" "$SCAN_ID" \
+        </dev/null >>"$LOGDIR/steam-watch.log" 2>&1 &
+    printf 'Steam is starting, launch queued\n'
+    exit 0
+fi
+
+# Warm Steam: send the URL, confirm a new ExecuteSteamURL/GameAction line,
+# and resend once if nothing appears within a few seconds.
+record_log_state
+run_request_process "$game"
+if wait_confirm "$WARM_CONFIRM_TIMEOUT" "$game"; then
+    exit 0
 fi
 if ! alive_identity "$steam_pid" "$steam_start"; then
     die "Steam exited after the launch request for $game"
 fi
-exit 0
+run_request_process "$game"
+if wait_confirm "$WARM_RESEND_TIMEOUT" "$game"; then
+    exit 0
+fi
+if ! alive_identity "$steam_pid" "$steam_start"; then
+    die "Steam exited after the launch request for $game"
+fi
+die "Steam did not confirm the launch request for $game"

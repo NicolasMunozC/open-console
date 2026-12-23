@@ -533,6 +533,7 @@ launch() {
         fi
         die "launch $source $game in profile '$name' failed: $msg" 4
     fi
+    if [ -n "$out" ]; then printf '%s\n' "$out"; fi
     log "launch $source $game in profile $name"
 }
 

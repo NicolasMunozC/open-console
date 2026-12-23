@@ -737,18 +737,30 @@ assert_eq "$(run_ok "$C1" cat /run/oc-ctl/session.pid; printf '%s' "$LAST_OUT")"
 assert_eq "$(run_ok "$C1" cat /run/oc-session/run/session-child.pid; printf '%s' "$LAST_OUT")" "$SESSION_CHILD" "session child pid after pick"
 
 # --- launch steam <appid>: starts Steam when needed and launches the game --
+# Cold start with a slow boot: the URL rides Steam's command line and the
+# call returns queued instead of holding the helper lock through boot.
+printf '2\n' > "$HOME_A/.oc-test-boot-delay"
+rm -f "$HOME_A/.oc-test/report.txt"
+t0=$(date +%s)
 run_ok "$C1" oc-profile launch steam 100
+t1=$(date +%s)
+[ ! -e "$HOME_A/.oc-test/report.txt" ] || fail "slow cold boot reported before ready"
 wait_report "$HOME_A/.oc-test/report.txt" "fake Steam report"
+rm -f "$HOME_A/.oc-test-boot-delay"
 REPORT=$(cat "$HOME_A/.oc-test/report.txt")
-assert_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -gamepadui' "Steam not started"
-assert_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke steam://rungameid/100' "game not launched"
+assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "cold launch did not report queued success"
+[ $((t1 - t0)) -le 2 ] || fail "cold launch held the lock through the slow boot (${t0}-${t1}s)"
+assert_grep "$(cat "$HOME_A/fake-steam.log")" '^invoke -gamepadui steam://rungameid/100$' "Steam not started with the URL on its command line"
+assert_not_grep "$(cat "$HOME_A/fake-steam.log")" '^dropped-before-ready ' "a URL was sent before Steam was ready"
+assert_not_grep "$(cat "$HOME_A/fake-steam.log")" '^invoke steam://rungameid/100$' "cold start sent a separate URL"
+assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/100' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "cold command-line URL delivered wrong count"
 [ -f "$HOME_A/.local/share/Steam/steamapps/libraryfolders.vdf" ] \
     || fail "libraryfolders.vdf was not seeded in the profile HOME"
 assert_grep "$(cat "$HOME_A/.local/share/Steam/steamapps/libraryfolders.vdf")" '"/library"' \
     "libraryfolders.vdf does not point at /library"
 [ -f "$HOME_A/.local/share/Steam/config/libraryfolders.vdf" ] \
     || fail "config/libraryfolders.vdf was not seeded"
-pass "launch steam 100 started Steam, seeded /library and requested the game"
+pass "launch steam 100 started Steam with the URL on its command line, seeded /library and returned queued"
 
 # Isolation inside the profile process view.
 assert_grep "$REPORT" '^Uid:[[:space:]]+1000[[:space:]]+1000[[:space:]]+1000[[:space:]]+1000$' "profile uid not 1000"
@@ -858,39 +870,69 @@ assert_eq "$S_RUNNING" "false" "running after graceful stop"
 no_profile_pids "$C1" && fail "profile processes survived graceful stop"
 pass "stop requested Steam shutdown gracefully and left nothing behind"
 
-# --- launch readiness and failure semantics (L30/R4-003) -------------------
+# --- launch confirmation and failure semantics (L39) ----------------------
 run_ok "$C1" oc-profile pick a
-touch "$HOME_A/.oc-test-slow-ready"
-rm -f "$HOME_A/.oc-test/report.txt" "$HOME_A/fake-steam.log"
+rm -f "$HOME_A/.oc-test/report.txt"
+printf '2\n' > "$HOME_A/.oc-test-boot-delay"
+rm -f "$HOME_A/fake-steam.log" "$HOME_A/.local/share/Steam/logs/console_log.txt"
+t0=$(date +%s)
 run_ok "$C1" oc-profile launch steam 100
-wait_report "$HOME_A/.oc-test/report.txt" "slow-ready launch report missing"
-assert_grep "$(cat "$HOME_A/fake-steam.log")" '^pipe_present yes$' \
-    "launch sent rungameid before Steam accepted URLs"
-rm -f "$HOME_A/.oc-test-slow-ready"
+t1=$(date +%s)
+[ ! -e "$HOME_A/.oc-test/report.txt" ] || fail "slow cold boot reported before ready"
+wait_report "$HOME_A/.oc-test/report.txt" "slow cold launch report missing"
+rm -f "$HOME_A/.oc-test-boot-delay"
+assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "cold slow launch did not report queued success"
+[ $((t1 - t0)) -le 2 ] || fail "cold slow launch held the lock through boot (${t0}-${t1}s)"
+assert_grep "$(cat "$HOME_A/fake-steam.log")" '^invoke -gamepadui steam://rungameid/100$' "cold URL not on command line"
+assert_not_grep "$(cat "$HOME_A/fake-steam.log")" '^dropped-before-ready ' "URL sent before Steam ready"
+assert_not_grep "$(cat "$HOME_A/fake-steam.log")" '^invoke steam://rungameid/100$' "cold start sent a separate URL"
 
+# Warm request process failure still fails.
 touch "$HOME_A/.oc-test-request-fail"
-expect_rc 4 "$C1" oc-profile launch steam 100
-assert_grep "$LAST_ERR" 'failed' "launch request failure not reported"
+expect_rc 4 "$C1" oc-profile launch steam 200
+assert_grep "$LAST_ERR" 'failed' "warm launch request failure not reported"
 rm -f "$HOME_A/.oc-test-request-fail"
+
+# Warm Steam: resend once when the first request is not confirmed; never
+# launch the game twice.
+touch "$HOME_A/.oc-test-warm-drop-once"
+rm -f "$HOME_A/.oc-test/warm-dropped" "$HOME_A/.oc-test/report.txt"
+run_ok "$C1" oc-profile launch steam 300
+wait_report "$HOME_A/.oc-test/report.txt" "warm resend launch report missing"
+rm -f "$HOME_A/.oc-test-warm-drop-once" "$HOME_A/.oc-test/warm-dropped"
+assert_eq "$(grep -c '^invoke steam://rungameid/300$' "$HOME_A/fake-steam.log")" "2" "warm launch did not resend exactly once"
+assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/300' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "warm resend launched the game twice"
+
+# Warm Steam that never confirms after the single resend fails bounded.
+touch "$HOME_A/.oc-test-no-confirm"
+t0=$(date +%s)
+expect_rc 4 "$C1" oc-profile launch steam 400
+t1=$(date +%s)
+assert_grep "$LAST_ERR" 'did not confirm' "warm unconfirmed launch error missing"
+[ $((t1 - t0)) -le 12 ] || fail "warm unconfirmed wait was not bounded (${t0}-${t1}s)"
+rm -f "$HOME_A/.oc-test-no-confirm"
 run_ok "$C1" oc-profile stop --timeout 10
 
+# A cold Steam that exits before launch can be queued still fails.
 run_ok "$C1" oc-profile pick a
 touch "$HOME_A/.oc-test-steam-exit"
 expect_rc 4 "$C1" oc-profile launch steam 100
-assert_grep "$LAST_ERR" 'Steam exited' "Steam exit during readiness not reported"
+assert_grep "$LAST_ERR" 'Steam exited' "Steam exit during cold start not reported"
 rm -f "$HOME_A/.oc-test-steam-exit"
 run_ok "$C1" oc-profile stop --timeout 5
 
+# Cold command-line URL lost: the bounded background watcher resends once
+# after Steam logs it is up, delivering exactly once.
 run_ok "$C1" oc-profile pick a
-touch "$HOME_A/.oc-test-no-ready"
-t0=$(date +%s)
-expect_rc 4 "$C1" oc-profile launch steam 100
-t1=$(date +%s)
-assert_grep "$LAST_ERR" 'did not accept URLs' "readiness timeout error missing"
-[ $((t1 - t0)) -le 15 ] || fail "Steam readiness wait was not bounded (${t0}-${t1}s)"
-rm -f "$HOME_A/.oc-test-no-ready"
-run_ok "$C1" oc-profile stop --timeout 5
-pass "launch waits for Steam URL readiness and reports request/exit/timeout errors"
+touch "$HOME_A/.oc-test-cold-lost-url"
+rm -f "$HOME_A/.oc-test/report.txt" "$HOME_A/.local/share/Steam/logs/console_log.txt"
+run_ok "$C1" oc-profile launch steam 500
+wait_report "$HOME_A/.oc-test/report.txt" "cold lost-URL resend report missing"
+rm -f "$HOME_A/.oc-test-cold-lost-url"
+assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/500' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "cold resend delivered more than once"
+assert_grep "$(cat "$HOME_A/fake-steam.log")" 'dropped-commandline steam://rungameid/500' "cold loss not modeled"
+run_ok "$C1" oc-profile stop --timeout 10
+pass "launch uses cold command-line URL, confirms warm delivery, resends once and reports cold loss"
 
 # --- stray state fails closed on pick (rc 5) -------------------------------
 spawn_stray_pidns "$C1"
@@ -1587,7 +1629,7 @@ rm -f "$HOME_A/.oc-test-stubborn"
 : > "$HOME_A/fake-steam.log"
 run_ok "$STOP_C" oc-profile pick a
 run_ok "$STOP_C" oc-profile launch steam 100
-wait_log_grep "$HOME_A/fake-steam.log" 'invoke steam://rungameid/100' \
+wait_log_grep "$HOME_A/fake-steam.log" 'steam://rungameid/100' \
     "fake Steam did not receive launch before stop"
 t0=$(date +%s)
 timeout 45 podman stop -t 40 "$STOP_C" >/dev/null \
@@ -1606,7 +1648,7 @@ run_ok "$STOP_C" oc-profile pick a
 touch "$HOME_A/.oc-test-stubborn"
 : > "$HOME_A/fake-steam.log"
 run_ok "$STOP_C" oc-profile launch steam 100
-wait_log_grep "$HOME_A/fake-steam.log" 'invoke steam://rungameid/100' \
+wait_log_grep "$HOME_A/fake-steam.log" 'steam://rungameid/100' \
     "fake Steam did not receive launch before hung stop"
 t0=$(date +%s)
 timeout 45 podman stop -t 40 "$STOP_C" >/dev/null \
@@ -1625,7 +1667,7 @@ wait_session "$STOP_C"
 run_ok "$STOP_C" oc-profile pick a
 : > "$HOME_A/fake-steam.log"
 run_ok "$STOP_C" oc-profile launch steam 100
-wait_log_grep "$HOME_A/fake-steam.log" 'invoke steam://rungameid/100' \
+wait_log_grep "$HOME_A/fake-steam.log" 'steam://rungameid/100' \
     "fake Steam did not receive launch before locked stop"
 podman exec -d -u 0 "$STOP_C" sh -c 'exec flock /run/oc-ctl/lock sleep 30' >/dev/null 2>&1
 sleep 0.3
@@ -1638,16 +1680,19 @@ assert_eq "$(podman inspect -f '{{.State.ExitCode}}' "$STOP_C")" "0" "locked sto
 pass "podman stop with held helper lock ends 0 within bound (${t0}-${t1}s)"
 
 # Stop during an in-flight launch: the stop helper waits for the launch lock
-# instead of skipping the Steam shutdown.
+# instead of skipping the Steam shutdown. Warm Steam first so launch holds the
+# lock on a hung URL request.
 podman start "$STOP_C" >/dev/null
 wait_session "$STOP_C"
 run_ok "$STOP_C" oc-profile pick a
-rm -f "$HOME_A/.oc-test-stubborn"
+rm -f "$HOME_A/.oc-test-stubborn" "$HOME_A/.oc-test-request-hang" "$HOME_A/.oc-test/report.txt"
+run_ok "$STOP_C" oc-profile launch steam 100
+wait_report "$HOME_A/.oc-test/report.txt" "warmup launch report missing before stop-during-launch"
 touch "$HOME_A/.oc-test-request-hang"
 : > "$HOME_A/fake-steam.log"
-podman exec -u 0 "$STOP_C" oc-profile launch steam 100 >"$TMP/launch-stop.out" 2>"$TMP/launch-stop.err" &
+podman exec -u 0 "$STOP_C" oc-profile launch steam 200 >"$TMP/launch-stop.out" 2>"$TMP/launch-stop.err" &
 launch_client=$!
-wait_log_grep "$HOME_A/fake-steam.log" 'invoke steam://rungameid/100' \
+wait_log_grep "$HOME_A/fake-steam.log" '^invoke steam://rungameid/200$' \
     "launch during stop did not reach the Steam request"
 t0=$(date +%s)
 timeout 45 podman stop -t 40 "$STOP_C" >/dev/null \

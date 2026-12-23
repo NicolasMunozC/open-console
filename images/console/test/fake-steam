@@ -118,20 +118,73 @@ write_report() {
     chmod 0644 "$report" 2>/dev/null || true
 }
 
+CONSOLE_LOG="$HOME/.local/share/Steam/logs/console_log.txt"
+console_log() {
+    mkdir -p "$HOME/.local/share/Steam/logs"
+    printf '%s\n' "$*" >> "$CONSOLE_LOG"
+}
+deliver_url() { # url
+    local appid=${1##*/}
+    console_log "ExecuteSteamURL: \"steam://rungameid/$appid\""
+    console_log "GameAction [AppID $appid, ActionID 1] : LaunchApp"
+    write_report
+}
+sleep_pid=""
+fake_cleanup() {
+    if [ -n "${sleep_pid:-}" ]; then kill "$sleep_pid" 2>/dev/null || true; fi
+    rm -f -- "$HOME/.steam/steam.pipe" "$HOME/.oc-test/ready" 2>/dev/null || true
+    exit 0
+}
+cmd_url=""
+for a in "$@"; do
+    case "$a" in steam://rungameid/*) cmd_url=$a ;; esac
+done
+
 for arg in "$@"; do
     case "$arg" in
         -gamepadui)
             env_log
             printf '%s\n' "$$" > "$HOME/.oc-test/daemon.pid"
-            if [ ! -f "$HOME/.oc-test-no-ready" ] && [ ! -f "$HOME/.oc-test-steam-exit" ]; then
-                if [ -f "$HOME/.oc-test-slow-ready" ]; then sleep 0.5; fi
-                mkdir -p "$HOME/.steam"
-                rm -f -- "$HOME/.steam/steam.pipe" 2>/dev/null || true
-                mkfifo "$HOME/.steam/steam.pipe" 2>/dev/null || true
+            rm -f -- "$HOME/.oc-test/ready"
+            mkdir -p "$HOME/.steam"
+            rm -f -- "$HOME/.steam/steam.pipe" 2>/dev/null || true
+            mkfifo "$HOME/.steam/steam.pipe" 2>/dev/null || true
+            trap fake_cleanup TERM
+            if [ -f "$HOME/.oc-test-steam-exit" ]; then
+                sleep 0.4 &
+                sleep_pid=$!
+                wait "$sleep_pid" 2>/dev/null || true
+                sleep_pid=""
+                exit 3
             fi
-            trap 'rm -f -- "$HOME/.steam/steam.pipe" 2>/dev/null || true; exit 0' TERM
-            if [ -f "$HOME/.oc-test-steam-exit" ]; then sleep 0.2; exit 3; fi
-            while :; do sleep 1; done
+            delay=0
+            if [ -f "$HOME/.oc-test-slow-ready" ]; then delay=0.5; fi
+            if [ -f "$HOME/.oc-test-boot-delay" ]; then
+                delay=$(cat "$HOME/.oc-test-boot-delay" 2>/dev/null || echo 0)
+                case "$delay" in ''|*[!0-9.]*|*.*.*) delay=0 ;; esac
+            fi
+            if [ "$delay" != 0 ] && [ "$delay" != 0.0 ]; then
+                sleep "$delay" &
+                sleep_pid=$!
+                wait "$sleep_pid" 2>/dev/null || true
+                sleep_pid=""
+            fi
+            : > "$HOME/.oc-test/ready"
+            console_log "Steam is up"
+            if [ -n "$cmd_url" ]; then
+                if [ -f "$HOME/.oc-test-cold-lost-url" ]; then
+                    printf 'dropped-commandline %s\n' "$cmd_url" >> "$LOG"
+                else
+                    printf 'commandline-url %s\n' "$cmd_url" >> "$LOG"
+                    deliver_url "$cmd_url"
+                fi
+            fi
+            while :; do
+                sleep 1 &
+                sleep_pid=$!
+                wait "$sleep_pid" 2>/dev/null || true
+                sleep_pid=""
+            done
             ;;
         -shutdown)
             env_log
@@ -148,10 +201,15 @@ for arg in "$@"; do
             ;;
         steam://rungameid/*)
             env_log
+            appid=${arg##*/}
             if [ -p "$HOME/.steam/steam.pipe" ]; then
                 printf 'pipe_present yes\n' >> "$LOG"
             else
                 printf 'pipe_present no\n' >> "$LOG"
+            fi
+            if [ ! -f "$HOME/.oc-test/ready" ]; then
+                printf 'dropped-before-ready %s\n' "$arg" >> "$LOG"
+                exit 0
             fi
             if [ -f "$HOME/.oc-test-request-fail" ]; then
                 printf 'request failed\n' >> "$LOG"
@@ -167,7 +225,16 @@ for arg in "$@"; do
                 sleep 0.2
                 exit 0
             fi
-            write_report
+            if [ -f "$HOME/.oc-test-warm-drop-once" ] && [ ! -e "$HOME/.oc-test/warm-dropped" ]; then
+                : > "$HOME/.oc-test/warm-dropped"
+                printf 'dropped-once %s\n' "$arg" >> "$LOG"
+                exit 0
+            fi
+            if [ -f "$HOME/.oc-test-no-confirm" ]; then
+                printf 'dropped-no-confirm %s\n' "$arg" >> "$LOG"
+                exit 0
+            fi
+            deliver_url "$arg"
             exit 0
             ;;
     esac
