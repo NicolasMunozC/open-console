@@ -134,6 +134,9 @@ impl From<SavesError> for ApiError {
             SavesError::PrefixInUse { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "game_running_on_pc", message)
             }
+            SavesError::LegacyLayer { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "legacy_profile_layer", message)
+            }
             SavesError::InsufficientSpace { .. } => ApiError::new(
                 StatusCode::INSUFFICIENT_STORAGE,
                 "insufficient_space",

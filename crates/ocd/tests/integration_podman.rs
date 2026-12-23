@@ -16,7 +16,8 @@ use ocd::{
     SessionState, SystemPortProbe, CONTAINER_CONTRACT_VERSION, CONTAINER_VERSION,
 };
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -75,6 +76,52 @@ fn repo_root() -> PathBuf {
         .parent()
         .expect("repo root")
         .to_path_buf()
+}
+
+fn snapshot_tree(root: &Path) -> Vec<String> {
+    fn walk(base: &Path, path: &Path, out: &mut Vec<String>) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        let rel = path
+            .strip_prefix(base)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let kind = if meta.file_type().is_symlink() {
+            "l".to_string()
+        } else if meta.is_dir() {
+            "d".to_string()
+        } else if meta.is_file() {
+            "f".to_string()
+        } else {
+            format!("s{:o}", meta.mode() & libc::S_IFMT)
+        };
+        let content = if meta.file_type().is_symlink() {
+            format!("{:?}", fs::read_link(path).unwrap())
+        } else if meta.is_file() {
+            format!("{:?}", fs::read(path).unwrap())
+        } else {
+            String::new()
+        };
+        out.push(format!(
+            "{rel}|{kind}|{:o}|{}|{}|{content}",
+            meta.mode() & 0o7777,
+            meta.mtime(),
+            meta.mtime_nsec()
+        ));
+        if meta.is_dir() {
+            let mut names: Vec<_> = fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            for name in names {
+                walk(base, &path.join(name), out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
 }
 
 #[test]
@@ -626,4 +673,266 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
         ProfileState::Free
     );
     assert!(stopping_orch.running_consoles().is_empty());
+}
+
+#[test]
+#[ignore = "uses real rootless podman; run explicitly with --ignored"]
+fn real_podman_import_saves_then_pick_sees_imported_save_and_isolates_profiles() {
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let pid = std::process::id();
+    let tag = format!("t5i-it-{pid}-{suffix}");
+    let test_image = format!("localhost/open-console-t5i-test:{tag}");
+    let name_prefix = format!("oc-t5i-it-{pid}-{suffix}-");
+    let temp_root = if PathBuf::from("/var/tmp").is_dir() {
+        PathBuf::from("/var/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let temp = temp_root.join(format!("ocd-t5i-it-{pid}-{suffix}"));
+
+    // Pick from the top so this test does not collide with the other ignored
+    // integration test, which picks the lowest free console index.
+    let probe = SystemPortProbe;
+    let mut selected = None;
+    for index in (1..=8u32).rev() {
+        let base = ocd::base_port(index).expect("index within limit");
+        match probe.first_busy_port(base) {
+            Ok(None) => {
+                selected = Some((index, base));
+                break;
+            }
+            Ok(Some(_)) => {}
+            Err(err) => panic!("probe ports for console {index} base {base}: {err}"),
+        }
+    }
+    let (console_index, base) = selected.expect("a free console port block among consoles 1..=8");
+    let container_name = format!("{name_prefix}{console_index}");
+    let _cleanup = Cleanup {
+        container: container_name.clone(),
+        image: test_image.clone(),
+        temp: temp.clone(),
+    };
+
+    let product_image = Command::new("podman")
+        .args(["image", "exists", "localhost/open-console:dev"])
+        .status()
+        .expect("run podman");
+    assert!(
+        product_image.success(),
+        "product image localhost/open-console:dev is missing; build it with: podman build -t localhost/open-console:dev images/console"
+    );
+    let repo = repo_root();
+    let context = repo.join("images/console");
+    let build = Command::new("podman")
+        .args(["build", "-q", "-t", &test_image, "-f"])
+        .arg(context.join("test/Containerfile"))
+        .arg(&context)
+        .output()
+        .expect("run podman build");
+    assert!(
+        build.status.success(),
+        "test image build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    fs::create_dir_all(&temp).expect("create integration temp dir");
+
+    let library = temp.join("steamapps");
+    fs::create_dir_all(library.join("common/FakeGame")).unwrap();
+    fs::write(
+        library.join("common/FakeGame/game.bin"),
+        "fake game data for integration test\n",
+    )
+    .unwrap();
+    fs::write(
+        library.join("appmanifest_100.acf"),
+        "\"AppState\"\n{\n\t\"appid\"\t\"100\"\n\t\"name\"\t\"FakeGame\"\n\t\"installdir\"\t\"FakeGame\"\n\t\"buildid\"\t\"1\"\n\t\"SizeOnDisk\"\t\"1\"\n\t\"StateFlags\"\t\"4\"\n}\n",
+    )
+    .unwrap();
+    // The PC's prefix 100 carries the save to import; prefix 200 must never be
+    // visible to either profile.
+    let source_pfx = library.join("compatdata/100/pfx");
+    fs::create_dir_all(&source_pfx).unwrap();
+    fs::write(source_pfx.join("saved-game.dat"), "imported-save-a").unwrap();
+    let pc_only = library.join("compatdata/200/pfx");
+    fs::create_dir_all(&pc_only).unwrap();
+    fs::write(pc_only.join("pc-only.dat"), "pc private prefix").unwrap();
+
+    let profiles_root = temp.join("Profile homes");
+    let home_a = profiles_root.join("Account A/home");
+    let home_b = profiles_root.join("Account B/home");
+    fs::create_dir_all(&home_a).unwrap();
+    fs::create_dir_all(&home_b).unwrap();
+    let hostdev = temp.join("hostdev");
+    fs::create_dir_all(hostdev.join("input")).unwrap();
+    let mut groups = String::new();
+    for index in 1..=8u32 {
+        groups.push_str(&format!("oc-console-{index}:x:{}:\n", 102009 + index));
+    }
+    let group_file = temp.join("group");
+    fs::write(&group_file, groups).unwrap();
+    let subgid_file = temp.join("subgid");
+    fs::write(&subgid_file, "tester:100000:65536\n").unwrap();
+    let passwd_file = temp.join("passwd");
+    fs::write(&passwd_file, "tester:x:1000:1000:Test:/tmp:/bin/sh\n").unwrap();
+    let user_home = temp.join("home");
+    fs::create_dir_all(&user_home).unwrap();
+    let config_dir = temp.join("config-dir");
+    fs::create_dir_all(&config_dir).unwrap();
+    let data_dir = temp.join("data/open-console");
+
+    let console = Console {
+        index: console_index,
+        name: format!("Integration Test {console_index}"),
+        port: base,
+    };
+    let config = Config {
+        profiles: vec![
+            Profile {
+                id: "a".to_string(),
+                name: "Profile A".to_string(),
+                home: home_a.clone(),
+            },
+            Profile {
+                id: "b".to_string(),
+                name: "Profile B".to_string(),
+                home: home_b.clone(),
+            },
+        ],
+        consoles: vec![console],
+        library: LibraryConfig {
+            steamapps: Some(library.clone()),
+        },
+    };
+    let runtime_config = RuntimeConfig {
+        podman: PathBuf::from("podman"),
+        image: test_image.clone(),
+        data_dir: data_dir.clone(),
+        library_steamapps: library.clone(),
+        host_dev: hostdev,
+        uhid: None,
+        gpu_device: None,
+        group_file,
+        subgid_file,
+        passwd_file,
+        user: "tester".to_string(),
+        user_home,
+        config_dir,
+        id_command: PathBuf::from("id"),
+        instance_id: None,
+        lib32_binds: Some(Vec::new()),
+        command_timeout: Duration::from_secs(30),
+        start_timeout: Duration::from_secs(30),
+        poll_interval: Duration::from_millis(100),
+        container_stop_timeout_secs: 5,
+        container_gone_timeout: Duration::from_secs(15),
+        logs_tail_lines: 5,
+        container_name_prefix: name_prefix,
+        runtime_dir: temp.join("runtime/open-console"),
+    };
+    let orch = Orchestrator::new(
+        config,
+        PodmanRuntime::new(runtime_config, Box::new(SystemPortProbe)),
+    );
+    orch.rebuild().expect("rebuild before serving");
+
+    let library_before = snapshot_tree(&library);
+    orch.import_saves("a", GameSource::Steam, "100", false)
+        .expect("import saves into fresh profile a");
+
+    let marker = data_dir.join("profiles/a/.steamapps-v2");
+    let marker_meta = fs::symlink_metadata(&marker).expect("marker created by import");
+    assert!(marker_meta.is_file() && !marker_meta.file_type().is_symlink());
+    assert_eq!(marker_meta.len(), 0);
+    assert_eq!(marker_meta.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(marker_meta.uid(), unsafe { libc::geteuid() });
+    assert_eq!(marker_meta.gid(), unsafe { libc::getegid() });
+    assert!(fs::symlink_metadata(data_dir.join("profiles/a/compatdata")).is_err());
+    assert!(fs::symlink_metadata(data_dir.join("profiles/a/shadercache")).is_err());
+
+    start_console_or_report(
+        &orch,
+        console_index,
+        &container_name,
+        "start real console after import",
+    );
+    orch.pick(console_index, "a", LibraryAccess::Play)
+        .expect("real pick of imported profile a");
+    orch.launch(console_index, GameSource::Steam, "100")
+        .expect("launch fake steam game in a");
+
+    let report_a = home_a.join(".oc-test/report.txt");
+    let mut seen = false;
+    for _ in 0..100 {
+        if report_a.is_file() {
+            seen = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(seen, "fake steam did not write profile a report");
+    let text_a = fs::read_to_string(&report_a).unwrap();
+    assert!(
+        text_a.contains("saved_game: [imported-save-a]"),
+        "profile a did not see imported save:\n{text_a}"
+    );
+    assert!(
+        text_a.contains("compatdata_list: [100 ]"),
+        "profile a exposed a PC prefix besides the imported one:\n{text_a}"
+    );
+    assert!(
+        !text_a.contains("pc-only"),
+        "profile a exposed PC-only prefix:\n{text_a}"
+    );
+    orch.release(console_index).expect("release profile a");
+
+    let marker_b = data_dir.join("profiles/b/.steamapps-v2");
+    assert!(!marker_b.exists(), "profile b must still be fresh");
+    orch.pick(console_index, "b", LibraryAccess::Play)
+        .expect("real pick of fresh profile b");
+    assert!(
+        fs::symlink_metadata(&marker_b)
+            .map(|meta| meta.is_file() && !meta.file_type().is_symlink())
+            .unwrap_or(false),
+        "image pick did not create profile b marker"
+    );
+    orch.launch(console_index, GameSource::Steam, "100")
+        .expect("launch fake steam game in b");
+    let report_b = home_b.join(".oc-test/report.txt");
+    let mut seen_b = false;
+    for _ in 0..100 {
+        if report_b.is_file() {
+            seen_b = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(seen_b, "fake steam did not write profile b report");
+    let text_b = fs::read_to_string(&report_b).unwrap();
+    assert!(
+        text_b.contains("saved_game: [missing]"),
+        "profile b saw profile a's imported save:\n{text_b}"
+    );
+    assert!(
+        !text_b.contains("imported-save-a"),
+        "profile b leaked profile a save:\n{text_b}"
+    );
+    assert!(
+        text_b.contains("compatdata_list: []"),
+        "profile b exposed PC prefixes before its own write:\n{text_b}"
+    );
+    assert!(
+        !text_b.contains("pc-only"),
+        "profile b exposed PC-only prefix:\n{text_b}"
+    );
+    orch.release(console_index).expect("release profile b");
+    orch.stop_console(console_index)
+        .expect("stop real console after import test");
+    assert_eq!(
+        snapshot_tree(&library),
+        library_before,
+        "PC library changed during import/pick/launch"
+    );
 }

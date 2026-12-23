@@ -7,7 +7,7 @@ use ocd::{
     DEFAULT_CONTAINER_STOP_TIMEOUT_SECS,
 };
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -251,10 +251,55 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
     assert_eq!(mode(&work_a), 0o700);
     assert_eq!(mode(&upper_b), 0o700);
     assert_eq!(mode(&work_b), 0o700);
+    for profile in ["a", "b"] {
+        for old in ["compatdata", "shadercache"] {
+            let path = data.join("profiles").join(profile).join(old);
+            assert!(
+                matches!(
+                    fs::symlink_metadata(&path),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                ),
+                "runtime must not create old profile directory {}",
+                path.display()
+            );
+        }
+    }
+    for path in [&upper_a, &work_a, &upper_b, &work_b] {
+        let meta = fs::symlink_metadata(path).unwrap();
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() }, "{}", path.display());
+        assert_eq!(meta.gid(), unsafe { libc::getegid() }, "{}", path.display());
+    }
     assert!(
         !state.join("root").exists(),
         "runtime must not create state files"
     );
+}
+
+#[test]
+fn start_ignores_and_preserves_old_compatdata_and_shadercache_dirs() {
+    let env = TestEnv::new();
+    let (config, _fake, console, profiles) = fixture(&env);
+    let profile_dir = config.data_dir.join("profiles/a");
+    fs::create_dir_all(profile_dir.join("compatdata")).unwrap();
+    fs::write(profile_dir.join("compatdata/keep.dat"), b"old compat\n").unwrap();
+    let outside = env.temp.path().join("outside-old-cache");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.dat"), b"outside\n").unwrap();
+    fs::create_dir_all(&profile_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, profile_dir.join("shadercache")).unwrap();
+    let rt = runtime(config.clone());
+
+    rt.start(&console, &profiles)
+        .expect("start ignores old dirs");
+    assert_eq!(
+        fs::read(profile_dir.join("compatdata/keep.dat")).unwrap(),
+        b"old compat\n"
+    );
+    assert_eq!(fs::read(outside.join("secret.dat")).unwrap(), b"outside\n");
+    assert!(fs::symlink_metadata(profile_dir.join("shadercache"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
 }
 
 #[test]

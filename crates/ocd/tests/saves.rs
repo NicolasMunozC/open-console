@@ -232,8 +232,26 @@ impl SavesDaemon {
         self.library.join("compatdata").join(appid)
     }
 
+    fn dest_compatdata(&self, profile: &str) -> PathBuf {
+        self.profile_dir(profile)
+            .join("lib-upper")
+            .join("compatdata")
+    }
+
     fn dest_prefix(&self, profile: &str, appid: &str) -> PathBuf {
-        self.profile_dir(profile).join("compatdata").join(appid)
+        self.dest_compatdata(profile).join(appid)
+    }
+
+    fn marker_path(&self, profile: &str) -> PathBuf {
+        self.profile_dir(profile).join(".steamapps-v2")
+    }
+
+    fn write_marker(&self, profile: &str) {
+        let marker = self.marker_path(profile);
+        if let Some(parent) = marker.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        write_file(&marker, b"", 0o600);
     }
 
     fn start_console(&self, console: u32) {
@@ -543,7 +561,7 @@ fn prepare_host_layout_creates_private_prefix_dirs_without_symlinks() {
     let daemon = SavesDaemon::new();
     daemon.start_console(1);
     let profile_dir = daemon.profile_dir("a");
-    for name in ["home", "lib-upper", "lib-work", "compatdata", "shadercache"] {
+    for name in ["home", "lib-upper", "lib-work"] {
         let path = profile_dir.join(name);
         let meta = fs::symlink_metadata(&path).unwrap_or_else(|err| {
             panic!("missing {}: {err}", path.display());
@@ -556,18 +574,20 @@ fn prepare_host_layout_creates_private_prefix_dirs_without_symlinks() {
             "{}",
             path.display()
         );
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() }, "{}", path.display());
+        assert_eq!(meta.gid(), unsafe { libc::getegid() }, "{}", path.display());
     }
-
-    let daemon = SavesDaemon::new();
-    let outside = daemon.world.temp.path().join("outside-shadercache");
-    fs::create_dir_all(&outside).unwrap();
-    let victim = daemon.profile_dir("a");
-    fs::create_dir_all(&victim).unwrap();
-    std::os::unix::fs::symlink(&outside, victim.join("shadercache")).unwrap();
-    let response = daemon.admin("POST", "/consoles/1/start", None);
-    assert_ne!(response.status, 200, "{}", response.body);
-    let meta = fs::symlink_metadata(&outside).unwrap();
-    assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+    for name in ["compatdata", "shadercache"] {
+        let path = profile_dir.join(name);
+        assert!(
+            matches!(
+                fs::symlink_metadata(&path),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            ),
+            "unused old {} must not be created",
+            path.display()
+        );
+    }
 }
 
 #[test]
@@ -626,7 +646,7 @@ fn import_saves_copies_prefix_preserving_files_symlinks_modes_and_mtimes() {
     );
     assert!(!dest.join("pfx/pipe.fifo").exists());
     assert!(!dest.join("pfx/socket.sock").exists());
-    assert!(temp_siblings(&daemon.profile_dir("a").join("compatdata"), "100").is_empty());
+    assert!(temp_siblings(&daemon.dest_compatdata("a"), "100").is_empty());
 }
 
 #[test]
@@ -685,13 +705,14 @@ fn import_saves_refuses_bad_input_missing_pc_data_and_existing_profile_data() {
         "{}",
         cli_stderr(&out)
     );
-    assert!(temp_siblings(&daemon.profile_dir("a").join("compatdata"), "100").is_empty());
+    assert!(temp_siblings(&daemon.dest_compatdata("a"), "100").is_empty());
 }
 
 #[test]
 fn import_saves_replace_moves_old_data_aside_and_never_deletes_it() {
     let daemon = SavesDaemon::new();
     let appid = "100";
+    daemon.write_marker("a");
     let old_dir = daemon.dest_prefix("a", appid);
     write_file(&old_dir.join("pfx/old-save.dat"), b"old save kept\n", 0o640);
     set_mtime(&old_dir.join("pfx/old-save.dat"), 1_600_000_000, 42);
@@ -713,7 +734,7 @@ fn import_saves_replace_moves_old_data_aside_and_never_deletes_it() {
     assert_eq!(snapshot_tree(&daemon.source_prefix(appid)), source_before);
     assert!(daemon.dest_prefix("a", appid).join("pfx/drive_c").is_dir());
 
-    let compat = daemon.profile_dir("a").join("compatdata");
+    let compat = daemon.dest_compatdata("a");
     let backups: Vec<String> = fs::read_dir(&compat)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -908,7 +929,7 @@ fn disconnected_import_client_does_not_cancel_copy() {
             .iter()
             .any(|entry| entry["id"] == "a" && entry["state"] == "free")
     });
-    assert!(temp_siblings(&daemon.profile_dir("a").join("compatdata"), "100").is_empty());
+    assert!(temp_siblings(&daemon.dest_compatdata("a"), "100").is_empty());
 }
 
 #[test]
@@ -996,13 +1017,14 @@ fn import_checks_space_first_and_cleans_interrupted_leftovers_on_next_import() {
         appid,
         &daemon.world.temp.path().join("outside"),
     );
+    daemon.write_marker("a");
     let old = daemon.dest_prefix("a", appid);
     write_file(&old.join("pfx/old.dat"), b"old remains\n", 0o640);
     let old_snapshot = snapshot_tree(&old);
     let response = daemon.import_admin("a", "steam", appid, true);
     assert_error(&response, 507, "insufficient_space");
     assert_eq!(snapshot_tree(&old), old_snapshot);
-    let compat = daemon.profile_dir("a").join("compatdata");
+    let compat = daemon.dest_compatdata("a");
     assert!(temp_siblings(&compat, appid).is_empty());
     assert!(!fs::read_dir(&compat).unwrap().any(|entry| entry
         .unwrap()
@@ -1045,6 +1067,7 @@ fn import_checks_space_first_and_cleans_interrupted_leftovers_on_next_import() {
         appid,
         &daemon.world.temp.path().join("outside"),
     );
+    daemon.write_marker("a");
     let old = daemon.dest_prefix("a", appid);
     write_file(
         &old.join("pfx/old-prefix.dat"),
@@ -1071,7 +1094,7 @@ fn import_checks_space_first_and_cleans_interrupted_leftovers_on_next_import() {
     });
     wait_for_path(&pause);
     assert_eq!(snapshot_tree(&old), old_snapshot);
-    let compat = daemon.profile_dir("a").join("compatdata");
+    let compat = daemon.dest_compatdata("a");
     assert_eq!(temp_siblings(&compat, appid).len(), 1);
     daemon.kill_daemon();
     let _ = import_thread.join();
@@ -1100,8 +1123,9 @@ fn symlink_tricks_in_source_and_destination_are_not_followed() {
     let outside_compat = daemon.world.temp.path().join("outside-compatdata");
     fs::create_dir_all(&outside_compat).unwrap();
     let profile_dir = daemon.profile_dir("a");
-    fs::create_dir_all(&profile_dir).unwrap();
-    std::os::unix::fs::symlink(&outside_compat, profile_dir.join("compatdata")).unwrap();
+    daemon.write_marker("a");
+    fs::create_dir_all(profile_dir.join("lib-upper")).unwrap();
+    std::os::unix::fs::symlink(&outside_compat, profile_dir.join("lib-upper/compatdata")).unwrap();
     build_source_prefix(
         &daemon.library,
         "300",
@@ -1110,9 +1134,9 @@ fn symlink_tricks_in_source_and_destination_are_not_followed() {
     let response = daemon.import_admin("a", "steam", "300", false);
     assert_error(&response, 409, "invalid_saves_path");
     assert!(fs::read_dir(&outside_compat).unwrap().next().is_none());
-    fs::remove_file(profile_dir.join("compatdata")).unwrap();
+    fs::remove_file(profile_dir.join("lib-upper/compatdata")).unwrap();
 
-    let compat = profile_dir.join("compatdata");
+    let compat = daemon.dest_compatdata("a");
     fs::create_dir_all(&compat).unwrap();
     let outside_prefix = daemon.world.temp.path().join("outside-prefix");
     write_file(&outside_prefix.join("keep.dat"), b"keep outside\n", 0o600);
@@ -1169,16 +1193,13 @@ fn symlink_tricks_in_source_and_destination_are_not_followed() {
 fn profile_saves_lists_profile_data_and_pc_availability_and_is_admin_only() {
     let daemon = SavesDaemon::new();
     daemon.start_console(1);
-    let profile = daemon.profile_dir("a");
-    write_file(
-        &profile.join("compatdata/100/pfx/save.dat"),
-        b"1234567890",
-        0o640,
-    );
-    write_file(&profile.join("compatdata/999/pfx/other.dat"), b"abc", 0o600);
+    daemon.write_marker("a");
+    let compat = daemon.dest_compatdata("a");
+    write_file(&compat.join("100/pfx/save.dat"), b"1234567890", 0o640);
+    write_file(&compat.join("999/pfx/other.dat"), b"abc", 0o600);
     let outside = daemon.world.temp.path().join("outside-large");
     write_file(&outside, &vec![b'x'; 4096], 0o600);
-    std::os::unix::fs::symlink(&outside, profile.join("compatdata/100/pfx/link")).unwrap();
+    std::os::unix::fs::symlink(&outside, compat.join("100/pfx/link")).unwrap();
     write_file(
         &daemon.source_prefix("100").join("pfx/pc-save.dat"),
         b"pc data",
@@ -1267,6 +1288,7 @@ fn interrupted_copy_midway_and_after_exchange_preserve_old_data_and_clean_up() {
         appid,
         &daemon.world.temp.path().join("outside"),
     );
+    daemon.write_marker("a");
     let old = daemon.dest_prefix("a", appid);
     write_file(&old.join("pfx/old.dat"), b"old midcopy\n", 0o640);
     let old_snapshot = snapshot_tree(&old);
@@ -1286,7 +1308,7 @@ fn interrupted_copy_midway_and_after_exchange_preserve_old_data_and_clean_up() {
     });
     wait_for_path(&pause);
     assert_eq!(snapshot_tree(&old), old_snapshot);
-    let compat = daemon.profile_dir("a").join("compatdata");
+    let compat = daemon.dest_compatdata("a");
     assert_eq!(temp_siblings(&compat, appid).len(), 1);
     daemon.kill_daemon();
     let _ = import_thread.join();
@@ -1312,6 +1334,7 @@ fn interrupted_copy_midway_and_after_exchange_preserve_old_data_and_clean_up() {
         appid,
         &daemon.world.temp.path().join("outside"),
     );
+    daemon.write_marker("a");
     let old = daemon.dest_prefix("a", appid);
     write_file(&old.join("pfx/old-exchange.dat"), b"old exchange\n", 0o640);
     let old_snapshot = snapshot_tree(&old);
@@ -1333,7 +1356,7 @@ fn interrupted_copy_midway_and_after_exchange_preserve_old_data_and_clean_up() {
         )
     });
     wait_for_path(&pause);
-    let compat = daemon.profile_dir("a").join("compatdata");
+    let compat = daemon.dest_compatdata("a");
     assert!(daemon.dest_prefix("a", appid).join("pfx/drive_c").is_dir());
     assert_eq!(temp_siblings(&compat, appid).len(), 1);
     assert!(compat.join(".oc-import-200.swap").is_file());
@@ -1355,4 +1378,294 @@ fn interrupted_copy_midway_and_after_exchange_preserve_old_data_and_clean_up() {
     assert_eq!(backups.len(), 1, "{backups:?}");
     assert_eq!(snapshot_tree(&compat.join(&backups[0])), old_snapshot);
     assert!(daemon.dest_prefix("a", appid).join("pfx/drive_c").is_dir());
+}
+
+#[test]
+fn import_creates_image_marker_and_writes_lib_upper_compatdata_not_old_dirs() {
+    let daemon = SavesDaemon::new();
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let out = daemon.import_cli("a", "steam", "100", false);
+    assert_eq!(out.status.code(), Some(0), "{}", cli_stderr(&out));
+    let profile = daemon.profile_dir("a");
+    let marker = daemon.marker_path("a");
+    let meta = fs::symlink_metadata(&marker).expect("marker");
+    assert!(meta.is_file() && !meta.file_type().is_symlink());
+    assert_eq!(meta.len(), 0);
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+    assert_eq!(meta.gid(), unsafe { libc::getegid() });
+    let compat = daemon.dest_compatdata("a");
+    let cmeta = fs::symlink_metadata(&compat).expect("compatdata");
+    assert!(cmeta.is_dir() && !cmeta.file_type().is_symlink());
+    assert_eq!(cmeta.permissions().mode() & 0o777, 0o700);
+    assert_eq!(cmeta.uid(), unsafe { libc::geteuid() });
+    assert_eq!(cmeta.gid(), unsafe { libc::getegid() });
+    assert!(daemon.dest_prefix("a", "100").join("pfx/drive_c").is_dir());
+    for name in ["compatdata", "shadercache"] {
+        assert!(
+            matches!(
+                fs::symlink_metadata(profile.join(name)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            ),
+            "unused old {} must not be created",
+            name
+        );
+    }
+
+    let listing_b = daemon.admin("GET", "/profiles/b/saves", None);
+    assert_eq!(listing_b.status, 200, "{}", listing_b.body);
+    let value = listing_b.json();
+    let game_100 = value["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "100")
+        .unwrap();
+    assert_eq!(game_100["in_profile"], false);
+    assert_eq!(game_100["size"], 0);
+    assert!(!daemon.dest_prefix("b", "100").exists());
+    assert!(!daemon.marker_path("b").exists());
+}
+
+#[test]
+fn import_accepts_empty_lib_upper_and_regular_marker_and_saves_is_read_only() {
+    let daemon = SavesDaemon::new();
+    daemon.start_console(1);
+    let upper_a = daemon.profile_dir("a").join("lib-upper");
+    assert!(upper_a.is_dir());
+    assert!(fs::read_dir(&upper_a).unwrap().next().is_none());
+    assert!(!daemon.marker_path("a").exists());
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let marker = daemon.marker_path("a");
+    let meta = fs::symlink_metadata(&marker).unwrap();
+    assert!(meta.is_file() && !meta.file_type().is_symlink());
+    assert_eq!(meta.len(), 0);
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+
+    let upper_b = daemon.profile_dir("b").join("lib-upper");
+    let response = daemon.admin("GET", "/profiles/b/saves", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(!daemon.marker_path("b").exists());
+    assert!(fs::read_dir(&upper_b).unwrap().next().is_none());
+    let out = daemon.cli(&["profile", "saves", "b"]);
+    assert_eq!(out.status.code(), Some(0), "{}", cli_stderr(&out));
+    assert!(!daemon.marker_path("b").exists());
+    assert!(fs::read_dir(&upper_b).unwrap().next().is_none());
+
+    daemon.write_marker("b");
+    let keep = upper_b.join("marker-keep");
+    write_file(&keep, b"keep\n", 0o600);
+    let response = daemon.import_admin("b", "steam", "100", false);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(daemon.marker_path("b").is_file());
+    assert_eq!(fs::read(&keep).unwrap(), b"keep\n");
+}
+
+#[test]
+fn legacy_layer_without_marker_is_refused_by_import_and_saves() {
+    let daemon = SavesDaemon::new();
+    let profile = daemon.profile_dir("a");
+    write_file(
+        &profile.join("lib-upper/compatdata/100/pfx/legacy.dat"),
+        b"legacy data\n",
+        0o600,
+    );
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let before = snapshot_tree(&profile);
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_error(&response, 409, "legacy_profile_layer");
+    let body = response.body.to_lowercase();
+    assert!(
+        body.contains("legacy") && body.contains(".steamapps-v2"),
+        "{}",
+        response.body
+    );
+    assert!(!daemon.marker_path("a").exists());
+    assert_eq!(snapshot_tree(&profile), before);
+
+    let out = daemon.import_cli("a", "steam", "100", false);
+    assert_eq!(out.status.code(), Some(1));
+    let err = cli_stderr(&out).to_lowercase();
+    assert!(
+        err.contains("legacy") && err.contains(".steamapps-v2"),
+        "{err}"
+    );
+    assert!(!daemon.marker_path("a").exists());
+    assert_eq!(snapshot_tree(&profile), before);
+
+    let response = daemon.admin("GET", "/profiles/a/saves", None);
+    assert_error(&response, 409, "legacy_profile_layer");
+    assert!(!daemon.marker_path("a").exists());
+    let out = daemon.cli(&["profile", "saves", "a"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        cli_stderr(&out).to_lowercase().contains("legacy"),
+        "{}",
+        cli_stderr(&out)
+    );
+    assert!(!daemon.marker_path("a").exists());
+    assert_eq!(snapshot_tree(&profile), before);
+
+    let daemon = SavesDaemon::new();
+    let profile = daemon.profile_dir("a");
+    write_file(&profile.join("lib-upper/some-old-file"), b"old\n", 0o600);
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let before = snapshot_tree(&profile);
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_error(&response, 409, "legacy_profile_layer");
+    assert!(!daemon.marker_path("a").exists());
+    assert_eq!(snapshot_tree(&profile), before);
+}
+
+#[test]
+fn marker_symlink_or_non_regular_is_refused_without_following() {
+    let daemon = SavesDaemon::new();
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let profile = daemon.profile_dir("a");
+    fs::create_dir_all(&profile).unwrap();
+    let target = daemon.world.temp.path().join("outside-marker-target");
+    write_file(&target, b"untouched", 0o600);
+    let marker = daemon.marker_path("a");
+    std::os::unix::fs::symlink(&target, &marker).unwrap();
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_error(&response, 409, "invalid_saves_path");
+    let body = response.body.to_lowercase();
+    assert!(
+        body.contains("marker") || body.contains(".steamapps-v2"),
+        "{}",
+        response.body
+    );
+    assert!(!daemon.dest_compatdata("a").exists());
+    assert_eq!(fs::read(&target).unwrap(), b"untouched");
+    assert!(fs::symlink_metadata(&marker)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let response = daemon.admin("GET", "/profiles/a/saves", None);
+    assert_error(&response, 409, "invalid_saves_path");
+    assert!(!daemon.dest_compatdata("a").exists());
+
+    fs::remove_file(&marker).unwrap();
+    fs::create_dir(&marker).unwrap();
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_error(&response, 409, "invalid_saves_path");
+    assert!(!daemon.dest_compatdata("a").exists());
+    assert!(fs::symlink_metadata(&marker).unwrap().is_dir());
+    let response = daemon.admin("GET", "/profiles/a/saves", None);
+    assert_error(&response, 409, "invalid_saves_path");
+    assert!(fs::symlink_metadata(&marker).unwrap().is_dir());
+}
+
+#[test]
+fn old_compatdata_and_shadercache_dirs_are_ignored_and_never_deleted() {
+    let daemon = SavesDaemon::new();
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let profile = daemon.profile_dir("a");
+    write_file(
+        &profile.join("compatdata/100/pfx/old.dat"),
+        b"old layout\n",
+        0o600,
+    );
+    let outside = daemon.world.temp.path().join("outside-old-shadercache");
+    write_file(&outside.join("secret.dat"), b"outside\n", 0o600);
+    std::os::unix::fs::symlink(&outside, profile.join("shadercache")).unwrap();
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        fs::read(profile.join("compatdata/100/pfx/old.dat")).unwrap(),
+        b"old layout\n"
+    );
+    assert_eq!(fs::read(outside.join("secret.dat")).unwrap(), b"outside\n");
+    assert!(fs::symlink_metadata(profile.join("shadercache"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(daemon.marker_path("a").is_file());
+
+    let response = daemon.admin("POST", "/consoles/1/start", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        fs::read(profile.join("compatdata/100/pfx/old.dat")).unwrap(),
+        b"old layout\n"
+    );
+    assert_eq!(fs::read(outside.join("secret.dat")).unwrap(), b"outside\n");
+    assert!(fs::symlink_metadata(profile.join("shadercache"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+#[test]
+fn marker_is_created_before_any_data_is_copied_into_lib_upper() {
+    let mut daemon = SavesDaemon::new();
+    let pause = daemon.world.temp.path().join("marker-before-copy.pause");
+    let release = pause.with_extension("release");
+    let pause_text = pause.to_string_lossy().into_owned();
+    daemon.kill_daemon();
+    daemon.start(&[("OCD_TEST_IMPORT_PAUSE_MARKER", &pause_text)]);
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let socket = daemon.world.admin_socket();
+    let import_thread = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/profiles/a/import-saves",
+            Some(r#"{"source":"steam","id":"100"}"#),
+            Some(Duration::from_secs(10)),
+        )
+    });
+    wait_for_path(&pause);
+    let marker = daemon.marker_path("a");
+    let meta = fs::symlink_metadata(&marker).expect("marker before copy");
+    assert!(meta.is_file() && !meta.file_type().is_symlink());
+    assert_eq!(meta.len(), 0);
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+    assert!(daemon.profile_dir("a").join("lib-upper").is_dir());
+    fs::write(&release, b"go\n").unwrap();
+    let response = import_thread.join().unwrap().expect("import");
+    assert_eq!(response.status, 200, "{}", response.body);
+}
+
+#[test]
+fn failed_import_into_fresh_profile_creates_no_marker_or_layer() {
+    let daemon = SavesDaemon::new_with_env(&[("OCD_TEST_IMPORT_AVAILABLE_BYTES", "10")]);
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_error(&response, 507, "insufficient_space");
+    assert!(!daemon.marker_path("a").exists());
+    assert!(!daemon.profile_dir("a").exists());
 }

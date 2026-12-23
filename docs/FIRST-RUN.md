@@ -336,6 +336,14 @@ ocd games
 Each line is `source`, `id` (Steam appid) and `name`, for example
 `steam	332310	LEGO Worlds`.
 
+Profile saves live in `<data dir>/profiles/<id>/lib-upper/compatdata/<appid>`
+with the image's `<id>/.steamapps-v2` marker; the old `<id>/compatdata` and
+`<id>/shadercache` directories are no longer used or deleted. To copy the PC's
+prefix for one game (for example `ocd profile import-saves a steam 332310`),
+the profile must not have a legacy non-empty `lib-upper` without that marker
+(the command refuses with `legacy_profile_layer`); `ocd profile saves <id>`
+is read-only and refuses that legacy state too.
+
 Pick profile A in console 1 and launch a game that account owns:
 
 ```sh
@@ -454,3 +462,8 @@ the two log lines with its value.
   name: read them on the PC, but redact those and any IP before sharing.
 - Never print or paste the contents of
   `consoles/1/session/sunshine-web-password`.
+- A `legacy_profile_layer` error on `ocd profile import-saves` or
+  `ocd profile saves` means `<data>/profiles/<id>/lib-upper` has data but no
+  `.steamapps-v2` marker: archive that old layer before using the profile.
+  `ocd` never deletes existing old `<id>/compatdata` or `<id>/shadercache`
+  directories.

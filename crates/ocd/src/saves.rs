@@ -1,11 +1,15 @@
 //! Per-profile Steam Proton saves: listing and one-way copy from the PC's
-//! `steamapps/compatdata/<appid>` into a profile's own prefix layer.
+//! `steamapps/compatdata/<appid>` into a profile's own prefix layer
+//! `<data dir>/profiles/<id>/lib-upper/compatdata/<appid>`.
 //!
 //! The PC side is strictly read-only. Symlinks are copied as symlinks and
 //! never followed, special files are skipped with warnings, and an import
 //! fills a temporary sibling before an atomic rename. Existing profile data
 //! is never overwritten without `replace`, and old data is moved aside to a
-//! timestamped sibling, never deleted.
+//! timestamped sibling, never deleted. New profiles get the image's
+//! `.steamapps-v2` format marker durably before their library layer becomes
+//! non-empty; a legacy non-empty `lib-upper` without that marker is refused
+//! untouched.
 
 use crate::registry::RegistryError;
 use crate::test_overrides;
@@ -29,6 +33,7 @@ pub enum SavesError {
     PcSavesMissing { id: String },
     AlreadyPresent { profile: String, id: String },
     PrefixInUse { id: String },
+    LegacyLayer { profile: String },
     InsufficientSpace { required: u64, available: u64 },
     InvalidPath(String),
     Io { context: String, message: String },
@@ -50,6 +55,10 @@ impl std::fmt::Display for SavesError {
             Self::PrefixInUse { id } => write!(
                 f,
                 "steam:{id} is running on the PC with that prefix; close it before importing"
+            ),
+            Self::LegacyLayer { profile } => write!(
+                f,
+                "profile '{profile}' has a non-empty lib-upper without the .steamapps-v2 marker (legacy layout); archive the old layer before importing"
             ),
             Self::InsufficientSpace {
                 required,
@@ -257,54 +266,177 @@ fn inspect_existing_component(path: &Path) -> Result<Option<fs::Metadata>, Saves
     }
 }
 
-fn ensure_private_dir_strict(path: &Path) -> Result<(), SavesError> {
-    match inspect_existing_component(path)? {
-        Some(_) => {}
-        None => {
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700);
-            builder
-                .create(path)
-                .map_err(|err| io_error(format!("cannot create '{}'", path.display()), err))?;
-        }
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|err| io_error(format!("cannot secure '{}'", path.display()), err))
+fn sync_dir(path: &Path) -> Result<(), SavesError> {
+    File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|err| io_error(format!("cannot sync directory '{}'", path.display()), err))
 }
 
-fn ensure_profile_layout(data_dir: &Path, profile: &str) -> Result<(PathBuf, PathBuf), SavesError> {
-    let profiles_dir = data_dir.join("profiles");
-    let profile_dir = profiles_dir.join(profile);
-    let compatdata = profile_dir.join("compatdata");
-    let shadercache = profile_dir.join("shadercache");
-    for path in [
-        data_dir,
-        profiles_dir.as_path(),
-        profile_dir.as_path(),
-        compatdata.as_path(),
-        shadercache.as_path(),
-    ] {
-        if path == data_dir {
-            match fs::symlink_metadata(path) {
-                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                    return Err(SavesError::InvalidPath(format!(
-                        "'{}' is not a real directory",
-                        path.display()
-                    )))
+fn ensure_private_dir_strict(path: &Path) -> Result<(), SavesError> {
+    let existed = inspect_existing_component(path)?.is_some();
+    if !existed {
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(path)
+            .map_err(|err| io_error(format!("cannot create '{}'", path.display()), err))?;
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|err| io_error(format!("cannot secure '{}'", path.display()), err))?;
+    if !existed {
+        if let Some(parent) = path.parent() {
+            sync_dir(parent)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerState {
+    Absent,
+    Present,
+}
+
+fn marker_path(profile_dir: &Path) -> PathBuf {
+    profile_dir.join(".steamapps-v2")
+}
+
+/// Validate the profile format marker without following symlinks. Returns
+/// Present for an existing regular marker, Absent for a fresh profile (no
+/// layer or an empty lib-upper), and refuses a symlink/non-regular marker or
+/// a non-empty legacy lib-upper without the marker.
+fn profile_marker_state(profile_dir: &Path, profile: &str) -> Result<MarkerState, SavesError> {
+    let marker = marker_path(profile_dir);
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(SavesError::InvalidPath(format!(
+                    "profile marker '{}' is a symlink or not a regular file",
+                    marker.display()
+                )));
+            }
+            return Ok(MarkerState::Present);
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(io_error(
+                format!("cannot inspect profile marker '{}'", marker.display()),
+                err,
+            ))
+        }
+    }
+    let lib_upper = profile_dir.join("lib-upper");
+    match fs::symlink_metadata(&lib_upper) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(SavesError::InvalidPath(format!(
+                    "'{}' is not a real directory",
+                    lib_upper.display()
+                )));
+            }
+            let mut entries = fs::read_dir(&lib_upper)
+                .map_err(|err| io_error(format!("cannot read '{}'", lib_upper.display()), err))?;
+            match entries.next() {
+                None => {}
+                Some(Ok(_)) => {
+                    return Err(SavesError::LegacyLayer {
+                        profile: profile.to_string(),
+                    })
                 }
-                Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => {
+                Some(Err(err)) => {
                     return Err(io_error(
-                        format!("cannot inspect '{}'", path.display()),
+                        format!("cannot read '{}'", lib_upper.display()),
                         err,
                     ))
                 }
             }
         }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(io_error(
+                format!("cannot inspect '{}'", lib_upper.display()),
+                err,
+            ))
+        }
+    }
+    Ok(MarkerState::Absent)
+}
+
+fn ensure_profile_marker(profile_dir: &Path, profile: &str) -> Result<(), SavesError> {
+    match profile_marker_state(profile_dir, profile)? {
+        MarkerState::Present => return Ok(()),
+        MarkerState::Absent => {}
+    }
+    let marker = marker_path(profile_dir);
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&marker)
+    {
+        Ok(file) => {
+            fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))
+                .map_err(|err| io_error(format!("cannot secure '{}'", marker.display()), err))?;
+            file.sync_all()
+                .map_err(|err| io_error(format!("cannot sync '{}'", marker.display()), err))?;
+            sync_dir(profile_dir)?;
+            if let Some(parent) = profile_dir.parent() {
+                sync_dir(parent)?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            match profile_marker_state(profile_dir, profile)? {
+                MarkerState::Present => Ok(()),
+                MarkerState::Absent => Err(SavesError::Io {
+                    context: format!("cannot create profile marker '{}'", marker.display()),
+                    message: "marker vanished after create race".to_string(),
+                }),
+            }
+        }
+        Err(err) => Err(io_error(
+            format!("cannot create profile marker '{}'", marker.display()),
+            err,
+        )),
+    }
+}
+
+fn ensure_profile_layout(data_dir: &Path, profile: &str) -> Result<PathBuf, SavesError> {
+    let profiles_dir = data_dir.join("profiles");
+    let profile_dir = profiles_dir.join(profile);
+    match fs::symlink_metadata(data_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(SavesError::InvalidPath(format!(
+                    "'{}' is not a real directory",
+                    data_dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            builder.mode(0o700);
+            builder
+                .create(data_dir)
+                .map_err(|err| io_error(format!("cannot create '{}'", data_dir.display()), err))?;
+        }
+        Err(err) => {
+            return Err(io_error(
+                format!("cannot inspect '{}'", data_dir.display()),
+                err,
+            ))
+        }
+    }
+    for path in [data_dir, profiles_dir.as_path(), profile_dir.as_path()] {
         ensure_private_dir_strict(path)?;
     }
-    Ok((compatdata, shadercache))
+    ensure_profile_marker(&profile_dir, profile)?;
+    let lib_upper = profile_dir.join("lib-upper");
+    let compatdata = lib_upper.join("compatdata");
+    ensure_private_dir_strict(&lib_upper)?;
+    ensure_private_dir_strict(&compatdata)?;
+    Ok(compatdata)
 }
 
 fn tree_size_nofollow(root: &Path) -> Result<u64, SavesError> {
@@ -853,25 +985,27 @@ pub fn import_saves_prefix(
     }
     let required = measure_source_tree(&source)?;
 
-    // Validate existing destination components before creating or cleaning
-    // anything; a symlink anywhere in the destination chain is refused.
+    // Validate existing destination components and the format marker before
+    // creating or cleaning anything; a symlink anywhere in the destination
+    // chain is refused, and a legacy layer is never blessed with a marker.
     let profiles_dir = data_dir.join("profiles");
     let profile_dir = profiles_dir.join(profile);
-    let compatdata = profile_dir.join("compatdata");
-    let shadercache = profile_dir.join("shadercache");
+    let lib_upper = profile_dir.join("lib-upper");
+    let compatdata = lib_upper.join("compatdata");
     let mut compatdata_existed = false;
     for path in [
         data_dir,
         profiles_dir.as_path(),
         profile_dir.as_path(),
+        lib_upper.as_path(),
         compatdata.as_path(),
-        shadercache.as_path(),
     ] {
         let existed = inspect_existing_component(path)?.is_some();
         if path == compatdata.as_path() {
             compatdata_existed = existed;
         }
     }
+    let _ = profile_marker_state(&profile_dir, profile)?;
     let final_path = compatdata.join(&appid_text);
     // Recover/clean stale temporary siblings from an interrupted copy before
     // deciding whether existing profile data must be refused.
@@ -917,7 +1051,9 @@ pub fn import_saves_prefix(
             available,
         });
     }
-    let (compatdata, _shadercache) = ensure_profile_layout(data_dir, profile)?;
+    // Marker creation happens inside ensure_profile_layout before lib-upper
+    // becomes non-empty.
+    let compatdata = ensure_profile_layout(data_dir, profile)?;
 
     let fail_after_entries = test_overrides::var("OCD_TEST_IMPORT_FAIL_AFTER_ENTRIES")
         .and_then(|value| value.parse::<usize>().ok());
@@ -1109,50 +1245,53 @@ pub fn list_profile_saves(
     let mut profile_sizes: BTreeMap<u32, u64> = BTreeMap::new();
     let profiles_dir = data_dir.join("profiles");
     let profile_dir = profiles_dir.join(profile);
-    let compatdata = profile_dir.join("compatdata");
-    let mut path_ok = true;
-    for path in [
-        data_dir,
-        profiles_dir.as_path(),
-        profile_dir.as_path(),
-        compatdata.as_path(),
-    ] {
+    let lib_upper = profile_dir.join("lib-upper");
+    let compatdata = lib_upper.join("compatdata");
+    let mut profile_exists = true;
+    for path in [data_dir, profiles_dir.as_path(), profile_dir.as_path()] {
         match inspect_existing_component(path) {
             Ok(Some(_)) => {}
             Ok(None) => {
-                if path == data_dir || path == profiles_dir.as_path() || path == profile_dir {
-                    path_ok = false;
-                    break;
-                }
-            }
-            Err(_) => {
-                path_ok = false;
+                profile_exists = false;
                 break;
             }
+            Err(err) => return Err(err),
         }
     }
-    if path_ok && compatdata.is_dir() {
-        if let Ok(entries) = fs::read_dir(&compatdata) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else {
-                    continue;
-                };
-                let Ok(appid) = parse_appid(name) else {
-                    continue;
-                };
-                if appid.to_string() != name {
-                    continue;
+    if profile_exists {
+        // Read-only marker/legacy validation: a legacy layer or a
+        // symlink/non-regular marker must not be reported as usable data.
+        let _ = profile_marker_state(&profile_dir, profile)?;
+        let lib_upper_exists = inspect_existing_component(&lib_upper)?.is_some();
+        if lib_upper_exists {
+            let compat_exists = inspect_existing_component(&compatdata)?.is_some();
+            if compat_exists {
+                let entries = fs::read_dir(&compatdata).map_err(|err| {
+                    io_error(format!("cannot read '{}'", compatdata.display()), err)
+                })?;
+                for entry in entries {
+                    let entry =
+                        entry.map_err(|err| io_error("cannot read directory entry", err))?;
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else {
+                        continue;
+                    };
+                    let Ok(appid) = parse_appid(name) else {
+                        continue;
+                    };
+                    if appid.to_string() != name {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let meta = fs::symlink_metadata(&path).map_err(|err| {
+                        io_error(format!("cannot inspect '{}'", path.display()), err)
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        continue;
+                    }
+                    profile_appids.insert(appid);
+                    profile_sizes.insert(appid, tree_size_nofollow(&path)?);
                 }
-                let path = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    continue;
-                }
-                profile_appids.insert(appid);
-                profile_sizes.insert(appid, tree_size_nofollow(&path)?);
             }
         }
     }
