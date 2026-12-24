@@ -1,0 +1,414 @@
+mod common;
+
+use common::*;
+use oc_launcher::flow::{ApiRequest, Effect, Flow, FlowEvent};
+use oc_launcher::state::*;
+use oc_launcher::wire::*;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+fn profile(id: &str, name: &str, state: WireProfileState) -> WireProfile {
+    WireProfile {
+        id: id.into(),
+        name: name.into(),
+        state,
+        console_name: None,
+        message: None,
+    }
+}
+
+fn base_snapshot() -> SlotSnapshot {
+    SlotSnapshot {
+        ready: true,
+        console_name: "Sala".into(),
+        profiles: vec![
+            profile("a", "A", WireProfileState::Free),
+            profile("b", "B", WireProfileState::InUse),
+        ],
+        session: WireSession {
+            state: "active".into(),
+            profile: Some("a".into()),
+            game: None,
+        },
+    }
+}
+
+fn assert_no_nulls(value: &Value) {
+    match value {
+        Value::Null => panic!("state JSON must omit absent optional fields, found null"),
+        Value::Array(items) => {
+            for item in items {
+                assert_no_nulls(item);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                let _ = key;
+                assert_no_nulls(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn state_json_matches_l74_fields_and_omits_absent_optionals() {
+    let mut flow = Flow::new("es");
+    assert_eq!(flow.state().version, 1);
+    flow.handle(FlowEvent::Connection(ConnectionState::Ok));
+    flow.handle(FlowEvent::Snapshot {
+        snapshot: base_snapshot(),
+        fresh: true,
+    });
+    let eff = flow.handle(FlowEvent::GamesLoaded {
+        token: 999,
+        result: Err(ApiFailure::http(500, b"{}")),
+    });
+    assert!(eff.is_empty());
+
+    let mut flow = Flow::new("es");
+    flow.handle(FlowEvent::Connection(ConnectionState::Ok));
+    flow.handle(FlowEvent::Snapshot {
+        snapshot: base_snapshot(),
+        fresh: true,
+    });
+    let eff = flow.handle(FlowEvent::Snapshot {
+        snapshot: base_snapshot(),
+        fresh: true,
+    });
+    let token = eff
+        .iter()
+        .find_map(|e| match e {
+            Effect::FetchGames { token } => Some(*token),
+            _ => None,
+        })
+        .expect("fetch games");
+    let eff = flow.handle(FlowEvent::GamesLoaded {
+        token,
+        result: Ok(vec![WireGame {
+            source: "steam".into(),
+            id: "1".into(),
+            name: "Game One".into(),
+            fully_installed: true,
+        }]),
+    });
+    let detail_token = eff
+        .iter()
+        .find_map(|e| match e {
+            Effect::FetchDetails { token, .. } => Some(*token),
+            _ => None,
+        })
+        .unwrap();
+    flow.handle(FlowEvent::DetailsLoaded {
+        token: detail_token,
+        source: "steam".into(),
+        id: "1".into(),
+        result: Ok(WireGameDetail {
+            description: Some("Desc".into()),
+            genres: Some(vec!["Accion".into()]),
+            developer: Some("Dev".into()),
+            images: WireImages {
+                cover: true,
+                wide: true,
+                logo: false,
+            },
+        }),
+    });
+    let value = serde_json::to_value(flow.state()).unwrap();
+    assert_no_nulls(&value);
+    let obj = value.as_object().unwrap();
+    for key in [
+        "version",
+        "console",
+        "locale",
+        "connection",
+        "screen",
+        "profiles",
+        "profile",
+        "games",
+        "pad",
+    ] {
+        assert!(obj.contains_key(key), "missing state field {key}");
+    }
+    assert!(!obj.contains_key("game"), "game omitted when no game");
+    assert!(!obj.contains_key("error"), "error omitted when no error");
+    assert_eq!(obj["version"], 1);
+    assert_eq!(obj["connection"], "ok");
+    assert_eq!(obj["screen"], "games");
+    assert_eq!(obj["console"]["name"], "Sala");
+    assert_eq!(obj["locale"], "es");
+    assert_eq!(obj["pad"]["connected"], false);
+    assert_eq!(obj["profiles"][0]["status"], "free");
+    assert_eq!(obj["profiles"][1]["status"], "in_use");
+    assert_eq!(obj["profile"]["id"], "a");
+    let game = &obj["games"][0];
+    assert_eq!(game["key"], make_game_key("steam", "1"));
+    assert_eq!(game["source"], "steam");
+    assert_eq!(game["name"], "Game One");
+    assert_eq!(game["installed"], true);
+    assert_eq!(game["description"], "Desc");
+    assert_eq!(game["genres"][0], "Accion");
+    assert_eq!(game["developer"], "Dev");
+    assert!(parse_image_url(game["images"]["cover"].as_str().unwrap()).is_some());
+    assert!(parse_image_url(game["images"]["wide"].as_str().unwrap()).is_some());
+    assert!(game["images"].get("logo").is_none());
+
+    let eff = flow.handle(FlowEvent::Action(Action::Launch {
+        key: make_game_key("steam", "1"),
+    }));
+    assert!(eff.iter().any(|e| matches!(
+        e,
+        Effect::Api {
+            request: ApiRequest::LaunchGame { .. },
+            ..
+        }
+    )));
+    flow.handle(FlowEvent::Snapshot {
+        snapshot: {
+            let mut s = base_snapshot();
+            s.session.game = Some(WireGameState {
+                source: "steam".into(),
+                id: "1".into(),
+                name: Some("Game One".into()),
+                state: WireGamePhase::Running,
+            });
+            s
+        },
+        fresh: false,
+    });
+    let value = serde_json::to_value(flow.state()).unwrap();
+    assert_no_nulls(&value);
+    assert_eq!(value["screen"], "playing");
+    assert_eq!(value["game"]["state"], "running");
+    assert_eq!(value["game"]["key"], make_game_key("steam", "1"));
+    flow.handle(FlowEvent::Input(InputEvent::Menu));
+    let value = serde_json::to_value(flow.state()).unwrap();
+    assert_eq!(value["screen"], "menu");
+    flow.handle(FlowEvent::Input(InputEvent::Menu));
+
+    let mut flow = Flow::new("es");
+    flow.handle(FlowEvent::Connection(ConnectionState::Ok));
+    flow.handle(FlowEvent::Snapshot {
+        snapshot: {
+            let mut s = base_snapshot();
+            s.session.state = "idle".into();
+            s.session.profile = None;
+            s
+        },
+        fresh: true,
+    });
+    let eff = flow.handle(FlowEvent::Action(Action::PickProfile { id: "a".into() }));
+    let token = eff
+        .iter()
+        .find_map(|e| match e {
+            Effect::Api { token, .. } => Some(*token),
+            _ => None,
+        })
+        .unwrap();
+    flow.handle(FlowEvent::ApiResult {
+        token,
+        result: Err(ApiFailure::http(
+            409,
+            br#"{"error":{"code":"profile_in_use","message":"x"}}"#,
+        )),
+    });
+    let value = serde_json::to_value(flow.state()).unwrap();
+    assert_no_nulls(&value);
+    assert_eq!(value["screen"], "error");
+    assert_eq!(value["error"]["code"], "profile_in_use");
+    assert_eq!(value["error"]["retry"], true);
+    assert!(value.get("game").is_none());
+
+    let mut s = base_snapshot();
+    s.session.state = "idle".into();
+    s.session.profile = None;
+    s.profiles[1].console_name = Some("TV comedor".into());
+    let mut flow = Flow::new("es");
+    flow.handle(FlowEvent::Connection(ConnectionState::Ok));
+    flow.handle(FlowEvent::Snapshot {
+        snapshot: s,
+        fresh: true,
+    });
+    let value = serde_json::to_value(flow.state()).unwrap();
+    assert_eq!(value["profiles"][1]["where"], "TV comedor");
+    assert_eq!(value["screen"], "profiles");
+}
+
+#[test]
+fn actions_inputs_screens_and_error_codes_are_closed_lists() {
+    let screens = [
+        (Screen::Loading, "loading"),
+        (Screen::Profiles, "profiles"),
+        (Screen::OpeningProfile, "opening_profile"),
+        (Screen::Games, "games"),
+        (Screen::OpeningGame, "opening_game"),
+        (Screen::Playing, "playing"),
+        (Screen::Menu, "menu"),
+        (Screen::ClosingGame, "closing_game"),
+        (Screen::ClosingProfile, "closing_profile"),
+        (Screen::Error, "error"),
+    ];
+    for (screen, text) in screens {
+        assert_eq!(serde_json::to_value(screen).unwrap(), text);
+    }
+    let inputs = [
+        (InputEvent::Up, "up"),
+        (InputEvent::Down, "down"),
+        (InputEvent::Left, "left"),
+        (InputEvent::Right, "right"),
+        (InputEvent::Accept, "accept"),
+        (InputEvent::Back, "back"),
+        (InputEvent::Prev, "prev"),
+        (InputEvent::Next, "next"),
+        (InputEvent::Menu, "menu"),
+    ];
+    for (input, text) in inputs {
+        assert_eq!(serde_json::to_value(input).unwrap(), text);
+        assert_eq!(InputEvent::parse_wire(text), Some(input));
+    }
+    assert_eq!(
+        serde_json::to_value(Action::PickProfile { id: "a".into() }).unwrap(),
+        serde_json::json!({"action": "pick_profile", "id": "a"})
+    );
+    assert_eq!(
+        serde_json::to_value(Action::LeaveProfile).unwrap(),
+        serde_json::json!({"action": "leave_profile"})
+    );
+    assert_eq!(
+        serde_json::to_value(Action::Launch { key: "k".into() }).unwrap(),
+        serde_json::json!({"action": "launch", "key": "k"})
+    );
+    assert_eq!(
+        serde_json::to_value(Action::CancelOpening).unwrap(),
+        serde_json::json!({"action": "cancel_opening"})
+    );
+    assert_eq!(
+        serde_json::to_value(Action::ResumeGame).unwrap(),
+        serde_json::json!({"action": "resume_game"})
+    );
+    assert_eq!(
+        serde_json::to_value(Action::CloseGame).unwrap(),
+        serde_json::json!({"action": "close_game"})
+    );
+    assert_eq!(
+        serde_json::to_value(Action::Retry).unwrap(),
+        serde_json::json!({"action": "retry"})
+    );
+    assert_eq!(
+        serde_json::to_value(Action::DismissError).unwrap(),
+        serde_json::json!({"action": "dismiss_error"})
+    );
+    let mut seen = HashSet::new();
+    for code in ErrorCode::ALL {
+        let text = serde_json::to_value(code).unwrap();
+        assert_eq!(text.as_str(), Some(code.as_str()));
+        assert!(seen.insert(code.as_str()), "duplicate error code");
+    }
+    assert_eq!(seen.len(), 11);
+}
+
+#[test]
+fn debug_binary_prints_json_states_and_handles_actions_and_images() {
+    let temp = TempDir::new();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = rt.block_on(FakeServer::start(temp.path()));
+    server.add_profile("a", "Perfil A", "free");
+    server.set_games(vec![("steam", "1", "Game One", true)]);
+    server.set_image("steam", "1", "cover", &[1, 2, 3], "image/png", "\"e1\"");
+    let cover_url = image_url("steam", "1", ImageKind::Cover);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oc-launcher-debug"))
+        .arg("--socket")
+        .arg(&server.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn debug binary");
+    let mut stdin = Some(child.stdin.take().unwrap());
+    let stdout = child.stdout.take().unwrap();
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let _ = line_tx.send(line);
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut states = Vec::new();
+    let mut saw_image = false;
+    let mut exited = false;
+    let mut sent_actions = false;
+    let mut saw_profiles = false;
+    while Instant::now() < deadline {
+        match line_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => {
+                let value: Value = serde_json::from_str(&line).expect("debug line is JSON");
+                if let Some(result) = value.get("image_result") {
+                    assert_eq!(result["ok"], true);
+                    assert_eq!(result["content_type"], "image/png");
+                    assert_eq!(result["bytes"], 3);
+                    saw_image = true;
+                } else {
+                    assert_eq!(value["version"], 1);
+                    if value["screen"] == "profiles" && !sent_actions {
+                        saw_profiles = true;
+                        let pipe = stdin.as_mut().unwrap();
+                        writeln!(pipe, "pick_profile a").unwrap();
+                        writeln!(pipe, "{{\"image\":\"{cover_url}\"}}").unwrap();
+                        pipe.flush().unwrap();
+                        drop(stdin.take());
+                        sent_actions = true;
+                    }
+                    states.push(value);
+                }
+                if saw_image
+                    && states.iter().any(|s| s["screen"] == "games")
+                    && child.try_wait().unwrap().is_some()
+                {
+                    exited = true;
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if child.try_wait().unwrap().is_some() {
+                    exited = true;
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                exited = true;
+                break;
+            }
+        }
+    }
+    if !exited {
+        let _ = child.kill();
+    }
+    let status = child.wait().expect("wait debug binary");
+    assert!(status.success(), "debug binary exit status: {status:?}");
+    assert!(
+        saw_profiles,
+        "debug binary must reach profiles before actions"
+    );
+    assert!(saw_image, "debug binary must answer image requests");
+    assert!(
+        states.iter().any(|s| s["screen"] == "profiles"),
+        "debug binary must print profiles state: {states:?}"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|s| s["screen"] == "games" && s["games"].as_array().map(|g| g.len()) == Some(1)),
+        "debug binary must print games state: {states:?}"
+    );
+    drop(server);
+}

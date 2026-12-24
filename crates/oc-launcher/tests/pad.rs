@@ -1,0 +1,487 @@
+use oc_launcher::pad::*;
+use oc_launcher::state::InputEvent;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const EV_KEY: u16 = 1;
+const EV_ABS: u16 = 3;
+const BTN_A: u16 = 0x130;
+const BTN_B: u16 = 0x131;
+const BTN_LB: u16 = 0x136;
+const BTN_RB: u16 = 0x137;
+const BTN_SELECT: u16 = 0x13a;
+const BTN_START: u16 = 0x13b;
+
+#[derive(Default)]
+struct FakeState {
+    paths: Vec<PathBuf>,
+    open_errors: HashMap<PathBuf, OpenError>,
+    chunks: HashMap<PathBuf, VecDeque<Vec<u8>>>,
+    gone: HashSet<PathBuf>,
+    grabbed: HashSet<PathBuf>,
+    grab_calls: Vec<(PathBuf, bool)>,
+    grab_fail: bool,
+    opens: usize,
+    closes: usize,
+}
+
+#[derive(Clone, Default)]
+struct FakeBackend {
+    inner: Arc<Mutex<FakeState>>,
+}
+
+impl FakeBackend {
+    fn add(&self, path: &str) {
+        let mut s = self.inner.lock().unwrap();
+        let p = PathBuf::from(path);
+        if !s.paths.contains(&p) {
+            s.paths.push(p);
+        }
+    }
+    fn remove(&self, path: &str) {
+        let mut s = self.inner.lock().unwrap();
+        let p = PathBuf::from(path);
+        s.paths.retain(|q| q != &p);
+        s.gone.insert(p);
+    }
+    fn set_open_error(&self, path: &str, err: Option<OpenError>) {
+        let mut s = self.inner.lock().unwrap();
+        match err {
+            Some(e) => {
+                s.open_errors.insert(PathBuf::from(path), e);
+            }
+            None => {
+                s.open_errors.remove(Path::new(path));
+            }
+        }
+    }
+    fn push_bytes(&self, path: &str, bytes: Vec<u8>) {
+        let mut s = self.inner.lock().unwrap();
+        s.chunks
+            .entry(PathBuf::from(path))
+            .or_default()
+            .push_back(bytes);
+    }
+    fn pushed(&self) -> usize {
+        self.inner.lock().unwrap().grab_calls.len()
+    }
+    fn grabs(&self) -> Vec<(PathBuf, bool)> {
+        self.inner.lock().unwrap().grab_calls.clone()
+    }
+    fn grabbed(&self) -> HashSet<PathBuf> {
+        self.inner.lock().unwrap().grabbed.clone()
+    }
+    fn set_grab_fail(&self, fail: bool) {
+        self.inner.lock().unwrap().grab_fail = fail;
+    }
+    fn opens(&self) -> usize {
+        self.inner.lock().unwrap().opens
+    }
+}
+
+impl PadBackend for FakeBackend {
+    fn scan(&mut self) -> Vec<PathBuf> {
+        self.inner.lock().unwrap().paths.clone()
+    }
+    fn open(&mut self, path: &Path) -> Result<(), OpenError> {
+        let mut s = self.inner.lock().unwrap();
+        s.opens += 1;
+        if let Some(err) = s.open_errors.get(path) {
+            return Err(*err);
+        }
+        if s.gone.contains(path) || !s.paths.iter().any(|p| p == path) {
+            return Err(OpenError::Gone);
+        }
+        Ok(())
+    }
+    fn read(&mut self, path: &Path) -> Result<Vec<u8>, ReadError> {
+        let mut s = self.inner.lock().unwrap();
+        if s.gone.contains(path) {
+            return Err(ReadError::Gone);
+        }
+        if let Some(q) = s.chunks.get_mut(path) {
+            if let Some(bytes) = q.pop_front() {
+                return Ok(bytes);
+            }
+        }
+        Err(ReadError::WouldBlock)
+    }
+    fn set_grab(&mut self, path: &Path, grab: bool) -> Result<(), GrabError> {
+        let mut s = self.inner.lock().unwrap();
+        s.grab_calls.push((path.to_path_buf(), grab));
+        if grab && s.grab_fail {
+            return Err(GrabError::Io);
+        }
+        if grab {
+            s.grabbed.insert(path.to_path_buf());
+        } else {
+            s.grabbed.remove(path);
+        }
+        Ok(())
+    }
+    fn close(&mut self, path: &Path) {
+        let mut s = self.inner.lock().unwrap();
+        s.closes += 1;
+        s.grabbed.remove(path);
+    }
+}
+
+fn raw_event(ty: u16, code: u16, value: i32) -> Vec<u8> {
+    let mut out = vec![0u8; 16]; // struct timeval (64-bit)
+    out.extend_from_slice(&ty.to_ne_bytes());
+    out.extend_from_slice(&code.to_ne_bytes());
+    out.extend_from_slice(&value.to_ne_bytes());
+    out
+}
+
+fn key(code: u16, value: i32) -> Vec<u8> {
+    raw_event(EV_KEY, code, value)
+}
+
+fn abs(code: u16, value: i32) -> Vec<u8> {
+    raw_event(EV_ABS, code, value)
+}
+
+fn inputs(events: &[PadHubEvent]) -> Vec<InputEvent> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            PadHubEvent::Input(i) => Some(*i),
+            _ => None,
+        })
+        .collect()
+}
+
+fn connected_events(events: &[PadHubEvent]) -> Vec<bool> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            PadHubEvent::Connected(c) => Some(*c),
+            _ => None,
+        })
+        .collect()
+}
+
+const PAD: &str = "/dev/input/event20";
+
+fn hub_with_pad() -> (PadHub<FakeBackend>, FakeBackend) {
+    let fake = FakeBackend::default();
+    fake.add(PAD);
+    let hub = PadHub::new(fake.clone());
+    (hub, fake)
+}
+
+fn press(
+    hub: &mut PadHub<FakeBackend>,
+    fake: &FakeBackend,
+    t: u64,
+    code: u16,
+    value: i32,
+) -> Vec<InputEvent> {
+    fake.push_bytes(PAD, key(code, value));
+    inputs(&hub.poll(t))
+}
+
+#[test]
+fn decodes_recorded_evdev_structs_and_maps_xbox_buttons() {
+    let (mut hub, fake) = hub_with_pad();
+    hub.set_front(true);
+    fake.push_bytes(PAD, key(BTN_A, 1));
+    let ev = hub.poll(0);
+    assert_eq!(inputs(&ev), vec![InputEvent::Accept]);
+    assert_eq!(connected_events(&ev), vec![true]);
+    assert!(hub.is_connected());
+    // release, B, LB, RB
+    fake.push_bytes(PAD, key(BTN_A, 0));
+    fake.push_bytes(PAD, key(BTN_B, 1));
+    fake.push_bytes(PAD, key(BTN_B, 0));
+    fake.push_bytes(PAD, key(BTN_LB, 1));
+    fake.push_bytes(PAD, key(BTN_LB, 0));
+    fake.push_bytes(PAD, key(BTN_RB, 1));
+    let ev = hub.poll(0);
+    assert_eq!(
+        inputs(&ev),
+        vec![InputEvent::Back, InputEvent::Prev, InputEvent::Next]
+    );
+    // unknown gamepad button (X) is ignored, hardware repeat value ignored
+    fake.push_bytes(PAD, key(0x133, 1));
+    fake.push_bytes(PAD, key(BTN_A, 2));
+    let ev = hub.poll(0);
+    assert!(inputs(&ev).is_empty());
+}
+
+#[test]
+fn dpad_and_left_stick_with_deadzone() {
+    let (mut hub, fake) = hub_with_pad();
+    hub.set_front(true);
+    // D-pad hat
+    fake.push_bytes(PAD, abs(0x10, -1)); // ABS_HAT0X left
+    let ev = hub.poll(0);
+    assert_eq!(inputs(&ev), vec![InputEvent::Left]);
+    fake.push_bytes(PAD, abs(0x10, 0));
+    fake.push_bytes(PAD, abs(0x11, 1)); // ABS_HAT0Y down
+    let ev = hub.poll(0);
+    assert_eq!(inputs(&ev), vec![InputEvent::Down]);
+    fake.push_bytes(PAD, abs(0x11, 0));
+    let _ = hub.poll(0);
+
+    // Stick below dead zone does nothing, beyond it moves once
+    fake.push_bytes(PAD, abs(0, STICK_DEADZONE));
+    assert!(inputs(&hub.poll(0)).is_empty());
+    fake.push_bytes(PAD, abs(0, STICK_DEADZONE + 1));
+    assert_eq!(inputs(&hub.poll(0)), vec![InputEvent::Right]);
+    fake.push_bytes(PAD, abs(0, 32767));
+    assert!(inputs(&hub.poll(0)).is_empty());
+    fake.push_bytes(PAD, abs(0, 0));
+    let _ = hub.poll(0);
+    fake.push_bytes(PAD, abs(1, -STICK_DEADZONE - 1));
+    assert_eq!(inputs(&hub.poll(0)), vec![InputEvent::Up]);
+    // diagonal: dominant axis only
+    fake.push_bytes(PAD, abs(0, 20000));
+    fake.push_bytes(PAD, abs(1, 0));
+    let ev = hub.poll(0);
+    assert_eq!(inputs(&ev), vec![InputEvent::Right]);
+}
+
+#[test]
+fn direction_and_prev_next_repeat_after_initial_delay() {
+    let (mut hub, fake) = hub_with_pad();
+    hub.set_front(true);
+    let ev = press(&mut hub, &fake, 1_000, BTN_LB, 1);
+    assert_eq!(ev, vec![InputEvent::Prev]);
+    assert!(inputs(&hub.poll(1_000 + REPEAT_DELAY_MS - 1)).is_empty());
+    assert_eq!(
+        inputs(&hub.poll(1_000 + REPEAT_DELAY_MS)),
+        vec![InputEvent::Prev]
+    );
+    assert!(inputs(&hub.poll(1_000 + REPEAT_DELAY_MS + REPEAT_INTERVAL_MS - 1)).is_empty());
+    assert_eq!(
+        inputs(&hub.poll(1_000 + REPEAT_DELAY_MS + REPEAT_INTERVAL_MS)),
+        vec![InputEvent::Prev]
+    );
+    // release stops repeat
+    let _ = press(
+        &mut hub,
+        &fake,
+        1_000 + REPEAT_DELAY_MS + REPEAT_INTERVAL_MS,
+        BTN_LB,
+        0,
+    );
+    assert!(inputs(&hub.poll(2_000)).is_empty());
+
+    // D-pad hold repeats too; A does not
+    fake.push_bytes(PAD, abs(0x10, 1));
+    assert_eq!(inputs(&hub.poll(3_000)), vec![InputEvent::Right]);
+    assert!(inputs(&hub.poll(3_000 + REPEAT_DELAY_MS - 1)).is_empty());
+    assert_eq!(
+        inputs(&hub.poll(3_000 + REPEAT_DELAY_MS)),
+        vec![InputEvent::Right]
+    );
+    fake.push_bytes(PAD, abs(0x10, 0));
+    let _ = hub.poll(3_500);
+    let _ = press(&mut hub, &fake, 4_000, BTN_A, 1);
+    let _ = press(&mut hub, &fake, 4_000, BTN_A, 0);
+    assert!(inputs(&hub.poll(5_000)).is_empty());
+}
+
+#[test]
+fn select_start_chord_arms_only_after_both_released() {
+    let (mut hub, fake) = hub_with_pad();
+    hub.set_front(false);
+    assert!(press(&mut hub, &fake, 0, BTN_SELECT, 1).is_empty());
+    assert_eq!(
+        press(&mut hub, &fake, 0, BTN_START, 1),
+        vec![InputEvent::Menu]
+    );
+    // held: no retrigger
+    let _ = press(&mut hub, &fake, 10, BTN_START, 0);
+    let _ = press(&mut hub, &fake, 10, BTN_START, 1);
+    assert!(inputs(&hub.poll(20)).is_empty());
+    // only one released: still disarmed
+    let _ = press(&mut hub, &fake, 30, BTN_SELECT, 0);
+    let _ = press(&mut hub, &fake, 30, BTN_SELECT, 1);
+    assert!(inputs(&hub.poll(40)).is_empty());
+    // both released -> armed again
+    let _ = press(&mut hub, &fake, 50, BTN_SELECT, 0);
+    let _ = press(&mut hub, &fake, 50, BTN_START, 0);
+    let _ = press(&mut hub, &fake, 60, BTN_SELECT, 1);
+    assert_eq!(
+        press(&mut hub, &fake, 60, BTN_START, 1),
+        vec![InputEvent::Menu]
+    );
+}
+
+#[test]
+fn input_is_ignored_while_game_is_in_front_except_chord() {
+    let (mut hub, fake) = hub_with_pad();
+    hub.set_front(false);
+    assert!(press(&mut hub, &fake, 0, BTN_A, 1).is_empty());
+    fake.push_bytes(PAD, abs(0x10, 1));
+    assert!(inputs(&hub.poll(0)).is_empty());
+    // chord still reaches the controller to open the menu
+    let _ = press(&mut hub, &fake, 0, BTN_SELECT, 1);
+    assert_eq!(
+        press(&mut hub, &fake, 0, BTN_START, 1),
+        vec![InputEvent::Menu]
+    );
+}
+
+#[test]
+fn buttons_already_pressed_when_launcher_comes_front_are_suppressed() {
+    let (mut hub, fake) = hub_with_pad();
+    hub.set_front(false);
+    // A was pressed in the game and is still held when the launcher comes front
+    let _ = press(&mut hub, &fake, 0, BTN_A, 1);
+    hub.set_front(true);
+    assert!(inputs(&hub.poll(10)).is_empty());
+    // release clears suppression but emits nothing; next press works
+    let _ = press(&mut hub, &fake, 20, BTN_A, 0);
+    assert!(inputs(&hub.poll(20)).is_empty());
+    assert_eq!(
+        press(&mut hub, &fake, 30, BTN_A, 1),
+        vec![InputEvent::Accept]
+    );
+
+    // direction held before coming front stays suppressed until neutral
+    let (mut hub, fake) = hub_with_pad();
+    hub.set_front(false);
+    fake.push_bytes(PAD, abs(0x10, 1));
+    let _ = hub.poll(0);
+    hub.set_front(true);
+    fake.push_bytes(PAD, abs(0x10, 0));
+    let _ = hub.poll(10);
+    assert!(inputs(&hub.poll(10)).is_empty());
+    fake.push_bytes(PAD, abs(0x10, 1));
+    assert_eq!(inputs(&hub.poll(20)), vec![InputEvent::Right]);
+}
+
+#[test]
+fn hotplug_eacces_retry_and_disappearing_device() {
+    let fake = FakeBackend::default();
+    fake.add(PAD);
+    fake.set_open_error(PAD, Some(OpenError::PermissionDenied));
+    let mut hub = PadHub::new(fake.clone());
+    hub.set_front(true);
+    let ev = hub.poll(0);
+    assert!(ev.is_empty());
+    assert!(!hub.is_connected());
+    let opens0 = fake.opens();
+    // still EACCES on the next scan: retried, not fatal
+    let ev = hub.poll(SCAN_INTERVAL_MS);
+    assert!(ev.is_empty());
+    assert!(fake.opens() > opens0);
+    // broker fixes permissions: next scan opens and reports connected
+    fake.set_open_error(PAD, None);
+    let ev = hub.poll(2 * SCAN_INTERVAL_MS);
+    assert_eq!(connected_events(&ev), vec![true]);
+    assert!(hub.is_connected());
+    assert_eq!(
+        press(&mut hub, &fake, 2 * SCAN_INTERVAL_MS, BTN_A, 1),
+        vec![InputEvent::Accept]
+    );
+    // device disappears
+    fake.push_bytes(PAD, key(BTN_A, 0));
+    let _ = hub.poll(2 * SCAN_INTERVAL_MS);
+    fake.remove(PAD);
+    let ev = hub.poll(3 * SCAN_INTERVAL_MS);
+    assert_eq!(connected_events(&ev), vec![false]);
+    assert!(!hub.is_connected());
+    // a second pad hot-plugged later is picked up
+    let pad2 = "/dev/input/event21";
+    fake.add(pad2);
+    let ev = hub.poll(4 * SCAN_INTERVAL_MS);
+    assert_eq!(connected_events(&ev), vec![true]);
+    fake.push_bytes(pad2, key(BTN_B, 1));
+    assert_eq!(
+        inputs(&hub.poll(4 * SCAN_INTERVAL_MS)),
+        vec![InputEvent::Back]
+    );
+}
+
+#[test]
+fn partial_reads_are_buffered_until_a_full_record_arrives() {
+    let (mut hub, fake) = hub_with_pad();
+    hub.set_front(true);
+    let bytes = key(BTN_A, 1);
+    fake.push_bytes(PAD, bytes[..5].to_vec());
+    assert!(inputs(&hub.poll(0)).is_empty());
+    fake.push_bytes(PAD, bytes[5..].to_vec());
+    assert_eq!(inputs(&hub.poll(0)), vec![InputEvent::Accept]);
+}
+
+#[test]
+fn grab_only_while_launcher_front_with_game_open_and_released() {
+    let (mut hub, fake) = hub_with_pad();
+    let _ = hub.poll(0);
+    assert!(fake.grabbed().is_empty());
+    // launcher front, no game -> no grab
+    hub.set_front(true);
+    assert!(fake.grabbed().is_empty());
+    hub.set_game_open(true);
+    assert_eq!(fake.grabbed(), HashSet::from([PathBuf::from(PAD)]));
+    // return to game -> released
+    hub.set_front(false);
+    assert!(fake.grabbed().is_empty());
+    // game open but launcher behind -> no grab
+    hub.set_front(false);
+    hub.set_game_open(true);
+    assert!(fake.grabbed().is_empty());
+    hub.set_front(true);
+    assert_eq!(fake.grabbed(), HashSet::from([PathBuf::from(PAD)]));
+    // game gone -> released
+    hub.set_game_open(false);
+    assert!(fake.grabbed().is_empty());
+    // grab failure does not pretend to be grabbed; retried later
+    fake.set_grab_fail(true);
+    hub.set_game_open(true);
+    assert!(fake.grabbed().is_empty());
+    fake.set_grab_fail(false);
+    fake.push_bytes(PAD, key(BTN_B, 0));
+    let _ = hub.poll(0);
+    assert_eq!(fake.grabbed(), HashSet::from([PathBuf::from(PAD)]));
+    // dropping hub releases grabs and closes fds (crash path releases via fd close)
+    drop(hub);
+    assert!(fake.grabbed().is_empty());
+    assert_eq!(fake.grabs().last().unwrap(), &(PathBuf::from(PAD), false));
+    assert!(fake.pushed() > 0);
+}
+
+#[test]
+fn randomized_grab_invariant_never_grabs_without_front_and_game() {
+    let (mut hub, fake) = hub_with_pad();
+    let _ = hub.poll(0);
+    let mut seed = 0x1234_5678u64;
+    let mut front = false;
+    let mut game_open = false;
+    for step in 0..200 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        match seed % 4 {
+            0 => {
+                front = !front;
+                hub.set_front(front);
+            }
+            1 => {
+                game_open = !game_open;
+                hub.set_game_open(game_open);
+            }
+            2 => {
+                let _ = hub.poll(step as u64 * 30);
+            }
+            _ => {
+                let code = if seed & 8 == 0 { BTN_A } else { BTN_LB };
+                let value = if seed & 16 == 0 { 1 } else { 0 };
+                fake.push_bytes(PAD, key(code, value));
+                let _ = hub.poll(step as u64 * 30);
+            }
+        }
+        let grabbed = fake.grabbed();
+        if front && game_open {
+            assert_eq!(grabbed, HashSet::from([PathBuf::from(PAD)]));
+        } else {
+            assert!(grabbed.is_empty(), "grab without front+game at step {step}");
+        }
+    }
+}
