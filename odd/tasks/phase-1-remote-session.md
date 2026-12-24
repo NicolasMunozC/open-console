@@ -38,10 +38,10 @@ Risky mechanisms (mounting a profile into a running slot, the launcher UI inside
 | T5i | S6, S11 | worker | none | item 1 | done (human run, L48) | 6ce6b8f, c848dea, e39f569, 6a6e77c, 7b1bf8a |
 | T6 | S4, S9 | worker | none | none | pending | |
 | T7 | S2, S4, S7 | inline + human | Moonlight on the TV, one hour of play | none | pending | |
-| T8 | S2 | umbrella of T8a-T8c | install polkit policy, run on phones | item 2 | in progress | |
+| T8 | S2 | umbrella of T8a-T8c | install polkit policy, run on phones | item 2 | done | |
 | T8a | S2, S8 | worker | see consoles listed in Moonlight | none | done (real Moonlight pending) | 2711e31 |
-| T8b | S2, S8 | worker (worktree) | install helper and policy (sudo) | item 2 | done (verified; install pending) | 359923a, 66d5f98, d273204, 19f553d |
-| T8c | S2, S9 | worker | phone test | item 2 | built, human test pending | 1a3b0ee |
+| T8b | S2, S8 | worker (worktree) | install helper and policy (sudo) | item 2 | done (verified, installed) | 359923a, 66d5f98, d273204, 19f553d |
+| T8c | S2, S9 | worker | phone test | item 2 | done (human run, L61) | 1a3b0ee |
 
 - T1 (spike `spikes/04-profile-mount`): in one running slot (Sunshine + labwc + PipeWire + broker), mount a profile's HOME after the session started and run that profile's processes with only that HOME visible: other profiles and the host `/dev` view never visible to player processes; X11/PipeWire/gamepads reach the profile processes; switching profile = stop profile processes, unmount, mount another, without restarting Sunshine or the stream. Decide the mechanism (e.g. per-profile child mount namespace created by the in-container root, or open_tree/move_mount into the player namespace) and write ADR 0002.
 - T2 (spike `spikes/05-console-ui`): a Tauri 2 window runs fullscreen in the slot's headless labwc, is captured by Sunshine with NVENC, and reads the slot's uhid gamepads through the Gamepad API (WebKitGTK); image size and start time measured. Fallback named if WebKitGTK Gamepad does not work.
@@ -129,3 +129,4 @@ Risky mechanisms (mounting a profile into a running slot, the launcher UI inside
 - L58: F1-F3 and the rollback fixed in one batch, F4 and the race documented; `ufw.rs` is down to 945 lines. Workspace tests and the real-firewall container suite pass (writer); the parent reran the `oc-firewall` tests. Next: one re-verify limited to F1 and F2, then native review.
 - L59: limited re-verify of 19f553d: installable. F1 closed with real LAN connections; F2 closed except when both ufw and firewalld are installed. Follow-ups, open, none blocks a PC with only one of them: G1 with both stopped and a tagged rule in firewalld's store, `close` refuses (exit 1) and does not clear or mention our stored ufw rules; G2 with ufw active and firewalld stopped, `close` exits 0 and leaves a tagged rule stored in firewalld (older than this fix); G3 with firewalld active, `close` does not count the ufw rules it removed. Rollback confirmed: a rule saved by a failing `ufw allow` is undone and earlier rules survive.
 - L60: native review of 18cd2e6..HEAD declined at the consent prompt. Clippy and all workspace tests pass (parent). Merged to `main`; `wip/t8-firewall-leads` deleted. Next: Nicolas installs the helper and policy with sudo and tests with the phone.
+- L61 (human run, Nicolas, 2026-12-24): helper and policy installed; `ocd console firewall 1`: status open, close removed 7, open added 7, status open. Then `console start 1` and the phone: "Listo, si llegue y se abrio open console en el celular, se veia negro porque entiendo que aun no tenemos el launcher". Black is expected: the slot shows nothing before T6. Not said explicitly: whether the console appeared in Moonlight by itself. T8 done. T6 starts.
