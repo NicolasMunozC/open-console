@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ocd", "crates/oc-steam", "crates/oc-firewall"]
+members = ["crates/ocd", "crates/oc-steam", "crates/oc-firewall", "crates/oc-launcher"]
 
 [workspace.package]
 version = "0.1.0"

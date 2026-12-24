@@ -1,0 +1,228 @@
+//! Public interface to the page (launcher interface version 1).
+//!
+//! The typed state is serialized whole on every change. Optional fields are
+//! omitted when absent. The page owns focus, dialogs, animation and every
+//! text; this module only names the facts and the closed error-code list.
+
+use serde::{Deserialize, Serialize};
+
+pub const INTERFACE_VERSION: u8 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherState {
+    pub version: u8,
+    pub console: ConsoleInfo,
+    pub locale: String,
+    pub connection: ConnectionState,
+    pub screen: Screen,
+    pub profiles: Vec<ProfileView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileSummary>,
+    pub games: Vec<GameView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub game: Option<GameStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<StateError>,
+    pub pad: PadView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleInfo {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    Ok,
+    Reconnecting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Screen {
+    Loading,
+    Profiles,
+    OpeningProfile,
+    Games,
+    OpeningGame,
+    Playing,
+    Menu,
+    ClosingGame,
+    ClosingProfile,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileView {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    pub status: ProfileStatus,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "where")]
+    pub where_: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileStatus {
+    Free,
+    InUse,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameView {
+    pub key: String,
+    pub source: String,
+    pub name: String,
+    pub installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub genres: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub developer: Option<String>,
+    pub images: GameImages,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameImages {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wide: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameStatus {
+    pub key: String,
+    pub name: String,
+    pub state: GamePhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GamePhase {
+    Opening,
+    Running,
+    Closing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateError {
+    pub code: ErrorCode,
+    pub retry: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    ConnectionLost,
+    NotReady,
+    GamesUnavailable,
+    ProfileInUse,
+    ProfileUnavailable,
+    PickFailed,
+    ReleaseFailed,
+    LaunchFailed,
+    GameRunning,
+    GameFailed,
+    CloseFailed,
+}
+
+impl ErrorCode {
+    pub const ALL: &'static [ErrorCode] = &[
+        ErrorCode::ConnectionLost,
+        ErrorCode::NotReady,
+        ErrorCode::GamesUnavailable,
+        ErrorCode::ProfileInUse,
+        ErrorCode::ProfileUnavailable,
+        ErrorCode::PickFailed,
+        ErrorCode::ReleaseFailed,
+        ErrorCode::LaunchFailed,
+        ErrorCode::GameRunning,
+        ErrorCode::GameFailed,
+        ErrorCode::CloseFailed,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::ConnectionLost => "connection_lost",
+            ErrorCode::NotReady => "not_ready",
+            ErrorCode::GamesUnavailable => "games_unavailable",
+            ErrorCode::ProfileInUse => "profile_in_use",
+            ErrorCode::ProfileUnavailable => "profile_unavailable",
+            ErrorCode::PickFailed => "pick_failed",
+            ErrorCode::ReleaseFailed => "release_failed",
+            ErrorCode::LaunchFailed => "launch_failed",
+            ErrorCode::GameRunning => "game_running",
+            ErrorCode::GameFailed => "game_failed",
+            ErrorCode::CloseFailed => "close_failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PadView {
+    pub connected: bool,
+}
+
+/// Actions from the page. An action that does not fit the current screen or
+/// connection is ignored by the flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Action {
+    PickProfile { id: String },
+    LeaveProfile,
+    Launch { key: String },
+    CancelOpening,
+    ResumeGame,
+    CloseGame,
+    Retry,
+    DismissError,
+}
+
+/// Pad input events delivered to the page only while the launcher is in
+/// front, with repeats already applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputEvent {
+    Up,
+    Down,
+    Left,
+    Right,
+    Accept,
+    Back,
+    Prev,
+    Next,
+    Menu,
+}
+
+impl InputEvent {
+    pub fn parse_wire(value: &str) -> Option<Self> {
+        match value {
+            "up" => Some(InputEvent::Up),
+            "down" => Some(InputEvent::Down),
+            "left" => Some(InputEvent::Left),
+            "right" => Some(InputEvent::Right),
+            "accept" => Some(InputEvent::Accept),
+            "back" => Some(InputEvent::Back),
+            "prev" => Some(InputEvent::Prev),
+            "next" => Some(InputEvent::Next),
+            "menu" => Some(InputEvent::Menu),
+            _ => None,
+        }
+    }
+}

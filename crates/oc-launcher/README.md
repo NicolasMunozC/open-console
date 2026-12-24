@@ -1,0 +1,257 @@
+# `oc-launcher`
+
+Launcher logic for one console slot, with no window toolkit (no Tauri, GTK or
+WebKit): slot client, pure flow state machine, evdev pad, Wayland
+foreign-toplevel policy and the page interface T6d builds on. Page code lives
+in `launcher/page` (T6c2); the Tauri program lives in T6d.
+
+## Module map
+
+| Module | What it owns |
+| --- | --- |
+| `wire.rs` | Every wire name and JSON shape against the slot socket, including the T6b2 game-state contract; untrusted-text bounds, opaque game keys and image URLs |
+| `state.rs` | Public page state (interface version 1, exactly L74), actions, input events and the closed error-code list |
+| `flow.rs` | Pure state machine: events in, state and effects out; no I/O, no clock, no threads |
+| `client.rs` | HTTP/1.1 + JSON + WebSocket client over the slot Unix socket, bounded bodies and reconnect/backoff feed |
+| `image.rs` | Bounded image cache (entries and bytes) with ETag revalidation and bounded concurrency |
+| `pad.rs` | Raw evdev decoder, pure pad policy and `PadHub` over a small `PadBackend` trait; real evdev backend behind the same trait |
+| `windows.rs` | Pure `WindowPolicy` (events in, commands/view out) |
+| `wayland.rs` | Thin `wlr-foreign-toplevel-management` client over `wayland-client`; only translates protocol events and activation requests |
+| `runtime.rs` | Wires everything (tokio tasks, pad thread, details scheduler, image prefetch, window policy) and exposes `Launcher` |
+| `bin/oc-launcher-debug.rs` | Debug binary: JSON state lines on stdout, actions/image requests on stdin |
+
+## Interface for T6d
+
+```rust
+use oc_launcher::runtime::{Launcher, LauncherConfig};
+use oc_launcher::state::{Action, InputEvent, LauncherState};
+use oc_launcher::windows::WindowCommand;
+
+let mut config = LauncherConfig::default(); // /run/oc-api/ocd.sock, es, real pad + Wayland
+config.locale = "es".into();
+let launcher = Launcher::spawn(config);
+
+let state: tokio::sync::watch::Receiver<std::sync::Arc<LauncherState>> = launcher.state();
+let mut inputs: tokio::sync::broadcast::Receiver<InputEvent> = launcher.inputs();
+let mut window: tokio::sync::broadcast::Receiver<WindowCommand> = launcher.window_commands();
+let images = launcher.images(); // ImageLoader, Clone
+let queued: bool = launcher.action(Action::PickProfile { id: "a".into() });
+let image = images.load("oc-image://...").await?; // LoadedImage { bytes: Arc<[u8]>, content_type }
+// launcher.shutdown().await when done
+```
+
+- **State watch**: emits the whole typed state on every change. Optional
+  fields are omitted when absent (never `null`).
+- **Input stream**: emits `up`, `down`, `left`, `right`, `accept`, `back`,
+  `prev`, `next`, `menu` only while the launcher is in front, with repeats
+  already applied.
+- **Actions**: `action()` queues one typed action without blocking; actions
+  are JSON-serializable as `{"action":"pick_profile","id":"a"}`,
+  `{"action":"launch","key":"..."}`, `{"action":"leave_profile"}`, etc.
+  Actions that do not fit the current screen (or `retry` when `error.retry`
+  is false) are ignored.
+- **Image loader**: answers opaque image URLs from state (`cover?`, `wide?`,
+  `logo?`) with bytes and a Media type (`image/jpeg`, `image/png`,
+  `image/webp`). It keeps at most 48 entries / 32 MiB, revalidates with
+  `If-None-Match`/ETag, runs at most 4 requests at once and never changes
+  flow state when it waits or fails.
+- **Window commands**: T6d creates its window unmapped with app_id
+  `open-console-launcher` and maps/shows it when `ShowLauncher` arrives.
+  `Activate(id)` is handled by the Wayland client for any toplevel, including
+  the launcher's own, once its handle appears. T6d still needs the held
+  virtual keyboard device from spike 07 for GTK/WebKit focus in headless
+  labwc; that belongs to T6d, not this crate.
+- For development/tests `LauncherConfig::for_test(path)` disables the real pad
+  and Wayland display; `Launcher::spawn_with_pad` injects a fake pad backend.
+  Either way the default socket is `/run/oc-api/ocd.sock`; the socket path is
+  explicit in config (no production environment override).
+
+### State (version 1)
+
+```json
+{
+  "version": 1,
+  "console": {"name": "TV comedor"},
+  "locale": "es",
+  "connection": "ok",
+  "screen": "games",
+  "profiles": [{"id":"a","name":"Perfil A","status":"free"}],
+  "profile": {"id":"a","name":"Perfil A"},
+  "games": [{
+    "key": "g:737465616d:333332333130",
+    "source": "steam",
+    "name": "LEGO Worlds",
+    "installed": true,
+    "description": "...",
+    "genres": ["Adventure"],
+    "developer": "TT Games",
+    "images": {"cover":"oc-image://...","wide":"oc-image://..."}
+  }],
+  "game": {"key":"g:...","name":"LEGO Worlds","state":"running"},
+  "error": {"code":"profile_in_use","retry":true},
+  "pad": {"connected": true}
+}
+```
+
+`screen` is one of `loading`, `profiles`, `opening_profile`, `games`,
+`opening_game`, `playing`, `menu`, `closing_game`, `closing_profile`, `error`.
+`connection` is `ok` or `reconnecting`. Profile status is `free`, `in_use`
+(with optional `where`) or `unavailable`. `game.state` is `opening`,
+`running` or `closing`. `key` and image values are opaque strings: raw
+source/id text from the slot is never put into keys or paths; ids are encoded
+and lengths bounded.
+
+### Error codes (closed list)
+
+| Code | `retry` | When |
+| --- | --- | --- |
+| `connection_lost` | true | transport/timeout talking to the slot, or an action attempted while reconnecting |
+| `not_ready` | true | slot answered `daemon_not_ready` |
+| `games_unavailable` | true | `GET /games` failed on the games screen |
+| `profile_in_use` | true | pick answered `profile_in_use` |
+| `profile_unavailable` | false | pick/launch answered `profile_not_found`, `profile_may_be_in_use`, `profile_home_missing`, `legacy_profile_layer`, `launch_requires_active`, `console_not_active`, `profile_not_mounted` |
+| `pick_failed` | true | any other pick failure |
+| `release_failed` | true | `DELETE /session/profile` failed |
+| `launch_failed` | true | any other launch failure |
+| `game_running` | false | launch answered `game_running` |
+| `game_failed` | true | ended event with reason `failed` outside a requested close |
+| `close_failed` | true | `POST /session/close-game` failed |
+
+`retry()` re-runs the failed operation while the snapshot/connection allows;
+`dismiss_error()` goes back to the screen derived from the current snapshot.
+
+## Flow
+
+The flow owns where we are; the page owns focus, dialogs, animation and every
+text. Effects are API calls, games/details fetches and window intents.
+
+- Startup/restart: `loading` until the first fresh snapshot, then `profiles`,
+  `games`, `opening_game`, `playing` or `closing_game` derived from the
+  snapshot (menu is never restored; a running game shows `playing`).
+- Pick: `profiles` → `opening_profile` → `games`. A fresh snapshot with an
+  active profile goes directly to `games`; a failed pick shows `error`.
+- Launch: `games` → `opening_game` → `playing` (snapshot `opening`/`running`).
+  `cancel_opening()` before launch answers remembers the cancel and sends
+  `close-game` only after the launch result (ocd allows one operation per
+  console); racing cancels end in `games` without a stuck waiting screen.
+  `cancel_opening()` after launch was accepted sends `close-game` at once.
+- Menu over a running game: SELECT+START or `menu` toggles `playing` ↔
+  `menu`; `resume_game()` returns to `playing` and asks the window policy to
+  refocus the game's window. `close_game()` goes `menu` → `closing_game` →
+  `games`. `leave_profile()` from `menu` closes the game first, then releases
+  the profile (`closing_profile`), then `profiles` (L63). From `games`
+  `leave_profile()` releases directly.
+- Game end/close: ended events (`exited`, `closed`, `failed`) and snapshots
+  without a game exit `playing`/`menu`/`opening_game`/`closing_game` and
+  bring the launcher to the front (`WindowIntent::GameEnded`), including over
+  windows the source leaves open. `failed` while opening/playing shows
+  `game_failed`; `failed` during a requested close is just closed.
+- External changes: a profile released or switched by the admin socket is
+  reconciled from the next snapshot; profile changes reload the games list.
+- Reconnect: connection lost marks `connection: reconnecting`, invalidates
+  in-flight results, moves waiting screens to `loading`; a fresh snapshot
+  rebuilds state, clears errors, refetches games and details, clears the
+  image cache. Duplicate/late API results and duplicate ended events are
+  ignored by request token and game identity.
+- Details load lazily in list order with priority for the first 5 games
+  (`FOCUS_NEIGHBOURHOOD`) and at most 4 concurrent requests; the first 5
+  games' `cover` and `wide` images are prefetched in the background. A
+  failing detail leaves the game name-only; a failing image never changes the
+  screen.
+
+## Slot wire contract (isolated in `wire.rs`)
+
+- HTTP/1.1 + JSON over the Unix socket; WebSocket `GET /events` (1024-byte
+  server messages; this client bounds frames/messages at 64 KiB).
+- Slot snapshot: `{ready, console_name, profiles, session}`; session carries
+  `state`, optional `profile` and optional `game`.
+- T6b2 game state assumed exactly: `session.game = {source, id, name?,
+  state: "opening"|"running"|"closing"}`; ended event with `source`, `id`,
+  `reason: "exited"|"closed"|"failed"`. The parser accepts type `game_ended`
+  (and any `game_*end*`/`game_*exit*` event carrying the same fields); other
+  unknown event types are ignored. `POST /session/close-game` is sent with an
+  empty JSON object; launching while a game is open maps `409 game_running`.
+- `GET /games`, `GET /games/{source}/{id}` (description/genres/developer/
+  images presence only; the server's image URLs are never followed),
+  `GET /games/{source}/{id}/images/{cover|wide|logo}` with ETag/If-None-Match.
+- Paths and event names live in one module; a late T6b2 naming change touches
+  `wire.rs` only.
+- Untrusted text: console/profile/game names are control-character-stripped
+  and truncated by bytes on UTF-8 boundaries; ids/sources are length-bounded
+  and rejected if oversized/control; HTTP headers ≤16 KiB, JSON body ≤4 MiB,
+  images ≤10 MiB, games ≤1000, profiles ≤128, genres ≤16×64 bytes,
+  description ≤2000 bytes, developer ≤256 bytes.
+
+## Pad
+
+- Real backend scans `/dev/input/event*`, opens only character devices with
+  gamepad button bits (`0x120..0x13f`), tolerates `EACCES` by retrying on the
+  next 100 ms scan, discovers hot-plugged pads and removes devices on
+  `ENODEV`/gone. `/dev/input` is never touched by tests; `PadBackend` is faked.
+- Standard Xbox layout from spike 05: D-pad `ABS_HAT0X/Y`, left stick
+  `ABS_X/Y` with dead zone 12000 (of ±32768; dominant axis on diagonal),
+  A=accept, B=back, LB=prev, RB=next, SELECT+START=menu. SELECT+START fires
+  only once while both stay held and re-arms only after both are released.
+- Initial repeat delay 400 ms, repeat interval 120 ms, for D-pad, left stick,
+  LB and RB. Buttons pressed before the launcher came to the front are
+  suppressed until released/neutral; no action is taken on that stale press.
+- Input reaches the page only while the launcher is in front; the menu chord
+  also reaches the flow while a game is in front.
+- `EVIOCGRAB` is applied only while the launcher is in front **and** a game is
+  open, released when focus returns to the game, when the game ends, on pad
+  disappearance and on shutdown/exit; process death closes the fds and the
+  kernel releases the grab. Real kernel exclusivity is checked in T6e.
+- `pad.connected` is true while at least one pad is open.
+
+## Windows
+
+- `WindowPolicy` is pure. Only an exact app_id `open-console-launcher`
+  identifies the launcher; every other toplevel is a game/source window
+  regardless of its class or steam-like name.
+- `Start` brings the launcher up only when no other toplevel exists; after a
+  restart with a game or source window present the launcher stays hidden.
+  `MenuOpened` and `GameEnded` show/activate the launcher (over leftover
+  source windows); `ResumeGame` activates the last activated non-launcher
+  window still open. Window activation while `opening_game` is never fought:
+  source/game windows may take the front freely.
+- `wayland.rs` only relays `zwlr_foreign_toplevel_manager_v1` v3
+  (`app_id`, `state`, `done`, `closed`) and calls `activate(seat)`. The
+  protocol thread uses a self-pipe so activation requests do not wait for the
+  next event. A hidden window is enumerated before `Start`, making restarts
+  safe.
+- Headless labwc/compositor behavior is not tested here (no Wayland display
+  connection in tests); T6d proves the real window and focus path.
+
+## Debug binary
+
+`cargo run -p oc-launcher --bin oc-launcher-debug -- [--socket PATH] [--locale es] [--pad] [--window]`
+
+Prints one JSON state per line on stdout (starting with the initial state) and
+reads stdin lines: JSON actions (`{"action":"pick_profile","id":"a"}`), image
+requests (`{"image":"oc-image://..."}` → `image_result` line) or shorthand
+`pick_profile a`, `launch <key>`, `leave_profile`, etc. Pad and window are
+off unless `--pad`/`--window` are passed so running it outside a slot never
+touches real input devices or the desktop display. Stdin EOF exits after a
+short idle grace.
+
+## Dependencies
+
+| Dependency | Why |
+| --- | --- |
+| `serde`, `serde_json` | Typed page state and JSON wire parsing |
+| `tokio` | Same async runtime as `ocd`; Unix sockets, timers, channels, blocking threads |
+| `tokio-tungstenite`, `futures-util` | WebSocket client over the Unix socket with bounded frames |
+| `libc` | evdev ioctls (`EVIOCGBIT`, `EVIOCGRAB`), `poll` and raw read/open |
+| `wayland-client`, `wayland-protocols-wlr` | Requested Wayland client stack for `wlr-foreign-toplevel-management` |
+
+## Verification limits
+
+- Covered in this crate's tests: pure flow table + randomized invariants,
+  pad decoding/policy/grab with recorded structs and fakes, window policy,
+  fake slot server (HTTP, WebSocket, restart, slow, malformed, oversized,
+  ETag/304, concurrency, image bounds), runtime flow/reconnect/pad-during-
+  slow-HTTP and debug binary.
+- Only a real slot, compositor and pad can prove: `EVIOCGRAB` kernel
+  exclusivity, real evdev hotplug/permissions, labwc focus/activation and the
+  launcher window materialization (T6d), real Steam/T6b2 game states and
+  Moonlight SELECT+START (T6e).
