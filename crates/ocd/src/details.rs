@@ -207,15 +207,20 @@ impl DetailsService {
         record.fetched_at = truncate_chars(&record.fetched_at, 64);
         record.description = record
             .description
-            .map(|value| truncate_chars(&value, DESCRIPTION_MAX));
+            .map(|value| crate::text::plain_text(&value, DESCRIPTION_MAX))
+            .filter(|value| !value.is_empty());
         record.developer = record
             .developer
-            .map(|value| truncate_chars(&value, DEVELOPER_MAX));
+            .map(|value| crate::text::plain_text(&value, DEVELOPER_MAX))
+            .filter(|value| !value.is_empty());
         record.genres = record
             .genres
             .into_iter()
             .take(GENRES_MAX)
-            .map(|value| truncate_chars(&value, GENRE_MAX))
+            .filter_map(|value| {
+                let cleaned = crate::text::plain_text(&value, GENRE_MAX);
+                (!cleaned.is_empty()).then_some(cleaned)
+            })
             .collect();
         Some(record)
     }
@@ -283,6 +288,12 @@ impl DetailsService {
                 service.finish_failure(&key);
                 return;
             };
+            let current = daemon.orchestrator.config_snapshot();
+            if !details_online(&current) || details_language(&current) != language {
+                service.lock_state().queued.remove(&key);
+                drop(permit);
+                return;
+            }
             let provider_task = provider.clone();
             let id_task = id.clone();
             let language_task = language.clone();

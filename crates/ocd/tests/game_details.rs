@@ -1194,3 +1194,475 @@ fn library_errors_keep_admin_detail_and_safe_slot_text_on_both_endpoints() {
             .contains(&h.env.temp.path().display().to_string()));
     }
 }
+
+fn large_jpeg(len: usize) -> Vec<u8> {
+    let mut bytes = jpeg(1);
+    bytes.resize(len, 0x20);
+    let end = bytes.len();
+    bytes[end - 2] = 0xFF;
+    bytes[end - 1] = 0xD9;
+    bytes
+}
+
+fn process_rss_kb(pid: u32) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+fn daemon_rss_kb(h: &Harness) -> u64 {
+    let pid = h.child.as_ref().expect("daemon running").id();
+    process_rss_kb(pid).expect("VmRSS in daemon status")
+}
+
+fn raw_request(socket: &Path, raw: &[u8]) -> Response {
+    let mut stream = UnixStream::connect(socket).expect("connect raw unix socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(raw).unwrap();
+    let mut data = Vec::new();
+    stream.read_to_end(&mut data).unwrap();
+    let split = data
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("response header end");
+    let head = String::from_utf8_lossy(&data[..split]).into_owned();
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    Response {
+        status,
+        headers,
+        body: data[split + 4..].to_vec(),
+    }
+}
+
+#[test]
+fn turning_online_off_drops_queued_fetches() {
+    let server = FakeHttp::start(|_request| {
+        let mut spec = HttpResponseSpec::json(json!({
+            "100": {"success": true, "data": {"short_description": "Fetched"}}
+        }));
+        spec.delay = Duration::from_millis(300);
+        spec
+    });
+    let mut h = Harness::new(
+        &[
+            (100, "Game 100"),
+            (101, "Game 101"),
+            (102, "Game 102"),
+            (103, "Game 103"),
+        ],
+        true,
+    );
+    h.start(&[
+        ("OCD_DETAILS_URL", &server.base_url()),
+        ("OCD_DETAILS_BACKOFF_MS", "100"),
+        ("OCD_DETAILS_TIMEOUT_MS", "2000"),
+        ("LANG", "en_US.UTF-8"),
+        ("LC_ALL", ""),
+        ("LC_MESSAGES", ""),
+    ]);
+    for appid in 100..104 {
+        let response = h.admin("GET", &format!("/games/steam/{appid}"));
+        assert_eq!(response.status, 200, "{}", response.text());
+    }
+    wait_until("first details request", || server.requests().len() == 1);
+    h.write_config_with_details("\n[details]\nonline = false\n");
+    h.reload();
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "queued fetches ran after online=false: {:?}",
+        server.requests()
+    );
+}
+
+#[test]
+fn language_change_drops_queued_fetches() {
+    let server = FakeHttp::start(|_request| {
+        let mut spec = HttpResponseSpec::json(json!({
+            "100": {"success": true, "data": {"short_description": "Fetched"}}
+        }));
+        spec.delay = Duration::from_millis(300);
+        spec
+    });
+    let mut h = Harness::new(
+        &[
+            (100, "Game 100"),
+            (101, "Game 101"),
+            (102, "Game 102"),
+            (103, "Game 103"),
+        ],
+        true,
+    );
+    h.start(&[
+        ("OCD_DETAILS_URL", &server.base_url()),
+        ("OCD_DETAILS_BACKOFF_MS", "100"),
+        ("OCD_DETAILS_TIMEOUT_MS", "2000"),
+        ("LANG", "en_US.UTF-8"),
+        ("LC_ALL", ""),
+        ("LC_MESSAGES", ""),
+    ]);
+    for appid in 100..104 {
+        let response = h.admin("GET", &format!("/games/steam/{appid}"));
+        assert_eq!(response.status, 200, "{}", response.text());
+    }
+    wait_until("first details request", || server.requests().len() == 1);
+    h.write_config_with_details("\n[details]\nlanguage = \"fr\"\n");
+    h.reload();
+    thread::sleep(Duration::from_millis(1500));
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "queued old-language fetches ran after reload: {requests:?}"
+    );
+    assert!(requests[0].contains("l=english"), "{requests:?}");
+    let response = h.admin("GET", "/games/steam/100");
+    assert_eq!(response.status, 200, "{}", response.text());
+    wait_until("french request", || {
+        server
+            .requests()
+            .iter()
+            .skip(1)
+            .any(|target| target.contains("l=french"))
+    });
+    assert!(
+        server
+            .requests()
+            .iter()
+            .skip(1)
+            .all(|target| !target.contains("l=english")),
+        "{:?}",
+        server.requests()
+    );
+}
+
+#[test]
+fn unread_image_answers_do_not_pile_up_in_memory() {
+    const BIG: usize = 10 * 1024 * 1024;
+    let mut h = Harness::new(&[(100, "Game 100")], false);
+    write_file(
+        &h.cache_root().join("100").join("library_600x900.jpg"),
+        &large_jpeg(BIG),
+    );
+    h.start(&[("OCD_WRITE_TIMEOUT_MS", "250")]);
+    let socket = h.env.slot_socket(1);
+    let mut streams = Vec::new();
+    for _ in 0..40 {
+        let mut stream = UnixStream::connect(&socket).expect("connect unread client");
+        stream
+            .write_all(
+                b"GET /games/steam/100/images/cover HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            )
+            .unwrap();
+        streams.push(stream);
+    }
+    thread::sleep(Duration::from_secs(3));
+    let rss = daemon_rss_kb(&h);
+    assert!(
+        rss < 200 * 1024,
+        "daemon RSS grew to {rss} kB while clients did not read"
+    );
+    drop(streams);
+}
+
+#[test]
+fn connect_close_storm_does_not_block_status_or_images() {
+    const BIG: usize = 10 * 1024 * 1024;
+    let mut h = Harness::new(&[(100, "Game 100")], false);
+    let cache = h.cache_root().join("100");
+    write_file(&cache.join("library_600x900.jpg"), &large_jpeg(BIG));
+    write_file(&cache.join("library_hero.jpg"), &large_jpeg(BIG));
+    write_file(&cache.join("logo.png"), &large_jpeg(BIG));
+    h.start(&[]);
+    let warm = h.slot(1, "GET", "/games/steam/100");
+    assert_eq!(warm.status, 200, "{}", warm.text());
+
+    let socket = h.env.slot_socket(1);
+    let stop_monitor = Arc::new(AtomicBool::new(false));
+    let monitor_stop = stop_monitor.clone();
+    let daemon_pid = h.child.as_ref().expect("daemon running").id();
+    let monitor = thread::spawn(move || {
+        let mut peak = 0u64;
+        while !monitor_stop.load(Ordering::Relaxed) {
+            if let Some(rss) = process_rss_kb(daemon_pid) {
+                peak = peak.max(rss);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        peak
+    });
+    let mut handles = Vec::new();
+    for _ in 0..60 {
+        let socket = socket.clone();
+        handles.push(thread::spawn(move || {
+            for _ in 0..120 {
+                let Ok(mut stream) = UnixStream::connect(&socket) else {
+                    continue;
+                };
+                let _ = stream.write_all(
+                    b"GET /games/steam/100 HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("storm client");
+    }
+    stop_monitor.store(true, Ordering::Relaxed);
+    let peak = monitor.join().expect("monitor");
+    assert!(
+        peak < 200 * 1024,
+        "daemon peak RSS during connect-close storm was {peak} kB"
+    );
+
+    let started = Instant::now();
+    let status = h.admin("GET", "/status");
+    let status_waited = started.elapsed();
+    assert_eq!(status.status, 200);
+    assert!(
+        status_waited < Duration::from_millis(500),
+        "/status delayed after storm: {status_waited:?}"
+    );
+
+    let started = Instant::now();
+    let image = h.slot(1, "GET", "/games/steam/100/images/cover");
+    let image_waited = started.elapsed();
+    assert_eq!(image.status, 200, "{}", image.text());
+    assert_eq!(image.body.len(), BIG);
+    assert!(
+        image_waited < Duration::from_secs(2),
+        "normal image delayed after storm: {image_waited:?}"
+    );
+}
+
+#[test]
+fn normal_launcher_loads_three_images_for_a_dozen_games() {
+    let manifests = [
+        (100, "Game 100"),
+        (101, "Game 101"),
+        (102, "Game 102"),
+        (103, "Game 103"),
+        (104, "Game 104"),
+        (105, "Game 105"),
+        (106, "Game 106"),
+        (107, "Game 107"),
+        (108, "Game 108"),
+        (109, "Game 109"),
+        (110, "Game 110"),
+        (111, "Game 111"),
+    ];
+    let mut h = Harness::new(&manifests, false);
+    for (appid, _) in manifests {
+        let dir = h.cache_root().join(appid.to_string());
+        write_file(&dir.join("library_600x900.jpg"), &jpeg(appid as u8));
+        write_file(&dir.join("library_hero.jpg"), &jpeg(appid as u8 + 1));
+        write_file(&dir.join("logo.png"), &png(appid as u8 + 2));
+    }
+    h.start(&[]);
+    let socket = h.env.slot_socket(1);
+    let mut handles = Vec::new();
+    for (appid, _) in manifests {
+        for (kind, expected) in [
+            ("cover", jpeg(appid as u8)),
+            ("wide", jpeg(appid as u8 + 1)),
+            ("logo", png(appid as u8 + 2)),
+        ] {
+            let socket = socket.clone();
+            let target = format!("/games/steam/{appid}/images/{kind}");
+            handles.push(thread::spawn(move || {
+                let response = unix_request(&socket, "GET", &target, &[]);
+                assert_eq!(response.status, 200, "{target}: {}", response.text());
+                assert_eq!(response.body, expected, "{target}");
+            }));
+        }
+    }
+    for handle in handles {
+        handle.join().expect("image client thread");
+    }
+}
+
+#[test]
+fn invisible_direction_characters_are_removed_from_fetched_text() {
+    let invisible = "\u{200B}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2061}\u{2062}\u{2063}\u{2064}\u{2065}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    let joined = "\u{200C}\u{200D}";
+    let description = format!("A{invisible}B{joined}C");
+    let genre = format!("G{invisible}enre");
+    let developer = format!("D{invisible}ev");
+    let server = FakeHttp::start(move |_request| {
+        HttpResponseSpec::json(json!({
+            "100": {
+                "success": true,
+                "data": {
+                    "short_description": description,
+                    "genres": [{"description": genre}],
+                    "developers": [developer]
+                }
+            }
+        }))
+    });
+    let mut h = Harness::new(&[(100, "Game 100")], true);
+    h.start(&[
+        ("OCD_DETAILS_URL", &server.base_url()),
+        ("OCD_DETAILS_BACKOFF_MS", "100"),
+    ]);
+    assert_eq!(h.admin("GET", "/games/steam/100").status, 200);
+    wait_until("fetched details stored", || {
+        h.admin("GET", "/games/steam/100")
+            .json()
+            .get("description")
+            .is_some()
+    });
+    let detail = h.slot(1, "GET", "/games/steam/100").json();
+    assert_eq!(detail["description"], format!("AB{joined}C"));
+    assert_eq!(detail["genres"], json!(["Genre"]));
+    assert_eq!(detail["developer"], "Dev");
+}
+
+#[test]
+fn stored_details_are_cleaned_and_bounded_when_read() {
+    let invisible = "\u{200B}\u{202E}\u{2066}\u{FEFF}";
+    let mut h = Harness::new(&[(100, "Game 100")], false);
+    h.write_config_with_details("\n[details]\nonline = false\nlanguage = \"en\"\n");
+    let mixed_genres: Vec<String> = (0..20)
+        .map(|index| format!("<i>Genre{index}</i>{invisible}"))
+        .collect();
+    let record = json!({
+        "source": "steam",
+        "id": "100",
+        "language": "en",
+        "fetched_at": "2026-01-01T00:00:00Z",
+        "fetched_unix": 1,
+        "fetched_ms": 1,
+        "description": format!("<b>Hi</b> &amp; {invisible}{}", "x".repeat(5000)),
+        "genres": mixed_genres,
+        "developer": format!("<script>bad</script><b>Dev</b>{invisible}{}", "z".repeat(1000))
+    });
+    write_file(
+        &h.data_dir().join("details/steam/100.json"),
+        record.to_string().as_bytes(),
+    );
+    h.start(&[]);
+    let detail = h.slot(1, "GET", "/games/steam/100");
+    assert_eq!(detail.status, 200, "{}", detail.text());
+    let body = detail.json();
+    let description = body["description"].as_str().expect("description");
+    assert!(description.starts_with("Hi & "), "{description}");
+    assert!(!description.contains('<'), "{description}");
+    assert!(!description.contains("&amp;"), "{description}");
+    assert!(
+        !description.chars().any(|ch| invisible.contains(ch)),
+        "{description}"
+    );
+    assert!(
+        description.chars().count() <= 2000,
+        "{}",
+        description.chars().count()
+    );
+    let genres = body["genres"].as_array().expect("genres");
+    assert!(genres.len() <= 16, "{}", genres.len());
+    for genre in genres {
+        let genre = genre.as_str().unwrap();
+        assert!(!genre.contains('<'), "{genre}");
+        assert!(!genre.chars().any(|ch| invisible.contains(ch)), "{genre}");
+        assert!(genre.chars().count() <= 64, "{genre}");
+    }
+    let developer = body["developer"].as_str().expect("developer");
+    assert!(!developer.contains('<'), "{developer}");
+    assert!(
+        !developer.chars().any(|ch| invisible.contains(ch)),
+        "{developer}"
+    );
+    assert!(
+        developer.chars().count() <= 256,
+        "{}",
+        developer.chars().count()
+    );
+}
+
+#[test]
+fn parse_details_accepts_only_answer_keyed_by_requested_id() {
+    let requests = Arc::new(Mutex::new(0usize));
+    let counter = requests.clone();
+    let server = FakeHttp::start(move |_request| {
+        *counter.lock().unwrap() += 1;
+        HttpResponseSpec::json(json!({
+            "200": {"success": true, "data": {"short_description": "WRONG GAME"}}
+        }))
+    });
+    let mut h = Harness::new(&[(100, "Game 100"), (200, "Game 200")], true);
+    h.start(&[
+        ("OCD_DETAILS_URL", &server.base_url()),
+        ("OCD_DETAILS_BACKOFF_MS", "2000"),
+    ]);
+    assert_eq!(h.admin("GET", "/games/steam/100").status, 200);
+    wait_until("details request", || *requests.lock().unwrap() == 1);
+    thread::sleep(Duration::from_millis(150));
+    let detail = h.admin("GET", "/games/steam/100").json();
+    assert!(detail.get("description").is_none(), "{detail}");
+}
+
+#[test]
+fn invalid_source_and_id_errors_are_bounded_and_non_utf8_is_json() {
+    let mut h = Harness::new(&[(100, "Game 100")], false);
+    h.start(&[]);
+    let long_id = "9".repeat(2000);
+    let long_source = "s".repeat(2000);
+    for (target, code) in [
+        (format!("/games/steam/{long_id}"), "invalid_game_id"),
+        (format!("/games/{long_source}/100"), "invalid_game_source"),
+    ] {
+        let response = h.slot(1, "GET", &target);
+        assert_error(&response, 400, code);
+        let message = response.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            message.chars().count() < 128,
+            "error echoed too much input: {message}"
+        );
+        assert!(!message.contains(&long_id), "{message}");
+        assert!(!message.contains(&long_source), "{message}");
+    }
+    for raw in [
+        b"GET /games/steam/%FF HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        b"GET /games/%FF/100 HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        b"GET /games/steam/100/images/%FF HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".as_slice(),
+    ] {
+        let response = raw_request(&h.env.slot_socket(1), raw);
+        assert_eq!(response.status, 400, "{}", response.text());
+        let value = response.json();
+        assert!(
+            value["error"]["code"].as_str().is_some_and(|code| !code.is_empty()),
+            "{}",
+            response.text()
+        );
+        assert!(
+            value["error"]["message"].as_str().is_some_and(|message| !message.is_empty()),
+            "{}",
+            response.text()
+        );
+    }
+}

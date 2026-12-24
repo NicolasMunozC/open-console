@@ -12,13 +12,14 @@ use crate::daemon::{
 };
 use crate::details::{details_language, details_online};
 use crate::error::OcdError;
-use crate::images::resolve_image;
+use crate::images::{resolve_image, ResolvedImage};
 use crate::orchestrator::{GameSource, Orchestrator, OrchestratorError, RecheckOutcome};
 use crate::profile::validate_profile_for_config;
 use crate::providers::{GameProvider, GameSummary, ImageKind};
 use crate::registry::RegistryError;
 use crate::store::{with_config_lock, write_config_atomic};
 use axum::body::{Body, Bytes};
+use axum::extract::rejection::PathRejection;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Path as AxumPath, Request, State};
@@ -31,10 +32,95 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_WS_MESSAGE_BYTES: usize = 1024;
 const MAX_WS_FRAME_BYTES: usize = 1024;
+const RESPONSE_CHUNK_BYTES: usize = 64 * 1024;
+
+struct PermitGuard {
+    _slot: Option<OwnedSemaphorePermit>,
+    _image: Option<OwnedSemaphorePermit>,
+}
+
+struct GuardedBody {
+    bytes: Bytes,
+    offset: usize,
+    _guard: PermitGuard,
+}
+
+impl http_body::Body for GuardedBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.offset >= this.bytes.len() {
+            return Poll::Ready(None);
+        }
+        let end = (this.offset + RESPONSE_CHUNK_BYTES).min(this.bytes.len());
+        let chunk = this.bytes.slice(this.offset..end);
+        this.offset = end;
+        Poll::Ready(Some(Ok(http_body::Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.offset >= self.bytes.len()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact((self.bytes.len() - self.offset) as u64)
+    }
+}
+
+fn guarded_body(bytes: impl Into<Bytes>, guard: PermitGuard) -> Body {
+    Body::new(GuardedBody {
+        bytes: bytes.into(),
+        offset: 0,
+        _guard: guard,
+    })
+}
+
+async fn acquire_permit(
+    semaphore: Arc<Semaphore>,
+    message: &'static str,
+) -> Result<OwnedSemaphorePermit, ApiError> {
+    semaphore
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "daemon_not_ready", message))
+}
+
+async fn acquire_slot_permit(ctx: &Ctx) -> Result<Option<OwnedSemaphorePermit>, ApiError> {
+    match ctx.scope {
+        EventScope::Slot(console) => Ok(Some(
+            acquire_permit(
+                ctx.daemon.slot_request_semaphore(console),
+                "slot request limiter is closed",
+            )
+            .await?,
+        )),
+        EventScope::Admin => Ok(None),
+    }
+}
+
+async fn acquire_image_permit(ctx: &Ctx) -> Result<OwnedSemaphorePermit, ApiError> {
+    acquire_permit(
+        ctx.daemon.image_request_semaphore(),
+        "image request limiter is closed",
+    )
+    .await
+}
+
+fn invalid_path() -> ApiError {
+    ApiError::bad_request("invalid path encoding")
+}
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -373,7 +459,10 @@ fn parse_source(source: &str) -> Result<GameSource, ApiError> {
         other => Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_game_source",
-            format!("unknown game source '{other}'"),
+            format!(
+                "unknown game source '{}'",
+                crate::text::bounded_echo(other, 32)
+            ),
         )),
     }
 }
@@ -727,7 +816,10 @@ fn parse_game_provider(
         ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_game_source",
-            format!("unknown game source '{source}'"),
+            format!(
+                "unknown game source '{}'",
+                crate::text::bounded_echo(source, 32)
+            ),
         )
     })?;
     let canonical = provider
@@ -758,9 +850,12 @@ async fn find_listed_game(
 
 async fn game_detail(
     State(ctx): State<Ctx>,
-    AxumPath((source, id)): AxumPath<(String, String)>,
-) -> Result<Json<Value>, ApiError> {
+    path: Result<AxumPath<(String, String)>, PathRejection>,
+) -> Result<Response, ApiError> {
     ensure_ready(&ctx)?;
+    let AxumPath((source, id)) = path.map_err(|_| invalid_path())?;
+    let slot_permit = acquire_slot_permit(&ctx).await?;
+    let image_permit = acquire_image_permit(&ctx).await?;
     let (provider, canonical_id) = parse_game_provider(&ctx, &source, &id)?;
     let canonical_source = provider.source().to_string();
     let summary = find_listed_game(&ctx, &provider, &canonical_source, &canonical_id).await?;
@@ -773,7 +868,11 @@ async fn game_detail(
     let source_task = canonical_source.clone();
     let id_task = canonical_id.clone();
     let language_task = language.clone();
-    let (detail, needs_fetch) = tokio::task::spawn_blocking(move || {
+    let ((detail, needs_fetch), permits) = tokio::task::spawn_blocking(move || {
+        let permits = PermitGuard {
+            _slot: slot_permit,
+            _image: Some(image_permit),
+        };
         let mut images = serde_json::Map::new();
         for kind in [ImageKind::Cover, ImageKind::Wide, ImageKind::Logo] {
             if resolve_image(
@@ -826,7 +925,7 @@ async fn game_detail(
             }
         }
         object.insert("images".to_string(), Value::Object(images));
-        (Value::Object(object), needs_fetch)
+        ((Value::Object(object), needs_fetch), permits)
     })
     .await
     .map_err(|_| {
@@ -841,9 +940,20 @@ async fn game_detail(
             .details
             .request_fetch(&ctx.daemon, &canonical_source, &canonical_id, &language);
     }
-    Ok(Json(detail))
+    let bytes = serde_json::to_vec(&detail).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "game detail serialization failed",
+        )
+    })?;
+    let mut response = Response::new(guarded_body(bytes, permits));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(response)
 }
-
 fn etag_matches(header_value: &str, etag: &str) -> bool {
     header_value.split(',').any(|candidate| {
         let candidate = candidate.trim();
@@ -853,10 +963,13 @@ fn etag_matches(header_value: &str, etag: &str) -> bool {
 
 async fn game_image(
     State(ctx): State<Ctx>,
-    AxumPath((source, id, image)): AxumPath<(String, String, String)>,
+    path: Result<AxumPath<(String, String, String)>, PathRejection>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     ensure_ready(&ctx)?;
+    let AxumPath((source, id, image)) = path.map_err(|_| invalid_path())?;
+    let slot_permit = acquire_slot_permit(&ctx).await?;
+    let image_permit = acquire_image_permit(&ctx).await?;
     let (provider, canonical_id) = parse_game_provider(&ctx, &source, &id)?;
     let canonical_source = provider.source().to_string();
     let _ = find_listed_game(&ctx, &provider, &canonical_source, &canonical_id).await?;
@@ -866,15 +979,20 @@ async fn game_image(
     let provider_task = provider.clone();
     let source_task = canonical_source;
     let id_task = canonical_id;
-    let resolved = tokio::task::spawn_blocking(move || {
-        resolve_image(
+    let (resolved, permits) = tokio::task::spawn_blocking(move || {
+        let permits = PermitGuard {
+            _slot: slot_permit,
+            _image: Some(image_permit),
+        };
+        let resolved = resolve_image(
             provider_task.as_ref(),
             &config,
             &data_dir,
             &source_task,
             &id_task,
             kind,
-        )
+        );
+        (resolved, permits)
     })
     .await
     .map_err(|_| {
@@ -884,8 +1002,16 @@ async fn game_image(
             "image task failed",
         )
     })?;
-    let image = resolved.ok_or_else(image_not_found)?;
-    let etag = HeaderValue::from_str(&image.etag).map_err(|_| {
+    let Some(image) = resolved else {
+        drop(permits);
+        return Err(image_not_found());
+    };
+    let ResolvedImage {
+        bytes,
+        content_type,
+        etag: etag_value,
+    } = image;
+    let etag = HeaderValue::from_str(&etag_value).map_err(|_| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -896,30 +1022,33 @@ async fn game_image(
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
     {
-        if etag_matches(value, &image.etag) {
-            let mut response = Response::new(Body::empty());
+        if etag_matches(value, &etag_value) {
+            let mut response = Response::new(guarded_body(Bytes::new(), permits));
             *response.status_mut() = StatusCode::NOT_MODIFIED;
             response.headers_mut().insert(header::ETAG, etag);
             return Ok(response);
         }
     }
-    let mut response = Response::new(Body::from(image.bytes));
+    let mut response = Response::new(guarded_body(bytes, permits));
     *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(image.content_type),
-    );
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     response.headers_mut().insert(header::ETAG, etag);
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     Ok(response)
 }
-
 async fn limit_slot_requests(State(ctx): State<Ctx>, request: Request, next: Next) -> Response {
     let EventScope::Slot(console) = ctx.scope else {
         return next.run(request).await;
     };
+    // Game detail and image handlers acquire and carry the permit themselves
+    // so it stays with the blocking work and the response body.
+    if request.uri().path().starts_with("/games/") {
+        return next.run(request).await;
+    }
     let semaphore = ctx.daemon.slot_request_semaphore(console);
     let Ok(_permit) = semaphore.acquire_owned().await else {
         return ApiError::new(

@@ -19,14 +19,17 @@ use hyper_util::service::TowerToHyperService;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -35,6 +38,7 @@ use tower::ServiceExt;
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_BLOCKING_THREADS: usize = 32;
 pub const MAX_CONCURRENT_SLOT_REQUESTS: usize = 2;
+pub const MAX_CONCURRENT_IMAGE_REQUESTS: usize = 4;
 
 /// Debug-only pause used by tests to kill a daemon between the atomic config
 /// write and the in-memory apply. Compiled out of release builds.
@@ -63,6 +67,10 @@ fn env_positive(name: &str, default: usize, minimum: usize) -> usize {
 
 pub fn read_timeout() -> Duration {
     Duration::from_millis(env_positive("OCD_READ_TIMEOUT_MS", 5000, 20) as u64)
+}
+
+pub fn write_timeout() -> Duration {
+    Duration::from_millis(env_positive("OCD_WRITE_TIMEOUT_MS", 5000, 20) as u64)
 }
 
 pub fn max_connections_per_socket() -> usize {
@@ -161,6 +169,7 @@ pub struct DaemonState {
     pub details: Arc<DetailsService>,
     pub discovery: Arc<Discovery>,
     slot_request_limits: Vec<Arc<Semaphore>>,
+    image_request_limit: Arc<Semaphore>,
     library_check_inflight: AtomicBool,
     recheck_wake: Notify,
     pub shutdown: watch::Receiver<bool>,
@@ -231,6 +240,7 @@ impl DaemonState {
             slot_request_limits: (0..=crate::console::MAX_CONSOLE_INDEX)
                 .map(|_| Arc::new(Semaphore::new(MAX_CONCURRENT_SLOT_REQUESTS)))
                 .collect(),
+            image_request_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_REQUESTS)),
             library_check_inflight: AtomicBool::new(false),
             recheck_wake: Notify::new(),
             shutdown,
@@ -769,6 +779,10 @@ impl DaemonState {
         Arc::clone(&self.slot_request_limits[console as usize])
     }
 
+    pub fn image_request_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.image_request_limit)
+    }
+
     pub fn try_begin_background_op(self: &Arc<Self>, console: u32) -> Option<ConsoleOpGuard> {
         let mut ops = self
             .console_ops
@@ -1138,13 +1152,122 @@ fn spawn_listener(
     })
 }
 
+struct WriteTimeoutStream {
+    inner: UnixStream,
+    timeout: Duration,
+    stall: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl WriteTimeoutStream {
+    fn new(inner: UnixStream, timeout: Duration) -> Self {
+        Self {
+            inner,
+            timeout,
+            stall: None,
+        }
+    }
+
+    fn clear_stall(&mut self) {
+        self.stall = None;
+    }
+
+    fn poll_stall(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.stall.is_none() {
+            self.stall = Some(Box::pin(tokio::time::sleep(self.timeout)));
+        }
+        if let Some(sleep) = self.stall.as_mut() {
+            if sleep.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(());
+            }
+        }
+        Poll::Pending
+    }
+
+    fn timed_out<T>(&mut self, message: &'static str) -> io::Result<T> {
+        self.clear_stall();
+        Err(io::Error::new(io::ErrorKind::TimedOut, message))
+    }
+}
+
+impl AsyncRead for WriteTimeoutStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for WriteTimeoutStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(written)) => {
+                self.clear_stall();
+                Poll::Ready(Ok(written))
+            }
+            Poll::Ready(Err(err)) => {
+                self.clear_stall();
+                Poll::Ready(Err(err))
+            }
+            Poll::Pending => {
+                if self.poll_stall(cx).is_ready() {
+                    Poll::Ready(self.timed_out("response write timed out"))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(Ok(())) => {
+                self.clear_stall();
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => {
+                self.clear_stall();
+                Poll::Ready(Err(err))
+            }
+            Poll::Pending => {
+                if self.poll_stall(cx).is_ready() {
+                    Poll::Ready(self.timed_out("response flush timed out"))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_shutdown(cx) {
+            Poll::Ready(result) => {
+                self.clear_stall();
+                Poll::Ready(result)
+            }
+            Poll::Pending => {
+                if self.poll_stall(cx).is_ready() {
+                    Poll::Ready(self.timed_out("connection shutdown timed out"))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
 async fn serve_connection(
     stream: UnixStream,
     router: Router,
     mut shutdown: watch::Receiver<bool>,
     _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
 ) {
-    let io = TokioIo::new(stream);
+    let io = TokioIo::new(WriteTimeoutStream::new(stream, write_timeout()));
     let service = router
         .map_request(|req: hyper::Request<hyper::body::Incoming>| req.map(axum::body::Body::new));
     let hyper_service = TowerToHyperService::new(service);

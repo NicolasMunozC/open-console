@@ -1,6 +1,33 @@
 //! Plain-text cleanup for untrusted store text: strips HTML/scripts, decodes
 //! character entities once, normalizes control whitespace and bounds length.
 
+/// Invisible direction/format characters that must never reach display text.
+/// Zero-width non-joiner/joiner (U+200C/U+200D) are kept for joining scripts.
+pub(crate) fn is_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Short plain rendering of untrusted input for error messages.
+pub(crate) fn bounded_echo(value: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in value.chars().take(max_chars) {
+        if ch.is_control() || is_invisible_format(ch) {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn find_ci_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
@@ -138,6 +165,9 @@ pub fn plain_text(input: &str, max_chars: usize) -> String {
     let mut last_space = true;
     let mut count = 0usize;
     for ch in sanitized.chars() {
+        if is_invisible_format(ch) {
+            continue;
+        }
         let normalized = if ch.is_control() || ch.is_whitespace() {
             ' '
         } else {
