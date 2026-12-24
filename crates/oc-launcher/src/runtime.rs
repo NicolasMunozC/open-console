@@ -20,7 +20,6 @@ use tokio::task::{JoinHandle, JoinSet};
 
 pub const DEFAULT_LOCALE: &str = "es";
 pub const DEFAULT_INPUT_DIR: &str = "/dev/input";
-pub const DEFAULT_INPUT_OWNER_FILE: &str = "/run/oc-session/run/input-owner";
 pub const DEFAULT_IMAGE_MAX_ENTRIES: usize = 48;
 pub const DEFAULT_IMAGE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
@@ -59,7 +58,6 @@ pub struct LauncherConfig {
     pub timeouts: ClientTimeouts,
     pub image_max_entries: usize,
     pub image_max_bytes: usize,
-    pub owner_file: Option<PathBuf>,
 }
 
 impl Default for LauncherConfig {
@@ -72,7 +70,6 @@ impl Default for LauncherConfig {
             timeouts: ClientTimeouts::default(),
             image_max_entries: DEFAULT_IMAGE_MAX_ENTRIES,
             image_max_bytes: DEFAULT_IMAGE_MAX_BYTES,
-            owner_file: Some(PathBuf::from(DEFAULT_INPUT_OWNER_FILE)),
         }
     }
 }
@@ -92,7 +89,6 @@ impl LauncherConfig {
             timeouts: ClientTimeouts::default(),
             image_max_entries: DEFAULT_IMAGE_MAX_ENTRIES,
             image_max_bytes: DEFAULT_IMAGE_MAX_BYTES,
-            owner_file: None,
         }
     }
 }
@@ -220,8 +216,6 @@ impl Launcher {
             pad_thread: Some(pad_thread),
             prefetched: HashSet::new(),
             tasks: JoinSet::new(),
-            owner_file: config.owner_file,
-            last_owner: None,
         };
         let actor_task = tokio::spawn(actor.run(action_rx, internal_rx, stop_rx));
 
@@ -311,8 +305,6 @@ struct Actor {
     pad_thread: Option<std::thread::JoinHandle<()>>,
     prefetched: HashSet<String>,
     tasks: JoinSet<()>,
-    owner_file: Option<PathBuf>,
-    last_owner: Option<&'static str>,
 }
 
 impl Actor {
@@ -443,7 +435,6 @@ impl Actor {
         }
         self.apply_window_commands(commands);
         self.update_pad_flags();
-        self.write_owner();
     }
 
     fn sync_window_session(&mut self) {
@@ -469,7 +460,6 @@ impl Actor {
         let commands = self.policy.set_session(phase, attention, menu_open);
         self.apply_window_commands(commands);
         self.update_pad_flags();
-        self.write_owner();
     }
 
     fn apply_window_commands(&mut self, commands: Vec<WindowCommand>) {
@@ -504,23 +494,6 @@ impl Actor {
             .store(self.effective_front(), Ordering::SeqCst);
     }
 
-    fn write_owner(&mut self) {
-        let Some(path) = &self.owner_file else {
-            return;
-        };
-        let value = if self.effective_front() {
-            "launcher"
-        } else {
-            "game"
-        };
-        if self.last_owner == Some(value) {
-            return;
-        }
-        if std::fs::write(path, format!("{value}\n")).is_ok() {
-            self.last_owner = Some(value);
-        }
-    }
-
     fn publish(&mut self) {
         let new_state = Arc::new(self.flow.state());
         let changed = self
@@ -533,7 +506,6 @@ impl Actor {
             self.state = Some(new_state.clone());
         }
         self.update_pad_flags();
-        self.write_owner();
         self.prefetch_images(&new_state);
     }
 

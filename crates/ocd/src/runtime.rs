@@ -1691,8 +1691,6 @@ impl PodmanRuntime {
             "no-new-privileges".into(),
             "--cap-add".into(),
             "SYS_ADMIN".into(),
-            "--cap-add".into(),
-            "SYS_PTRACE".into(),
         ];
         if let Some(gpu) = &self.config.gpu_device {
             args.push("--device".into());

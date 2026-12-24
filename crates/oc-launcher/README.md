@@ -207,15 +207,23 @@ text. Effects are API calls, games/details fetches and window intents.
   suppressed until released/neutral; no action is taken on that stale press.
 - Input reaches the page only while the launcher is in front; the menu chord
   also reaches the flow while a game is in front.
-- `EVIOCGRAB` is applied whenever the launcher is in front (also with no game
-  open and with a source left behind), released whenever the launcher is
-  behind (source answer, source view or game window), on pad disappearance and
-  on shutdown/exit; process death closes the fds and the kernel releases the
-  grab. The image broker additionally hides both event and hidraw nodes from
-  profiles while the launcher is in front (the launcher writes `launcher` or
-  `game` to `/run/oc-session/run/input-owner`), and revokes open hidraw fds, so
-  Steam's HIDAPI cannot read the pad behind the launcher. Real kernel
-  exclusivity/revocation is checked in T6e.
+- `EVIOCGRAB` is applied to every event node whenever the launcher is in front
+  (also with no game open and with a source left behind), released when it
+  gives way (source answer, source view or game window), on pad disappearance
+  and on shutdown; a crash closes the fds and the kernel releases the grab.
+  A pad that appears while the launcher is in front is scanned, grabbed before
+  its events are read, and starts with no held keys.
+- Hand-off without stuck keys: the kernel delivers grabbed events only to the
+  grab client and does not synthesize releases for other readers. The hub
+  therefore waits until every button and axis is neutral before taking the
+  grab (so a key the game saw pressed is released before the grab starts) and
+  before releasing it (so a key pressed during the grab is released before the
+  game reads again). Inputs are not forwarded to the launcher while it is in
+  front but still waiting for neutral, and are not forwarded to the page while
+  behind. The image broker exposes only event nodes; hidraw is never mounted
+  into the console (L86), so Steam and games use the event node and rumble
+  through evdev. Real kernel exclusivity and key transition behaviour are
+  checked in T6e.
 - `pad.connected` is true while at least one pad is open.
 
 ## Windows

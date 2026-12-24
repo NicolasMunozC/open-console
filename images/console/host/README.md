@@ -63,6 +63,12 @@ done
 The rule gives each console's devices `root:oc-console-<n> 0660`,
 `LIBINPUT_IGNORE_DEVICE=1`, `ID_SEAT=seat_opencon`, removes `uaccess`, and
 keeps a root-only catch-all for any unknown or malformed `@oc-*` tag.
+The rule's `hidraw` lines and the assignments they make are still installed
+unchanged, but the console broker no longer binds `hidraw` nodes into any
+container (L86): only the tagged `event` nodes are exposed, so the `hidraw`
+entries in this file and the group assignment on host hidraw nodes are unused
+by Open Console. Keep the file and groups as installed; the event-node entries
+and groups are still required.
 
 Optional undo (also keeps the spike rule file untouched):
 

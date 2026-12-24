@@ -10,15 +10,13 @@
 FROM docker.io/library/archlinux:latest AS tools
 RUN pacman -Sy --noconfirm --needed gcc linux-api-headers pkgconf wayland wayland-protocols && pacman -Scc --noconfirm
 COPY images/console/oc-devtag.c images/console/reaper.c images/console/oc-socket-bind.c \
-    images/console/oc-pid.c images/console/oc-log-cap.c images/console/oc-hidraw-revoke.c \
-    images/console/oc-game-watch.c \
+    images/console/oc-pid.c images/console/oc-log-cap.c images/console/oc-game-watch.c \
     images/console/vkbd-hold.c images/console/virtual-keyboard-unstable-v1.xml /src/
 RUN gcc -O2 -Wall -Wextra -shared -fPIC -o /out-oc-devtag.so /src/oc-devtag.c -ldl \
     && gcc -O2 -Wall -Wextra -o /out-oc-reaper /src/reaper.c \
     && gcc -O2 -Wall -Wextra -o /out-oc-socket-bind /src/oc-socket-bind.c \
     && gcc -O2 -Wall -Wextra -o /out-oc-pid /src/oc-pid.c \
     && gcc -O2 -Wall -Wextra -o /out-oc-log-cap /src/oc-log-cap.c \
-    && gcc -O2 -Wall -Wextra -o /out-oc-hidraw-revoke /src/oc-hidraw-revoke.c \
     && gcc -O2 -Wall -Wextra -o /out-oc-game-watch /src/oc-game-watch.c \
     && wayland-scanner client-header /src/virtual-keyboard-unstable-v1.xml /src/virtual-keyboard-unstable-v1-client-protocol.h \
     && wayland-scanner private-code /src/virtual-keyboard-unstable-v1.xml /src/virtual-keyboard-private.c \
@@ -96,7 +94,6 @@ COPY --from=tools /out-oc-reaper /usr/local/bin/oc-reaper
 COPY --from=tools /out-oc-socket-bind /usr/local/lib/oc-profile/oc-socket-bind
 COPY --from=tools /out-oc-pid /usr/local/lib/oc-profile/oc-pid
 COPY --from=tools /out-oc-log-cap /usr/local/lib/oc-log-cap
-COPY --from=tools /out-oc-hidraw-revoke /usr/local/lib/oc-profile/oc-hidraw-revoke
 COPY --from=tools /out-oc-game-watch /usr/local/bin/oc-game-watch
 COPY --from=tools /out-oc-vkbd-hold /usr/local/bin/oc-vkbd-hold
 COPY --from=shell-builder --chmod=0755 /out-open-console-launcher /usr/local/bin/open-console-launcher
@@ -116,7 +113,6 @@ RUN chmod 0755 /usr/local/bin/oc-slot-root /usr/local/bin/oc-slot-session \
         /usr/local/bin/oc-input-broker /usr/local/bin/oc-profile \
         /usr/local/lib/oc-profile/setup-a.sh /usr/local/lib/oc-profile/tool-dirs.sh \
         /usr/local/lib/oc-profile/oc-socket-bind /usr/local/lib/oc-profile/oc-pid \
-        /usr/local/lib/oc-profile/oc-hidraw-revoke \
         /usr/local/lib/oc-profile/launch.sh /usr/local/lib/oc-profile/close-game.sh \
         /usr/local/lib/oc-profile/stop.sh /usr/local/bin/oc-game-watch \
         /usr/local/bin/oc-vkbd-hold /usr/local/bin/open-console-launcher \

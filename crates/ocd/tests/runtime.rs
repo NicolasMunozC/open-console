@@ -180,8 +180,6 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         "no-new-privileges".into(),
         "--cap-add".into(),
         "SYS_ADMIN".into(),
-        "--cap-add".into(),
-        "SYS_PTRACE".into(),
         "--device".into(),
         "nvidia.com/gpu=all".into(),
         "--device".into(),

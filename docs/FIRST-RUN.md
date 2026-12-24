@@ -571,7 +571,11 @@ Opening a game from the launcher (T6f/T6e, real pad and real Steam):
 3. Do one cold opening **without touching the pad** until the game is on
    screen, and one **touching/moving the pad** as soon as the opening screen
    appears. Report both: did the game open by itself in the first, and did the
-   pad do anything in Steam behind the launcher in the second?
+   pad do anything in Steam behind the launcher in the second? With L86 the
+   pad reaches Steam and the game only through its event node (there is no
+   `/dev/hidraw*` in the console): confirm Steam sees the pad, rumble works in
+   the game, and the pad still works after closing the launcher menu over the
+   game.
 4. Cancel one opening and change profile while Steam is still starting: the
    profile must stop cleanly and a later launch must start Steam again.
 5. Optional config switch for the real test: `[prepare] enabled = false` (or

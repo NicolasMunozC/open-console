@@ -168,7 +168,7 @@ start_console() { # name state profiles library hostdev console_num port [api_di
     [ -n "$api" ] && mount_api=(-v "$api:/run/oc-api:ro")
     podman run -d --name "$name" \
         --userns=keep-id --user 0 --security-opt no-new-privileges \
-        --cap-add SYS_ADMIN --cap-add SYS_PTRACE --init --network=none \
+        --cap-add SYS_ADMIN --init --network=none \
         -e OC_CONSOLE="$num" -e OC_PORT="$port" -e OC_NAME="Open Console $num" \
         -e "OC_SLOT_TAG=oc-console-$num" -e "OC_SLOT_GID=$((2010 + num))" \
         -v "$state:/var/lib/oc-slot" \
@@ -1702,7 +1702,7 @@ REAL_STATE_META=$(stat -c '%u:%g %a' "$REAL_STATE")
 CONTAINERS+=("$REAL_C")
 podman run -d --name "$REAL_C" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
-    --cap-add SYS_ADMIN --cap-add SYS_PTRACE --init --network=none \
+    --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=3 -e OC_PORT=29389 -e OC_NAME="Real Password Test" \
     -e OC_SLOT_TAG=oc-console-3 -e OC_SLOT_GID=2013 -e WLR_RENDERER=pixman \
     -v "$REAL_STATE:/var/lib/oc-slot" \
@@ -3225,7 +3225,7 @@ E2E_LOG="$E2E_STATE/session/logs/launcher.log"
 T_START=$(date +%s%3N)
 podman run -d --name "$E2E_C" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
-    --cap-add SYS_ADMIN --cap-add SYS_PTRACE --init --network=none \
+    --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=7 -e OC_PORT=29589 -e OC_NAME="Sala de prueba" \
     -e OC_SLOT_TAG=oc-console-7 -e OC_SLOT_GID=2017 -e WLR_RENDERER=pixman \
     -e TZ=Etc/GMT+5 \
@@ -3568,16 +3568,6 @@ pass "T6d API pick failure shows the error screen at both sizes and dismiss retu
 
 
 # --- T6f: opening like a console (attention, source view, front ownership) ---
-owner_file() { podman exec -u0 "$E2E_C" sh -c 'timeout 1 cat /run/oc-session/run/input-owner 2>/dev/null || true' | tr -d '\r\n'; }
-wait_owner() { # want ticks
-    local want=$1 ticks=${2:-80} i got
-    for i in $(seq 1 "$ticks"); do
-        got=$(owner_file)
-        [ "$got" = "$want" ] && return 0
-        sleep 0.1
-    done
-    fail "input owner did not become '$want' (last '$got')"
-}
 spawn_pad_reader() { # container profile
     local c=$1 prof=$2
     podman exec -d -u 0 "$c" sh -c "exec nsenter --mount=/run/oc-ctl/profile.mnt --pid=/run/oc-ctl/profile.pidns -- setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- env -i HOME=/home/player USER=player LOGNAME=player PATH=/usr/local/bin:/usr/bin:/bin python3 -c '
@@ -3603,7 +3593,6 @@ while time.time()<end:
 pad_key "$E2E_C" /dev/input/event90 304
 wait_state 'screen=games connection=ok profile=a game=-' 80
 run_ok "$E2E_C" oc-profile pick a
-wait_owner launcher 40
 spawn_testwin "$E2E_C" a "Steam" Steam t6f-games-src
 sleep 0.5
 assert_grep "$(last_focus)" 'focused=true label=main' "source window buried the launcher on the games screen"
@@ -3616,7 +3605,6 @@ sleep 0.3
 api_set running_delay 20
 pad_key "$E2E_C" /dev/input/event90 304
 wait_state 'screen=opening_game connection=ok profile=a game=opening' 60
-wait_owner launcher 40
 spawn_testwin "$E2E_C" a "Steam" Steam t6f-opening-src
 sleep 0.5
 wait_focus true 40
@@ -3631,14 +3619,12 @@ sleep 0.3
 IN_BEFORE=$(grep -c 'input:' "$E2E_LOG" || true)
 api_ctl "$E2E_CTL" '{"cmd":"attention","value":true}' >/dev/null
 wait_focus false 40
-wait_owner game 40
 pad_key "$E2E_C" /dev/input/event90 304
 for _ in $(seq 1 40); do [ -s "$E2E_PROFILES/a/home/pad-recv.log" ] && break; sleep 0.05; done
 [ -s "$E2E_PROFILES/a/home/pad-recv.log" ] || fail "source window did not receive the pad while attention was pending"
 assert_eq "$(grep -c 'input:' "$E2E_LOG" || true)" "$IN_BEFORE" "launcher received pad input while behind the source window"
 api_ctl "$E2E_CTL" '{"cmd":"attention","value":false}' >/dev/null
 wait_focus true 40
-wait_owner launcher 40
 wait_state 'screen=opening_game connection=ok profile=a game=opening' 10
 pass "T6f attention shows the source window with the pad working there and the launcher returns afterwards"
 
@@ -3647,10 +3633,8 @@ pad_hat "$E2E_C" /dev/input/event90 16 1
 pad_key "$E2E_C" /dev/input/event90 304
 wait_log_count "$E2E_LOG" 'page: action ShowSource' 1 40
 wait_focus false 40
-wait_owner game 40
 pad_chord "$E2E_C" /dev/input/event90
 wait_focus true 40
-wait_owner launcher 40
 pass "T6f Ver qué está pasando shows the source and SELECT+START brings the launcher back"
 
 # Game becomes running while the old source window is still open: the
@@ -3661,7 +3645,6 @@ sleep 0.5
 wait_focus true 40
 spawn_testwin "$E2E_C" a "Juego" steam_app_100 t6f-game-win
 wait_focus false 50
-wait_owner game 40
 assert_eq "$(last_state | grep -o 'screen=playing')" "screen=playing" "launcher left playing when the game window appeared"
 pass "T6f game window appearing after running takes the front and the launcher gives way"
 
@@ -3689,104 +3672,97 @@ pad_key "$E2E_C" /dev/input/event90 305
 wait_state 'screen=profiles connection=ok profile=- game=-' 80
 
 
-# --- T6f: broker hides every pad node from profiles while launcher is front ---
+# --- T6f (L86): broker exposes only this console's event nodes -------------
 BPROF="$TMP/broker-profiles"
 BROKER_HOSTDEV="$TMP/broker-hostdev"
-BROKER_SYSFS="$TMP/broker-sysfs"
 BSTATE="$TMP/broker-state"
 mkdir -p "$BPROF/a/home" "$BPROF/a/lib-upper" "$BPROF/a/lib-work" \
-    "$BROKER_HOSTDEV/input" "$BROKER_SYSFS/class/input/event90/device" \
-    "$BROKER_SYSFS/class/hidraw/hidraw7/device" "$BSTATE"
+    "$BROKER_HOSTDEV/input" "$BSTATE"
 : > "$BPROF/a/.steamapps-v2"
-printf 'EVENT-A\n' > "$BROKER_HOSTDEV/input/event90"
-printf 'HID-A\n' > "$BROKER_HOSTDEV/hidraw7"
-chmod 0666 "$BROKER_HOSTDEV/input/event90" "$BROKER_HOSTDEV/hidraw7"
-printf '0:0\n' > "$BROKER_SYSFS/class/input/event90/dev"
-printf 'f/input@oc-console-5\n' > "$BROKER_SYSFS/class/input/event90/device/phys"
-printf 'FakePad\n' > "$BROKER_SYSFS/class/input/event90/device/name"
-printf '0:0\n' > "$BROKER_SYSFS/class/hidraw/hidraw7/dev"
-printf 'f/hid@oc-console-5\n' > "$BROKER_SYSFS/class/hidraw/hidraw7/device/phys"
-printf 'FakePad\n' > "$BROKER_SYSFS/class/hidraw/hidraw7/device/name"
+: > "$BROKER_HOSTDEV/input/event90"
+: > "$BROKER_HOSTDEV/input/event91"
+: > "$BROKER_HOSTDEV/hidraw7"
 BK="${PREFIX}-broker"
 CONTAINERS+=("$BK")
 podman run -d --name "$BK" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
-    --cap-add SYS_ADMIN --cap-add SYS_PTRACE --init --network=none \
+    --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=5 -e OC_PORT=29489 -e OC_NAME="Broker 5" \
     -e OC_SLOT_TAG=oc-console-5 -e OC_SLOT_GID=2015 \
-    -e OC_BROKER_TEST_DEVFS=1 -e OC_BROKER_TEST_SYSFS=/fake-sys \
-    -e OC_BROKER_TEST_REGULAR=1 \
     -v "$BSTATE:/var/lib/oc-slot" \
     -v "$BPROF:/run/oc-profiles" \
     -v "$LIB:/run/oc-library:ro" \
-    -v "$BROKER_HOSTDEV:/run/oc-host-dev:ro" \
-    -v "$BROKER_SYSFS:/fake-sys:ro" \
-    "$TEST_IMAGE" >/dev/null
+    -v "$BROKER_HOSTDEV:/run/oc-host-dev" \
+    --entrypoint /bin/bash "$TEST_IMAGE" -c '
+        set -eu
+        mount -t tmpfs tmpfs /sys
+        mkdir -p /sys/class/input/event90/device /sys/class/input/event91/device \
+            /sys/class/hidraw/hidraw7/device /usr/local/sbin /dev/input
+        printf "1:3\n" > /sys/class/input/event90/dev
+        printf "f/input@oc-console-5\n" > /sys/class/input/event90/device/phys
+        printf "FakeEvent\n" > /sys/class/input/event90/device/name
+        printf "1:3\n" > /sys/class/input/event91/dev
+        printf "f/input@oc-console-5\n" > /sys/class/input/event91/device/phys
+        printf "FakeEvent2\n" > /sys/class/input/event91/device/name
+        printf "1:3\n" > /sys/class/hidraw/hidraw7/dev
+        printf "f/hid@oc-console-5\n" > /sys/class/hidraw/hidraw7/device/phys
+        printf "FakeHid\n" > /sys/class/hidraw/hidraw7/device/name
+        printf "#!/bin/sh\necho devtmpfs\n" > /usr/local/sbin/findmnt
+        chmod 0755 /usr/local/sbin/findmnt
+        mount --bind /dev/null /run/oc-host-dev/input/event90
+        mount --bind /dev/null /run/oc-host-dev/input/event91
+        mount --bind /dev/null /run/oc-host-dev/hidraw7
+        # Leftover hidraw bind from a previous image version must be cleaned.
+        : > /dev/hidraw7
+        mount --bind /dev/null /dev/hidraw7
+        exec /usr/local/bin/oc-slot-root
+    ' >/dev/null
 wait_session "$BK"
-for _ in $(seq 1 80); do
-    podman exec -u 0 "$BK" sh -c 'grep -q "+ /dev/input/event90" /run/oc-ctl/broker.log && grep -q "+ /dev/hidraw7" /run/oc-ctl/broker.log' 2>/dev/null && break
+for _ in $(seq 1 100); do
+    broker_log=$(podman exec -u 0 "$BK" cat /run/oc-ctl/broker.log 2>/dev/null || true)
+    printf '%s\n' "$broker_log" | grep -qF '+ /dev/input/event90 (1:3) FakeEvent' && break
     sleep 0.1
 done
-podman exec -u 0 "$BK" sh -c 'grep -q "+ /dev/input/event90" /run/oc-ctl/broker.log && grep -q "+ /dev/hidraw7" /run/oc-ctl/broker.log' \
-    || fail "broker did not bind the fake event/hidraw nodes: $(podman exec -u 0 "$BK" cat /run/oc-ctl/broker.log 2>&1)"
+broker_log=$(podman exec -u 0 "$BK" cat /run/oc-ctl/broker.log 2>/dev/null || true)
+assert_grep "$broker_log" '^\[broker\] \+ /dev/input/event90 \(1:3\) FakeEvent$' "broker did not bind the tagged event node"
+assert_grep "$broker_log" '^\[broker\] \+ /dev/input/event91 \(1:3\) FakeEvent2$' "broker did not bind the second event node"
+assert_grep "$broker_log" '^\[broker\] - stale /dev/hidraw7$' "broker did not clean the stale hidraw bind"
+assert_not_grep "$broker_log" '\[broker\] \+ /dev/hidraw' "broker bound a hidraw node"
+# Hot-plugged hidraw stays excluded too.
+podman exec -u 0 "$BK" sh -c '
+    mkdir -p /sys/class/hidraw/hidraw8/device
+    printf "1:3\n" > /sys/class/hidraw/hidraw8/dev
+    printf "f/hid@oc-console-5\n" > /sys/class/hidraw/hidraw8/device/phys
+    printf "FakeHid2\n" > /sys/class/hidraw/hidraw8/device/name'
+sleep 0.5
+broker_log=$(podman exec -u 0 "$BK" cat /run/oc-ctl/broker.log 2>/dev/null || true)
+assert_not_grep "$broker_log" '\[broker\] \+ /dev/hidraw' "broker bound a hot-plugged hidraw node"
+run_ok "$BK" test -c /dev/input/event90
+if podman exec -u 0 "$BK" test -e /dev/hidraw7; then fail "hidraw7 is present in the container"; fi
+if podman exec -u 0 "$BK" test -e /dev/hidraw8; then fail "hidraw8 is present in the container"; fi
+# Container capabilities are the pre-T6f ones (SYS_ADMIN only, no SYS_PTRACE).
+caps=$(podman exec -u 0 "$BK" sh -c 'awk "/^CapBnd:/{print \$2}" /proc/self/status' | tr -d '\r\n')
+assert_eq "$caps" "00000000802405fb" "container CapBnd changed from the pre-T6f value"
+# No profile process can open a hidraw node; event nodes are visible.
 run_ok "$BK" oc-profile pick a
 prof_run_broker() { # container sh-script
     podman exec -u 0 "$1" nsenter --mount=/run/oc-ctl/profile.mnt --pid=/run/oc-ctl/profile.pidns -- \
         setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all \
         --bounding-set=-all --no-new-privs -- sh -c "$2"
 }
-prof_stat() { prof_run_broker "$BK" "stat -c '%t:%T' /dev/$1" 2>/dev/null | tr -d '\r\n' || true; }
-wait_prof_hidden() { # rel want(1:3|shown) ticks
-    local rel=$1 want=$2 ticks=${3:-80} i got
-    for i in $(seq 1 "$ticks"); do
-        got=$(prof_stat "$rel")
-        if [ "$want" = hidden ] && [ "$got" = "1:3" ]; then return 0; fi
-        if [ "$want" = shown ] && [ -n "$got" ] && [ "$got" != "1:3" ]; then return 0; fi
-        sleep 0.1
-    done
-    fail "profile node $rel did not become $want (stat '$got')"
-}
-set_owner() { # launcher|game from the session (uid 1000)
-    session_run "$BK" sh -c "printf '%s\n' '$1' > /run/oc-session/run/input-owner"
-}
-
-# Default owner is launcher: both nodes are covered inside the profile.
-wait_prof_hidden input/event90 hidden 80
-wait_prof_hidden hidraw7 hidden 80
-assert_eq "$(prof_run_broker "$BK" 'cat /dev/input/event90' | tr -d '\r\n')" "" "profile read event while launcher front"
-assert_eq "$(prof_run_broker "$BK" 'cat /dev/hidraw7' | tr -d '\r\n')" "" "profile read hidraw while launcher front"
-# Game in front: both nodes are real again (HIDAPI/rumble path) and panic data flows.
-set_owner game
-wait_prof_hidden input/event90 shown 80
-wait_prof_hidden hidraw7 shown 80
-assert_grep "$(prof_run_broker "$BK" 'cat /dev/input/event90')" 'EVENT-A' "profile could not read event while game front"
-assert_grep "$(prof_run_broker "$BK" 'cat /dev/hidraw7')" 'HID-A' "profile could not read hidraw while game front"
-# Hotplug while game front works; switching back to launcher hides it too.
-mkdir -p "$BROKER_SYSFS/class/input/event91/device" "$BROKER_SYSFS/class/hidraw/hidraw8/device"
-printf 'EVENT-HOT\n' > "$BROKER_HOSTDEV/input/event91"; chmod 0666 "$BROKER_HOSTDEV/input/event91"
-printf 'HID-HOT\n' > "$BROKER_HOSTDEV/hidraw8"; chmod 0666 "$BROKER_HOSTDEV/hidraw8"
-printf '0:0\n' > "$BROKER_SYSFS/class/input/event91/dev"
-printf 'f/input@oc-console-5\n' > "$BROKER_SYSFS/class/input/event91/device/phys"
-printf 'FakePad\n' > "$BROKER_SYSFS/class/input/event91/device/name"
-printf '0:0\n' > "$BROKER_SYSFS/class/hidraw/hidraw8/dev"
-printf 'f/hid@oc-console-5\n' > "$BROKER_SYSFS/class/hidraw/hidraw8/device/phys"
-printf 'FakePad\n' > "$BROKER_SYSFS/class/hidraw/hidraw8/device/name"
-wait_prof_hidden input/event91 shown 80
-wait_prof_hidden hidraw8 shown 80
-set_owner launcher
-for rel in input/event90 hidraw7 input/event91 hidraw8; do
-    wait_prof_hidden "$rel" hidden 80
-done
-assert_eq "$(prof_run_broker "$BK" 'cat /dev/hidraw8' | tr -d '\r\n')" "" "profile read hotplugged hidraw while launcher front"
-# Hotplug while launcher front is bound for the launcher and hidden from profiles.
-mkdir -p "$BROKER_SYSFS/class/input/event92/device"
-printf 'EVENT-3\n' > "$BROKER_HOSTDEV/input/event92"; chmod 0666 "$BROKER_HOSTDEV/input/event92"
-printf '0:0\n' > "$BROKER_SYSFS/class/input/event92/dev"
-printf 'f/input@oc-console-5\n' > "$BROKER_SYSFS/class/input/event92/device/phys"
-printf 'FakePad\n' > "$BROKER_SYSFS/class/input/event92/device/name"
-wait_prof_hidden input/event92 hidden 80
-assert_eq "$(prof_run_broker "$BK" 'cat /dev/input/event92' | tr -d '\r\n')" "" "profile read hotplugged event while launcher front"
-pass "T6f broker hides event and hidraw from profiles while launcher is front, restores both while game is front, and keeps hotplug working"
+prof_out=$(prof_run_broker "$BK" '
+    test -c /dev/input/event90 && echo event90=char
+    test -c /dev/input/event91 && echo event91=char
+    if ls /dev/hidraw* >/dev/null 2>&1; then echo hidraw_nodes_present; fi
+    if cat /dev/hidraw7 >/dev/null 2>&1; then echo hidraw7_readable; else echo hidraw7_denied; fi
+    if cat /dev/hidraw8 >/dev/null 2>&1; then echo hidraw8_readable; else echo hidraw8_denied; fi
+' 2>&1 || true)
+assert_grep "$prof_out" '^event90=char$' "profile does not see event90"
+assert_grep "$prof_out" '^event91=char$' "profile does not see event91"
+assert_grep "$prof_out" '^hidraw7_denied$' "profile could open hidraw7"
+assert_grep "$prof_out" '^hidraw8_denied$' "profile could open hidraw8"
+assert_not_grep "$prof_out" 'hidraw_nodes_present' "profile sees hidden hidraw nodes"
+pass "T6f L86: broker binds only event nodes (never hidraw), clears stale hidraw binds, keeps pre-T6f caps, and profiles cannot open hidraw"
 
 # SIGTERM: launcher exits cleanly and releases the pad; supervisor restarts it.
 OLD=$(launcher_pid "$E2E_C")

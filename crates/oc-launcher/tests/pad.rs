@@ -441,23 +441,28 @@ fn grab_only_while_launcher_is_in_front_and_released() {
 }
 
 #[test]
-fn randomized_grab_invariant_never_grabs_without_front() {
+fn randomized_grab_invariant_only_grabs_in_front_and_waits_for_neutral() {
     let (mut hub, fake) = hub_with_pad();
     let _ = hub.poll(0);
     let mut seed = 0x1234_5678u64;
     let mut front = false;
-    for step in 0..200 {
+    let mut key_down = false;
+    for step in 0..300 {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        match seed % 3 {
+        match seed % 4 {
             0 => {
                 front = !front;
                 hub.set_front(front);
             }
-            1 => {
+            1 if !key_down => {
+                key_down = true;
                 fake.push_bytes(PAD, key(BTN_A, 1));
                 let _ = hub.poll(step * SCAN_INTERVAL_MS);
+            }
+            2 if key_down => {
+                key_down = false;
                 fake.push_bytes(PAD, key(BTN_A, 0));
                 let _ = hub.poll(step * SCAN_INTERVAL_MS);
             }
@@ -465,16 +470,55 @@ fn randomized_grab_invariant_never_grabs_without_front() {
                 let _ = hub.poll(step * 1000);
             }
         }
-        if front {
-            assert_eq!(
-                fake.grabbed(),
-                HashSet::from([PathBuf::from(PAD)]),
-                "step {step}"
-            );
-        } else {
-            assert!(fake.grabbed().is_empty(), "step {step}");
+        let grabbed = fake.grabbed();
+        let pad = HashSet::from([PathBuf::from(PAD)]);
+        if !key_down && !front {
+            assert!(grabbed.is_empty(), "grabbed while behind at step {step}");
+        } else if !key_down && front {
+            assert_eq!(grabbed, pad, "neutral in front not grabbed at step {step}");
+        } else if !grabbed.is_empty() {
+            assert_eq!(grabbed, pad);
         }
     }
+}
+
+#[test]
+fn grab_policy_table_waits_for_every_button_and_axis_to_be_neutral() {
+    let (mut hub, fake) = hub_with_pad();
+    let _ = hub.poll(0);
+    // A non-mapped button held before the launcher comes front delays the grab
+    // until it is released (the game saw its press before the grab).
+    let x_button = 0x133;
+    let _ = press(&mut hub, &fake, 0, x_button, 1);
+    hub.set_front(true);
+    assert!(fake.grabbed().is_empty());
+    let _ = press(&mut hub, &fake, 10, x_button, 0);
+    assert_eq!(fake.grabbed(), HashSet::from([PathBuf::from(PAD)]));
+    // A mapped key pressed while grabbed keeps the grab even when the
+    // launcher starts giving way; only its release releases the grab.
+    let _ = press(&mut hub, &fake, 20, BTN_A, 1);
+    hub.set_front(false);
+    assert_eq!(fake.grabbed(), HashSet::from([PathBuf::from(PAD)]));
+    let _ = press(&mut hub, &fake, 30, BTN_A, 0);
+    assert!(fake.grabbed().is_empty());
+    // An axis held before coming front also delays the grab until neutral.
+    let _ = press(&mut hub, &fake, 40, BTN_B, 1);
+    let _ = press(&mut hub, &fake, 40, BTN_B, 0);
+    fake.push_bytes(PAD, abs(0x02, 200));
+    let _ = hub.poll(50);
+    hub.set_front(true);
+    assert!(fake.grabbed().is_empty());
+    fake.push_bytes(PAD, abs(0x02, 0));
+    let _ = hub.poll(60);
+    assert_eq!(fake.grabbed(), HashSet::from([PathBuf::from(PAD)]));
+    // A pad that appears while the launcher is in front is grabbed at once.
+    let pad2 = "/dev/input/event21";
+    fake.add(pad2);
+    let _ = hub.poll(180);
+    assert_eq!(
+        fake.grabbed(),
+        HashSet::from([PathBuf::from(PAD), PathBuf::from(pad2)])
+    );
 }
 
 #[test]

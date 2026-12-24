@@ -121,6 +121,8 @@ impl Direction {
 #[derive(Debug, Default)]
 struct DevicePolicy {
     keys: HashSet<u16>,
+    held_keys: HashSet<u16>,
+    held_axes: HashSet<u16>,
     suppressed_keys: HashSet<u16>,
     select: bool,
     start: bool,
@@ -138,6 +140,13 @@ struct DevicePolicy {
 }
 
 impl DevicePolicy {
+    /// All buttons and axes are released/neutral. Used before taking or
+    /// releasing the evdev grab so a key held across the handoff never looks
+    /// stuck to the game (the kernel does not synthesize releases).
+    fn is_neutral(&self) -> bool {
+        self.held_keys.is_empty() && self.held_axes.is_empty()
+    }
+
     fn hat_dir(&self) -> Option<Direction> {
         if self.hat_y < 0 {
             Some(Direction::Up)
@@ -247,14 +256,35 @@ impl PadMapper {
     }
 
     fn handle_raw(&mut self, device_id: u64, raw: RawEvent, now: u64, out: &mut Vec<InputEvent>) {
-        if !self.devices.contains_key(&device_id) {
+        let Some(device) = self.devices.get_mut(&device_id) else {
             return;
-        }
+        };
         match raw.type_ {
-            EV_KEY => self.handle_key(device_id, raw.code, raw.value, now, out),
-            EV_ABS => self.handle_abs(device_id, raw.code, raw.value, now, out),
+            EV_KEY => {
+                if raw.value == 0 {
+                    device.held_keys.remove(&raw.code);
+                } else {
+                    device.held_keys.insert(raw.code);
+                }
+                self.handle_key(device_id, raw.code, raw.value, now, out);
+            }
+            EV_ABS => {
+                if raw.value == 0 {
+                    device.held_axes.remove(&raw.code);
+                } else {
+                    device.held_axes.insert(raw.code);
+                }
+                self.handle_abs(device_id, raw.code, raw.value, now, out);
+            }
             _ => {}
         }
+    }
+
+    fn device_neutral(&self, device_id: u64) -> bool {
+        self.devices
+            .get(&device_id)
+            .map(DevicePolicy::is_neutral)
+            .unwrap_or(true)
     }
 
     fn handle_key(
@@ -508,11 +538,25 @@ impl<B: PadBackend> PadHub<B> {
     }
 
     fn update_grabs(&mut self) {
-        let desired = self.front;
+        let front = self.front;
         let paths: Vec<PathBuf> = self.devices.keys().cloned().collect();
         for path in paths {
             let (wanted, grabbed) = match self.devices.get(&path) {
-                Some(d) => (desired, d.grabbed),
+                Some(d) => {
+                    let neutral = self.mapper.device_neutral(d.id);
+                    let wanted = if front {
+                        // Take the grab only once no button is held from before
+                        // the launcher came to the front; once grabbed, keep it
+                        // while the launcher owns the front.
+                        d.grabbed || neutral
+                    } else {
+                        // Give way only after every button/axis is released:
+                        // a key held during the grab was never seen by the
+                        // game, so the handoff leaves both sides neutral.
+                        d.grabbed && !neutral
+                    };
+                    (wanted, d.grabbed)
+                }
                 None => continue,
             };
             if grabbed == wanted {
@@ -574,9 +618,16 @@ impl<B: PadBackend> PadHub<B> {
             }
         }
 
+        // Newly scanned pads are neutral, so a pad appearing while the
+        // launcher is in front is grabbed before any of its events are read.
+        self.update_grabs();
         let paths: Vec<PathBuf> = self.devices.keys().cloned().collect();
         for path in paths {
-            let Some(id) = self.devices.get(&path).map(|d| d.id) else {
+            let Some((id, allow_input)) = self
+                .devices
+                .get(&path)
+                .map(|d| (d.id, !self.front || d.grabbed))
+            else {
                 continue;
             };
             let mut gone = false;
@@ -592,7 +643,11 @@ impl<B: PadBackend> PadHub<B> {
                             let raw_bytes: Vec<u8> =
                                 device.buffer.drain(..RAW_EVENT_SIZE).collect();
                             if let Some(raw) = decode_raw(&raw_bytes) {
-                                self.mapper.handle_raw(id, raw, now_ms, &mut inputs);
+                                let mut dev_inputs = Vec::new();
+                                self.mapper.handle_raw(id, raw, now_ms, &mut dev_inputs);
+                                if allow_input {
+                                    inputs.extend(dev_inputs);
+                                }
                             }
                         }
                     }

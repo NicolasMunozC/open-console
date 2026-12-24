@@ -104,7 +104,7 @@ kill it.
     detaches it and its self-check proves the path is empty). A console
     started without this mount still works.
 - Runtime expectations (from the spikes): `--init --userns=keep-id --user 0
-  --security-opt no-new-privileges --cap-add SYS_ADMIN --cap-add SYS_PTRACE
+  --security-opt no-new-privileges --cap-add SYS_ADMIN
   --device /dev/uhid --device nvidia.com/gpu=all --network=pasta --shm-size=1g --ulimit host`,
   plus the published Sunshine ports and the 32-bit NVIDIA library binds.
   The Sunshine web UI port (base+1) must be published on **127.0.0.1 only**
@@ -171,6 +171,22 @@ kill it.
   `/dev/hidraw*` left by the previous run and removes their placeholders
   before publishing this run's devices; it still refuses any `HOST_DEV` that
   is not `devtmpfs`.
+- Input nodes (T6f/L86): the broker binds only this console's tagged `event`
+  nodes into shared `/dev`; hidraw nodes are never bound into the container,
+  for the session or for profiles, so neither Steam nor a game can open the
+  pad's hidraw device (the emulated Xbox One pad needs only evdev, including
+  rumble; a DualSense-type pad would need this revisited). The launcher reads
+  the event node and holds `EVIOCGRAB` whenever it is in front, releasing it
+  when it gives way, on exit and on crash (the kernel releases open fds). It
+  waits until every button and axis is neutral before taking the grab and
+  before releasing it, so a key held across a hand-off never looks stuck (the
+  kernel does not synthesize releases; events during a grab are only delivered
+  to the grab client). A pad appearing while the launcher is in front is
+  scanned and grabbed before its events are read. The host udev rule still
+  carries its hidraw lines and groups (installed state is unchanged), but its
+  hidraw assignments are unused by the console; the event nodes still use the
+  per-console groups. Stale hidraw binds left in `/dev` by an earlier image
+  version are still cleaned at broker start.
 - Stream supervision: readiness is reported only after labwc is up (Wayland
   socket and live process) and Sunshine has started. Labwc and Sunshine are
   checked throughout startup and monitored for the whole session; if either
@@ -392,15 +408,17 @@ per process, and the extra probes.
 
 T6f adds: `oc-profile prepare` (source starts without a game, idempotent,
 non-Steam no-op, failure keeps profile working), launch during prepare with one
-URL/one source start/delivery, launch with source ready without restart,
-prepare failure/dying then later launch, leaving/changing profile during
-prepare, waiting Steam step raising/clearing attention with report to ocd,
-automatic/time-only steps never raising it, guard 5-minute expiry and reset by
-another game, broker hide/unhide of both event and hidraw with hotplug while
-the input-owner file says launcher/game, plus in the real-session launcher:
-source window on games/opening keeping the front, attention showing the source
-with pad delivered there, `Ver qué está pasando` + chord return, game window
-after running taking over, and launcher restart over a leftover source window.
+URL/one source start/delivery, launch with source ready without restart, source
+update restart during prepare still delivering once, prepare failure/dying then
+later launch, leaving/changing profile during prepare, waiting Steam step
+raising/clearing attention with report to ocd, automatic/time-only steps never
+raising it, guard 5-minute expiry and reset by another game, broker binding
+event nodes only (never hidraw, including hotplug, stale hidraw binds cleaned,
+pre-T6f container capabilities, profile cannot open a hidraw node), plus in the
+real-session launcher: source window on games/opening keeping the front,
+attention showing the source with pad delivered there, `Ver qué está pasando` +
+chord return, game window after running taking over, and launcher restart over
+a leftover source window.
 
 T6d adds a real-session launcher suite (test image `test/E2E.Containerfile`:
 product session kept, only `/usr/bin/steam` replaced by the fake stand-in plus
@@ -426,11 +444,11 @@ of profiles/games/opening/menu/error left in `/tmp/oc-slot-shots/`.
   Steam: the prepare flow (`-gamepadui` without a game), its client-update
   restart keeping the same source, delivering a launch requested during
   prepare exactly once, and the waiting-step attention rule against real
-  `ShowEula`/`ShowLaunchOption` and time-only logs. Real `EVIOCGRAB`,
-  `HIDIOCREVOKE` on an already-open hidraw fd (through `pidfd_getfd` with the
-  namespaced `CAP_SYS_PTRACE`) and hiding a real hot-plugged hidraw device
-  from profiles are checked by Nicolas on the PC (T6e); the image suite uses
-  fake regular nodes and checks open/hide/unhide/hotplug plus the owner file. real Steam launching a game,
+  `ShowEula`/`ShowLaunchOption` and time-only logs. Real `EVIOCGRAB`: pad
+  exclusivity with a real pad, keys held across grab/release, and the pad
+  after closing the menu are checked by Nicolas on the PC (T6e); the image
+  suite uses fake regular nodes and checks grab policy, broker event-only
+  binding and that profiles have no hidraw node. Real Steam launching a game,
   pressure-vessel/Proton writing its profile `compatdata/<appid>` inside the
   profile namespace, Steam's own `-shutdown` with a game running, real Steam
   behavior with hidden PC `workshop`/`temp`/`downloading`/`sourcemods` (now
