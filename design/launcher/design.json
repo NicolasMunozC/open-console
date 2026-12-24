@@ -26,8 +26,8 @@
     },
     {
       "file": "04-calma.html",
-      "title": "Calma",
-      "tradeoff": "Round profiles in one calm row and games in one horizontal cover row over the focused game's wide art (cover-only and name-only games get derived/generated art); closest to real consoles and very calm at 3 m, but only about 6 covers show at once and the row scrolls",
+      "title": "Calma (chosen)",
+      "tradeoff": "Responsive Calma: round profiles in a centred row that scrolls only when it overflows, and one left-aligned horizontal cover row over the focused game's wide art (cover-only and name-only games get derived/generated art); covers push their neighbours, the row sits in the lower half and does not overlap, and everything scales from one viewport unit (smallest product text 24 design px, 16 px at 1280x720). Calm and console-like, but only about 9 covers show at once at 16:9 and the row scrolls",
       "width": 1920,
       "height": 1080
     }
