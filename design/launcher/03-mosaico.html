@@ -1,0 +1,771 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1920, initial-scale=1">
+<title>Open Console · Mosaico</title>
+<style>
+  :root {
+    --bg: #07070a;
+    --tile: #14141b;
+    --strip: #12121a;
+    --text: #f7f7f2;
+    --muted: #b6b6bf;
+    --accent: #ff6b57;
+    --accent-ink: #1d0703;
+    --focus: #ffffff;
+    --danger: #ffb3a3;
+    --font: system-ui, "Segoe UI", Roboto, "Noto Sans", "DejaVu Sans", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); }
+  body {
+    width: 1920px; height: 1080px; overflow: hidden;
+    color: var(--text); font-family: var(--font);
+    -webkit-font-smoothing: antialiased;
+  }
+  [hidden] { display: none !important; }
+  button { font-family: inherit; color: inherit; cursor: pointer; }
+  button:focus, button.focused { outline: 8px solid var(--focus); outline-offset: 4px; }
+
+  .review {
+    position: absolute; top: 6px; left: 24px; right: 24px; height: 30px;
+    display: flex; align-items: center; gap: 6px;
+    font-size: 14px; color: #9d9da6; z-index: 30;
+  }
+  .review button {
+    font-size: 14px; padding: 3px 10px; margin: 0;
+    background: #1b1b22; color: #dcdce2; border: 2px solid #34343e; border-radius: 6px;
+  }
+  .review button:focus { outline: none; }
+  .review-note { margin-left: auto; }
+
+  .app {
+    position: relative; width: 1920px; height: 1080px; overflow: hidden;
+    padding: 56px 96px 44px; display: flex; flex-direction: column;
+  }
+
+  .topbar { height: 60px; flex: none; display: flex; align-items: center; gap: 22px; margin-bottom: 14px; }
+  .brand { font-size: 25px; font-weight: 800; letter-spacing: 4px; }
+  .dot-sep { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+  .console-name { font-size: 25px; font-weight: 600; color: var(--muted); }
+  .top-right { margin-left: auto; display: flex; align-items: center; gap: 18px; }
+  .top-state { font-size: 28px; font-weight: 700; color: var(--muted); }
+  .chip { display: flex; align-items: center; gap: 12px; }
+  .avatar { width: 50px; height: 50px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 25px; font-weight: 800; color: #16100a; background: var(--av, #ff6b57); }
+  .chip-name { font-size: 28px; font-weight: 700; }
+
+  /* ---------- Profile posters ---------- */
+  .p-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 42px; flex: none; }
+  h1 { margin: 0; font-size: 66px; line-height: 1.02; letter-spacing: -1.5px; font-weight: 800; }
+  .p-sub { font-size: 30px; color: var(--muted); font-weight: 500; }
+
+  .posters { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px; padding: 16px; margin: -16px; }
+  .poster {
+    border: 0; border-radius: 10px; padding: 32px; text-align: left;
+    display: flex; flex-direction: column; justify-content: space-between;
+    background: var(--av, #ff6b57); color: #17110a; overflow: hidden;
+    transition: transform .12s ease-out;
+  }
+  .poster:focus, .poster.focused { transform: scale(1.03); }
+  .poster .initial { font-size: 190px; font-weight: 800; line-height: 0.86; letter-spacing: -8px; }
+  .poster .p-name { font-size: 62px; font-weight: 800; line-height: 1.02; letter-spacing: -1px; }
+  .poster .p-state { display: flex; align-items: center; gap: 12px; font-size: 30px; font-weight: 700; margin-top: 12px; }
+  .poster .p-state svg { width: 32px; height: 32px; flex: none; }
+  .poster.locked { background: #17171e; color: var(--muted); }
+  .poster.locked .initial { color: #2e2e39; }
+  .poster.locked .p-state { color: var(--danger); }
+
+  .p-notice { height: 74px; flex: none; display: flex; align-items: center; justify-content: center; }
+  .p-notice span { background: #1c1c24; border-radius: 10px; padding: 12px 24px; font-size: 28px; font-weight: 600; }
+  .p-pager { height: 54px; flex: none; display: flex; align-items: center; justify-content: center; gap: 18px; font-size: 27px; font-weight: 600; color: var(--muted); }
+  .dots { display: flex; gap: 10px; }
+  .dot { width: 15px; height: 15px; border-radius: 50%; background: #383844; }
+  .dot.on { background: var(--accent); }
+
+  /* ---------- Full mosaic (all games at once) ---------- */
+  .mosaic { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(4, 1fr); grid-template-rows: repeat(3, 1fr); gap: 14px; padding: 10px; margin: -10px; }
+  .mtile {
+    border: 0; border-radius: 8px; background: var(--tile); padding: 0; overflow: hidden;
+    display: flex; flex-direction: column; text-align: left; min-height: 0;
+    transition: transform .12s ease-out;
+  }
+  .mtile:focus, .mtile.focused { transform: scale(1.04); }
+  .mtile .art { flex: 1; min-height: 0; background: #0c0c11; overflow: hidden; }
+  .mtile .art svg { width: 100%; height: 100%; display: block; }
+  .mtile .mname {
+    height: 56px; flex: none; display: flex; align-items: center; padding: 0 16px;
+    font-size: 29px; font-weight: 700; background: var(--strip);
+    white-space: nowrap; overflow: hidden;
+  }
+  .mtile:focus .mname, .mtile.focused .mname { background: var(--accent); color: var(--accent-ink); }
+
+  .caption { height: 66px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 24px; }
+  .caption-name { font-size: 46px; font-weight: 800; letter-spacing: -0.5px; }
+  .caption-meta { font-size: 26px; color: var(--muted); font-weight: 600; }
+
+  /* ---------- Stage screens: art left, copy right ---------- */
+  .stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; gap: 64px; padding: 12px 40px; }
+  .stage-art { width: 640px; height: 360px; border-radius: 12px; overflow: hidden; background: var(--tile); flex: none; }
+  .stage-art svg { width: 100%; height: 100%; display: block; }
+  .stage-copy { width: 720px; display: flex; flex-direction: column; gap: 20px; }
+  .kicker { font-size: 26px; letter-spacing: 3px; text-transform: uppercase; color: var(--accent); font-weight: 800; }
+  .stage-copy h1 { font-size: 64px; }
+  .stage-copy p { margin: 0; font-size: 30px; line-height: 1.35; color: var(--muted); }
+  .elapsed { font-size: 25px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .bar { width: 100%; height: 14px; border-radius: 999px; background: #23232c; overflow: hidden; }
+  .bar > i { display: block; width: 40%; height: 100%; border-radius: 999px; background: var(--accent); animation: slide 1.8s ease-in-out infinite; }
+  @keyframes slide { 0% { transform: translateX(-30%); } 100% { transform: translateX(260%); } }
+
+  .btn {
+    border: 0; border-radius: 10px; padding: 22px 40px; font-size: 34px; font-weight: 800;
+    background: #23232c; color: var(--text); transition: transform .12s ease-out;
+  }
+  .btn:focus, .btn.focused { transform: scale(1.04); }
+  .btn.primary { background: var(--accent); color: var(--accent-ink); }
+  .stage .btn { align-self: flex-start; }
+
+  .err { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 22px; }
+  .err h1 { font-size: 64px; max-width: 1500px; }
+  .err p { margin: 0; font-size: 31px; line-height: 1.35; color: var(--muted); max-width: 1180px; }
+  .mark {
+    width: 100px; height: 100px; border-radius: 12px; background: var(--accent); color: var(--accent-ink);
+    display: flex; align-items: center; justify-content: center; font-size: 76px; font-weight: 800; line-height: 1;
+  }
+  .btn-row { display: flex; gap: 26px; margin-top: 8px; }
+  .detail-line { font-size: 23px; color: var(--muted); }
+
+  /* ---------- Hints ---------- */
+  .hints { height: 68px; flex: none; display: flex; align-items: center; justify-content: center; gap: 50px; font-size: 29px; font-weight: 600; }
+  .hint { display: flex; align-items: center; gap: 13px; }
+  .glyph { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; border-radius: 50%; font-size: 25px; font-weight: 800; color: #0d1f14; background: #74cf62; }
+  .glyph.b { background: #f07f6b; color: #2a0a06; }
+  .glyph.lb, .glyph.rb { width: 66px; border-radius: 12px; background: #d7dde3; color: #16181a; font-size: 21px; }
+  .glyph.key { width: 44px; height: 44px; border-radius: 10px; background: #d7dde3; color: #16181a; font-size: 23px; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; animation: none !important; }
+    .bar > i { width: 100%; transform: none; }
+  }
+</style>
+</head>
+<body>
+
+<div class="review" id="review">
+  <span>Sólo revisión:</span>
+  <button type="button" tabindex="-1" data-jump="profiles">1 Perfiles</button>
+  <button type="button" tabindex="-1" data-jump="games">2 Juegos</button>
+  <button type="button" tabindex="-1" data-jump="opening">3 Abriendo perfil</button>
+  <button type="button" tabindex="-1" data-jump="launching">4 Abriendo juego</button>
+  <button type="button" tabindex="-1" data-jump="error">5 Error</button>
+  <button type="button" tabindex="-1" data-jump="game">6 En juego</button>
+  <span class="review-note">Carátulas de ejemplo · el producto usa el arte local de Steam si existe</span>
+</div>
+
+<main class="app" id="app">
+  <header class="topbar">
+    <span class="brand">OPEN CONSOLE</span>
+    <span class="dot-sep" aria-hidden="true"></span>
+    <span class="console-name">TV comedor</span>
+    <div class="top-right" id="top-right"></div>
+  </header>
+
+  <!-- Profile posters -->
+  <section id="scr-profiles" aria-label="Elegir perfil" style="display:flex;flex-direction:column;flex:1;min-height:0" hidden>
+    <div class="p-head">
+      <h1>¿Quién juega?</h1>
+      <span class="p-sub">Elige un perfil para empezar</span>
+    </div>
+    <div class="posters" id="posters"></div>
+    <div class="p-notice" id="p-notice" role="status" aria-live="polite"></div>
+    <div class="p-pager" id="p-pager"></div>
+  </section>
+
+  <!-- Full mosaic -->
+  <section id="scr-games" aria-label="Juegos instalados" style="display:flex;flex-direction:column;flex:1;min-height:0" hidden>
+    <div class="mosaic" id="mosaic"></div>
+    <div class="caption">
+      <span class="caption-name" id="cap-name">LEGO Worlds</span>
+      <span class="caption-meta">Steam · biblioteca del PC · 12 juegos</span>
+    </div>
+  </section>
+
+  <!-- Opening profile -->
+  <section id="scr-opening" aria-label="Abriendo perfil" style="display:flex;flex-direction:column;flex:1;min-height:0" hidden>
+    <div class="stage">
+      <div class="stage-copy">
+        <div class="kicker">Un momento</div>
+        <h1 id="op-title">Preparando el perfil de Nicolás…</h1>
+        <p>Montando tu sesión y abriendo Steam. El primer arranque en frío es el más lento: puede tardar hasta un minuto.</p>
+        <div class="bar" aria-hidden="true"><i></i></div>
+        <div class="elapsed" id="op-elapsed">Lleva 0 s</div>
+        <button type="button" class="btn primary" id="op-cancel" data-default-focus>Cancelar y volver</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Opening game -->
+  <section id="scr-launching" aria-label="Abriendo juego" style="display:flex;flex-direction:column;flex:1;min-height:0" hidden>
+    <div class="stage">
+      <div class="stage-art" id="la-art"></div>
+      <div class="stage-copy">
+        <div class="kicker">Abriendo</div>
+        <h1 id="la-title">Abriendo LEGO Worlds…</h1>
+        <p>Steam está arrancando en frío, por eso tarda un poco más. Puede llegar a un minuto; el juego se abrirá solo.</p>
+        <div class="bar" aria-hidden="true"><i></i></div>
+        <div class="elapsed" id="la-elapsed">Lleva 0 s</div>
+        <button type="button" class="btn" id="la-back" data-default-focus>Volver a los juegos</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Game running -->
+  <section id="scr-game" aria-label="Juego abierto" style="display:flex;flex-direction:column;flex:1;min-height:0" hidden>
+    <div class="stage">
+      <div class="stage-art" id="gm-art"></div>
+      <div class="stage-copy">
+        <div class="kicker">En pantalla</div>
+        <h1 id="gm-title">LEGO Worlds está abierto</h1>
+        <p>El juego ya está en pantalla. Este launcher queda detrás, listo para cuando quieras volver.</p>
+        <button type="button" class="btn primary" id="gm-back" data-default-focus>Volver al launcher</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Error -->
+  <section id="scr-error" aria-label="No se pudo abrir el perfil" style="display:flex;flex-direction:column;flex:1;min-height:0" hidden>
+    <div class="err">
+      <div class="mark" aria-hidden="true">!</div>
+      <div class="kicker">No se pudo abrir el perfil</div>
+      <h1 id="er-title">No se pudo abrir el perfil de Lucas</h1>
+      <p>El perfil no está disponible en esta consola ahora mismo. No se perdió nada: puedes intentar de nuevo o elegir otro perfil.</p>
+      <div class="btn-row">
+        <button type="button" class="btn primary err-btn" id="er-retry" data-index="0">Reintentar</button>
+        <button type="button" class="btn err-btn" id="er-other" data-index="1">Elegir otro perfil</button>
+      </div>
+      <div class="detail-line">Detalle del daemon: profile_home_missing</div>
+    </div>
+  </section>
+
+  <footer class="hints" id="hints" aria-label="Controles"></footer>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var PROFILES = [
+    { id: 'nicolas', name: 'Nicolás', state: 'free', color: '#ffb454' },
+    { id: 'sofia', name: 'Sofía', state: 'in_use', color: '#f2a4a4', message: 'en uso en TV comedor' },
+    { id: 'lucas', name: 'Lucas', state: 'free', color: '#8fd0b5' },
+    { id: 'marta', name: 'Marta', state: 'free', color: '#b9c8f5' },
+    { id: 'invitado', name: 'Invitado', state: 'free', color: '#e3b6f2' },
+    { id: 'amigos', name: 'Amigos', state: 'free', color: '#f5d98a' }
+  ];
+
+  var GAMES = [
+    { id: '332310', name: 'LEGO Worlds', art: 'lego' },
+    { id: '892970', name: 'Valheim', art: 'valheim' },
+    { id: '413150', name: 'Stardew Valley', art: 'stardew' },
+    { id: '367520', name: 'Hollow Knight', art: 'hollow' },
+    { id: '1145360', name: 'Hades', art: 'hades' },
+    { id: '504230', name: 'Celeste', art: 'celeste' },
+    { id: '105600', name: 'Terraria', art: 'terraria' },
+    { id: '427520', name: 'Factorio', art: 'factorio' },
+    { id: '620', name: 'Portal 2', art: 'portal' },
+    { id: '646570', name: 'Slay the Spire', art: 'spire' },
+    { id: '728880', name: 'Overcooked! 2', art: 'overcooked' },
+    { id: '431960', name: 'Wallpaper Engine', art: 'wallpaper' }
+  ];
+
+  // Inline sample cover art. The product uses the PC's local Steam artwork when present.
+  var ART = {
+    lego: '<rect width="320" height="180" fill="#1f6fb5"/><circle cx="46" cy="34" r="22" fill="#4a9fe0"/><circle cx="286" cy="26" r="30" fill="#4a9fe0"/><rect x="40" y="98" width="88" height="42" rx="6" fill="#ffce2c"/><g fill="#ffce2c"><circle cx="58" cy="98" r="8"/><circle cx="86" cy="98" r="8"/><circle cx="110" cy="98" r="8"/></g><rect x="136" y="98" width="88" height="42" rx="6" fill="#e84a3a"/><g fill="#e84a3a"><circle cx="154" cy="98" r="8"/><circle cx="182" cy="98" r="8"/><circle cx="206" cy="98" r="8"/></g><rect x="88" y="44" width="88" height="40" rx="6" fill="#ffce2c"/><g fill="#ffce2c"><circle cx="106" cy="44" r="8"/><circle cx="134" cy="44" r="8"/><circle cx="158" cy="44" r="8"/></g><rect x="0" y="152" width="320" height="28" fill="#57b34a"/>',
+    valheim: '<rect width="320" height="180" fill="#182a20"/><rect y="112" width="320" height="68" fill="#101c15"/><circle cx="240" cy="52" r="24" fill="#cfe3d2" opacity="0.85"/><path d="M0 152 L72 68 L136 152 Z" fill="#0c1711"/><path d="M88 152 L172 52 L256 152 Z" fill="#0e1a13"/><path d="M34 152 L52 102 L70 152 Z" fill="#08110c"/><path d="M268 152 L286 106 L304 152 Z" fill="#08110c"/><rect y="100" width="320" height="26" fill="#cfe3d2" opacity="0.12"/>',
+    stardew: '<rect width="320" height="180" fill="#7cc6e8"/><circle cx="262" cy="36" r="22" fill="#ffe066"/><ellipse cx="76" cy="96" rx="120" ry="36" fill="#75bf48"/><ellipse cx="250" cy="100" rx="130" ry="32" fill="#6ab84a"/><rect y="94" width="320" height="86" fill="#5fae3f"/><rect y="118" width="320" height="9" fill="#8a5a2c"/><rect y="141" width="320" height="9" fill="#8a5a2c"/><rect y="164" width="320" height="9" fill="#8a5a2c"/><g fill="#ffe066"><rect x="38" y="100" width="8" height="15"/><rect x="122" y="124" width="8" height="15"/><rect x="206" y="100" width="8" height="15"/><rect x="284" y="146" width="8" height="15"/></g>',
+    hollow: '<rect width="320" height="180" fill="#16243f"/><rect y="124" width="320" height="56" fill="#0f1a2e"/><g fill="#dfe6ee"><ellipse cx="160" cy="94" rx="44" ry="50"/><path d="M119 72 Q103 32 90 14 Q116 34 136 64 Z"/><path d="M201 72 Q217 32 230 14 Q204 34 184 64 Z"/></g><g fill="#16243f"><ellipse cx="143" cy="94" rx="9" ry="14"/><ellipse cx="177" cy="94" rx="9" ry="14"/></g><g fill="#9fb2c9"><circle cx="42" cy="40" r="3"/><circle cx="280" cy="58" r="4"/><circle cx="64" cy="140" r="3"/><circle cx="246" cy="132" r="3"/></g>',
+    hades: '<rect width="320" height="180" fill="#190a0e"/><path d="M160 26 Q208 82 194 132 Q180 166 160 166 Q140 166 126 132 Q112 82 160 26 Z" fill="#d6453a"/><path d="M160 80 Q178 108 172 132 Q166 154 160 154 Q154 154 148 132 Q142 108 160 80 Z" fill="#f2a03c"/><g stroke="#f0b34a" stroke-width="5" fill="none" stroke-linecap="round"><path d="M68 142 Q62 90 112 62"/><path d="M252 142 Q258 90 208 62"/></g><g fill="#f0b34a"><circle cx="112" cy="62" r="6"/><circle cx="208" cy="62" r="6"/></g>',
+    celeste: '<rect width="320" height="180" fill="#3c1f5e"/><rect y="100" width="320" height="80" fill="#7b3a98"/><path d="M40 180 L160 38 L280 180 Z" fill="#f0b8de"/><path d="M160 38 L194 82 Q172 96 152 78 Q136 90 124 76 Z" fill="#fbe9f6"/><g fill="#fbe9f6"><circle cx="52" cy="44" r="4"/><circle cx="92" cy="24" r="3"/><circle cx="250" cy="52" r="4"/><circle cx="288" cy="26" r="3"/><circle cx="212" cy="70" r="3"/><circle cx="118" cy="108" r="3"/></g>',
+    terraria: '<rect width="320" height="180" fill="#4aa3df"/><circle cx="34" cy="32" r="16" fill="#ffe066"/><rect y="112" width="320" height="68" fill="#8b5a2b"/><rect y="104" width="320" height="14" fill="#4caf50"/><rect x="152" y="74" width="14" height="44" fill="#6b4423"/><g fill="#3f9142"><rect x="118" y="44" width="80" height="30" rx="4"/><circle cx="132" cy="44" r="10"/><circle cx="160" cy="44" r="13"/><circle cx="186" cy="44" r="10"/></g><g fill="#c9c9c9"><rect x="44" y="122" width="14" height="14"/><rect x="250" y="132" width="14" height="14"/><rect x="84" y="148" width="14" height="14"/></g>',
+    factorio: '<rect width="320" height="180" fill="#38200f"/><rect y="148" width="320" height="32" fill="#b5651d"/><g fill="#e07b39"><circle cx="108" cy="76" r="40"/><circle cx="214" cy="104" r="28"/></g><g fill="#38200f"><circle cx="108" cy="76" r="18"/><circle cx="214" cy="104" r="12"/></g><g fill="#f0a24a"><rect x="102" y="28" width="12" height="18"/><rect x="102" y="106" width="12" height="18"/><rect x="60" y="70" width="18" height="12"/><rect x="138" y="70" width="18" height="12"/><rect x="210" y="70" width="8" height="12"/><rect x="210" y="126" width="8" height="12"/><rect x="182" y="100" width="12" height="8"/><rect x="234" y="100" width="12" height="8"/></g><g fill="#f0c26a"><rect x="16" y="160" width="20" height="8"/><rect x="52" y="160" width="20" height="8"/><rect x="88" y="160" width="20" height="8"/></g>',
+    portal: '<rect width="320" height="180" fill="#d9dee3"/><g stroke="#b4bcc4" stroke-width="4"><path d="M0 60 H320"/><path d="M0 120 H320"/><path d="M80 0 V180"/><path d="M240 0 V180"/></g><circle cx="94" cy="90" r="44" fill="#2a7fd4"/><circle cx="94" cy="90" r="29" fill="#0e2135"/><circle cx="228" cy="90" r="44" fill="#e07b2e"/><circle cx="228" cy="90" r="29" fill="#0e2135"/>',
+    spire: '<rect width="320" height="180" fill="#26143c"/><rect y="136" width="320" height="44" fill="#190d2b"/><g fill="#0d0918"><rect x="132" y="88" width="56" height="72"/><rect x="142" y="52" width="36" height="40"/><rect x="150" y="26" width="20" height="30"/></g><rect x="214" y="84" width="46" height="62" rx="4" fill="#f1e3c3"/><circle cx="237" cy="110" r="10" fill="#d6453a"/><g fill="#6b4d9c"><circle cx="60" cy="140" r="14"/><circle cx="92" cy="150" r="10"/><circle cx="272" cy="146" r="12"/></g><g fill="#c9a6f0"><circle cx="40" cy="40" r="3"/><circle cx="286" cy="52" r="4"/><circle cx="102" cy="24" r="3"/></g>',
+    overcooked: '<rect width="320" height="180" fill="#ff8a3d"/><rect y="150" width="320" height="30" fill="#d6453a"/><g fill="#ffd166"><circle cx="56" cy="38" r="10"/><circle cx="266" cy="52" r="8"/><circle cx="288" cy="26" r="6"/></g><ellipse cx="160" cy="110" rx="66" ry="42" fill="#fff6ea"/><ellipse cx="160" cy="104" rx="46" ry="28" fill="#ffd9a8"/><g fill="#fff6ea"><circle cx="132" cy="52" r="18"/><circle cx="160" cy="40" r="22"/><circle cx="188" cy="52" r="18"/><rect x="126" y="54" width="68" height="20" rx="8"/></g>',
+    wallpaper: '<rect width="320" height="180" fill="#0f2138"/><rect y="86" width="320" height="40" fill="#1d4a7a"/><rect y="130" width="320" height="50" fill="#16324f"/><g fill="#2f6fae"><rect x="0" y="0" width="18" height="180"/><rect x="302" y="0" width="18" height="180"/></g><rect x="70" y="24" width="180" height="116" rx="12" fill="#0a1626" stroke="#63b3ed" stroke-width="6"/><path d="M88 108 Q120 58 156 92 T234 74" stroke="#63b3ed" stroke-width="8" fill="none" stroke-linecap="round"/><circle cx="104" cy="54" r="10" fill="#ffd166"/>'
+  };
+
+
+  function artHtml(game) {
+    return '<svg viewBox="0 0 320 180" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">' + (ART[game.art] || '') + '</svg>';
+  }
+
+  var LOCK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5 V7.5 A4 4 0 0 1 16 7.5 V10.5"/></svg>';
+
+  var POSTER_PAGE = 3;
+  var GRID_COLS = 4;
+  var SCREENS = ['profiles', 'games', 'opening', 'launching', 'game', 'error'];
+
+  var S = {
+    screen: 'profiles',
+    pFocus: 0,
+    gFocus: 0,
+    errFocus: 0,
+    activeProfile: null,
+    openProfile: null,
+    openGame: null,
+    errorProfile: null,
+    notice: ''
+  };
+
+  var timer = null;
+  var ticker = null;
+  var startedAt = 0;
+
+  function $(id) { return document.getElementById(id); }
+  function profileIndex(id) {
+    for (var i = 0; i < PROFILES.length; i++) { if (PROFILES[i].id === id) { return i; } }
+    return 0;
+  }
+  function clearTimers() {
+    if (timer) { window.clearTimeout(timer); timer = null; }
+    if (ticker) { window.clearInterval(ticker); ticker = null; }
+  }
+  function startTicker() {
+    if (ticker) { window.clearInterval(ticker); }
+    startedAt = Date.now();
+    ticker = window.setInterval(function () {
+      var secs = Math.floor((Date.now() - startedAt) / 1000);
+      var op = $('op-elapsed');
+      var la = $('la-elapsed');
+      if (op) { op.textContent = 'Lleva ' + secs + ' s'; }
+      if (la) { la.textContent = 'Lleva ' + secs + ' s'; }
+    }, 500);
+  }
+  function totalPosterPages() { return Math.ceil(PROFILES.length / POSTER_PAGE); }
+
+  /* ---------- hints ---------- */
+  function glyph(kind, label) { return '<span class="glyph ' + kind + '">' + label + '</span>'; }
+  function hint(kind, label, text) { return '<span class="hint">' + glyph(kind, label) + '<span>' + text + '</span></span>'; }
+  function renderHints() {
+    var h = '';
+    if (S.screen === 'profiles') {
+      h = hint('a', 'A', 'Elegir') + '<span class="hint">' + glyph('key', '←') + glyph('key', '→') + '<span>Moverse</span></span>' +
+        '<span class="hint">' + glyph('lb', 'LB') + glyph('rb', 'RB') + '<span>Más perfiles · página ' + (Math.floor(S.pFocus / POSTER_PAGE) + 1) + ' de ' + totalPosterPages() + '</span></span>';
+    } else if (S.screen === 'games') {
+      h = hint('a', 'A', 'Jugar') + hint('b', 'B', 'Cambiar perfil') +
+        '<span class="hint">' + glyph('key', '←') + glyph('key', '↑') + glyph('key', '↓') + glyph('key', '→') + '<span>Moverse</span></span>';
+    } else if (S.screen === 'opening') {
+      h = hint('b', 'B', 'Cancelar');
+    } else if (S.screen === 'launching') {
+      h = hint('b', 'B', 'Volver a los juegos');
+    } else if (S.screen === 'game') {
+      h = hint('b', 'B', 'Volver al launcher');
+    } else if (S.screen === 'error') {
+      h = '<span class="hint">' + glyph('key', '←') + glyph('key', '→') + '<span>Cambiar</span></span>' + hint('a', 'A', 'Elegir') + hint('b', 'B', 'Elegir otro perfil');
+    }
+    $('hints').innerHTML = h;
+  }
+
+  /* ---------- rendering ---------- */
+  function renderTop() {
+    var right = '';
+    if (S.screen === 'games') {
+      var p = S.activeProfile || PROFILES[0];
+      right = '<span class="top-state">Juegos instalados</span><span class="chip"><span class="avatar" style="--av:' + p.color + '">' + p.name.charAt(0) + '</span><span class="chip-name">' + p.name + '</span></span>';
+    } else if (S.screen === 'profiles') {
+      right = '<span class="top-state">Elige un perfil</span>';
+    } else if (S.screen === 'opening') {
+      right = '<span class="top-state">Preparando perfil</span>';
+    } else if (S.screen === 'launching') {
+      right = '<span class="top-state">Abriendo juego</span>';
+    } else if (S.screen === 'game') {
+      right = '<span class="top-state">En juego</span>';
+    } else if (S.screen === 'error') {
+      right = '<span class="top-state">No se pudo abrir el perfil</span>';
+    }
+    $('top-right').innerHTML = right;
+  }
+
+  function renderProfiles() {
+    var page = Math.floor(S.pFocus / POSTER_PAGE);
+    var start = page * POSTER_PAGE;
+    var html = '';
+    for (var i = start; i < start + POSTER_PAGE && i < PROFILES.length; i++) {
+      var p = PROFILES[i];
+      var locked = p.state === 'in_use';
+      html += '<button type="button" class="poster' + (locked ? ' locked' : '') + '" data-index="' + i + '"' +
+        ' style="--av:' + p.color + '" aria-label="' + p.name + (locked ? ', ' + p.message : ', libre') + '">' +
+        '<span class="initial">' + p.name.charAt(0) + '</span>' +
+        '<span><span class="p-name">' + p.name + '</span>' +
+        (locked ? '<span class="p-state">' + LOCK_SVG + '<span>' + p.message + '</span></span>' : '') +
+        '</span></button>';
+    }
+    $('posters').innerHTML = html;
+    var list = $('posters').querySelectorAll('.poster');
+    for (var k = 0; k < list.length; k++) {
+      (function (el) {
+        el.addEventListener('click', function () { chooseProfile(parseInt(el.getAttribute('data-index'), 10)); });
+      })(list[k]);
+    }
+    $('p-notice').innerHTML = S.notice ? '<span>' + S.notice + '</span>' : '';
+    var dots = '';
+    for (var d = 0; d < totalPosterPages(); d++) {
+      dots += '<span class="dot' + (d === page ? ' on' : '') + '"></span>';
+    }
+    $('p-pager').innerHTML = '<span class="dots">' + dots + '</span><span>Página ' + (page + 1) + ' de ' + totalPosterPages() + '</span>';
+  }
+
+  function renderMosaic() {
+    var html = '';
+    for (var i = 0; i < GAMES.length; i++) {
+      var g = GAMES[i];
+      html += '<button type="button" class="mtile" data-index="' + i + '" aria-label="' + g.name + '">' +
+        '<span class="art">' + artHtml(g) + '</span>' +
+        '<span class="mname">' + g.name + '</span></button>';
+    }
+    $('mosaic').innerHTML = html;
+    var list = $('mosaic').querySelectorAll('.mtile');
+    for (var k = 0; k < list.length; k++) {
+      (function (el) {
+        el.addEventListener('click', function () { chooseGame(parseInt(el.getAttribute('data-index'), 10)); });
+      })(list[k]);
+    }
+    var sel = GAMES[S.gFocus] || GAMES[0];
+    $('cap-name').textContent = sel.name;
+  }
+
+  function render() {
+    var names = ['profiles', 'games', 'opening', 'launching', 'game', 'error'];
+    for (var i = 0; i < names.length; i++) {
+      $('scr-' + names[i]).hidden = (S.screen !== names[i]);
+    }
+    renderTop();
+
+    if (S.screen === 'profiles') {
+      renderProfiles();
+    } else if (S.screen === 'games') {
+      renderMosaic();
+    } else if (S.screen === 'opening') {
+      var op = S.openProfile || PROFILES[0];
+      $('op-title').textContent = 'Preparando el perfil de ' + op.name + '…';
+    } else if (S.screen === 'launching') {
+      var lg = S.openGame || GAMES[0];
+      $('la-art').innerHTML = artHtml(lg);
+      $('la-title').textContent = 'Abriendo ' + lg.name + '…';
+    } else if (S.screen === 'game') {
+      var rg = S.openGame || GAMES[0];
+      $('gm-art').innerHTML = artHtml(rg);
+      $('gm-title').textContent = rg.name + ' está abierto';
+    } else if (S.screen === 'error') {
+      var ep = S.errorProfile || PROFILES[2];
+      $('er-title').textContent = 'No se pudo abrir el perfil de ' + ep.name;
+    }
+
+    renderHints();
+    applyFocus();
+  }
+
+  function applyFocus() {
+    var prev = document.querySelectorAll('.focused');
+    for (var i = 0; i < prev.length; i++) { prev[i].classList.remove('focused'); }
+    var el = null;
+    if (S.screen === 'profiles') {
+      el = $('posters').querySelector('.poster[data-index="' + S.pFocus + '"]');
+    } else if (S.screen === 'games') {
+      el = $('mosaic').querySelector('.mtile[data-index="' + S.gFocus + '"]');
+    } else if (S.screen === 'error') {
+      el = document.querySelectorAll('#scr-error .err-btn')[S.errFocus];
+    } else {
+      el = document.querySelector('#scr-' + S.screen + ' [data-default-focus]');
+    }
+    if (el) {
+      el.classList.add('focused');
+      try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); }
+    }
+  }
+
+  /* ---------- actions ---------- */
+  function chooseProfile(idx) {
+    var p = PROFILES[idx];
+    if (!p) { return; }
+    if (p.state === 'in_use') {
+      S.notice = p.name + ' está ' + p.message + '. Elige otro perfil; para liberarlo, cierra esa sesión en TV comedor.';
+      renderProfiles();
+      renderHints();
+      applyFocus();
+      return;
+    }
+    S.notice = '';
+    startPick(p);
+  }
+
+  function startPick(p) {
+    clearTimers();
+    S.openProfile = p;
+    S.errorProfile = null;
+    S.activeProfile = null;
+    S.screen = 'opening';
+    render();
+    startTicker();
+    $('op-elapsed').textContent = 'Lleva 0 s';
+    timer = window.setTimeout(function () {
+      timer = null;
+      if (S.screen !== 'opening' || !S.openProfile || S.openProfile.id !== p.id) { return; }
+      if (p.id === 'lucas') {
+        S.errorProfile = p;
+        S.errFocus = 0;
+        S.screen = 'error';
+      } else {
+        S.activeProfile = p;
+        S.gFocus = 0;
+        S.screen = 'games';
+      }
+      render();
+    }, 2400);
+  }
+
+  function cancelOpening() {
+    var p = S.openProfile;
+    clearTimers();
+    S.screen = 'profiles';
+    S.pFocus = p ? profileIndex(p.id) : 0;
+    S.notice = '';
+    render();
+  }
+
+  function chooseGame(idx) {
+    var g = GAMES[idx];
+    if (!g) { return; }
+    clearTimers();
+    S.openGame = g;
+    S.gFocus = idx;
+    S.screen = 'launching';
+    render();
+    startTicker();
+    $('la-elapsed').textContent = 'Lleva 0 s';
+    timer = window.setTimeout(function () {
+      timer = null;
+      if (S.screen !== 'launching') { return; }
+      S.screen = 'game';
+      render();
+    }, 5000);
+  }
+
+  function back() {
+    if (S.screen === 'profiles') { return; }
+    if (S.screen === 'games') {
+      var prev = S.activeProfile;
+      S.activeProfile = null;
+      S.screen = 'profiles';
+      S.pFocus = prev ? profileIndex(prev.id) : 0;
+      S.notice = '';
+      render();
+      return;
+    }
+    if (S.screen === 'opening') { cancelOpening(); return; }
+    if (S.screen === 'launching' || S.screen === 'game') {
+      clearTimers();
+      S.screen = 'games';
+      render();
+      return;
+    }
+    if (S.screen === 'error') {
+      S.screen = 'profiles';
+      S.pFocus = 0;
+      S.notice = '';
+      render();
+    }
+  }
+
+  /* ---------- navigation ---------- */
+  function nav(dx, dy) {
+    if (S.screen === 'profiles') {
+      if (dx) {
+        S.pFocus = (S.pFocus + dx + PROFILES.length) % PROFILES.length;
+        S.notice = '';
+        render();
+      }
+      return;
+    }
+    if (S.screen === 'games') {
+      if (dx) {
+        S.gFocus = (S.gFocus + dx + GAMES.length) % GAMES.length;
+        render();
+      } else if (dy) {
+        S.gFocus = (S.gFocus + dy * GRID_COLS + GAMES.length) % GAMES.length;
+        render();
+      }
+      return;
+    }
+    if (S.screen === 'error') {
+      if (dx) {
+        S.errFocus = (S.errFocus + dx + 2) % 2;
+        applyFocus();
+      }
+    }
+  }
+
+  function pageStep(dir) {
+    if (S.screen === 'profiles') {
+      var total = totalPosterPages();
+      var page = Math.floor(S.pFocus / POSTER_PAGE);
+      var next = (page + dir + total) % total;
+      S.pFocus = next * POSTER_PAGE;
+      S.notice = '';
+      render();
+    }
+  }
+
+  /* ---------- review jumps ---------- */
+  function jump(name) {
+    clearTimers();
+    S.notice = '';
+    S.errFocus = 0;
+    S.errorProfile = null;
+    if (name === 'profiles') {
+      S.activeProfile = null;
+      S.openProfile = null;
+      S.screen = 'profiles';
+    } else if (name === 'games') {
+      S.activeProfile = S.activeProfile || PROFILES[0];
+      S.gFocus = 0;
+      S.screen = 'games';
+    } else if (name === 'opening') {
+      S.activeProfile = null;
+      S.openProfile = PROFILES[0];
+      S.screen = 'opening';
+      render();
+      startTicker();
+      $('op-elapsed').textContent = 'Lleva 0 s';
+      return;
+    } else if (name === 'launching') {
+      S.activeProfile = PROFILES[0];
+      S.openGame = GAMES[0];
+      S.screen = 'launching';
+      render();
+      startTicker();
+      $('la-elapsed').textContent = 'Lleva 0 s';
+      return;
+    } else if (name === 'error') {
+      S.activeProfile = null;
+      S.errorProfile = PROFILES[2];
+      S.screen = 'error';
+    } else if (name === 'game') {
+      S.activeProfile = PROFILES[0];
+      S.openGame = GAMES[0];
+      S.screen = 'game';
+    }
+    render();
+  }
+
+  /* ---------- keyboard ---------- */
+  document.addEventListener('keydown', function (e) {
+    var k = e.key;
+    if (k === 'ArrowLeft') { e.preventDefault(); nav(-1, 0); }
+    else if (k === 'ArrowRight') { e.preventDefault(); nav(1, 0); }
+    else if (k === 'ArrowUp') { e.preventDefault(); nav(0, -1); }
+    else if (k === 'ArrowDown') { e.preventDefault(); nav(0, 1); }
+    else if (k === 'Escape') { e.preventDefault(); back(); }
+    else if (k === 'PageUp') { e.preventDefault(); pageStep(-1); }
+    else if (k === 'PageDown') { e.preventDefault(); pageStep(1); }
+    else if (/^[1-6]$/.test(k)) { e.preventDefault(); jump(SCREENS[parseInt(k, 10) - 1]); }
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' || e.key === ' ') {
+      var el = document.activeElement;
+      if (el && el.tagName === 'BUTTON' && !el.closest('.review')) {
+        e.preventDefault();
+        el.click();
+      }
+    }
+  });
+
+  /* ---------- gamepad ---------- */
+  var padPrev = {};
+  var axisDir = { x: 0, y: 0, nextAt: 0 };
+
+  function padButton(i) {
+    if (i === 0) {
+      var el = document.activeElement;
+      if (el && el.tagName === 'BUTTON' && !el.closest('.review')) { el.click(); }
+    } else if (i === 1) { back(); }
+    else if (i === 4) { pageStep(-1); }
+    else if (i === 5) { pageStep(1); }
+    else if (i === 12) { nav(0, -1); }
+    else if (i === 13) { nav(0, 1); }
+    else if (i === 14) { nav(-1, 0); }
+    else if (i === 15) { nav(1, 0); }
+  }
+
+  function pollPad() {
+    var pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    var pad = null;
+    for (var p = 0; p < pads.length; p++) {
+      if (pads[p] && pads[p].connected) { pad = pads[p]; break; }
+    }
+    if (pad) {
+      for (var i = 0; i < 16; i++) {
+        var b = pad.buttons[i];
+        var pressed = !!(b && (b.pressed || b.value > 0.5));
+        if (pressed && !padPrev[i]) { padButton(i); }
+        padPrev[i] = pressed;
+      }
+      var ax = pad.axes[0] || 0;
+      var ay = pad.axes[1] || 0;
+      var dx = ax < -0.55 ? -1 : ax > 0.55 ? 1 : 0;
+      var dy = ay < -0.55 ? -1 : ay > 0.55 ? 1 : 0;
+      var now = performance.now();
+      if (dx !== axisDir.x || dy !== axisDir.y) {
+        axisDir.x = dx;
+        axisDir.y = dy;
+        if (dx || dy) {
+          axisDir.nextAt = now + 380;
+          if (dx) { nav(dx, 0); } else { nav(0, dy); }
+        }
+      } else if (dx || dy) {
+        if (now >= axisDir.nextAt) {
+          axisDir.nextAt = now + 140;
+          if (dx) { nav(dx, 0); } else { nav(0, dy); }
+        }
+      }
+    }
+    window.requestAnimationFrame(pollPad);
+  }
+
+  /* ---------- wiring ---------- */
+  $('op-cancel').addEventListener('click', cancelOpening);
+  $('la-back').addEventListener('click', function () {
+    clearTimers();
+    S.screen = 'games';
+    render();
+  });
+  $('gm-back').addEventListener('click', function () {
+    S.screen = 'games';
+    render();
+  });
+  $('er-retry').addEventListener('click', function () {
+    var ep = S.errorProfile || PROFILES[2];
+    startPick(ep);
+  });
+  $('er-other').addEventListener('click', function () {
+    S.screen = 'profiles';
+    S.pFocus = 0;
+    S.notice = '';
+    render();
+  });
+
+  var reviewButtons = document.querySelectorAll('.review button');
+  for (var r = 0; r < reviewButtons.length; r++) {
+    (function (btn) {
+      btn.addEventListener('click', function () { jump(btn.getAttribute('data-jump')); });
+    })(reviewButtons[r]);
+  }
+
+  var initial = (window.location.hash || '').replace('#', '');
+  if (SCREENS.indexOf(initial) >= 0) { jump(initial); } else { jump('profiles'); }
+  window.requestAnimationFrame(pollPad);
+})();
+</script>
+</body>
+</html>

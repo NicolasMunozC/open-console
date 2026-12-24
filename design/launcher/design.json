@@ -1,0 +1,28 @@
+{
+  "title": "Open Console launcher (T6)",
+  "brief": "TV gamepad launcher inside a console slot: profile picker (in-use profiles locked, S7) then the PC's Steam game grid (S4) and launch, 1920x1080 seen from 3 metres. Cover art is sample inline art; the product uses the PC's local Steam artwork when present.",
+  "feature": "odd/tasks/phase-1-remote-session.md",
+  "artboards": [
+    {
+      "file": "01-foco-grande.html",
+      "title": "Foco grande",
+      "tradeoff": "One decision per screen with huge focus targets and 8 games per page; most legible from 3 m, but more paging and 12 games span 2 pages",
+      "width": 1920,
+      "height": 1080
+    },
+    {
+      "file": "02-panel-y-estanteria.html",
+      "title": "Panel y estantería",
+      "tradeoff": "Persistent profile rail with grid and detail panel; changing profile is always visible and game details never hide, but three zones shrink covers and leave the grid less air",
+      "width": 1920,
+      "height": 1080
+    },
+    {
+      "file": "03-mosaico.html",
+      "title": "Mosaico",
+      "tradeoff": "All 12 games visible at once in a 4x3 mosaic with a large caption; fastest browsing with no paging, but smaller tiles and titles than the other directions",
+      "width": 1920,
+      "height": 1080
+    }
+  ]
+}
