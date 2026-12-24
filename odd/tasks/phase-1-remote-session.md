@@ -41,8 +41,8 @@ Risky mechanisms (mounting a profile into a running slot, the launcher UI inside
 | T6 | S4, S7, S9 | umbrella of T6a-T6e | choose the design | none | in progress | |
 | T6a | S4, S9, S13 | worker (spike) | none | none | done (real pad and Steam pending in T6e) | |
 | T6b1 | S4, S12, S13 | worker | none | item 2 | done (verified, L75) | 17d2afe, 76173e9, ba395a1 |
-| T6b2 | S4, S12, S13 | worker | none | items 2, 3 | built, verify pending | on feat/t6-launcher |
-| T6c1 | S4, S7, S9, S12, S13 | worker (worktree) | none | none | in progress | |
+| T6b2 | S4, S12, S13 | worker | none | items 2, 3 | built, verify pending | b633c9e |
+| T6c1 | S4, S7, S9, S12, S13 | worker (worktree) | none | none | done (66 tests; real pad and windows in T6d, T6e) | 5d979e3 |
 | T6c2 | S7, S9, S12, S13 | worker (worktree) | none | none | done | 4fced3b |
 | T6d | S1, S3, S8 | worker | none | item 2 | pending (after T6a, T6c) | |
 | T6e | S2, S4, S7 | human run | phone with Moonlight | none | pending | |
@@ -168,3 +168,4 @@ Risky mechanisms (mounting a profile into a running slot, the launcher UI inside
 - L75: T6b1 fixed (76173e9, ba395a1) and re-verified: safe to merge. Eight hostile slots now cost at most 430 MB of process memory (5.3 GB before), nothing leaves after going offline, a slot cannot slow another one, and a launcher asking for 48 details and images at once gets them all in 0.6 s. Open, none blocks: H1 a slot's own stalled images delay its own `/session`; H2 stored text is decoded a second time when read, which can lose text; H3 two debug overrides are missing in docs/CONFIG.md.
 - L76: native review of T6b1 refused: over its context budget (about 4,000 lines), no review was created. The independent security check and its re-verify stand instead.
 - L77: T6b2 and T6c2 built, merged with T6b1 on `feat/t6-launcher`. T6b2: a watcher in the image follows the processes the source started (for Steam, its own per-game launcher process with the appid), so Steam staying open does not hide the end; `close-game` asks, waits, then forces; `ocd session close-game <n>`. T6c2: 51 tests, layout checked in 23 situations at 6 sizes. For T6d: agree on cancelling while a profile opens, on `leave_profile` over a running game (closes the game first), and soften "puede llegar a un minuto" while a game opens.
+- L78: T6c1 built and merged: slot client, flow, pad and windows without a window toolkit, 66 tests including random sequences. The occasional failure of `start_timeout_kills_the_child_and_cleans_up_the_container` (also L56) is the test's own: its 100 ms limit also covers the clean-up command, which a busy PC can exceed; the product reported it truthfully. To be fixed with T6b2's corrections. Native review of the merged T6 work refused again for its size; T6b2 alone will be offered after its verify.
