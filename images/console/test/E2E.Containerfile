@@ -1,3 +1,4 @@
+ARG PRODUCT_IMAGE=localhost/open-console:dev
 # Test-only image for the real-session launcher tests (T6d): keeps the product
 # session (labwc, Xwayland, Sunshine, launcher, virtual keyboard), replaces
 # only /usr/bin/steam with the fake stand-in and adds test-only grim + a
@@ -7,7 +8,7 @@ RUN pacman -Sy --noconfirm --needed gcc libx11 && pacman -Scc --noconfirm
 COPY test/testwin.c /src/testwin.c
 RUN gcc -O2 -Wall -Wextra -o /out-oc-testwin /src/testwin.c -lX11
 
-FROM localhost/open-console:dev
+FROM ${PRODUCT_IMAGE}
 USER root
 RUN pacman -Sy --noconfirm --needed grim && pacman -Scc --noconfirm
 COPY test/fake-steam /usr/bin/steam

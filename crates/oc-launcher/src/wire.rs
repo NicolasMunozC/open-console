@@ -258,6 +258,7 @@ pub struct WireGameState {
     pub id: String,
     pub name: Option<String>,
     pub state: WireGamePhase,
+    pub attention: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,11 +350,17 @@ fn parse_game_state(value: &Value) -> Result<WireGameState, WireError> {
         Some("closing") => WireGamePhase::Closing,
         _ => return Err(WireError::Malformed),
     };
+    let attention = match obj.get("attention") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(WireError::Malformed),
+    };
     Ok(WireGameState {
         source,
         id,
         name,
         state,
+        attention,
     })
 }
 

@@ -4,6 +4,9 @@
 #
 #   oc-profile pick <id>                    stop active profile, clean its Play
 #                                           layer, start idle profile session
+#   oc-profile prepare <source>             nsenter profile namespaces, drop to
+#                                           uid 1000, start the source without
+#                                           a game in the background
 #   oc-profile launch <source> <game>       nsenter profile namespaces, drop to
 #                                           uid 1000, run launch.sh with timeout
 #   oc-profile close-game [--timeout <s>]   end only the launched game (ask,
@@ -33,7 +36,7 @@ LOCK_WAIT=${OC_LOCK_WAIT:-30}
 log() { printf '[oc-profile] %s\n' "$*"; }
 die() { printf '[oc-profile] %s\n' "$*" >&2; exit "${2:-1}"; }
 usage() {
-    die "usage: oc-profile pick <id> | launch <source> <game> | close-game [--timeout <s>] | stop [--timeout <s>] | status --json" 2
+    die "usage: oc-profile pick <id> | prepare <source> | launch <source> <game> | close-game [--timeout <s>] | stop [--timeout <s>] | status --json" 2
 }
 
 proc_state() {
@@ -451,6 +454,7 @@ attach_game_control() {
     GAME_STATE=""
     GAME_RULE=""
     GAME_EVER="0"
+    GAME_ATTENTION="0"
 }
 
 game_state_read() {
@@ -464,6 +468,7 @@ game_state_read() {
             state) GAME_STATE=$value ;;
             rule) GAME_RULE=$value ;;
             ever) GAME_EVER=$value ;;
+            attention) case "$value" in 1) GAME_ATTENTION=1 ;; *) GAME_ATTENTION=0 ;; esac ;;
         esac
     done < <(timeout 1 cat -- "$f" 2>/dev/null || true)
     [[ "${GAME_SOURCE:-}" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || return 1
@@ -481,8 +486,11 @@ watch_next_token() {
 
 write_watch_request() { # token action source id rule timeout cancel
     local token=$1 action=$2 source=$3 id=$4 rule=$5 timeout=$6 cancel=$7
-    local tmp="/run/oc-ctl/game-request.tmp"
-    printf '%s %s %s %s %s %s %s\n' "$token" "$action" "$source" "$id" "$rule" "$timeout" "$cancel" > "$tmp" || return 1
+    local tmp="/run/oc-ctl/game-request.tmp" attention="-"
+    if [ "$action" = "launch" ] && [ "$source" = "steam" ]; then
+        attention="steam-log"
+    fi
+    printf '%s %s %s %s %s %s %s %s\n' "$token" "$action" "$source" "$id" "$rule" "$timeout" "$cancel" "$attention" > "$tmp" || return 1
     chmod 0600 "$tmp" 2>/dev/null || true
     mv -f "$tmp" /run/oc-ctl/game-request
 }
@@ -595,6 +603,33 @@ pick() {
     assert_clean
     clean_profile_layer "$P"
     start_profile "$name"
+}
+
+prepare() {
+    local source=$1
+    [ -f "$CTL/active" ] || die "no active profile mounted" 3
+    local name init istart uns ustart
+    read -r name init istart uns ustart < "$CTL/active" || die "active profile state is corrupt" 2
+    if ! [[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ && "$init" =~ ^[0-9]+$ && "$istart" =~ ^[0-9]+$ ]]; then
+        die "active profile state is corrupt" 2
+    fi
+    if ! proc_alive_identity "$init" "$istart"; then
+        die "active profile '$name' is not running" 2
+    fi
+    [ -e "$PROFILE_MNT" ] && [ -e "$PROFILE_PIDNS" ] || die "profile namespaces are not pinned" 2
+    local rc=0 out msg
+    out=$(run_in_profile 20 "$name" launch.sh --prepare "$source" 2>&1) || rc=$?
+    if [ "$rc" != 0 ]; then
+        if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+            msg="timed out after 20s"
+        else
+            msg=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1 | tr '\n\r' '  ')
+            [ -n "$msg" ] || msg="preparer exited $rc"
+        fi
+        die "prepare $source in profile '$name' failed: $msg" 4
+    fi
+    if [ -n "$out" ]; then printf '%s\n' "$out"; fi
+    log "prepare $source in profile $name"
 }
 
 launch() {
@@ -741,7 +776,11 @@ status_json() {
     if lock_is_busy; then busy=true; fi
     local game_json="null"
     if game_state_read; then
-        game_json=$(printf '{"source":"%s","id":"%s","state":"%s"}' "$GAME_SOURCE" "$GAME_ID" "$GAME_STATE")
+        if [ "$GAME_ATTENTION" = 1 ] && [ "$GAME_STATE" = "opening" ]; then
+            game_json=$(printf '{"source":"%s","id":"%s","state":"%s","attention":true}' "$GAME_SOURCE" "$GAME_ID" "$GAME_STATE")
+        else
+            game_json=$(printf '{"source":"%s","id":"%s","state":"%s"}' "$GAME_SOURCE" "$GAME_ID" "$GAME_STATE")
+        fi
     fi
     if [ -n "$name" ]; then
         printf '{"profile":"%s","running":%s,"session_ready":%s,"busy":%s,"game_state_known":true,"game":%s}\n' \
@@ -797,7 +836,7 @@ parse_stop() {
 }
 
 case "${1:-}" in
-    pick|launch|close-game|stop|status) ;;
+    pick|prepare|launch|close-game|stop|status) ;;
     *) usage ;;
 esac
 cmd=$1
@@ -813,6 +852,19 @@ case "$cmd" in
         [ $# -eq 1 ] || usage
         PROFILE_NAME=$1
         [[ "$PROFILE_NAME" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || die "bad profile id '$PROFILE_NAME'" 2
+        ;;
+    prepare)
+        [ $# -eq 1 ] || usage
+        LAUNCH_SOURCE=$1
+        case "$LAUNCH_SOURCE" in
+            steam) ;;
+            *)
+                if ! [[ "$LAUNCH_SOURCE" =~ ^[a-z][a-z0-9_-]{0,15}$ ]] \
+                    || [ ! -x "$LIB/sources/$LAUNCH_SOURCE" ]; then
+                    die "unknown launch source '$LAUNCH_SOURCE' (supported: steam)" 2
+                fi
+                ;;
+        esac
         ;;
     launch)
         [ $# -eq 2 ] || usage
@@ -851,6 +903,10 @@ case "$cmd" in
     pick)
         lock_ops
         pick "$PROFILE_NAME"
+        ;;
+    prepare)
+        lock_ops
+        prepare "$LAUNCH_SOURCE"
         ;;
     launch)
         lock_ops

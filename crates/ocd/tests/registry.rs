@@ -14,6 +14,7 @@ fn test_config(profiles: &[&str], consoles: &[u32]) -> Config {
                 id: (*id).to_string(),
                 name: id.to_uppercase(),
                 home: PathBuf::from(format!("/home/example/profiles/{id}")),
+                prepare: None,
             })
             .collect(),
         consoles: consoles
@@ -26,6 +27,7 @@ fn test_config(profiles: &[&str], consoles: &[u32]) -> Config {
             .collect(),
         library: Default::default(),
         discovery: Default::default(),
+        prepare: Default::default(),
     }
 }
 

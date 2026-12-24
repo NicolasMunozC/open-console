@@ -39,7 +39,12 @@ enabled = true
 [details]
 online = true
 language = "en"
+
+[prepare]
+enabled = true
 ```
+
+Optional per-profile key inside a `[[profiles]]` entry: `prepare = false` (or `true`) overrides the global `[prepare] enabled` (default `true`). When enabled, choosing a profile asks the console image to start that profile's sources in the background (for Steam, `steam -gamepadui` without a game) so opening a game is fast; it never delays the games list, never fails the pick, and a game launched while the source is still starting is delivered once it accepts it. `false` skips that background preparation and starts the source only when a game is launched.
 
 - `profiles`: registered in place. A profile is an existing directory used as the sandbox `HOME`; `ocd` never copies, moves or writes to it. Its per-profile data lives under `$XDG_DATA_HOME/open-console/profiles/<id>/`: `ocd` creates/validates `home`, `lib-upper`, `lib-work` and the image contract's `<id>/.steamapps-v2` marker, all private with no symlink components (`0700` directories owned by the host user, which the container's keep-id user namespace maps to uid/gid 1000 just like the directories the image creates; marker is an empty `0600` regular file). The profile's Steam library data lives in `lib-upper` (`compatdata/<appid>` is its own Proton prefix, `shadercache`, `workshop`, `temp`, `downloading`, `sourcemods`, `libraryfolders.vdf`); the PC's `compatdata`/`shadercache` are not visible inside profiles. The old `<id>/compatdata` and `<id>/shadercache` directories are unused: `ocd` never creates or deletes them; without the marker, a non-empty old `compatdata` or `shadercache` (the image's `ls -A` rule; empty directories are not legacy) is refused as `legacy_profile_layer` before writing anything, and with the marker present they are ignored. Console pick creates the marker for a fresh profile if the image touches it first; a save import creates it durably before `lib-upper` becomes non-empty. A non-empty `lib-upper` without the marker is an old-format layer and is refused by save import and `profile saves` (`legacy_profile_layer`) instead of being marked as current; a marker that is a symlink or not a regular file is also refused.
   - `id`: must match `[a-z0-9][a-z0-9_-]{0,31}` (1–32 characters; first character `a-z` or `0-9`, the rest `a-z`, `0-9`, `_` or `-`). Ids are used later as container and path components; the in-container helper applies the same rule.

@@ -47,6 +47,7 @@
   let dialogGameKey = $state(null);
   let dialogFocus = $state(0);
   let menuFocus = $state(0);
+  let openingFocus = $state(0);
   let errorFocus = $state(0);
   let cueLeft = $state(false);
   let cueRight = $state(false);
@@ -115,6 +116,7 @@
       : strings.openingProfile.titleGeneric,
   );
 
+  const openingAttention = $derived(state.game?.attention === true);
   const openingGameTitle = $derived(
     state.game?.name
       ? format(strings.openingGame.title, { name: state.game.name })
@@ -235,6 +237,7 @@
       noticeProfileId = null;
       if (n.screen === 'menu') menuFocus = 0;
       if (n.screen === 'error') errorFocus = 0;
+      if (n.screen === 'opening_game') openingFocus = 0;
     }
     if (dialog) {
       if (n.screen !== 'menu' || !n.game || n.game.key !== dialogGameKey) {
@@ -386,7 +389,14 @@
     }
 
     if (screen === 'opening_game') {
-      if (name === 'accept' || name === 'back') send('cancel_opening');
+      if (name === 'left' || name === 'right' || name === 'up' || name === 'down') {
+        openingFocus = wrapIndex(openingFocus, name === 'left' || name === 'up' ? -1 : 1, 2);
+      } else if (name === 'accept') {
+        if (openingFocus === 1) send('show_source');
+        else send('cancel_opening');
+      } else if (name === 'back') {
+        send('cancel_opening');
+      }
       return;
     }
 
@@ -428,6 +438,8 @@
     void dialog;
     void dialogFocus;
     void menuFocus;
+    void openingFocus;
+    void state.game?.attention;
     void errorFocusIndex;
     if (typeof document === 'undefined') return;
     const el = document.querySelector('.focused');
@@ -580,14 +592,25 @@
         {/if}
         <h1>{openingGameTitle}</h1>
         <p>{strings.openingGame.body}</p>
+        {#if openingAttention}
+          <p class="attention" data-opening-attention>{strings.openingGame.attention}</p>
+        {/if}
         <div class="bar" aria-hidden="true"><i></i></div>
         <div class="elapsed">{format(strings.openingGame.elapsed, { seconds: elapsed })}</div>
-        <button
-          type="button"
-          class="btn focused"
-          data-opening-cancel
-          onclick={() => send('cancel_opening')}
-        >{strings.openingGame.back}</button>
+        <div class="btn-row">
+          <button
+            type="button"
+            class={`btn${openingFocus === 0 ? ' focused' : ''}`}
+            data-opening-cancel
+            onclick={() => send('cancel_opening')}
+          >{strings.openingGame.back}</button>
+          <button
+            type="button"
+            class={`btn${openingFocus === 1 ? ' focused' : ''}`}
+            data-opening-source
+            onclick={() => send('show_source')}
+          >{strings.openingGame.viewSource}</button>
+        </div>
       </section>
     {:else if state.screen === 'playing'}
       <section class="screen center" aria-label={strings.aria.playing} data-screen="playing">
@@ -793,6 +816,10 @@
     font-size: var(--fs-elapsed);
     color: var(--muted);
     font-variant-numeric: tabular-nums;
+  }
+  .attention {
+    color: var(--accent) !important;
+    font-weight: 700;
   }
   .btn {
     border-radius: var(--pill-radius);

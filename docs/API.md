@@ -84,14 +84,14 @@ Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `Orche
 {"state":"idle"}
 {"state":"switching","profile":"b","old_profile":"a","access":"play"}
 {"state":"stop_failed","profiles":["a"]}
-// Session while a launched game is tracked (name is optional)
+// Session while a launched game is tracked (name and attention are optional)
 {"state":"active","profile":"a","access":"play",
- "game":{"source":"steam","id":"332310","name":"LEGO Worlds","state":"running"}}
+ "game":{"source":"steam","id":"332310","name":"LEGO Worlds","state":"opening","attention":true}}
 ```
 
 - Profile `state`: `free`, `in_use`, `conflict`, `unknown`. `message` is present when relevant; in-use text is always `en uso en <console display name>`. A profile reserved by a saves import is shown as `in_use` with message `importing saves` (no console fields) and is unavailable to picks and other imports.
 - Session `state`: `idle`, `starting`, `active`, `switching`, `stopping`, `stop_failed`, `start_failed`, `blocked`, `unknown`. `access` is `play` or `update`.
-- Session `game` (optional, absent when no game was launched or after it ended): `source`, `id`, optional `name`, and `state` `opening` | `running` | `closing`. It is source-neutral (`source` + `id`); Steam is currently the only source. `opening` starts when `launch` is accepted and never turns into a failure by time alone (cold Steam, updates and dialogs can take minutes); it fails only when the source or launch is known to have ended before the game ran. `running` is reported by the image when the game processes are seen. `closing` is set while a running game closes; that close is bounded (ask each process once, wait, force). Cancelling an `opening` ends it at once for the player (the game leaves the session with end reason `closed`) while the image keeps an on-disk guard that closes a late start unseen. The state is stored in the console and restored by `ocd` after a daemon restart; the launcher can restart freely because it reads the slot API.
+- Session `game` (optional, absent when no game was launched or after it ended): `source`, `id`, optional `name`, `state` `opening` | `running` | `closing`, and optional `attention: true` (present only while the source's own rules say it needs an answer from the player; for Steam, a launch-log step waiting for the user that is not answered at once; steps that only take time do not raise it). It is source-neutral (`source` + `id`); Steam is currently the only source. `opening` starts when `launch` is accepted and never turns into a failure by time alone (cold Steam, updates and dialogs can take minutes); it fails only when the source or launch is known to have ended before the game ran. `running` is reported by the image when the game processes are seen. `closing` is set while a running game closes; that close is bounded (ask each process once, wait, force). Cancelling an `opening` ends it at once for the player (the game leaves the session with end reason `closed`) while the image keeps an on-disk guard that closes a late start unseen; that guard ends after 5 minutes or as soon as any other game runs, whichever is first. The state is stored in the console and restored by `ocd` after a daemon restart, including `attention`; the launcher can restart freely because it reads the slot API.
 - Console:
 
 ```json
@@ -329,6 +329,8 @@ Request: `{"profile":"a"}` (`{"id":"a"}` alias). Reserves the profile for this c
 {"error":{"code":"profile_in_use","message":"en uso en TV comedor"}}
 ```
 
+On success `ocd` also asks the image to prepare the profile's sources in the background (for Steam, starting it without a game). Preparing never delays this response or the game list, never fails the choice, and a launch requested meanwhile is delivered once the source accepts it. It can be turned off globally with `[prepare] enabled = false` or per profile with `prepare = false` in the config.
+
 ### `DELETE /session/profile`
 
 `200 {"profile":null,"state":"idle"}`.
@@ -370,12 +372,13 @@ Internal report endpoint written by the console image's long-lived game watcher 
 Request:
 
 ```json
+{"state":"opening","source":"steam","id":"332310","attention":true}
 {"state":"running","source":"steam","id":"332310"}
 {"state":"ended","source":"steam","id":"332310","reason":"failed",
  "message":"the source ended before the game started"}
 ```
 
-`state` is `opening` | `running` | `closing` | `ended`; `ended` requires `reason` `exited` | `failed` and `closed` is only ever derived from `closing` (a player-requested close). Response: `200 {"ok":true,"changed":<bool>}`.
+`state` is `opening` | `running` | `closing` | `ended`; `ended` requires `reason` `exited` | `failed` and `closed` is only ever derived from `closing` (a player-requested close). Non-ended reports may carry optional `attention` (boolean; omitted means false) and update it even when the state itself is unchanged; ended reports refuse `attention`. Response: `200 {"ok":true,"changed":<bool>}`.
 
 ### `GET /events`
 
@@ -409,14 +412,14 @@ Then changes are sent in order with no gap between the snapshot and subsequent e
 - Game state changes are additive events sent to the admin socket and to the owning slot socket:
 
 ```json
-{"type":"game","seq":16,"console":1,"source":"steam","id":"332310","state":"opening"}
+{"type":"game","seq":16,"console":1,"source":"steam","id":"332310","state":"opening","attention":true}
 {"type":"game","seq":17,"console":1,"source":"steam","id":"332310","state":"running"}
 {"type":"game_ended","seq":18,"console":1,"source":"steam","id":"332310","reason":"closed"}
 {"type":"game_ended","seq":19,"console":1,"source":"steam","id":"332310","reason":"failed",
  "message":"the source ended before the game started"}
 ```
 
-  `type: "game"` is emitted whenever the game starts or its state changes (`opening`, `running`, `closing`; optional `name` when known). `type: "game_ended"` is emitted once when it ends with `reason`: `exited` (game ended/crashed by itself), `closed` (asked by the player through `close-game`, profile release/pick/switch or console stop) or `failed` (the source ended or refused before the game ever ran), with a short safe `message` only for `failed`. The session snapshot carries the same `game` object; after the end `game` is absent. State events also carry the new snapshot.
+  `type: "game"` is emitted whenever the game starts, its state changes or its `attention` changes (`opening`, `running`, `closing`; optional `name` when known; optional `attention: true` only while true). `type: "game_ended"` is emitted once when it ends with `reason`: `exited` (game ended/crashed by itself), `closed` (asked by the player through `close-game`, profile release/pick/switch or console stop) or `failed` (the source ended or refused before the game ever ran), with a short safe `message` only for `failed`. The session snapshot carries the same `game` object; after the end `game` is absent. State events also carry the new snapshot.
 
 - A `game_details` event is additive and sent to all connected clients when new details are stored for a game:
 

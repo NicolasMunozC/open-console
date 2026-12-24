@@ -359,3 +359,57 @@ describe('launcher page flow', () => {
     expect(text(h.target)).toContain('¿Quién juega?');
   });
 });
+
+describe('T6f opening game source view', () => {
+  it('offers Ver qué está pasando and navigates with the pad', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(
+      gamesState({
+        screen: 'opening_game',
+        game: { key: 'steam:1', name: 'LEGO Worlds', state: 'opening' },
+      }),
+    );
+    const cancel = h.target.querySelector('[data-opening-cancel]');
+    const source = h.target.querySelector('[data-opening-source]');
+    expect(cancel).toBeTruthy();
+    expect(source).toBeTruthy();
+    expect(text(source)).toBe('Ver qué está pasando');
+    expect(document.activeElement).toBe(cancel);
+    await h.input('right');
+    expect(document.activeElement).toBe(source);
+    await h.input('accept');
+    expect(bridge.actions).toEqual([{ action: 'show_source' }]);
+    bridge.clearActions();
+    await h.input('left');
+    expect(document.activeElement).toBe(cancel);
+    await h.input('accept');
+    expect(bridge.actions).toEqual([{ action: 'cancel_opening' }]);
+    bridge.clearActions();
+    await h.input('back');
+    expect(bridge.actions).toEqual([{ action: 'cancel_opening' }]);
+  });
+
+  it('shows that the game needs an answer without naming any source', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(
+      gamesState({
+        screen: 'opening_game',
+        game: { key: 'steam:1', name: 'LEGO Worlds', state: 'opening', attention: true },
+      }),
+    );
+    expect(text(h.target)).toContain('necesita una respuesta');
+    expect(text(h.target)).not.toMatch(/steam/i);
+    await h.push(
+      gamesState({
+        locale: 'en',
+        screen: 'opening_game',
+        game: { key: 'steam:1', name: 'LEGO Worlds', state: 'opening', attention: true },
+      }),
+    );
+    expect(text(h.target)).toMatch(/needs an answer/i);
+    expect(text(h.target)).not.toMatch(/steam/i);
+    expect(text(h.target.querySelector('[data-opening-source]'))).toBe('See what’s happening');
+  });
+});

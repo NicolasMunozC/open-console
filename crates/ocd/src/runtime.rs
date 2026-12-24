@@ -400,6 +400,8 @@ pub struct HelperGame {
     pub source: String,
     pub id: String,
     pub state: String,
+    #[serde(default)]
+    pub attention: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1402,6 +1404,20 @@ impl PodmanRuntime {
             console,
             expected_instance,
             &["pick".to_string(), profile.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn exec_prepare(
+        &self,
+        console: u32,
+        expected_instance: &str,
+        source: &str,
+    ) -> Result<(), RuntimeError> {
+        self.exec_profile(
+            console,
+            expected_instance,
+            &["prepare".to_string(), source.to_string()],
         )?;
         Ok(())
     }

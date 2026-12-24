@@ -29,6 +29,8 @@ pub enum GameSource {
 }
 
 impl GameSource {
+    pub const ALL: [GameSource; 1] = [GameSource::Steam];
+
     pub fn container_arg(self) -> &'static str {
         match self {
             Self::Steam => "steam",
@@ -74,6 +76,7 @@ pub struct GameRecord {
     pub id: String,
     pub name: Option<String>,
     pub state: GameState,
+    pub attention: bool,
 }
 
 impl GameRecord {
@@ -140,6 +143,7 @@ pub struct GameReport {
     pub source: String,
     pub id: String,
     pub state: ReportedGame,
+    pub attention: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -632,6 +636,7 @@ impl Orchestrator {
                         id: helper.id.clone(),
                         name: None,
                         state,
+                        attention: helper.attention,
                     },
                 );
             }
@@ -644,11 +649,12 @@ impl Orchestrator {
                     (GameState::Running, GameState::Opening) => GameState::Running,
                     (state, _) => state,
                 };
-                if next_state != game.state {
+                if next_state != game.state || game.attention != helper.attention {
                     self.set_game(
                         console,
                         GameRecord {
                             state: next_state,
+                            attention: helper.attention,
                             ..game
                         },
                     );
@@ -1394,6 +1400,55 @@ impl Orchestrator {
         }
     }
 
+    /// True when the selected profile allows background preparing: the
+    /// global `[prepare] enabled` setting (default true) unless the profile
+    /// overrides it.
+    pub fn prepare_enabled(&self, profile: &str) -> bool {
+        let config = self.config_snapshot();
+        config
+            .profiles
+            .iter()
+            .find(|entry| entry.id == profile)
+            .and_then(|entry| entry.prepare)
+            .unwrap_or(config.prepare.enabled)
+    }
+
+    /// Start the active profile's sources without a game, best effort and
+    /// outside the pick operation. Never changes the game list or session.
+    pub fn prepare_profile_sources(
+        &self,
+        console: u32,
+        profile: &str,
+    ) -> Result<(), OrchestratorError> {
+        if !self.prepare_enabled(profile) {
+            return Ok(());
+        }
+        let snapshot = self.registry.snapshot();
+        let active = snapshot.sessions.iter().any(|session| {
+            session.console == console
+                && matches!(&session.state, SessionState::Active(held) if held.profile == profile)
+        });
+        if !active {
+            return Ok(());
+        }
+        let instance = {
+            let state = self.lock_state();
+            state
+                .running
+                .get(&console)
+                .map(|entry| entry.instance.clone())
+                .filter(|instance| !instance.is_empty())
+        };
+        let Some(instance) = instance else {
+            return Ok(());
+        };
+        let runtime = self.runtime();
+        for source in GameSource::ALL {
+            runtime.exec_prepare(console, &instance, source.container_arg())?;
+        }
+        Ok(())
+    }
+
     pub fn launch(
         &self,
         console: u32,
@@ -1454,6 +1509,7 @@ impl Orchestrator {
                     id: id.to_string(),
                     name,
                     state: GameState::Opening,
+                    attention: false,
                 },
             );
         }
@@ -1503,13 +1559,32 @@ impl Orchestrator {
             return Err(OrchestratorError::GameMismatch { console });
         }
         match report.state {
-            ReportedGame::Opening => Ok(false),
-            ReportedGame::Running => {
-                if current.state == GameState::Opening {
+            ReportedGame::Opening => {
+                if current.attention != report.attention {
                     self.set_game(
                         console,
                         GameRecord {
-                            state: GameState::Running,
+                            attention: report.attention,
+                            ..current
+                        },
+                    );
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            ReportedGame::Running => {
+                let next_state = if current.state == GameState::Opening {
+                    GameState::Running
+                } else {
+                    current.state
+                };
+                if next_state != current.state || current.attention != report.attention {
+                    self.set_game(
+                        console,
+                        GameRecord {
+                            state: next_state,
+                            attention: report.attention,
                             ..current
                         },
                     );
@@ -1519,11 +1594,12 @@ impl Orchestrator {
                 }
             }
             ReportedGame::Closing => {
-                if current.state != GameState::Closing {
+                if current.state != GameState::Closing || current.attention != report.attention {
                     self.set_game(
                         console,
                         GameRecord {
                             state: GameState::Closing,
+                            attention: report.attention,
                             ..current
                         },
                     );
@@ -1948,6 +2024,7 @@ impl Orchestrator {
                                                             id: game.id.clone(),
                                                             name: None,
                                                             state,
+                                                            attention: game.attention,
                                                         },
                                                     );
                                                 }

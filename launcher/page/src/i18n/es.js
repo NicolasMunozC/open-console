@@ -46,7 +46,7 @@ export default {
     reconnecting: 'Sin conexión con la consola. Reintentando…',
   },
   pad: {
-    disconnected: 'Sin mando conectado: usa el teclado o conecta un mando.',
+    disconnected: 'Sin mando conectado: conecta un mando para jugar.',
   },
   profiles: {
     title: '¿Quién juega?',
@@ -78,8 +78,10 @@ export default {
     title: 'Abriendo {name}…',
     titleGeneric: 'Abriendo el juego…',
     body: 'El juego está arrancando; puede tardar un poco la primera vez. Se abrirá solo.',
+    attention: 'El juego necesita una respuesta para continuar.',
     elapsed: 'Lleva {seconds} s',
     back: 'Volver a los juegos',
+    viewSource: 'Ver qué está pasando',
   },
   playing: {
     kicker: 'En pantalla',

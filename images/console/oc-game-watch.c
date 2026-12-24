@@ -26,10 +26,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/wait.h>
+#include <grp.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -108,6 +112,10 @@ static bool g_launch_seen = 0;
 static long long g_launch_gone_since = 0;
 static int g_close_timeout = 10;
 static long long g_close_deadline = 0;
+static int g_attention = 0;
+static char g_attention_rule[64] = "";
+static pid_t g_att_pid = -1;
+static int g_att_fd = -1;
 static char g_acks[MAX_ACKS][128];
 static int g_nacks = 0;
 static struct track g_tracked[MAX_TRACKED];
@@ -125,6 +133,7 @@ struct guard {
     bool source_seen;
     int close_timeout;
     long long close_deadline;
+    long long created_ms;
     struct track tracked[MAX_TRACKED];
     int ntracked;
     struct track baseline[MAX_BASELINE];
@@ -970,6 +979,8 @@ static void write_state_file(void) {
     if (!f) return;
     fprintf(f, "source %s\nid %s\nstate %s\never %d\nrule %s\n",
             g_source, g_id, state_name(g_state), g_ever_running, g_rule);
+    fprintf(f, "attention_rule %s\nattention %d\n",
+            g_attention_rule[0] ? g_attention_rule : "-", g_attention ? 1 : 0);
     fprintf(f, "seen_alive %d\nlaunch_seen %d\nclose_timeout %d\nclose_deadline %lld\n",
             g_source_seen ? 1 : 0, g_launch_seen ? 1 : 0, g_close_timeout, g_close_deadline);
     for (int i = 0; i < g_nacks; i++) fprintf(f, "ack %s\n", g_acks[i]);
@@ -989,9 +1000,9 @@ static void write_guard_file(void) {
     char tmp[256];
     FILE *f = open_atomic_file(GUARD_FILE, tmp, sizeof tmp);
     if (!f) return;
-    fprintf(f, "source %s\nid %s\nrule %s\nseen_alive %d\nclose_timeout %d\nclose_deadline %lld\n",
+    fprintf(f, "source %s\nid %s\nrule %s\nseen_alive %d\nclose_timeout %d\nclose_deadline %lld\ncreated %lld\n",
             g_guard.source, g_guard.id, g_guard.rule, g_guard.source_seen ? 1 : 0,
-            g_guard.close_timeout, g_guard.close_deadline);
+            g_guard.close_timeout, g_guard.close_deadline, g_guard.created_ms);
     for (int i = 0; i < g_guard.nbaseline; i++)
         fprintf(f, "b %d %llu\n", (int)g_guard.baseline[i].pid, g_guard.baseline[i].start);
     for (int i = 0; i < g_guard.ntracked; i++)
@@ -1052,9 +1063,15 @@ static void report_json(const char *body) {
 static void report_state_change(void) {
     if (!g_have_game) return;
     char body[512];
-    snprintf(body, sizeof body,
-             "{\"state\":\"%s\",\"source\":\"%s\",\"id\":\"%s\"}",
-             state_name(g_state), g_source, g_id);
+    if (g_attention && g_state == GS_OPENING) {
+        snprintf(body, sizeof body,
+                 "{\"state\":\"%s\",\"source\":\"%s\",\"id\":\"%s\",\"attention\":true}",
+                 state_name(g_state), g_source, g_id);
+    } else {
+        snprintf(body, sizeof body,
+                 "{\"state\":\"%s\",\"source\":\"%s\",\"id\":\"%s\"}",
+                 state_name(g_state), g_source, g_id);
+    }
     report_json(body);
 }
 
@@ -1075,6 +1092,189 @@ static void report_ended(const char *reason, const char *message) {
     report_json(body);
 }
 
+
+static bool valid_attention_rule(const char *rule) {
+    return rule && (!strcmp(rule, "steam-log") || !strcmp(rule, "-"));
+}
+
+static void att_stop(void) {
+    if (g_att_fd >= 0) {
+        close(g_att_fd);
+        g_att_fd = -1;
+    }
+    if (g_att_pid > 0) {
+        kill(g_att_pid, SIGTERM);
+        for (int i = 0; i < 20; i++) {
+            if (waitpid(g_att_pid, NULL, WNOHANG) > 0 || errno == ECHILD) break;
+            msleep(10);
+        }
+        g_att_pid = -1;
+    }
+}
+
+static bool line_mentions_other_app(const char *line, const char *appid) {
+    const char *p = strstr(line, "AppID ");
+    if (!p) return false;
+    p += 6;
+    size_t len = strlen(appid);
+    if (strncmp(p, appid, len) != 0) return true;
+    char next = p[len];
+    return next >= '0' && next <= '9';
+}
+
+static void att_child_loop(const char *appid) {
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGPIPE, SIG_IGN);
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    int nsfd = open(CTL "/profile.mnt", O_RDONLY | O_CLOEXEC);
+    if (nsfd < 0 || setns(nsfd, CLONE_NEWNS) != 0) _exit(1);
+    close(nsfd);
+    setgroups(0, NULL);
+    if (setgid(1000) != 0 || setuid(1000) != 0) _exit(1);
+    const char *path = "/home/player/.local/share/Steam/logs/console_log.txt";
+    int fd = -1;
+    long long offset = 0;
+    bool first = true;
+    bool pending = false, attention = false;
+    long long deadline = 0;
+    char line[4096];
+    size_t line_len = 0;
+    while (getppid() != 1) {
+        if (fd < 0) {
+            fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+            if (fd < 0) {
+                msleep(50);
+                continue;
+            }
+            struct stat st;
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                close(fd);
+                fd = -1;
+                msleep(50);
+                continue;
+            }
+            if (first) {
+                offset = st.st_size;
+                first = false;
+            }
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0) {
+            close(fd);
+            fd = -1;
+            continue;
+        }
+        if (st.st_size < offset) {
+            offset = 0;
+            line_len = 0;
+        }
+        if (lseek(fd, offset, SEEK_SET) < 0) {
+            close(fd);
+            fd = -1;
+            continue;
+        }
+        char buf[4096];
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n > 0) {
+            offset += n;
+            for (ssize_t i = 0; i < n; i++) {
+                char c = buf[i];
+                if (c == '\n' || c == '\r') {
+                    if (line_len > 0) {
+                        line[line_len] = '\0';
+                        line_len = 0;
+                        if (!line_mentions_other_app(line, appid)) {
+                            if (strstr(line, "LaunchApp waiting for user response to ")) {
+                                pending = true;
+                                deadline = now_ms() + 1000;
+                            } else if (strstr(line, "LaunchApp continues with user response") ||
+                                       strstr(line, "changed task to Completed")) {
+                                pending = false;
+                                if (attention) {
+                                    attention = false;
+                                    (void)!write(1, "0\n", 2);
+                                }
+                            }
+                        }
+                    }
+                } else if (line_len + 1 < sizeof line) {
+                    line[line_len++] = c;
+                }
+            }
+        } else if (n == 0) {
+            msleep(50);
+        } else {
+            if (errno != EAGAIN && errno != EINTR) {
+                close(fd);
+                fd = -1;
+                first = true;
+                msleep(50);
+            }
+        }
+        if (pending && now_ms() >= deadline) {
+            pending = false;
+            if (!attention) {
+                attention = true;
+                (void)!write(1, "1\n", 2);
+            }
+        }
+        msleep(50);
+    }
+    _exit(0);
+}
+
+static void att_start(void) {
+    if (g_att_pid > 0 || g_att_fd >= 0) return;
+    if (strcmp(g_attention_rule, "steam-log") != 0) return;
+    if (!g_have_game || g_state != GS_OPENING) return;
+    int pfd[2];
+    if (pipe(pfd) != 0) return;
+    int flags = fcntl(pfd[0], F_GETFL, 0);
+    if (flags >= 0) fcntl(pfd[0], F_SETFL, flags | O_NONBLOCK);
+    fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], 1);
+        close(pfd[1]);
+        att_child_loop(g_id);
+        _exit(0);
+    }
+    close(pfd[1]);
+    if (pid < 0) {
+        close(pfd[0]);
+        return;
+    }
+    g_att_pid = pid;
+    g_att_fd = pfd[0];
+}
+
+static void att_poll(void) {
+    if (g_att_fd < 0) return;
+    char buf[64];
+    ssize_t n;
+    int next = g_attention;
+    bool got = false;
+    while ((n = read(g_att_fd, buf, sizeof buf)) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            if (buf[i] == '1') {
+                next = 1;
+                got = true;
+            } else if (buf[i] == '0') {
+                next = 0;
+                got = true;
+            }
+        }
+    }
+    if (got && next != g_attention) {
+        g_attention = next;
+        if (g_state != GS_OPENING) g_attention = 0;
+        write_state_file();
+        report_state_change();
+    }
+}
+
 static void reset_guard(void) {
     if (g_guard.active) {
         g_guard.active = false;
@@ -1084,6 +1284,9 @@ static void reset_guard(void) {
 }
 
 static void reset_game(void) {
+    att_stop();
+    g_attention = 0;
+    g_attention_rule[0] = '\0';
     g_have_game = 0;
     g_source[0] = '\0';
     g_id[0] = '\0';
@@ -1142,7 +1345,8 @@ static void load_state_file(void) {
         return;
     }
     char source[64] = {0}, id[128] = {0}, rule[256] = {0};
-    int state_num = 0, have = 0;
+    char attention_rule[64] = {0};
+    int attention = 0, state_num = 0, have = 0;
     int ever = 0, seen_alive = 0, launch_seen = 0, close_timeout = 10;
     long long close_deadline = 0;
     char *save = NULL;
@@ -1197,6 +1401,11 @@ static void load_state_file(void) {
             if (t >= 0 && t <= 3600) close_timeout = t;
         } else if (strcmp(key, "close_deadline") == 0) {
             close_deadline = strtoll(value, NULL, 10);
+        } else if (strcmp(key, "attention") == 0) {
+            attention = atoi(value) ? 1 : 0;
+        } else if (strcmp(key, "attention_rule") == 0) {
+            if (valid_attention_rule(value) && strcmp(value, "-") != 0)
+                strcpy(attention_rule, value);
         } else if (strcmp(key, "ack") == 0) {
             if (strlen(value) < 120 && g_nacks < MAX_ACKS)
                 strcpy(g_acks[g_nacks++], value);
@@ -1215,6 +1424,8 @@ static void load_state_file(void) {
     else strcpy(g_rule, "tree");
     parse_rule(g_rule, &g_spec);
     g_state = (enum game_state)state_num;
+    if (attention_rule[0]) strcpy(g_attention_rule, attention_rule);
+    g_attention = (attention && g_state == GS_OPENING) ? 1 : 0;
     g_ever_running = ever;
     g_source_seen = seen_alive ? 1 : 0;
     g_launch_seen = launch_seen ? 1 : 0;
@@ -1234,7 +1445,7 @@ static void load_guard_file(void) {
     }
     char source[64] = {0}, id[128] = {0}, rule[256] = {0}, state_str[32] = {0};
     int seen_alive = 0, close_timeout = 10;
-    long long close_deadline = 0;
+    long long close_deadline = 0, created = 0;
     (void)state_str;
     char *save = NULL;
     char *raw = buf;
@@ -1279,6 +1490,8 @@ static void load_guard_file(void) {
             if (t >= 0 && t <= 3600) close_timeout = t;
         } else if (strcmp(key, "close_deadline") == 0) {
             close_deadline = strtoll(value, NULL, 10);
+        } else if (strcmp(key, "created") == 0) {
+            created = strtoll(value, NULL, 10);
         }
     }
     free(buf);
@@ -1295,6 +1508,7 @@ static void load_guard_file(void) {
     g_guard.source_seen = seen_alive ? 1 : 0;
     g_guard.close_timeout = close_timeout;
     g_guard.close_deadline = close_deadline;
+    g_guard.created_ms = created > 0 ? created : now_ms();
     sort_tracks(g_guard.baseline, g_guard.nbaseline);
     sort_tracks(g_guard.tracked, g_guard.ntracked);
 }
@@ -1318,6 +1532,7 @@ static void arm_guard_from_game(int timeout) {
     g_guard.source_seen = old_seen;
     g_guard.close_timeout = timeout;
     g_guard.close_deadline = 0;
+    g_guard.created_ms = now_ms();
     if (old_b) {
         if (old_nb > MAX_BASELINE) old_nb = MAX_BASELINE;
         memcpy(g_guard.baseline, old_b, (size_t)old_nb * sizeof *old_b);
@@ -1329,7 +1544,7 @@ static void arm_guard_from_game(int timeout) {
 }
 
 static void begin_game(const char *source, const char *id, const char *rule,
-                       int timeout, bool copy_guard_baseline) {
+                       int timeout, bool copy_guard_baseline, const char *attention_rule) {
     reset_game();
     if (copy_guard_baseline && g_guard.active) {
         g_nbaseline = g_guard.nbaseline;
@@ -1343,6 +1558,13 @@ static void begin_game(const char *source, const char *id, const char *rule,
     strcpy(g_id, id);
     strcpy(g_rule, rule);
     parse_rule(rule, &g_spec);
+    if (attention_rule && valid_attention_rule(attention_rule) &&
+        strcmp(attention_rule, "-") != 0) {
+        strcpy(g_attention_rule, attention_rule);
+    } else {
+        g_attention_rule[0] = '\0';
+    }
+    g_attention = 0;
     g_state = GS_OPENING;
     g_ever_running = 0;
     g_source_seen = 0;
@@ -1354,13 +1576,15 @@ static void begin_game(const char *source, const char *id, const char *rule,
     g_ntracked = 0;
     write_state_file();
     report_state_change();
+    att_start();
 }
 
 static void handle_request(const char *line) {
     char token[128], action[32], source[64] = {0}, id[128] = {0}, rule[256] = {0}, cancel[32] = {0};
+    char attention_rule[64] = "-";
     int timeout = 10;
-    int fields = sscanf(line, "%127s %31s %63s %127s %255s %d %31s",
-                        token, action, source, id, rule, &timeout, cancel);
+    int fields = sscanf(line, "%127s %31s %63s %127s %255s %d %31s %63s",
+                        token, action, source, id, rule, &timeout, cancel, attention_rule);
     if (fields < 2) return;
     if (strlen(token) > 120) return;
     if (strcmp(token, g_last_token) == 0) return;
@@ -1386,12 +1610,10 @@ static void handle_request(const char *line) {
                            strcmp(g_guard.source, source) == 0 &&
                            strcmp(g_guard.id, id) == 0;
         if (g_guard.active && !reuse_guard) {
-            /* A tree guard cannot be told apart from a new tree game's
-             * processes; drop it. A source rule (for example the Steam appid)
-             * stays active alongside the new game. */
-            if (g_guard.spec.tree) reset_guard();
+            /* Starting any other game ends the cancelled opening's guard. */
+            reset_guard();
         }
-        begin_game(source, id, rule, timeout, reuse_guard);
+        begin_game(source, id, rule, timeout, reuse_guard, attention_rule);
         write_ack(token, "ok", "-");
         return;
     }
@@ -1501,6 +1723,8 @@ static void scan_once(void) {
                 g_state = GS_RUNNING;
                 g_ever_running = 1;
                 g_launch_gone_since = 0;
+                att_stop();
+                g_attention = 0;
                 dirty = true;
                 write_state_file();
                 dirty = false;
@@ -1555,6 +1779,18 @@ static void scan_once(void) {
     }
 
     if (g_guard.active) {
+        long long ttl = 300000;
+        char ttl_buf[32];
+        if (read_file(CTL "/test-guard-ttl-ms", ttl_buf, sizeof ttl_buf)) {
+            long long v = atoll(ttl_buf);
+            if (v > 0 && v <= 300000) ttl = v;
+        }
+        if (g_guard.created_ms == 0) g_guard.created_ms = now;
+        if (now - g_guard.created_ms >= ttl) {
+            reset_guard();
+            free_processes(procs, n);
+            return;
+        }
         bool dirty = false;
         struct track next[MAX_TRACKED];
         int next_n = compute_pids(procs, n, &g_guard.spec, g_guard.baseline,
@@ -1606,8 +1842,10 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
     load_state_file();
     load_guard_file();
+    if (g_have_game && g_state == GS_OPENING) att_start();
     while (!stop_requested) {
         process_requests();
+        att_poll();
         scan_once();
         int delay = 250;
         if (g_have_game) {

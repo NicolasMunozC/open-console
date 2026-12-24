@@ -60,11 +60,13 @@ fn fixture(env: &TestEnv, command_timeout: Duration) -> Fixture {
             id: "a".to_string(),
             name: "A".to_string(),
             home: env.profile_home("a"),
+            prepare: None,
         },
         Profile {
             id: "b".to_string(),
             name: "B".to_string(),
             home: env.profile_home("b"),
+            prepare: None,
         },
     ];
     let consoles = vec![
@@ -91,6 +93,7 @@ fn fixture(env: &TestEnv, command_timeout: Duration) -> Fixture {
             steamapps: Some(library.clone()),
         },
         discovery: Default::default(),
+        prepare: Default::default(),
     };
     let runtime_config = RuntimeConfig {
         podman: fake.script.clone(),
@@ -886,6 +889,7 @@ fn registry_unknown_state_is_fail_closed_for_library_and_releasable() {
             id: "a".to_string(),
             name: "A".to_string(),
             home: PathBuf::from("/home/example/a"),
+            prepare: None,
         }],
         consoles: vec![
             Console {
@@ -901,6 +905,7 @@ fn registry_unknown_state_is_fail_closed_for_library_and_releasable() {
         ],
         library: LibraryConfig::default(),
         discovery: Default::default(),
+        prepare: Default::default(),
     };
     let reg = SessionRegistry::new(&config);
     let conflicts = reg.rebuild_with_unreadable(Vec::new(), vec![1]);

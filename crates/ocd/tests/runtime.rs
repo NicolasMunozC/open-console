@@ -87,11 +87,13 @@ fn fixture(env: &TestEnv) -> (RuntimeConfig, FakePodman, Console, Vec<Profile>) 
             id: "b".to_string(),
             name: "B".to_string(),
             home: home_b,
+            prepare: None,
         },
         Profile {
             id: "a".to_string(),
             name: "A".to_string(),
             home: home_a,
+            prepare: None,
         },
     ];
     (config, fake, console, profiles)

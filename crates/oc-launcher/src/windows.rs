@@ -3,9 +3,15 @@
 //! The policy is pure: events in, commands and a view out. Only the
 //! launcher's own `app_id` is special; every other toplevel is a game/source
 //! window, never decided by its name.
+//!
+//! T6f: while a game opens the launcher keeps the front even when a source
+//! window appears; it gives way when the game's own window appears after the
+//! game is running, when the source needs an answer (`attention`), or when
+//! the player asks to see (`ShowSource`). The pad chord (`LauncherFront`)
+//! brings the launcher back.
 
 use crate::wire::clean_text;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const LAUNCHER_APP_ID: &str = "open-console-launcher";
 pub const MAX_APP_ID_BYTES: usize = 256;
@@ -16,6 +22,8 @@ pub enum WindowIntent {
     MenuOpened,
     ResumeGame,
     GameEnded,
+    ShowSource,
+    LauncherFront,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,17 +57,37 @@ pub fn is_launcher_app_id(app_id: &str) -> bool {
     app_id == LAUNCHER_APP_ID
 }
 
-#[derive(Debug, Clone)]
-struct Toplevel {
-    app_id: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrontPhase {
+    None,
+    Opening,
+    Running,
+    Closing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrontTarget {
+    Launcher,
+    Window(u64),
 }
 
 pub struct WindowPolicy {
-    toplevels: HashMap<u64, Toplevel>,
+    toplevels: HashMap<u64, String>,
     own: Option<u64>,
     active: Option<u64>,
     game_order: Vec<u64>,
+    appeared: Vec<u64>,
     pending_own: bool,
+    started: bool,
+    phase: FrontPhase,
+    attention: bool,
+    menu_open: bool,
+    post_running: HashSet<u64>,
+    show_source_manual: bool,
+    force_launcher: bool,
+    hidden_start: bool,
+    session_known: bool,
+    front: FrontTarget,
 }
 
 impl Default for WindowPolicy {
@@ -75,7 +103,129 @@ impl WindowPolicy {
             own: None,
             active: None,
             game_order: Vec::new(),
+            appeared: Vec::new(),
             pending_own: false,
+            started: false,
+            phase: FrontPhase::None,
+            attention: false,
+            menu_open: false,
+            post_running: HashSet::new(),
+            show_source_manual: false,
+            force_launcher: false,
+            hidden_start: false,
+            session_known: false,
+            front: FrontTarget::Launcher,
+        }
+    }
+
+    fn non_launcher(&self, id: u64) -> bool {
+        self.own != Some(id) && self.toplevels.contains_key(&id)
+    }
+
+    fn open_non_launcher(&self) -> Vec<u64> {
+        self.appeared
+            .iter()
+            .copied()
+            .filter(|id| self.non_launcher(*id))
+            .collect()
+    }
+
+    fn source_window(&self) -> Option<u64> {
+        self.game_order
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.non_launcher(*id))
+            .or_else(|| {
+                self.appeared
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|id| self.non_launcher(*id))
+            })
+    }
+
+    fn game_window(&self) -> Option<u64> {
+        self.game_order
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.post_running.contains(id) && self.non_launcher(*id))
+            .or_else(|| {
+                self.appeared
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|id| self.post_running.contains(id) && self.non_launcher(*id))
+            })
+    }
+
+    fn desired_target(&self) -> FrontTarget {
+        if self.hidden_start {
+            return self
+                .open_non_launcher()
+                .last()
+                .map(|id| FrontTarget::Window(*id))
+                .unwrap_or(FrontTarget::Launcher);
+        }
+        if self.force_launcher || self.menu_open {
+            return FrontTarget::Launcher;
+        }
+        if self.attention || self.show_source_manual {
+            if let Some(id) = self.source_window() {
+                return FrontTarget::Window(id);
+            }
+            return FrontTarget::Launcher;
+        }
+        if self.phase == FrontPhase::Running {
+            if let Some(id) = self.game_window() {
+                return FrontTarget::Window(id);
+            }
+        }
+        FrontTarget::Launcher
+    }
+
+    /// True while the launcher owns the front for the pad, even before the
+    /// compositor confirms the activation event.
+    pub fn launcher_should_be_front(&self) -> bool {
+        self.desired_target() == FrontTarget::Launcher
+    }
+
+    fn emit_target(&mut self, target: FrontTarget, out: &mut Vec<WindowCommand>, force: bool) {
+        if target == self.front && !force {
+            return;
+        }
+        self.front = target;
+        match target {
+            FrontTarget::Launcher => match self.own {
+                Some(id) => {
+                    out.push(WindowCommand::Activate(id));
+                }
+                None => {
+                    self.pending_own = true;
+                    out.push(WindowCommand::ShowLauncher);
+                }
+            },
+            FrontTarget::Window(id) => {
+                if self.toplevels.contains_key(&id) {
+                    out.push(WindowCommand::Activate(id));
+                }
+            }
+        }
+    }
+
+    fn apply_desired(&mut self, out: &mut Vec<WindowCommand>, force: bool) {
+        if !self.started {
+            self.front = self.desired_target();
+            return;
+        }
+        let target = self.desired_target();
+        if target != self.front || force {
+            self.emit_target(target, out, force);
+        } else if let FrontTarget::Launcher = target {
+            if self.own.is_none() && self.pending_own && force {
+                out.push(WindowCommand::ShowLauncher);
+            }
         }
     }
 
@@ -84,8 +234,9 @@ impl WindowPolicy {
         match event {
             WindowEvent::Ready | WindowEvent::Disconnected => {}
             WindowEvent::Closed { id } => {
+                let was_own = self.own == Some(id);
                 self.toplevels.remove(&id);
-                if self.own == Some(id) {
+                if was_own {
                     self.own = None;
                     self.pending_own = false;
                 }
@@ -93,6 +244,19 @@ impl WindowPolicy {
                     self.active = None;
                 }
                 self.game_order.retain(|x| *x != id);
+                self.appeared.retain(|x| *x != id);
+                self.post_running.remove(&id);
+                if self.started {
+                    let target = self.desired_target();
+                    if target != self.front {
+                        self.emit_target(target, &mut commands, false);
+                    } else if self.own.is_none()
+                        && self.pending_own
+                        && matches!(target, FrontTarget::Launcher)
+                    {
+                        // keep waiting for our toplevel
+                    }
+                }
             }
             WindowEvent::Toplevel {
                 id,
@@ -100,38 +264,69 @@ impl WindowPolicy {
                 activated,
             } => {
                 let app_id = clean_text(&app_id, MAX_APP_ID_BYTES);
-                let is_launcher = is_launcher_app_id(&app_id);
-                let was_launcher = self
-                    .toplevels
-                    .get(&id)
-                    .map(|t| is_launcher_app_id(&t.app_id))
-                    .unwrap_or(false);
-                self.toplevels.insert(
-                    id,
-                    Toplevel {
-                        app_id: app_id.clone(),
-                    },
-                );
-                if is_launcher {
-                    if self.own != Some(id) || !was_launcher {
-                        self.own = Some(id);
-                        if self.pending_own {
-                            self.pending_own = false;
-                            commands.push(WindowCommand::Activate(id));
-                        }
+                let app_is_launcher = is_launcher_app_id(&app_id);
+                let known = self.toplevels.contains_key(&id);
+                let was_own = self.own == Some(id);
+                // Only the first launcher-app_id window is ours; any later
+                // window claiming the same app_id is an ordinary window.
+                let is_own = if was_own {
+                    app_is_launcher
+                } else {
+                    self.own.is_none() && app_is_launcher && !known
+                };
+                if !known && !is_own {
+                    self.appeared.push(id);
+                    if self.phase == FrontPhase::Running && self.started {
+                        self.post_running.insert(id);
                     }
-                } else if self.own == Some(id) && was_launcher {
-                    // The toplevel changed its app_id away from ours.
+                }
+                self.toplevels.insert(id, app_id.clone());
+                if is_own {
+                    if self.own != Some(id) {
+                        self.own = Some(id);
+                    }
+                    if self.pending_own {
+                        self.pending_own = false;
+                        commands.push(WindowCommand::Activate(id));
+                    }
+                } else if was_own && !app_is_launcher {
+                    // Our toplevel changed its app_id away from ours.
                     self.own = None;
                 }
                 if activated {
-                    self.active = Some(id);
-                    if !is_launcher {
+                    if !is_own {
                         self.game_order.retain(|x| *x != id);
                         self.game_order.push(id);
                     }
+                    self.active = Some(id);
                 } else if self.active == Some(id) {
                     self.active = None;
+                }
+
+                if self.started {
+                    let target = self.desired_target();
+                    if target != self.front {
+                        self.emit_target(target, &mut commands, false);
+                    } else {
+                        // Keep the policy's front owner in front, even when the
+                        // compositor activates another window behind it.
+                        match target {
+                            FrontTarget::Launcher => {
+                                if self.active != self.own {
+                                    if let Some(own) = self.own {
+                                        if activated && !is_own {
+                                            commands.push(WindowCommand::Activate(own));
+                                        }
+                                    }
+                                }
+                            }
+                            FrontTarget::Window(want) => {
+                                if activated && id != want {
+                                    commands.push(WindowCommand::Activate(want));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -139,33 +334,92 @@ impl WindowPolicy {
     }
 
     pub fn intent(&mut self, intent: WindowIntent) -> Vec<WindowCommand> {
+        let mut commands = Vec::new();
         match intent {
             WindowIntent::Start => {
-                if self
-                    .toplevels
-                    .values()
-                    .any(|t| !is_launcher_app_id(&t.app_id))
-                {
-                    // Restart-safe: an existing game or source window means
-                    // the launcher stays hidden until asked for.
-                    Vec::new()
+                self.started = true;
+                if self.session_known {
+                    if self.phase == FrontPhase::Running && self.post_running.is_empty() {
+                        self.post_running = self.open_non_launcher().into_iter().collect();
+                    }
+                    let target = self.desired_target();
+                    self.front = target;
+                    if matches!(target, FrontTarget::Launcher) {
+                        commands.extend(self.show_and_activate());
+                    }
+                } else if self.open_non_launcher().is_empty() {
+                    self.front = FrontTarget::Launcher;
+                    commands.extend(self.show_and_activate());
                 } else {
-                    self.show_and_activate()
+                    // Restart-safe until the session snapshot says who owns
+                    // the front: an existing window keeps the launcher hidden.
+                    self.hidden_start = true;
+                    self.front = self
+                        .open_non_launcher()
+                        .last()
+                        .map(|id| FrontTarget::Window(*id))
+                        .unwrap_or(FrontTarget::Launcher);
                 }
             }
-            WindowIntent::MenuOpened | WindowIntent::GameEnded => self.show_and_activate(),
+            WindowIntent::MenuOpened => {
+                self.hidden_start = false;
+                self.menu_open = true;
+                self.force_launcher = false;
+                commands.extend(self.show_and_activate());
+                self.front = FrontTarget::Launcher;
+            }
+            WindowIntent::GameEnded => {
+                self.hidden_start = false;
+                self.menu_open = false;
+                self.phase = FrontPhase::None;
+                self.attention = false;
+                self.show_source_manual = false;
+                self.force_launcher = false;
+                self.post_running.clear();
+                commands.extend(self.show_and_activate());
+                self.front = FrontTarget::Launcher;
+            }
             WindowIntent::ResumeGame => {
-                let target = self.game_order.iter().rev().copied().find(|id| {
-                    self.toplevels
-                        .get(id)
-                        .map(|t| !is_launcher_app_id(&t.app_id))
-                        .unwrap_or(false)
-                });
-                target
-                    .map(|id| vec![WindowCommand::Activate(id)])
-                    .unwrap_or_default()
+                self.hidden_start = false;
+                self.menu_open = false;
+                self.force_launcher = false;
+                let mut target = self.desired_target();
+                if self.phase == FrontPhase::None {
+                    if let Some(id) = self
+                        .game_order
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|id| self.non_launcher(*id))
+                    {
+                        target = FrontTarget::Window(id);
+                    }
+                }
+                if let FrontTarget::Window(id) = target {
+                    commands.push(WindowCommand::Activate(id));
+                }
+                self.front = target;
+            }
+            WindowIntent::ShowSource => {
+                self.hidden_start = false;
+                self.show_source_manual = true;
+                self.force_launcher = false;
+                self.apply_desired(&mut commands, true);
+            }
+            WindowIntent::LauncherFront => {
+                self.hidden_start = false;
+                self.force_launcher = true;
+                self.front = FrontTarget::Launcher;
+                match self.own {
+                    Some(id) => commands.push(WindowCommand::Activate(id)),
+                    None => {
+                        self.pending_own = true;
+                        commands.push(WindowCommand::ShowLauncher);
+                    }
+                }
             }
         }
+        commands
     }
 
     fn show_and_activate(&mut self) -> Vec<WindowCommand> {
@@ -177,18 +431,62 @@ impl WindowPolicy {
         }
     }
 
+    /// Keep the window policy aligned with the session state from every
+    /// snapshot: while a game opens (or is shown without a window) the
+    /// launcher owns the front; once the game is running only a window that
+    /// appears after that point takes it over; attention and the player's
+    /// ShowSource let the source window in front.
+    pub fn set_session(
+        &mut self,
+        phase: FrontPhase,
+        attention: bool,
+        menu_open: bool,
+    ) -> Vec<WindowCommand> {
+        let mut commands = Vec::new();
+        self.session_known = true;
+        self.hidden_start = false;
+        if attention != self.attention {
+            self.force_launcher = false;
+            self.show_source_manual = false;
+            self.attention = attention;
+        }
+        if phase != self.phase {
+            match (self.phase, phase) {
+                (FrontPhase::Opening, FrontPhase::Running) => {
+                    self.post_running.clear();
+                }
+                (_, FrontPhase::Running) => {
+                    self.post_running = self.open_non_launcher().into_iter().collect();
+                }
+                _ => {
+                    self.post_running.clear();
+                }
+            }
+            if phase != FrontPhase::Opening {
+                self.show_source_manual = false;
+            }
+            self.force_launcher = false;
+            self.phase = phase;
+        }
+        if menu_open != self.menu_open {
+            self.menu_open = menu_open;
+            if menu_open {
+                self.force_launcher = false;
+            }
+        }
+        self.apply_desired(&mut commands, false);
+        commands
+    }
+
     pub fn view(&self) -> WindowView {
         let launcher_in_front = self.own.is_some() && self.active == self.own;
-        let any_game_window = self
-            .toplevels
-            .values()
-            .any(|t| !is_launcher_app_id(&t.app_id));
-        let last_game = self.game_order.iter().rev().copied().find(|id| {
-            self.toplevels
-                .get(id)
-                .map(|t| !is_launcher_app_id(&t.app_id))
-                .unwrap_or(false)
-        });
+        let any_game_window = self.toplevels.keys().any(|id| self.own != Some(*id));
+        let last_game = self
+            .game_order
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.non_launcher(*id));
         WindowView {
             launcher_in_front,
             any_game_window,

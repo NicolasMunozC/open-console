@@ -8,11 +8,14 @@
 # $HOST_DEV, a view that only this broker keeps: the player session runs in a
 # child mount namespace where $HOST_DEV is unmounted (root-entrypoint.sh).
 #
-# The broker exposes to the console ONLY the devices of this console: event and
-# hidraw nodes whose phys (input) or HID_PHYS (hid parent) ends in
+# The broker exposes to the console ONLY this console's event nodes: evdev
+# "event" nodes whose phys (input) or HID_PHYS (hid parent) ends in
 # "@$OC_SLOT_TAG" (set by the oc-devtag.so preload in Sunshine). Each one is
 # bind-mounted onto an empty file at the same path in the container's /dev;
-# mounts propagate into the player's namespace (/dev is shared, child is slave).
+# mounts propagate into the player's namespace (/dev is shared, child may be
+# slave). Hidraw nodes are never bound: the Xbox One virtual pad needs only
+# evdev (rumble goes through the event node) and the launcher's EVIOCGRAB on
+# the event node is enough and reversible (L86).
 #
 # Stale binds: on devtmpfs (enforced at start) the kernel revokes a removed
 # node's inode (uid/gid/mode reset to 0000 root:root) before reusing its
@@ -21,7 +24,8 @@
 # path that is no longer this slot's device and removes the stale name; a
 # file already opened before the unbind stays open (bind removal does not
 # revoke open fds). A new bind is re-verified after mounting (major:minor and
-# tag) and unbound at once if the node changed.
+# tag) and unbound at once if the node changed. Old hidraw binds left in
+# shared /dev by earlier image versions are cleaned the same way.
 set -u
 HOST_DEV="${HOST_DEV:-/run/oc-host-dev}"
 TAG="@${OC_SLOT_TAG:?OC_SLOT_TAG not set}"
@@ -35,9 +39,10 @@ declare -A bound=()   # /dev path -> "major:minor"
 
 log() { printf '[broker] %s\n' "$*"; }
 
-# A previous broker run may have left binds in shared /dev (killed or crashed).
-# The restart starts with an empty map, so detach every broker-shaped bind and
-# remove the placeholder files before publishing this run's devices.
+# A previous broker run may have left binds in shared /dev (killed or crashed),
+# including hidraw binds from earlier image versions. The restart starts with
+# an empty map, so detach every broker-shaped bind and remove the placeholder
+# files before publishing this run's devices.
 cleanup_stale_binds() {
     local dst
     while IFS= read -r dst; do
@@ -66,7 +71,7 @@ hid_phys() { # $1 = sysfs device dir; prints HID_PHYS of the nearest hid ancesto
     done
 }
 
-ours() { # $1 = sysfs class entry (…/eventN or …/hidrawN)
+ours() { # $1 = sysfs input class entry (…/eventN)
     local phys=""
     [ -f "$1/device/phys" ] && phys=$(cat "$1/device/phys" 2>/dev/null)
     case "$phys" in *"$TAG") return 0 ;; esac
@@ -75,9 +80,9 @@ ours() { # $1 = sysfs class entry (…/eventN or …/hidrawN)
     return 1
 }
 
-bind_node() { # $1 = node name relative to /dev (input/event21, hidraw7), $2 = major:minor
-    local dst=/dev/$1 src=$HOST_DEV/$1 cls
-    case "$1" in input/*) cls=/sys/class/input/${1#input/} ;; *) cls=/sys/class/hidraw/$1 ;; esac
+bind_node() { # $1 = node name relative to /dev (input/event21), $2 = major:minor
+    local dst=/dev/$1 src=$HOST_DEV/$1
+    local cls=/sys/class/input/${1#input/}
     [ -c "$src" ] || return
     mkdir -p "$(dirname "$dst")"
     : > "$dst" 2>/dev/null || return
@@ -101,10 +106,11 @@ mkdir -p /dev/input
 log "watching $HOST_DEV for devices tagged '$TAG'"
 while true; do
     declare -A want=()
-    for c in /sys/class/input/event* /sys/class/hidraw/hidraw*; do
+    for c in /sys/class/input/event*; do
         [ -e "$c" ] || continue
         ours "$c" || continue
-        name=${c##*/}; case "$name" in event*) rel=input/$name ;; *) rel=$name ;; esac
+        name=${c##*/}
+        rel=input/$name
         dev=$(cat "$c/dev" 2>/dev/null) || dev=""
         # Device vanished between the tag check and this read: skip it.
         [ -n "$dev" ] || continue

@@ -656,6 +656,7 @@ async fn admin_pick(
     .await;
     ctx.daemon.spawn_library_check();
     result?;
+    ctx.daemon.spawn_prepare(console, request.profile.clone());
     Ok(Json(json!({
         "console": console,
         "profile": request.profile,
@@ -778,6 +779,8 @@ struct GameStateReportRequest {
     reason: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    attention: Option<bool>,
 }
 
 async fn slot_game_state(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, ApiError> {
@@ -813,6 +816,11 @@ async fn slot_game_state(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Val
             }
         }
         "ended" => {
+            if request.attention.is_some() {
+                return Err(ApiError::bad_request(
+                    "attention is only valid for non-ended reports",
+                ));
+            }
             let reason = match request.reason.as_deref() {
                 Some("exited") => ReportedEndReason::Exited,
                 Some("failed") => ReportedEndReason::Failed,
@@ -843,6 +851,7 @@ async fn slot_game_state(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Val
         source: request.source,
         id: request.id,
         state,
+        attention: request.attention.unwrap_or(false),
     };
     let changed = ctx
         .daemon
@@ -872,6 +881,7 @@ async fn slot_pick(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, A
     .await;
     ctx.daemon.spawn_library_check();
     result?;
+    ctx.daemon.spawn_prepare(console, request.profile.clone());
     Ok(Json(json!({"profile": request.profile, "state": "active"})))
 }
 

@@ -48,6 +48,7 @@ fn wgame(source: &str, id: &str) -> WireGameState {
         id: id.into(),
         name: Some(format!("Game {id}")),
         state: WireGamePhase::Running,
+        attention: false,
     }
 }
 
@@ -1539,18 +1540,21 @@ fn randomized_sequences_keep_invariants() {
                             id: "1".into(),
                             name: Some("G1".into()),
                             state: WireGamePhase::Opening,
+                            attention: false,
                         }),
                         3 | 4 => Some(WireGameState {
                             source: "steam".into(),
                             id: "1".into(),
                             name: Some("G1".into()),
                             state: WireGamePhase::Running,
+                            attention: false,
                         }),
                         _ => Some(WireGameState {
                             source: "steam".into(),
                             id: "2".into(),
                             name: Some("G2".into()),
                             state: WireGamePhase::Closing,
+                            attention: false,
                         }),
                     };
                     if s.session.game.is_some() && s.session.profile.is_none() {
@@ -1740,5 +1744,95 @@ fn randomized_sequences_keep_invariants() {
                 last_was_fresh,
             );
         }
+    }
+}
+
+#[test]
+fn t6f_show_source_and_chord_on_opening_game() {
+    let mut flow = start_on_games();
+    let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(1) }));
+    let token = find_api(&eff, |r| matches!(r, ApiRequest::LaunchGame { .. })).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token,
+            result: api_ok(),
+        },
+    );
+    feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_game("steam", "1", WireGamePhase::Opening),
+            fresh: false,
+        },
+    );
+    assert_eq!(flow.state().screen, Screen::OpeningGame);
+    // show_source is parsed from the page payload and only fits opening_game.
+    let action: Action = serde_json::from_str(r#"{"action":"show_source"}"#)
+        .expect("show_source action must deserialize");
+    let eff = feed(&mut flow, FlowEvent::Action(action.clone()));
+    let labels: Vec<String> = window_effects(&eff)
+        .into_iter()
+        .map(|intent| format!("{intent:?}"))
+        .collect();
+    assert_eq!(labels, vec!["ShowSource".to_string()]);
+    // The pad menu chord while the opening screen is hidden brings the
+    // launcher back to the front.
+    let eff = feed(&mut flow, FlowEvent::Input(InputEvent::Menu));
+    let labels: Vec<String> = window_effects(&eff)
+        .into_iter()
+        .map(|intent| format!("{intent:?}"))
+        .collect();
+    assert_eq!(labels, vec!["LauncherFront".to_string()]);
+    // The action is ignored on other screens.
+    feed(&mut flow, FlowEvent::Action(Action::CancelOpening));
+    feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_idle(),
+            fresh: false,
+        },
+    );
+    feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_idle(),
+            fresh: false,
+        },
+    );
+    let before = serde_json::to_value(flow.state()).unwrap();
+    let eff = feed(&mut flow, FlowEvent::Action(action));
+    assert!(eff.is_empty(), "show_source outside opening_game: {eff:?}");
+    assert_eq!(
+        serde_json::to_value(flow.state()).unwrap()["screen"],
+        before["screen"]
+    );
+}
+
+#[test]
+fn t6f_f2_menu_chord_brings_launcher_back_on_every_screen() {
+    let mut flow = Flow::new("es");
+    flow.handle(FlowEvent::Connection(ConnectionState::Ok));
+    for snapshot in [snap_idle(), {
+        let mut s = snap_idle();
+        s.session.state = "active".into();
+        s.session.profile = Some("a".into());
+        s
+    }] {
+        flow.handle(FlowEvent::Snapshot {
+            snapshot,
+            fresh: true,
+        });
+        let before = flow.state().screen;
+        let eff = feed(&mut flow, FlowEvent::Input(InputEvent::Menu));
+        let labels: Vec<String> = window_effects(&eff)
+            .into_iter()
+            .map(|intent| format!("{intent:?}"))
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["LauncherFront".to_string()],
+            "menu chord did nothing on screen {before:?}"
+        );
     }
 }

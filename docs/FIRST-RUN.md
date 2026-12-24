@@ -555,6 +555,32 @@ and the same `game` state (`opening`, `running` or `closing`). A restarted
 daemon rebuilds its state from the running container, including the game
 tracked by the console's watcher; the console is never killed with the unit.
 
+Opening a game from the launcher (T6f/T6e, real pad and real Steam):
+
+1. In the launcher choose a profile: its games appear at once while Steam
+   starts in the background. The list must not wait for Steam.
+2. Launch a game from the grid. While it opens, the launcher stays in front
+   with its opening screen (cancel/see-source remain available) even if
+   Steam's window appears behind; the launcher gives way when the game's own
+   window appears after the game is running, or when Steam asks a question
+   (then the opening screen says the game needs an answer and the source
+   window is shown; answer it with the pad, and the launcher returns), or when
+   you press «Ver qué está pasando». While the launcher is in front the pad
+   must not move Steam behind it; SELECT+START always brings the launcher
+   back. The pad must still work in the game (and rumble/HIDAPI in Proton).
+3. Do one cold opening **without touching the pad** until the game is on
+   screen, and one **touching/moving the pad** as soon as the opening screen
+   appears. Report both: did the game open by itself in the first, and did the
+   pad do anything in Steam behind the launcher in the second? With L86 the
+   pad reaches Steam and the game only through its event node (there is no
+   `/dev/hidraw*` in the console): confirm Steam sees the pad, rumble works in
+   the game, and the pad still works after closing the launcher menu over the
+   game.
+4. Cancel one opening and change profile while Steam is still starting: the
+   profile must stop cleanly and a later launch must start Steam again.
+5. Optional config switch for the real test: `[prepare] enabled = false` (or
+   `prepare = false` in one profile) turns background preparing off.
+
 Switch profile (release, then pick; the stream and Sunshine stay up):
 
 ```sh
@@ -601,9 +627,12 @@ Send back, in your own words (results, not files):
 5. Step e: `ocd console start 1` result; web UI login worked? pairing worked?
    stream video worked (and its quality/latency impression)?
 6. Step f: which game and which profile (A and B); gamepad worked in Steam and
-   in the game? sound on the client and PC desktop audio untouched? desktop
-   unaffected? daemon restart kept the stream? profile switch worked? stop
-   removed the container?
+   in the game? did the launcher stay in front while opening, did attention
+   show the source window when Steam needed an answer, did «Ver qué está
+   pasando» and SELECT+START work, and did the two cold openings (without
+   touching the pad, and touching it) both open the game? sound on the client
+   and PC desktop audio untouched? desktop unaffected? daemon restart kept the
+   stream? profile switch worked? stop removed the container?
 7. Anything that looked wrong, with the exact command and the exact message.
 
 Never send: the Sunshine web password, the pairing PIN, your LAN IP or device

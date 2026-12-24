@@ -2004,7 +2004,7 @@ write_game_cmd <<'GCMD'
 #!/bin/bash
 exec sleep 300
 GCMD
-echo 2 > "$HOME_A/.oc-test-boot-delay"
+echo 3 > "$HOME_A/.oc-test-boot-delay"
 run_ok "$C3" oc-profile launch steam 100
 assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "T6b2 cold launch not queued"
 wait_game_state "$C3" steam 100 opening 30
@@ -2784,6 +2784,258 @@ wait_game_absent "$C4" 20
 run_ok "$C4" oc-profile stop --timeout 5
 pass "probe: release/pick during a running close finishes cleanly"
 
+
+# --- T6f: prepare, opening once, attention log rules, guard expiry --------
+game_json_of() { # container; sets GAME_JSON
+    GAME_JSON=$(podman exec -u 0 "$1" oc-profile status --json 2>"$TMP/stderr") \
+        || fail "status --json failed in $1: $(cat "$TMP/stderr")"
+}
+game_attention_of() { # container; echoes yes|no
+    game_json_of "$1"
+    printf '%s' "$GAME_JSON" | python3 -c '
+import json,sys
+d=json.load(sys.stdin); g=d.get("game") or {}
+print("yes" if g.get("attention") is True else "no")
+'
+}
+wait_attention() { # container want ticks
+    local c=$1 want=$2 ticks=${3:-80} i got
+    for i in $(seq 1 "$ticks"); do
+        got=$(game_attention_of "$c")
+        [ "$got" = "$want" ] && return 0
+        sleep 0.1
+    done
+    fail "game attention did not become '$want' in $c (last '$got', json $GAME_JSON)"
+}
+
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+rm -f "$HOME_A"/.oc-test-wait-step "$HOME_A"/.oc-test-auto-steps \
+    "$HOME_A"/.oc-test-slow-step "$HOME_A"/.oc-test-update \
+    "$HOME_A"/.oc-test-window "$HOME_A"/.oc-test/wait-answered \
+    "$HOME_A"/.oc-test-boot-delay "$HOME_A"/.oc-test-steam-exit \
+    "$HOME_A"/.oc-test/f1-late-started
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile prepare steam
+assert_grep "$LAST_OUT" 'Steam is preparing' "prepare did not start the source"
+for _ in $(seq 1 40); do grep -q '^invoke -gamepadui$' "$HOME_A/fake-steam.log" && break; sleep 0.05; done
+assert_grep "$(cat "$HOME_A/fake-steam.log")" '^invoke -gamepadui$' "prepare did not start Steam without a game"
+game_state_of "$C4"
+assert_eq "$GAME_STATE" "-" "prepare created a game state"
+run_ok "$C4" oc-profile prepare steam
+assert_grep "$LAST_OUT" 'already preparing' "second prepare was not idempotent"
+run_ok "$C4" oc-profile stop --timeout 10
+pass "T6f prepare starts the source in the background without a game and is idempotent"
+
+# Game launched while the source is still preparing: exactly one URL, one
+# source start, one delivery.
+run_ok "$C4" oc-profile pick a
+: > "$HOME_A/fake-steam.log"
+rm -f "$HOME_A/.local/share/Steam/logs/console_log.txt"
+printf '1.5\n' > "$HOME_A/.oc-test-boot-delay"
+run_ok "$C4" oc-profile prepare steam
+run_ok "$C4" oc-profile launch steam 810
+assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "launch during prepare was not queued"
+rm -f "$HOME_A/.oc-test-boot-delay"
+wait_game_state "$C4" steam 810 running 120
+assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/810' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "launch during prepare delivered the game wrong number of times"
+assert_eq "$(grep -c '^invoke steam://rungameid/810$' "$HOME_A/fake-steam.log")" "1" "launch during prepare sent the URL wrong number of times"
+assert_eq "$(grep -c '^invoke -gamepadui' "$HOME_A/fake-steam.log")" "1" "launch during prepare restarted the source"
+run_ok "$C4" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "close after prepared launch outcome"
+wait_game_absent "$C4" 60
+pass "T6f game launched while the source prepares opens once, exactly once, with one source start"
+
+# Game launched with the source ready opens without a restart.
+before_gp=$(grep -c '^invoke -gamepadui' "$HOME_A/fake-steam.log")
+run_ok "$C4" oc-profile launch steam 811
+wait_game_state "$C4" steam 811 running 80
+assert_eq "$(grep -c '^invoke -gamepadui' "$HOME_A/fake-steam.log")" "$before_gp" "launch with ready source restarted Steam"
+assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/811' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "ready launch delivered wrong count"
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+pass "T6f game launched with the source ready opens without a restart"
+
+# A prepare that fails/dies leaves the profile working; a later launch starts
+# the source again.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+rm -f "$HOME_A/.oc-test-boot-delay"
+touch "$HOME_A/.oc-test-steam-exit"
+: > "$HOME_A/fake-steam.log"
+prep_rc=0
+podman exec -u 0 "$C4" oc-profile prepare steam >"$TMP/prep.out" 2>"$TMP/prep.err" || prep_rc=$?
+[ "$prep_rc" = 0 ] || [ "$prep_rc" = 4 ] || fail "prepare failure returned unexpected rc $prep_rc: $(cat "$TMP/prep.err")"
+parse_status "$C4"
+assert_eq "$S_PROFILE" "a" "failed prepare unmounted the profile"
+assert_eq "$S_RUNNING" "true" "failed prepare killed the profile session"
+rm -f "$HOME_A/.oc-test-steam-exit"
+run_ok "$C4" oc-profile launch steam 812
+wait_game_state "$C4" steam 812 running 100
+assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/812' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "launch after failed prepare did not start the source and game once"
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+pass "T6f source failing to prepare keeps the profile working and a later launch starts it again"
+
+# Leaving the profile while the source prepares stops everything cleanly.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+printf '2\n' > "$HOME_A/.oc-test-boot-delay"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile prepare steam
+run_ok "$C4" oc-profile stop --timeout 5
+parse_status "$C4"
+assert_eq "$S_PROFILE" "-" "profile still active after stop during prepare"
+assert_eq "$S_RUNNING" "false" "profile still running after stop during prepare"
+no_profile_pids "$C4" && fail "profile processes survived stop during prepare"
+rm -f "$HOME_A/.oc-test-boot-delay"
+run_ok "$C4" oc-profile pick b
+parse_status "$C4"
+assert_eq "$S_PROFILE" "b" "could not change profile after stopping a preparation"
+run_ok "$C4" oc-profile stop --timeout 5
+pass "T6f leaving or changing profile while the source prepares works cleanly"
+
+# Client update restart during prepare: a launch asked meanwhile still opens
+# once, exactly once, after the source restarts itself.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/fake-steam.log"
+rm -f "$HOME_A/.local/share/Steam/logs/console_log.txt" "$HOME_A/.oc-test/update-restarted"
+printf '0.2\n' > "$HOME_A/.oc-test-update"
+printf '1.5\n' > "$HOME_A/.oc-test-boot-delay"
+run_ok "$C4" oc-profile prepare steam
+run_ok "$C4" oc-profile launch steam 815
+assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "launch during update restart was not queued"
+rm -f "$HOME_A/.oc-test-boot-delay"
+wait_game_state "$C4" steam 815 running 120
+assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/815' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "update restart delivered the game wrong number of times"
+assert_eq "$(grep -c '^invoke steam://rungameid/815$' "$HOME_A/fake-steam.log")" "1" "update restart sent the request wrong number of times"
+assert_grep "$(cat "$HOME_A/.local/share/Steam/logs/console_log.txt")" 'Update state: restarting Steam' "update restart not modeled"
+assert_eq "$(grep -c '^invoke -gamepadui' "$HOME_A/fake-steam.log")" "2" "update restart did not replace the source process"
+[ -f "$HOME_A/.oc-test/update-restarted" ] || fail "update restart did not happen"
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+rm -f "$HOME_A/.oc-test-update"
+run_ok "$C4" oc-profile stop --timeout 10
+pass "T6f a source update restart during prepare still opens the asked game once, exactly once"
+
+# Non-Steam source without a prepare step works as before.
+run_ok "$C4" oc-profile pick a
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile prepare cmd
+assert_grep "$LAST_OUT" 'has no prepare step' "non-Steam source prepare was not a no-op"
+assert_not_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -gamepadui' "non-Steam prepare started Steam"
+run_ok "$C4" oc-profile stop --timeout 5
+pass "T6f non-Steam source without a prepare step works as before"
+
+# Waiting step raises attention (reported to ocd) and answer clears it.
+run_ok "$C4" oc-profile pick a
+: > "$GAME_API4_LOG"
+echo ShowEula > "$HOME_A/.oc-test-wait-step"
+rm -f "$HOME_A/.oc-test/wait-answered"
+run_ok "$C4" oc-profile launch steam 820
+wait_game_state "$C4" steam 820 opening 60
+wait_attention "$C4" yes 100
+game_state_of "$C4"
+assert_eq "$GAME_STATE" "opening" "waiting step already started the game"
+assert_grep "$(cat "$GAME_API4_LOG")" '"state":"opening","source":"steam","id":"820","attention":true' "watcher did not report attention"
+: > "$HOME_A/.oc-test/wait-answered"
+wait_game_state "$C4" steam 820 running 100
+wait_attention "$C4" no 40
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+rm -f "$HOME_A/.oc-test-wait-step" "$HOME_A/.oc-test/wait-answered"
+pass "T6f a waiting Steam step raises attention and the answer clears it"
+
+# Fast automatic waiting steps and a long time-only step never raise attention.
+: > "$GAME_API4_LOG"
+touch "$HOME_A/.oc-test-auto-steps"
+printf '2.0\n' > "$HOME_A/.oc-test-slow-step"
+run_ok "$C4" oc-profile launch steam 821
+for _ in $(seq 1 80); do
+    grep -q 'AppID 821.*ProcessingShaderCache' "$HOME_A/.local/share/Steam/logs/console_log.txt" && break
+    sleep 0.05
+done
+sleep 0.8
+game_json_of "$C4"
+state=$(printf '%s' "$GAME_JSON" | python3 -c 'import json,sys; g=json.load(sys.stdin).get("game") or {}; print(g.get("state","-"), g.get("attention",False))')
+[ "$state" = "opening False" ] || fail "time-only/fast steps raised attention or ended opening: $state"
+wait_game_state "$C4" steam 821 running 80
+assert_not_grep "$(cat "$GAME_API4_LOG")" '"id":"821","attention":true' "attention was reported for time-only/fast steps"
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+rm -f "$HOME_A/.oc-test-auto-steps" "$HOME_A/.oc-test-slow-step"
+pass "T6f Steam time-only and automatic waiting steps never raise attention"
+
+# F1: the guard of a cancelled opening expires (test hook shortens 5 min).
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+podman exec -u 0 "$C4" sh -c 'echo 300 > /run/oc-ctl/test-guard-ttl-ms'
+write_game_cmd <<'GCMD'
+#!/bin/bash
+echo started >> "$HOME/.oc-test/f1-late-started"
+exec -a oc-test-f1-late sleep 300
+GCMD
+printf '3\n' > "$HOME_A/.oc-test-boot-delay"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 830
+rm -f "$HOME_A/.oc-test-boot-delay"
+wait_game_state "$C4" steam 830 opening 40
+run_ok "$C4" oc-profile close-game --timeout 1
+assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "F1 cancel outcome"
+sleep 0.8
+for _ in $(seq 1 120); do [ -f "$HOME_A/.oc-test/f1-late-started" ] && break; sleep 0.05; done
+[ -f "$HOME_A/.oc-test/f1-late-started" ] || fail "F1: late start never appeared"
+sleep 0.5
+if ! podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[o]c-test-f1-late"'; then
+    fail "F1: expired guard still closed the late game"
+fi
+game_state_of "$C4"
+assert_eq "$GAME_STATE" "-" "F1: late game after guard expiry was tracked as game"
+run_ok "$C4" oc-profile stop --timeout 5
+podman exec -u 0 "$C4" sh -c 'rm -f /run/oc-ctl/test-guard-ttl-ms'
+pass "T6f F1: guard of a cancelled opening expires after its ttl"
+
+# F1: any other game running ends the guard at once.
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+printf '3\n' > "$HOME_A/.oc-test-boot-delay"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 831
+rm -f "$HOME_A/.oc-test-boot-delay"
+wait_game_state "$C4" steam 831 opening 40
+run_ok "$C4" oc-profile close-game --timeout 1
+assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "F1 second cancel outcome"
+podman exec -u 0 "$C4" test -f /run/oc-ctl/game-guard || fail "F1: guard file missing after cancel"
+podman exec -u 0 "$C4" sh -c '
+    printf "t6fguard launch steam 832 tree 0 - -\n" > /run/oc-ctl/game-request.tmp
+    chmod 0600 /run/oc-ctl/game-request.tmp
+    mv -f /run/oc-ctl/game-request.tmp /run/oc-ctl/game-request
+    for _ in $(seq 1 50); do
+        if [ -f /run/oc-ctl/game-ack ] && grep -q "^t6fguard " /run/oc-ctl/game-ack; then exit 0; fi
+        sleep 0.1
+    done
+    exit 1'
+podman exec -u 0 "$C4" test ! -e /run/oc-ctl/game-guard || fail "F1: another game did not clear the guard"
+podman exec -u 0 "$C4" sh -c '
+    printf "t6fclear clear - - - 0 - -\n" > /run/oc-ctl/game-request.tmp
+    chmod 0600 /run/oc-ctl/game-request.tmp
+    mv -f /run/oc-ctl/game-request.tmp /run/oc-ctl/game-request
+    sleep 0.3'
+run_ok "$C4" oc-profile stop --timeout 5
+pass "T6f F1: any other game running ends the cancelled opening guard"
+
 kill "$GAME_API4_PID" 2>/dev/null || true
 wait "$GAME_API4_PID" 2>/dev/null || true
 
@@ -2965,7 +3217,7 @@ E2E_API_PID=$!
 EXTRA_PIDS+=("$E2E_API_PID")
 for _ in $(seq 1 80); do [ -S "$E2E_API_DIR/ocd.sock" ] && [ -S "$E2E_CTL" ] && break; sleep 0.05; done
 [ -S "$E2E_API_DIR/ocd.sock" ] || fail "fake slot API did not create its socket"
-podman build -q -t "$E2E_IMAGE" -f "$DIR/test/E2E.Containerfile" "$DIR" >/dev/null
+podman build -q --build-arg "PRODUCT_IMAGE=$PRODUCT_IMAGE" -t "$E2E_IMAGE" -f "$DIR/test/E2E.Containerfile" "$DIR" >/dev/null
 
 E2E_C="${PREFIX}-e2e"
 CONTAINERS+=("$E2E_C")
@@ -3313,6 +3565,204 @@ pad_key "$E2E_C" /dev/input/event90 305
 wait_state 'screen=profiles connection=ok profile=- game=-' 80
 api_set fail_profile null
 pass "T6d API pick failure shows the error screen at both sizes and dismiss returns to profiles"
+
+
+# --- T6f: opening like a console (attention, source view, front ownership) ---
+spawn_pad_reader() { # container profile
+    local c=$1 prof=$2
+    podman exec -d -u 0 "$c" sh -c "exec nsenter --mount=/run/oc-ctl/profile.mnt --pid=/run/oc-ctl/profile.pidns -- setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- env -i HOME=/home/player USER=player LOGNAME=player PATH=/usr/local/bin:/usr/bin:/bin python3 -c '
+import os,time,sys
+p=\"/dev/input/event90\"; log=\"/home/player/pad-recv.log\"
+open(log,\"w\").close(); off=os.path.getsize(p)
+end=time.time()+60
+while time.time()<end:
+    f=open(p,\"rb\")
+    try:
+        sz=os.path.getsize(p)
+        if sz>off:
+            f.seek(off); d=f.read(sz-off)
+            if d:
+                open(log,\"ab\").write(d); off=sz
+    finally:
+        f.close()
+    time.sleep(0.02)
+'" >/dev/null
+}
+
+# Choose profile a and land on its games (source window must not bury us).
+pad_key "$E2E_C" /dev/input/event90 304
+wait_state 'screen=games connection=ok profile=a game=-' 80
+run_ok "$E2E_C" oc-profile pick a
+spawn_testwin "$E2E_C" a "Steam" Steam t6f-games-src
+sleep 0.5
+assert_grep "$(last_focus)" 'focused=true label=main' "source window buried the launcher on the games screen"
+wait_focus true 40
+kill_testwin "$E2E_C" TERM
+sleep 0.3
+
+# Launch a game; Steam's source window appears while opening: launcher keeps
+# the front and its opening screen offers the source view.
+api_set running_delay 20
+pad_key "$E2E_C" /dev/input/event90 304
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 60
+spawn_testwin "$E2E_C" a "Steam" Steam t6f-opening-src
+sleep 0.5
+wait_focus true 40
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 10
+assert_grep "$(cat "$E2E_PROFILES/a/home/t6f-opening-src.log")" 'event=shown title=Steam app_id=Steam' "source window did not appear while opening"
+pass "T6f launcher keeps the front on games and while a game opens even when the source window appears"
+
+# Attention: the source window comes to the front with the pad working there,
+# and the launcher returns when the answer arrives.
+spawn_pad_reader "$E2E_C" a
+sleep 0.3
+IN_BEFORE=$(grep -c 'input:' "$E2E_LOG" || true)
+api_ctl "$E2E_CTL" '{"cmd":"attention","value":true}' >/dev/null
+wait_focus false 40
+pad_key "$E2E_C" /dev/input/event90 304
+for _ in $(seq 1 40); do [ -s "$E2E_PROFILES/a/home/pad-recv.log" ] && break; sleep 0.05; done
+[ -s "$E2E_PROFILES/a/home/pad-recv.log" ] || fail "source window did not receive the pad while attention was pending"
+assert_eq "$(grep -c 'input:' "$E2E_LOG" || true)" "$IN_BEFORE" "launcher received pad input while behind the source window"
+api_ctl "$E2E_CTL" '{"cmd":"attention","value":false}' >/dev/null
+wait_focus true 40
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 10
+pass "T6f attention shows the source window with the pad working there and the launcher returns afterwards"
+
+# Ver qué está pasando (pad: derecha + A) and the chord comes back.
+pad_hat "$E2E_C" /dev/input/event90 16 1
+pad_key "$E2E_C" /dev/input/event90 304
+wait_log_count "$E2E_LOG" 'page: action ShowSource' 1 40
+wait_focus false 40
+pad_chord "$E2E_C" /dev/input/event90
+wait_focus true 40
+pass "T6f Ver qué está pasando shows the source and SELECT+START brings the launcher back"
+
+# Game becomes running while the old source window is still open: the
+# launcher keeps the front until a window appears AFTER running.
+api_ctl "$E2E_CTL" '{"cmd":"game_state","state":"running"}' >/dev/null
+wait_state 'screen=playing connection=ok profile=a game=running' 60
+sleep 0.5
+wait_focus true 40
+spawn_testwin "$E2E_C" a "Juego" steam_app_100 t6f-game-win
+wait_focus false 50
+assert_eq "$(last_state | grep -o 'screen=playing')" "screen=playing" "launcher left playing when the game window appeared"
+pass "T6f game window appearing after running takes the front and the launcher gives way"
+
+# End the game and leave a source window behind; restart the launcher over
+# it on the games screen and make sure it still owns the front.
+kill_testwin "$E2E_C" TERM
+api_ctl "$E2E_CTL" '{"cmd":"end_game","reason":"exited"}' >/dev/null
+wait_state 'screen=games connection=ok profile=a game=-' 80
+wait_focus true 40
+sleep 0.3
+spawn_testwin "$E2E_C" a "Steam" Steam t6f-leftover-src
+sleep 0.4
+wait_focus true 40
+OLD=$(launcher_pid "$E2E_C")
+RDY=$(grep -c 'page: ready' "$E2E_LOG")
+pad_reset "$E2E_C" /dev/input/event90
+session_run "$E2E_C" sh -c "kill -9 $OLD"
+wait_launcher_new "$OLD" "$RDY"
+wait_state 'screen=games connection=ok profile=a game=-' 80
+wait_focus true 40
+pass "T6f launcher restarted over a leftover source window returns front on the games screen"
+kill_testwin "$E2E_C" TERM
+sleep 0.3
+pad_key "$E2E_C" /dev/input/event90 305
+wait_state 'screen=profiles connection=ok profile=- game=-' 80
+
+
+# --- T6f (L86): broker exposes only this console's event nodes -------------
+BPROF="$TMP/broker-profiles"
+BROKER_HOSTDEV="$TMP/broker-hostdev"
+BSTATE="$TMP/broker-state"
+mkdir -p "$BPROF/a/home" "$BPROF/a/lib-upper" "$BPROF/a/lib-work" \
+    "$BROKER_HOSTDEV/input" "$BSTATE"
+: > "$BPROF/a/.steamapps-v2"
+: > "$BROKER_HOSTDEV/input/event90"
+: > "$BROKER_HOSTDEV/input/event91"
+: > "$BROKER_HOSTDEV/hidraw7"
+BK="${PREFIX}-broker"
+CONTAINERS+=("$BK")
+podman run -d --name "$BK" \
+    --userns=keep-id --user 0 --security-opt no-new-privileges \
+    --cap-add SYS_ADMIN --init --network=none \
+    -e OC_CONSOLE=5 -e OC_PORT=29489 -e OC_NAME="Broker 5" \
+    -e OC_SLOT_TAG=oc-console-5 -e OC_SLOT_GID=2015 \
+    -v "$BSTATE:/var/lib/oc-slot" \
+    -v "$BPROF:/run/oc-profiles" \
+    -v "$LIB:/run/oc-library:ro" \
+    -v "$BROKER_HOSTDEV:/run/oc-host-dev" \
+    --entrypoint /bin/bash "$TEST_IMAGE" -c '
+        set -eu
+        mount -t tmpfs tmpfs /sys
+        mkdir -p /sys/class/input/event90/device /sys/class/input/event91/device \
+            /sys/class/hidraw/hidraw7/device /usr/local/sbin /dev/input
+        printf "1:3\n" > /sys/class/input/event90/dev
+        printf "f/input@oc-console-5\n" > /sys/class/input/event90/device/phys
+        printf "FakeEvent\n" > /sys/class/input/event90/device/name
+        printf "1:3\n" > /sys/class/input/event91/dev
+        printf "f/input@oc-console-5\n" > /sys/class/input/event91/device/phys
+        printf "FakeEvent2\n" > /sys/class/input/event91/device/name
+        printf "1:3\n" > /sys/class/hidraw/hidraw7/dev
+        printf "f/hid@oc-console-5\n" > /sys/class/hidraw/hidraw7/device/phys
+        printf "FakeHid\n" > /sys/class/hidraw/hidraw7/device/name
+        printf "#!/bin/sh\necho devtmpfs\n" > /usr/local/sbin/findmnt
+        chmod 0755 /usr/local/sbin/findmnt
+        mount --bind /dev/null /run/oc-host-dev/input/event90
+        mount --bind /dev/null /run/oc-host-dev/input/event91
+        mount --bind /dev/null /run/oc-host-dev/hidraw7
+        # Leftover hidraw bind from a previous image version must be cleaned.
+        : > /dev/hidraw7
+        mount --bind /dev/null /dev/hidraw7
+        exec /usr/local/bin/oc-slot-root
+    ' >/dev/null
+wait_session "$BK"
+for _ in $(seq 1 100); do
+    broker_log=$(podman exec -u 0 "$BK" cat /run/oc-ctl/broker.log 2>/dev/null || true)
+    printf '%s\n' "$broker_log" | grep -qF '+ /dev/input/event90 (1:3) FakeEvent' && break
+    sleep 0.1
+done
+broker_log=$(podman exec -u 0 "$BK" cat /run/oc-ctl/broker.log 2>/dev/null || true)
+assert_grep "$broker_log" '^\[broker\] \+ /dev/input/event90 \(1:3\) FakeEvent$' "broker did not bind the tagged event node"
+assert_grep "$broker_log" '^\[broker\] \+ /dev/input/event91 \(1:3\) FakeEvent2$' "broker did not bind the second event node"
+assert_grep "$broker_log" '^\[broker\] - stale /dev/hidraw7$' "broker did not clean the stale hidraw bind"
+assert_not_grep "$broker_log" '\[broker\] \+ /dev/hidraw' "broker bound a hidraw node"
+# Hot-plugged hidraw stays excluded too.
+podman exec -u 0 "$BK" sh -c '
+    mkdir -p /sys/class/hidraw/hidraw8/device
+    printf "1:3\n" > /sys/class/hidraw/hidraw8/dev
+    printf "f/hid@oc-console-5\n" > /sys/class/hidraw/hidraw8/device/phys
+    printf "FakeHid2\n" > /sys/class/hidraw/hidraw8/device/name'
+sleep 0.5
+broker_log=$(podman exec -u 0 "$BK" cat /run/oc-ctl/broker.log 2>/dev/null || true)
+assert_not_grep "$broker_log" '\[broker\] \+ /dev/hidraw' "broker bound a hot-plugged hidraw node"
+run_ok "$BK" test -c /dev/input/event90
+if podman exec -u 0 "$BK" test -e /dev/hidraw7; then fail "hidraw7 is present in the container"; fi
+if podman exec -u 0 "$BK" test -e /dev/hidraw8; then fail "hidraw8 is present in the container"; fi
+# Container capabilities are the pre-T6f ones (SYS_ADMIN only, no SYS_PTRACE).
+caps=$(podman exec -u 0 "$BK" sh -c 'awk "/^CapBnd:/{print \$2}" /proc/self/status' | tr -d '\r\n')
+assert_eq "$caps" "00000000802405fb" "container CapBnd changed from the pre-T6f value"
+# No profile process can open a hidraw node; event nodes are visible.
+run_ok "$BK" oc-profile pick a
+prof_run_broker() { # container sh-script
+    podman exec -u 0 "$1" nsenter --mount=/run/oc-ctl/profile.mnt --pid=/run/oc-ctl/profile.pidns -- \
+        setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all \
+        --bounding-set=-all --no-new-privs -- sh -c "$2"
+}
+prof_out=$(prof_run_broker "$BK" '
+    test -c /dev/input/event90 && echo event90=char
+    test -c /dev/input/event91 && echo event91=char
+    if ls /dev/hidraw* >/dev/null 2>&1; then echo hidraw_nodes_present; fi
+    if cat /dev/hidraw7 >/dev/null 2>&1; then echo hidraw7_readable; else echo hidraw7_denied; fi
+    if cat /dev/hidraw8 >/dev/null 2>&1; then echo hidraw8_readable; else echo hidraw8_denied; fi
+' 2>&1 || true)
+assert_grep "$prof_out" '^event90=char$' "profile does not see event90"
+assert_grep "$prof_out" '^event91=char$' "profile does not see event91"
+assert_grep "$prof_out" '^hidraw7_denied$' "profile could open hidraw7"
+assert_grep "$prof_out" '^hidraw8_denied$' "profile could open hidraw8"
+assert_not_grep "$prof_out" 'hidraw_nodes_present' "profile sees hidden hidraw nodes"
+pass "T6f L86: broker binds only event nodes (never hidraw), clears stale hidraw binds, keeps pre-T6f caps, and profiles cannot open hidraw"
 
 # SIGTERM: launcher exits cleanly and releases the pad; supervisor restarts it.
 OLD=$(launcher_pid "$E2E_C")

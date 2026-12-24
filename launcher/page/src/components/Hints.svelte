@@ -57,6 +57,15 @@
 {:else if screen === 'opening_game'}
   <footer class="hints" aria-label={strings.hints.region} data-hints>
     <span class="hint">
+      <span class="glyph key" aria-hidden="true">←</span>
+      <span class="glyph key" aria-hidden="true">→</span>
+      <span>{strings.hints.switch}</span>
+    </span>
+    <span class="hint">
+      <span class="glyph a" aria-hidden="true">A</span>
+      <span>{strings.hints.choose}</span>
+    </span>
+    <span class="hint">
       <span class="glyph b" aria-hidden="true">B</span>
       <span>{strings.hints.backToGames}</span>
     </span>

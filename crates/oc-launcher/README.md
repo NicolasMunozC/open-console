@@ -89,7 +89,7 @@ let image = images.load("oc-image://...").await?; // LoadedImage { bytes: Arc<[u
     "developer": "TT Games",
     "images": {"cover":"oc-image://...","wide":"oc-image://..."}
   }],
-  "game": {"key":"g:...","name":"LEGO Worlds","state":"running"},
+  "game": {"key":"g:...","name":"LEGO Worlds","state":"opening","attention":true},
   "error": {"code":"profile_in_use","retry":true},
   "pad": {"connected": true}
 }
@@ -99,7 +99,11 @@ let image = images.load("oc-image://...").await?; // LoadedImage { bytes: Arc<[u
 `opening_game`, `playing`, `menu`, `closing_game`, `closing_profile`, `error`.
 `connection` is `ok` or `reconnecting`. Profile status is `free`, `in_use`
 (with optional `where`) or `unavailable`. `game.state` is `opening`,
-`running` or `closing`. `key` and image values are opaque strings: raw
+`running` or `closing`; `game.attention: true` is additive and present only
+while the source needs an answer from the player (for Steam, a launch-log
+step waiting for the user that was not answered at once). `show_source()` is
+an additive page action valid on `opening_game`; the pad `menu` chord on
+`opening_game` raises the launcher again (`LauncherFront`). `key` and image values are opaque strings: raw
 source/id text from the slot is never put into keys or paths; ids are encoded
 and lengths bounded.
 
@@ -131,8 +135,12 @@ text. Effects are API calls, games/details fetches and window intents.
   `games`, `opening_game`, `playing` or `closing_game` derived from the
   snapshot (menu is never restored; a running game shows `playing`).
 - Pick: `profiles` → `opening_profile` → `games`. A fresh snapshot with an
-  active profile goes directly to `games`; a failed pick shows `error`.
+  active profile goes directly to `games`; a failed pick shows `error`. The
+  launcher never waits for the source to prepare; games appear at once.
 - Launch: `games` → `opening_game` → `playing` (snapshot `opening`/`running`).
+  `show_source()` on `opening_game` emits `WindowIntent::ShowSource`; the
+  `menu` chord on `opening_game` (and on every other non-playing screen too)
+  emits `WindowIntent::LauncherFront`.
   `cancel_opening()` before launch answers remembers the cancel and sends
   `close-game` only after the launch result (ocd allows one operation per
   console); racing cancels end in `games` without a stuck waiting screen.
@@ -199,23 +207,40 @@ text. Effects are API calls, games/details fetches and window intents.
   suppressed until released/neutral; no action is taken on that stale press.
 - Input reaches the page only while the launcher is in front; the menu chord
   also reaches the flow while a game is in front.
-- `EVIOCGRAB` is applied only while the launcher is in front **and** a game is
-  open, released when focus returns to the game, when the game ends, on pad
-  disappearance and on shutdown/exit; process death closes the fds and the
-  kernel releases the grab. Real kernel exclusivity is checked in T6e.
+- `EVIOCGRAB` is applied to every event node whenever the launcher is in front
+  (also with no game open and with a source left behind), released when it
+  gives way (source answer, source view or game window), on pad disappearance
+  and on shutdown; a crash closes the fds and the kernel releases the grab.
+  A pad that appears while the launcher is in front is scanned, grabbed before
+  its events are read, and starts with no held keys.
+- Hand-off without stuck keys: the kernel delivers grabbed events only to the
+  grab client and does not synthesize releases for other readers. The hub
+  therefore waits until every button and axis is neutral before taking the
+  grab (so a key the game saw pressed is released before the grab starts) and
+  before releasing it (so a key pressed during the grab is released before the
+  game reads again). Inputs are not forwarded to the launcher while it is in
+  front but still waiting for neutral, and are not forwarded to the page while
+  behind. The image broker exposes only event nodes; hidraw is never mounted
+  into the console (L86), so Steam and games use the event node and rumble
+  through evdev. Real kernel exclusivity and key transition behaviour are
+  checked in T6e.
 - `pad.connected` is true while at least one pad is open.
 
 ## Windows
 
-- `WindowPolicy` is pure. Only an exact app_id `open-console-launcher`
-  identifies the launcher; every other toplevel is a game/source window
+- `WindowPolicy` is pure. Only the first toplevel whose exact app_id is
+  `open-console-launcher` is ours; a later window claiming the same app_id is
+  an ordinary window, and every other toplevel is a game/source window
   regardless of its class or steam-like name.
-- `Start` brings the launcher up only when no other toplevel exists; after a
-  restart with a game or source window present the launcher stays hidden.
-  `MenuOpened` and `GameEnded` show/activate the launcher (over leftover
-  source windows); `ResumeGame` activates the last activated non-launcher
-  window still open. Window activation while `opening_game` is never fought:
-  source/game windows may take the front freely.
+- `Start` brings the launcher up only when no other toplevel exists, unless
+  the session snapshot already said no game is running (a leftover source
+  window on games/profiles never buries the launcher, including after a
+  restart). While a game opens the launcher keeps the front even when the
+  source window appears; it gives way only to a window that appears after the
+  game is running, when the source needs an answer (`attention`) or when the
+  player asks (`ShowSource`); `LauncherFront` brings it back. `MenuOpened` and
+  `GameEnded` show/activate the launcher over leftover source windows;
+  `ResumeGame` activates the last activated non-launcher window still open.
 - `wayland.rs` only relays `zwlr_foreign_toplevel_manager_v1` v3
   (`app_id`, `state`, `done`, `closed`) and calls `activate(seat)`. The
   protocol thread uses a self-pipe so activation requests do not wait for the

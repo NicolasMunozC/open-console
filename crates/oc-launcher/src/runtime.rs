@@ -8,7 +8,7 @@ use crate::image::ImageLoader;
 use crate::pad::{GrabError, OpenError, PadBackend, PadHub, PadHubEvent, ReadError};
 use crate::state::*;
 use crate::wayland::{spawn_wayland, WaylandHandle};
-use crate::windows::{WindowCommand, WindowEvent, WindowIntent, WindowPolicy};
+use crate::windows::{FrontPhase, WindowCommand, WindowEvent, WindowIntent, WindowPolicy};
 use crate::wire::{ApiFailure, ServerEvent, WireGameDetail, DEFAULT_SOCKET_PATH};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -163,14 +163,12 @@ impl Launcher {
         let (details_tx, details_rx) = mpsc::unbounded_channel();
 
         let window_enabled = config.window.enabled;
-        let pad_front = Arc::new(AtomicBool::new(!window_enabled));
-        let pad_game_open = Arc::new(AtomicBool::new(false));
+        let pad_front = Arc::new(AtomicBool::new(true));
         let pad_stop = Arc::new(AtomicBool::new(false));
 
         let pad_thread = spawn_pad_thread(
             hub,
             pad_front.clone(),
-            pad_game_open.clone(),
             pad_stop.clone(),
             internal_tx.clone(),
         );
@@ -213,7 +211,6 @@ impl Launcher {
             details_tx,
             wayland,
             pad_front,
-            pad_game_open,
             pad_stop: pad_stop.clone(),
             show_tx,
             pad_thread: Some(pad_thread),
@@ -303,7 +300,6 @@ struct Actor {
     details_tx: mpsc::UnboundedSender<DetailMsg>,
     wayland: Option<WaylandHandle>,
     pad_front: Arc<AtomicBool>,
-    pad_game_open: Arc<AtomicBool>,
     pad_stop: Arc<AtomicBool>,
     show_tx: watch::Sender<bool>,
     pad_thread: Option<std::thread::JoinHandle<()>>,
@@ -332,7 +328,6 @@ impl Actor {
     async fn cleanup(&mut self) {
         self.pad_stop.store(true, Ordering::SeqCst);
         self.pad_front.store(false, Ordering::SeqCst);
-        self.pad_game_open.store(false, Ordering::SeqCst);
         self.tasks.abort_all();
         if let Some(join) = self.pad_thread.take() {
             let _ = tokio::task::spawn_blocking(move || {
@@ -359,7 +354,7 @@ impl Actor {
 
     fn effective_front(&self) -> bool {
         if self.window_enabled {
-            self.policy.view().launcher_in_front
+            self.policy.launcher_should_be_front()
         } else {
             true
         }
@@ -373,6 +368,7 @@ impl Actor {
         }
         let effects = self.flow.handle(event);
         self.process_effects(effects);
+        self.sync_window_session();
         self.publish();
     }
 
@@ -441,6 +437,31 @@ impl Actor {
         self.update_pad_flags();
     }
 
+    fn sync_window_session(&mut self) {
+        if !self.window_enabled {
+            return;
+        }
+        let state = self.flow.state();
+        if state.screen == Screen::Loading {
+            return;
+        }
+        let phase = match state.screen {
+            Screen::OpeningGame => FrontPhase::Opening,
+            Screen::Playing | Screen::Menu => FrontPhase::Running,
+            Screen::ClosingGame => FrontPhase::Closing,
+            _ => FrontPhase::None,
+        };
+        let attention = state
+            .game
+            .as_ref()
+            .map(|game| game.attention)
+            .unwrap_or(false);
+        let menu_open = state.screen == Screen::Menu;
+        let commands = self.policy.set_session(phase, attention, menu_open);
+        self.apply_window_commands(commands);
+        self.update_pad_flags();
+    }
+
     fn apply_window_commands(&mut self, commands: Vec<WindowCommand>) {
         for command in commands {
             match &command {
@@ -471,8 +492,6 @@ impl Actor {
     fn update_pad_flags(&self) {
         self.pad_front
             .store(self.effective_front(), Ordering::SeqCst);
-        self.pad_game_open
-            .store(self.flow.has_open_game(), Ordering::SeqCst);
     }
 
     fn publish(&mut self) {
@@ -664,7 +683,6 @@ async fn run_details_scheduler(
 fn spawn_pad_thread<B: PadBackend + Send + 'static>(
     mut hub: PadHub<B>,
     front: Arc<AtomicBool>,
-    game_open: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<ActorMsg>,
 ) -> std::thread::JoinHandle<()> {
@@ -674,7 +692,6 @@ fn spawn_pad_thread<B: PadBackend + Send + 'static>(
             let start = Instant::now();
             while !stop.load(Ordering::SeqCst) {
                 hub.set_front(front.load(Ordering::SeqCst));
-                hub.set_game_open(game_open.load(Ordering::SeqCst));
                 let now_ms = start.elapsed().as_millis() as u64;
                 for event in hub.poll(now_ms) {
                     let msg = match event {
