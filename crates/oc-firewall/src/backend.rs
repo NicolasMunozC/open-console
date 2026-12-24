@@ -31,6 +31,10 @@ pub enum Backend {
     Ufw(UfwBackend),
     UfwInactive(UfwBackend),
     Firewalld(FirewalldBackend),
+    FirewalldAndUfw {
+        ufw: UfwBackend,
+        firewalld: FirewalldBackend,
+    },
     FirewalldStopped,
     Unmanaged(RawKind),
     None,
@@ -291,29 +295,35 @@ fn detect_backend_for(close: bool) -> Result<Backend, String> {
             tool: ufw_path.expect("ufw active implies path"),
         })),
         (ServiceState::Inactive, ServiceState::Active) => {
-            Ok(Backend::Firewalld(FirewalldBackend {
+            let firewalld = FirewalldBackend {
                 tool: firewalld_path.expect("firewalld active implies path"),
-            }))
+            };
+            if close {
+                if let Some(ufw) = ufw_path {
+                    return Ok(Backend::FirewalldAndUfw {
+                        ufw: UfwBackend { tool: ufw },
+                        firewalld,
+                    });
+                }
+            }
+            Ok(Backend::Firewalld(firewalld))
         }
         (ServiceState::Inactive, ServiceState::Inactive) => {
-            let raw = detect_raw()?;
-            if close && matches!(raw, Backend::None) {
-                if let (Some(ufw), Some(firewalld)) = (&ufw_path, &firewalld_path) {
-                    if firewalld_offline_has_our_rules(firewalld) {
-                        return Ok(Backend::FirewalldStopped);
-                    }
-                    return Ok(Backend::UfwInactive(UfwBackend {
-                        tool: ufw.clone(),
-                    }));
-                }
+            if close {
                 if let Some(path) = ufw_path {
+                    if let Some(firewalld) = &firewalld_path {
+                        if firewalld_offline_has_our_rules(firewalld) {
+                            return Ok(Backend::FirewalldStopped);
+                        }
+                    }
                     return Ok(Backend::UfwInactive(UfwBackend { tool: path }));
                 }
                 if firewalld_path.is_some() {
                     return Ok(Backend::FirewalldStopped);
                 }
+                return detect_raw();
             }
-            Ok(raw)
+            detect_raw()
         }
     }
 }

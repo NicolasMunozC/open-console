@@ -42,9 +42,8 @@ enum UfwSource {
 impl UfwSource {
     fn covers(self, inner: Subnet) -> bool {
         match self {
-            UfwSource::Any => true,
             UfwSource::Subnet(outer) => subnet_covers(outer, inner),
-            UfwSource::OtherV6 | UfwSource::Unknown => false,
+            UfwSource::Any | UfwSource::OtherV6 | UfwSource::Unknown => false,
         }
     }
 
@@ -113,7 +112,6 @@ struct UfwRule {
     ports: PortSpec,
     proto: ProtoSpec,
     tag: Option<String>,
-    interface: Option<String>,
     restricted: bool,
     raw: String,
 }
@@ -126,7 +124,6 @@ impl UfwRule {
             ports: PortSpec::Unknown,
             proto: ProtoSpec::Unknown,
             tag: None,
-            interface: None,
             restricted: true,
             raw: raw.to_string(),
         }
@@ -332,14 +329,14 @@ fn parse_rule_line(line: &str) -> UfwRule {
     let mut ports = PortSpec::Any;
     let mut proto = ProtoSpec::Any;
     let mut tag = None;
-    let mut interface = None;
+    let mut has_interface = false;
     // 0 = none, 1 = source side, 2 = destination side, 3 = short target.
     let mut side = 0u8;
     while i < tokens.len() {
         match tokens[i].as_str() {
             "in" | "out" => {
                 if tokens.get(i + 1).map(String::as_str) == Some("on") && i + 2 < tokens.len() {
-                    interface = Some(tokens[i + 2].clone());
+                    has_interface = true;
                     restricted = true;
                     i += 3;
                 } else {
@@ -348,11 +345,12 @@ fn parse_rule_line(line: &str) -> UfwRule {
                 }
             }
             "on" if i + 1 < tokens.len() => {
-                interface = Some(tokens[i + 1].clone());
+                has_interface = true;
                 restricted = true;
                 i += 2;
             }
             "on" => {
+                has_interface = true;
                 restricted = true;
                 i += 1;
             }
@@ -412,7 +410,7 @@ fn parse_rule_line(line: &str) -> UfwRule {
                 i += 2;
             }
             _ => {
-                if side == 0 && interface.is_none() {
+                if side == 0 && !has_interface {
                     side = 3;
                     parse_port_token(&tokens[i], &mut ports, &mut proto);
                 } else {
@@ -428,7 +426,6 @@ fn parse_rule_line(line: &str) -> UfwRule {
         ports,
         proto,
         tag,
-        interface,
         restricted,
         raw,
     }
@@ -502,12 +499,6 @@ fn ours_in(rules: &[UfwRule], console: u32, rule_tag: &str) -> BTreeSet<RuleKey>
         .collect()
 }
 
-fn has_foreign_tag(rules: &[UfwRule], console: u32, rule_tag: &str) -> bool {
-    rules.iter().any(|rule| {
-        rule.tag.as_deref() == Some(rule_tag) && is_ours(rule, console, rule_tag).is_none()
-    })
-}
-
 #[derive(Default)]
 struct KeyEval {
     conflict: Option<String>,
@@ -531,34 +522,6 @@ impl KeyEval {
     }
 }
 
-fn tagged_restricted_conflict(
-    rule: &UfwRule,
-    rule_tag: &str,
-    subnet: Subnet,
-    port: u16,
-    proto: Proto,
-) -> Option<String> {
-    if rule.tag.as_deref() != Some(rule_tag)
-        || rule.action != UfwAction::Allow
-        || !rule.restricted
-        || !rule.source.overlaps(subnet)
-        || !rule.ports.may_match(port)
-        || !rule.proto.may_match(proto)
-    {
-        return None;
-    }
-    Some(match rule.interface.as_deref() {
-        Some(iface) => format!(
-            "conflict with a user rule (tagged rule only applies to interface '{iface}'): {}",
-            rule.raw
-        ),
-        None => format!(
-            "conflict with a user rule (tagged restricted rule): {}",
-            rule.raw
-        ),
-    })
-}
-
 fn evaluate_key(rules: &[UfwRule], console: u32, rule_tag: &str, key: &RuleKey) -> KeyEval {
     let Some(subnet) = Subnet::parse(&key.subnet).ok() else {
         return KeyEval::blocked(format!("invalid LAN subnet '{}'", key.subnet));
@@ -566,11 +529,6 @@ fn evaluate_key(rules: &[UfwRule], console: u32, rule_tag: &str, key: &RuleKey) 
     for rule in rules {
         if is_ours(rule, console, rule_tag).as_ref() == Some(key) {
             return KeyEval::allowed(false);
-        }
-        if let Some(detail) =
-            tagged_restricted_conflict(rule, rule_tag, subnet, key.port, key.proto)
-        {
-            return KeyEval::blocked(detail);
         }
         if rule.action == UfwAction::Allow {
             if rule.is_plain_allow_covering(subnet, key.port, key.proto) {
@@ -668,26 +626,34 @@ impl UfwBackend {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn rollback(
         &self,
         console: u32,
         rule_tag: &str,
         initial_ours: &BTreeSet<RuleKey>,
-        applied_adds: &[RuleKey],
-        applied_removes: &[RuleKey],
         cause: &str,
     ) -> OpFailure {
         let mut failures = Vec::new();
-        for key in applied_adds.iter().rev() {
-            let still_ours = self.check_ours_now(console, rule_tag, key).unwrap_or(true);
-            if still_ours {
-                if let Err(err) = self.delete_by_spec(key, rule_tag) {
-                    failures.push(format_failure("could not remove", key, &err));
-                }
+        let current_rules = match self.list_rules() {
+            Ok(rules) => rules,
+            Err(err) => {
+                return OpFailure {
+                    code: 4,
+                    message: format!(
+                        "failed to open console {console}: {cause}; rollback could not be verified (observed state unavailable: {err})"
+                    ),
+                };
+            }
+        };
+        let current_ours = ours_in(&current_rules, console, rule_tag);
+        let extra: Vec<RuleKey> = current_ours.difference(initial_ours).cloned().collect();
+        let missing: Vec<RuleKey> = initial_ours.difference(&current_ours).cloned().collect();
+        for key in extra.iter().rev() {
+            if let Err(err) = self.delete_by_spec(key, rule_tag) {
+                failures.push(format_failure("could not remove", key, &err));
             }
         }
-        for key in applied_removes.iter().rev() {
+        for key in missing.iter().rev() {
             if let Err(err) = self.add_key(key, rule_tag) {
                 failures.push(format_failure("could not restore", key, &err));
             }
@@ -792,8 +758,6 @@ impl UfwBackend {
         }
 
         let missing_set: BTreeSet<RuleKey> = missing.iter().cloned().collect();
-        let mut applied_adds: Vec<RuleKey> = Vec::new();
-        let mut applied_removes: Vec<RuleKey> = Vec::new();
 
         for key in &stale {
             match self.check_ours_now(console, &rule_tag, key) {
@@ -801,38 +765,16 @@ impl UfwBackend {
                 Ok(false) => continue,
                 Err(err) => {
                     let cause = format!("cannot verify stale {}: {err}", describe_key(key));
-                    return Err(self.rollback(
-                        console,
-                        &rule_tag,
-                        &initial_ours,
-                        &applied_adds,
-                        &applied_removes,
-                        &cause,
-                    ));
+                    return Err(self.rollback(console, &rule_tag, &initial_ours, &cause));
                 }
             }
             if let Err(err) = self.delete_by_spec(key, &rule_tag) {
                 let cause = format!("cannot remove stale {}: {err}", describe_key(key));
-                return Err(self.rollback(
-                    console,
-                    &rule_tag,
-                    &initial_ours,
-                    &applied_adds,
-                    &applied_removes,
-                    &cause,
-                ));
+                return Err(self.rollback(console, &rule_tag, &initial_ours, &cause));
             }
-            applied_removes.push(key.clone());
             if let Err(err) = self.verify_deleted(console, &rule_tag, key) {
                 let cause = format!("cannot remove stale {}: {err}", describe_key(key));
-                return Err(self.rollback(
-                    console,
-                    &rule_tag,
-                    &initial_ours,
-                    &applied_adds,
-                    &applied_removes,
-                    &cause,
-                ));
+                return Err(self.rollback(console, &rule_tag, &initial_ours, &cause));
             }
         }
 
@@ -841,27 +783,13 @@ impl UfwBackend {
                 Ok(now) => now,
                 Err(err) => {
                     let cause = format!("cannot re-check {}: {err}", describe_key(key));
-                    return Err(self.rollback(
-                        console,
-                        &rule_tag,
-                        &initial_ours,
-                        &applied_adds,
-                        &applied_removes,
-                        &cause,
-                    ));
+                    return Err(self.rollback(console, &rule_tag, &initial_ours, &cause));
                 }
             };
             let eval = evaluate_key(&now, console, &rule_tag, key);
             if let Some(detail) = eval.conflict {
                 let cause = detail;
-                return Err(self.rollback(
-                    console,
-                    &rule_tag,
-                    &initial_ours,
-                    &applied_adds,
-                    &applied_removes,
-                    &cause,
-                ));
+                return Err(self.rollback(console, &rule_tag, &initial_ours, &cause));
             }
             if eval.allowed {
                 if eval.user_satisfied {
@@ -871,26 +799,11 @@ impl UfwBackend {
             }
             if let Err(err) = self.add_key(key, &rule_tag) {
                 let cause = format!("cannot add {}: {err}", describe_key(key));
-                return Err(self.rollback(
-                    console,
-                    &rule_tag,
-                    &initial_ours,
-                    &applied_adds,
-                    &applied_removes,
-                    &cause,
-                ));
+                return Err(self.rollback(console, &rule_tag, &initial_ours, &cause));
             }
-            applied_adds.push(key.clone());
             if let Err(err) = self.verify_added(console, &rule_tag, key) {
                 let cause = format!("cannot add {}: {err}", describe_key(key));
-                return Err(self.rollback(
-                    console,
-                    &rule_tag,
-                    &initial_ours,
-                    &applied_adds,
-                    &applied_removes,
-                    &cause,
-                ));
+                return Err(self.rollback(console, &rule_tag, &initial_ours, &cause));
             }
         }
 
@@ -898,14 +811,7 @@ impl UfwBackend {
             Ok(rules) => rules,
             Err(err) => {
                 let cause = format!("cannot verify final state: {err}");
-                return Err(self.rollback(
-                    console,
-                    &rule_tag,
-                    &initial_ours,
-                    &applied_adds,
-                    &applied_removes,
-                    &cause,
-                ));
+                return Err(self.rollback(console, &rule_tag, &initial_ours, &cause));
             }
         };
         let final_ours = ours_in(&final_rules, console, &rule_tag);
@@ -914,14 +820,7 @@ impl UfwBackend {
             let eval = evaluate_key(&final_rules, console, &rule_tag, key);
             if let Some(detail) = eval.conflict {
                 let cause = format!("postcondition {detail}");
-                return Err(self.rollback(
-                    console,
-                    &rule_tag,
-                    &initial_ours,
-                    &applied_adds,
-                    &applied_removes,
-                    &cause,
-                ));
+                return Err(self.rollback(console, &rule_tag, &initial_ours, &cause));
             }
             if eval.allowed {
                 if eval.user_satisfied {
@@ -929,26 +828,12 @@ impl UfwBackend {
                 }
             } else if !final_ours.contains(key) {
                 let cause = format!("expected rule {} was not observed", describe_key(key));
-                return Err(self.rollback(
-                    console,
-                    &rule_tag,
-                    &initial_ours,
-                    &applied_adds,
-                    &applied_removes,
-                    &cause,
-                ));
+                return Err(self.rollback(console, &rule_tag, &initial_ours, &cause));
             }
         }
         if final_ours.iter().any(|key| !expected.contains(key)) {
             let cause = "stale tagged rules remain after open".to_string();
-            return Err(self.rollback(
-                console,
-                &rule_tag,
-                &initial_ours,
-                &applied_adds,
-                &applied_removes,
-                &cause,
-            ));
+            return Err(self.rollback(console, &rule_tag, &initial_ours, &cause));
         }
         let added_observed = missing_set
             .iter()
@@ -1039,7 +924,6 @@ impl UfwBackend {
         let expected = expected_keys(console, subnets);
         let initial_ours = ours_in(&rules, console, &rule_tag);
         let stale = initial_ours.iter().any(|key| !expected.contains(key));
-        let foreign = has_foreign_tag(&rules, console, &rule_tag);
         let mut allowed = 0usize;
         for key in &expected {
             let eval = evaluate_key(&rules, console, &rule_tag, key);
@@ -1050,10 +934,10 @@ impl UfwBackend {
                 allowed += 1;
             }
         }
-        if allowed == expected.len() && !stale && !foreign {
+        if allowed == expected.len() && !stale {
             return Ok("open");
         }
-        if allowed == 0 && !stale && !foreign {
+        if allowed == 0 && !stale {
             return Ok("closed");
         }
         Ok("partial")

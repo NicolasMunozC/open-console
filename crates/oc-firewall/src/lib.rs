@@ -191,7 +191,7 @@ fn run_status(console: u32) -> i32 {
                 Err(message) => return runtime_error(&message),
             },
         ),
-        Backend::UfwInactive(_) | Backend::FirewalldStopped => {
+        Backend::UfwInactive(_) | Backend::FirewalldAndUfw { .. } | Backend::FirewalldStopped => {
             return runtime_error("inactive firewall backend returned for status")
         }
     };
@@ -299,6 +299,12 @@ fn run_change(open: bool, consoles: &[u32]) -> i32 {
                 } else {
                     firewalld.close(console).map(|outcome| (outcome, false))
                 }
+            })
+        }
+        Backend::FirewalldAndUfw { ufw, firewalld } => {
+            run_console_loop("firewalld", consoles, |console| {
+                ufw.close(console)?;
+                firewalld.close(console).map(|outcome| (outcome, false))
             })
         }
         Backend::FirewalldStopped => run_console_loop("firewalld", consoles, |console| {

@@ -108,22 +108,27 @@ exclusions), limits (custom chains outside ufw's own rules such as
   precedes the effective allow (bare port, range, list, app profile, source
   port/app, destination, interface, route/out or unparsable form; ufw; source
   ports/apps restrict allows and denies match by destination ports, any when
-  absent), a drop/reject
-  rich rule (firewalld), or a tagged rule that only applies to an interface
-  such as `lo` makes the helper exit `5` naming the rule, changing nothing.
-  Equivalent or broader plain user ufw allows (including `ufw allow from
-  <subnet>`) are left in place and reported as already allowed; `close` leaves
-  them too. Unrelated rules for other ports or other private subnets do not
-  make the state `partial`. Foreign tagged lines (source `Anywhere`, `LIMIT`,
-  other interface/port) are tolerated and reported (`partial`/`blocked`), never
-  a parse failure. Custom chains outside ufw's own rules (`before.rules`, Docker,
-  other tables) are not evaluated.
-- With ufw installed but disabled, `close` removes stored tagged rules with
-  `ufw show added` and verifies them without enabling ufw, or reports that they
-  remain and exits non-zero. With firewalld stopped, `close` reports honestly
-  that stored permanent rules were not removed or verified and exits non-zero
-  unless it can establish through `firewall-offline-cmd` that none of ours
-  remain.
+  absent), or a drop/reject rich rule (firewalld) makes the helper exit `5`
+  naming the rule, changing nothing. Plain user ufw allows with an explicit
+  IPv4 source (including `ufw allow from <subnet>`) are left in place and
+  reported as already allowed; `close` leaves them too. A source-less allow
+  (including IPv6-only leftovers) never satisfies a port: `open` adds its own
+  rule and leaves the user rule byte-identical; source-less denies still
+  conflict. Unrelated rules for other ports, other private subnets, or a
+  foreign shape reusing our tag do not make the state `partial` and are never
+  deleted. Custom chains outside ufw's own rules (`before.rules`, Docker, other
+  tables) are not evaluated.
+- With ufw installed but disabled, `close` first removes stored tagged rules
+  with `ufw show added` and verifies them without enabling ufw, whatever other
+  firewall is active or detected (including an unmanaged raw drop), and with
+  firewalld active clears both; it never advises adding rules for `close` and
+  reports remaining rules with a non-zero exit. With firewalld stopped, `close`
+  reports honestly that stored permanent rules were not removed or verified and
+  exits non-zero unless it can establish through `firewall-offline-cmd` that
+  none of ours remain. Rollback derives undo from observed state, including a
+  rule saved by a failed or timed-out `ufw allow`; a newline in a comment fails
+  safe, and a root actor adding the identical rule during `open` is a
+  documented race.
 - `status` first runs the helper directly without root (read-only). If it exits
   `6` (the only reason is "status requires root"), `ocd` reruns it through
   `pkexec` for the authoritative answer, which may prompt for a password. Any

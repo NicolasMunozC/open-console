@@ -419,26 +419,26 @@ exec /usr/sbin/ufw "$@"
             TAG1,
         ]
     )
-    expect_status(("ufw", "blocked"))
-    proc = helper_run(["open", "1"])
-    assert proc.returncode == 5, (proc.returncode, proc.stdout, proc.stderr)
-    assert "only applies to interface 'lo'" in proc.stderr, proc.stderr
-    expect_helper(["close", "1"], "console 1: closed (ufw, unchanged)\n")
+    expect_status(("ufw", "closed"))
+    expect_helper(["open", "1"], "console 1: open (ufw, added 7, removed 0)\n")
     assert any(
         r["comment"] == TAG1 and r["iface"] == "lo" for r in parse_ufw_rules()
     )
-    print("PASS ufw B5: earlier deny and loopback-only tagged rule are blocked/refused")
+    expect_status(("ufw", "open"))
+    expect_helper(["close", "1"], "console 1: closed (ufw, removed 7)\n")
+    assert any(
+        r["comment"] == TAG1 and r["iface"] == "lo" for r in parse_ufw_rules()
+    )
+    print("PASS ufw B5: earlier deny blocks; loopback-only tagged rule is left alone")
 
     # B7: tagged Anywhere and LIMIT lines never make commands fail to parse.
     ufw_reset()
     ufw_allow(28989, "tcp", TAG1, source="any")
     ufw_allow(29020, "tcp", TAG1, action="limit")
-    expect_status(("ufw", "partial"))
-    expect_helper(
-        ["open", "1"],
-        "console 1: open (ufw, added 6, removed 0, 1 already allowed by a user rule)\n",
-    )
-    expect_helper(["close", "1"], "console 1: closed (ufw, removed 6)\n")
+    expect_status(("ufw", "closed"))
+    expect_helper(["open", "1"], "console 1: open (ufw, added 7, removed 0)\n")
+    expect_status(("ufw", "open"))
+    expect_helper(["close", "1"], "console 1: closed (ufw, removed 7)\n")
     state = parse_ufw_rules()
     assert any(
         r["port"] == 28989 and r["comment"] == TAG1 and r["source"] == "Anywhere"
@@ -459,6 +459,24 @@ exec /usr/sbin/ufw "$@"
         for r in parse_ufw_rules()
     )
     print("PASS ufw B7: tagged Anywhere/LIMIT lines tolerated")
+
+    # F3: a foreign tagged shape never changes the state when the seven ports
+    # are allowed, and is never deleted by close.
+    ufw_reset()
+    expect_helper(["open", "1"], "console 1: open (ufw, added 7, removed 0)\n")
+    run(["ufw", "allow", "30000/tcp", "comment", TAG1])
+    expect_status(("ufw", "open"))
+    expect_helper(["open", "1"], "console 1: open (ufw, unchanged)\n")
+    expect_helper(["close", "1"], "console 1: closed (ufw, removed 7)\n")
+    state = parse_ufw_rules()
+    assert any(
+        r["port"] == 30000 and r["comment"] == TAG1 for r in state
+    ), state
+    published = {p for p, _ in EXPECTED_PORTS}
+    assert not any(
+        r["comment"] == TAG1 and r["port"] in published for r in state
+    ), state
+    print("PASS ufw F3: foreign tagged shape does not cause partial and is never deleted")
 
     # Lead 1: deny/reject/limit forms without protocol, ranges, lists,
     # application profiles, destinations and interfaces are evaluated and
@@ -749,6 +767,72 @@ exec /usr/sbin/ufw "$@"
     assert before_close != after_close
     print("PASS ufw ordering: deny before conflicts; deny after effective allow is harmless")
 
+    # F1: source-less IPv6-only leftovers never satisfy an allow; open adds
+    # explicit IPv4 rules visible in ufw-user-input, and leaves user rules alone.
+    for label, seed in [
+        (
+            "range v6 twins",
+            [
+                ["ufw", "allow", "28000:30000/tcp"],
+                ["ufw", "allow", "28000:30000/udp"],
+                ["ufw", "--force", "delete", "2"],
+                ["ufw", "--force", "delete", "1"],
+            ],
+        ),
+        (
+            "port v6 twin",
+            [
+                ["ufw", "allow", "28989/tcp"],
+                ["ufw", "--force", "delete", "1"],
+            ],
+        ),
+    ]:
+        ufw_reset()
+        for cmd in seed:
+            run(cmd)
+        before = run(["ufw", "show", "added"]).stdout
+        assert any(line.startswith("ufw allow ") for line in before.splitlines()), (label, before)
+        expect_status(("ufw", "closed"))
+        expect_helper(["open", "1"], "console 1: open (ufw, added 7, removed 0)\n")
+        v4 = run(["iptables", "-S", "ufw-user-input"]).stdout
+        for port, proto in EXPECTED_PORTS:
+            assert any(
+                f"-s {NET}" in line
+                and f"-p {proto}" in line
+                and f"--dport {port}" in line
+                and "-j ACCEPT" in line
+                for line in v4.splitlines()
+            ), (label, port, proto, v4)
+        after_open = run(["ufw", "show", "added"]).stdout
+        for line in before.splitlines():
+            if line.startswith("ufw "):
+                assert line in after_open, (label, line, after_open)
+        expect_status(("ufw", "open"))
+        expect_helper(["close", "1"], "console 1: closed (ufw, removed 7)\n")
+        after_close = run(["ufw", "show", "added"]).stdout
+        for line in before.splitlines():
+            if line.startswith("ufw "):
+                assert line in after_close, (label, line, after_close)
+        assert TAG1 not in after_close, after_close
+        expect_status(("ufw", "closed"))
+    print("PASS ufw F1: source-less IPv6 leftovers never satisfy; IPv4 rules added")
+
+    # F2: close clears stored ufw rules despite an unmanaged raw drop firewall.
+    ufw_reset()
+    expect_helper(["open", "1"], "console 1: open (ufw, added 7, removed 0)\n")
+    run(["ufw", "disable"])
+    for cmd in [
+        ["iptables", "-N", "ts-input"],
+        ["iptables", "-A", "ts-input", "-s", "100.64.0.0/10", "-j", "DROP"],
+        ["iptables", "-A", "INPUT", "-j", "ts-input"],
+    ]:
+        run(cmd)
+    assert "Status: inactive" in run(["ufw", "status"]).stdout
+    expect_helper(["close", "1"], "console 1: closed (ufw, removed 7)\n")
+    assert TAG1 not in run(["ufw", "show", "added"]).stdout
+    expect_helper(["close", "1"], "console 1: closed (ufw, unchanged)\n")
+    print("PASS ufw F2: close clears stored rules despite unmanaged raw firewall")
+
 
 def rich(port, proto, net=NET, action="accept"):
     return (
@@ -886,6 +970,19 @@ def check_firewalld():
         expect_status(("firewalld", "closed"))
         print("PASS firewalld B6: direct tagged rules managed; rich rules for other subnets kept")
 
+        # F2: with firewalld active and ufw installed disabled, close clears
+        # stored ufw tagged rules too.
+        run(["ufw", "--force", "reset"])
+        for port, proto in EXPECTED_PORTS:
+            ufw_allow(port, proto, TAG1)
+        assert TAG1 in run(["ufw", "show", "added"]).stdout
+        expect_status(("firewalld", "closed"))
+        expect_helper(["open", "1"], "console 1: open (firewalld, added 7, removed 0)\n")
+        expect_helper(["close", "1"], "console 1: closed (firewalld, removed 7)\n")
+        assert TAG1 not in run(["ufw", "show", "added"]).stdout
+        expect_status(("firewalld", "closed"))
+        print("PASS firewalld F2: active close also removes stored disabled-ufw rules")
+
         # B5: a firewalld drop/reject rich rule blocks status and refuses open.
         for action in ("drop", "reject"):
             drop_rule = rich(28984, "tcp", action=action)
@@ -937,13 +1034,19 @@ def check_raw():
         ]
     )
     run(["nft", "add", "rule", "inet", "filter", "input", "tcp", "dport", "28984", "drop"])
-    expect_status(("nftables", "unmanaged"))
+    # Simulate a host with no managed firewall package installed so the
+    # raw-only contract is checked even though this image ships ufw/firewalld.
+    raw_only = {
+        "OCF_TEST_UFW": "/nonexistent/ufw",
+        "OCF_TEST_FIREWALLD": "/nonexistent/firewall-cmd",
+    }
+    expect_status(("nftables", "unmanaged"), env_overrides=raw_only)
     before = run(["nft", "list", "ruleset"]).stdout
-    proc = helper_run(["open", "1"])
+    proc = helper_run(["open", "1"], env_overrides=raw_only)
     assert proc.returncode == 3, (proc.returncode, proc.stdout, proc.stderr)
     assert "unmanaged" in proc.stderr and "nftables" in proc.stderr, proc.stderr
     assert run(["nft", "list", "ruleset"]).stdout == before
-    proc = helper_run(["close", "1"])
+    proc = helper_run(["close", "1"], env_overrides=raw_only)
     assert proc.returncode == 3, (proc.returncode, proc.stdout, proc.stderr)
     print("PASS raw B5: nftables policy accept with drop rule is unmanaged")
 

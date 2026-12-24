@@ -44,12 +44,14 @@ oc-firewall help | --version
     'open-console console <n>'` (compatible with the manual rules of
     `docs/FIRST-RUN.md` section d); `open` leaves it unchanged and `status`
     counts it.
-  - A plain allow equivalent to one of ours, or a broader allow covering the
-    whole LAN subnet and published port (for example `ufw allow from <lan>`, no
-    protocol, a matching range or list), satisfies that port; the helper leaves
-    it, says how many ports are already allowed by a user rule, does not add its
-    own rule for it, and `close` never removes it. An allow the helper cannot
-    parse does not satisfy any port and does not break commands.
+  - A plain allow satisfies a port only when it has an **explicit IPv4 source**
+    covering the whole LAN subnet and covers the published port (for example
+    `ufw allow from <lan>`, no protocol, a matching range or list). The helper
+    leaves it, reports it as already allowed, adds nothing for that port, and
+    `close` never removes it. A source-less allow (including `ufw allow <port>`
+    and IPv6-only leftovers printed without a source) never satisfies a port:
+    `open` adds our own rule and the user's rule stays byte-identical.
+    Unparsable allows neither satisfy a port nor break commands.
   - Any deny/reject/limit rule that may match one of the seven published ports
     from any address of the LAN subnet and precedes an effective allow is a
     conflict: `open` refuses before changing anything, names the rule and exits
@@ -61,12 +63,16 @@ oc-firewall help | --version
     treated as conflicts. Source ports and source apps restrict an allow (such
     an allow never satisfies a destination port); denies match by their
     destination ports (any when absent), and a destination app profile is kept
-    as unknown ports (never satisfies, may conflict). `partial` is decided only
-    by the seven published ports; unrelated rules for other ports or other
-    private subnets never cause it.
+    as unknown ports (never satisfies, may conflict). Source-less denies still
+    count as conflicts. `partial` depends only on the seven published ports;
+    unrelated rules, including a rule reusing our exact tag in another shape,
+    never cause it and are never deleted by us.
   - `close` removes only exact canonical tagged rules across previous subnets;
-    it never removes untagged or differently commented user rules, neighbours
-    `1` vs `10`/`11`, or foreign tagged lines.
+    it removes and verifies stored ufw tagged rules first, whatever other
+    firewall is active or detected (including an unmanaged raw drop), and never
+    advises adding rules for `close`; it never removes untagged or differently
+    commented user rules, neighbours `1` vs `10`/`11`, or foreign tagged
+    shapes.
 - **ufw deletion is by rule specification, never by rule number.** The helper
   issues `ufw --force delete allow from <subnet> to any port <p> proto <proto>
   comment "<tag>"`. In ufw 0.36.2 a delete specification only matches that exact
@@ -79,15 +85,20 @@ oc-firewall help | --version
   mutation the helper re-lists `ufw show added` and reports from the observed
   state, never from the intended one; it does the same after a rollback or a
   tool timeout. If an added or deleted rule is not observed, the mutation is
-  rolled back or reported; a rollback that cannot restore the observed initial
-  state exits `4`. `ufw show raw` is not used, so packet counters (abbreviated
+  rolled back or reported; rollback derives what to undo from observed state
+  (ours now minus ours initially), so a rule stored by a failed or timed-out
+  `ufw allow` is removed too, and a rollback that cannot restore the observed
+  initial state exits `4`. `ufw show raw` is not used, so packet counters (abbreviated
   or large) never affect the result. `ufw show added` lists IPv6 rules without a
-  marker for source-less forms; explicit IPv6 sources are ignored as unrelated,
-  while source-less rules are treated conservatively for IPv4.
-- **ufw installed but disabled:** `close` still reads stored rules with `ufw
+  marker for source-less forms; source-less allows never satisfy an IPv4 port
+  (so a v6-only leftover cannot yield `open`), explicit IPv6 sources are
+  ignored as unrelated, and source-less denies stay conflicts.
+- **ufw installed but disabled:** `close` first reads stored rules with `ufw
   show added`, removes exact tagged rules by specification and verifies they are
-  gone; it never enables ufw. If it cannot read or remove them it reports that
-  they remain and exits non-zero.
+  gone, whether ufw is disabled with another firewall active, detected as
+  unmanaged, or stopped; it never enables ufw. If it cannot read or remove them
+  it reports that they remain and exits non-zero. When firewalld is also active,
+  both its rules and the stored ufw rules are cleared.
 - **Custom chains outside ufw's own rules are not evaluated** (`before.rules`,
   `after.rules`, Docker, Tailscale, other iptables/nftables chains). The helper
   reads only `ufw show added`; a drop/reject rule added outside ufw must be
@@ -109,8 +120,10 @@ oc-firewall help | --version
   - **raw nftables or iptables** with a filter input `DROP`/`REJECT` policy or
     any input drop/reject rule (including nftables chains whose policy is
     `accept` but that end in drop/reject, directly or through a jumped chain):
-    never changed; prints an explanation and exact commands the user can add,
-    exit `3`. `status` reports `unmanaged` rather than `none`/`open`.
+    never changed; `open` (and `close` when ufw is not installed) prints an
+    explanation and exact commands, exit `3`. When ufw is installed, `close`
+    clears stored ufw rules first instead and never advises adding rules.
+    `status` reports `unmanaged` rather than `none`/`open`.
   - both ufw and firewalld active: refuse (ambiguous), exit `1`, change nothing.
     Installed-but-inactive backends are ignored for `open`/`status`; `close`
     handles a disabled ufw as above, and for a stopped firewalld reports that
@@ -151,7 +164,7 @@ holding the lock, so a run finishes (or rolls back) instead of dying halfway.
 | `2` | usage or validation error; nothing touched |
 | `3` | unmanaged raw nftables/iptables filtering or drop/reject rules; nothing changed, suggested rules printed to stderr |
 | `4` | partial failure: some rules changed and remain; exact observed state on stderr; retry converges |
-| `5` | conflict with a user firewall rule (same-tuple deny/reject/limit, earlier blocking rule, firewalld drop/reject, tagged loopback-only rule, ...); nothing changed, rule named on stderr |
+| `5` | conflict with a user firewall rule (same-tuple deny/reject/limit, earlier blocking rule, firewalld drop/reject, ...); nothing changed, rule named on stderr |
 | `6` | `status` needs root; no firewall was touched (so `ocd` prompts for pkexec only in this case) |
 
 ### `status`
@@ -173,22 +186,20 @@ state	open
 - `backend`: `ufw`, `firewalld`, `nftables`, `iptables` or `none`.
 - `state`: `open`, `closed`, `partial`, `blocked` or `unmanaged`.
   - `open`: every published port for every current LAN subnet is satisfied by
-    exact tagged rules, equivalent user ufw allows or a broader ufw/rich allow
-    covering the LAN and port (ufw), both runtime and permanent direct rules
-    exist (firewalld), with no preceding blocking rule, stale tagged rule or
-    foreign tagged line. For `backend none` there is no firewall, so the state
-    is `open`.
+    exact tagged rules or a plain ufw allow with an explicit IPv4 source covering
+    the LAN and port or a richer allow covering them (ufw), both runtime and
+    permanent direct rules exist (firewalld), with no preceding blocking rule or
+    stale tagged rule. For `backend none` there is no firewall, so the state is
+    `open`.
   - `closed`: none of the seven published ports is allowed and there is no
-    preceding block, stale tagged rule or foreign tagged line. Rules for other
-    ports or other private subnets do not change this.
+    preceding block or stale tagged rule. Rules for other ports, other private
+    subnets or foreign tagged shapes do not change this.
   - `partial`: some published ports are allowed and some are not, rules are
-    stale (previous subnet), runtime-only/permanent-only (firewalld), or foreign
-    tagged lines exist.
+    stale (previous subnet), or runtime-only/permanent-only (firewalld).
   - `blocked`: a deny/reject/limit rule that may match a published port from the
     LAN and precedes an effective allow (ufw, in any parsed or unparsable form),
-    a firewalld drop/reject rich or direct rule, a tagged rule that only applies
-    to an interface such as `lo`, or an unevaluable/truncated rule that may
-    block.
+    a firewalld drop/reject rich or direct rule, or an unevaluable/truncated
+    rule that may block.
   - `unmanaged`: raw nftables/iptables filtering or drop/reject rules detected.
 
 `status` does not create the lock file and formats stdout/stderr without
@@ -224,11 +235,14 @@ Known limits: ufw has one rule per tuple and no compare-and-delete transaction;
 the helper re-checks the tag immediately before a specification delete and
 includes the exact comment in the specification (ufw 0.36.2 matches it), leaving
 only an external actor replacing the rule with an identical exact-tag rule in
-that short window. `ufw show added` is the only ufw source: custom chains and
-rules outside ufw's own rules (`before.rules`, `after.rules`, Docker, Tailscale,
-other firewall tables) are not evaluated. ufw's IPv6 rules with a source-less
-form are indistinguishable from IPv4 in `show added` and are treated
-conservatively. USB tethering/modem exclusion and bridge/bond/VLAN detection
+that short window, and a root/other actor adding the identical canonical rule
+in the middle of `open` (indistinguishable from ours; documented accepted race).
+`ufw show added` is the only ufw source: custom chains and rules outside ufw's
+own rules (`before.rules`, `after.rules`, Docker, Tailscale, other firewall
+tables) are not evaluated. A newline in a user comment makes `show added`
+unparsable and fails safe (refuses `open`). ufw's IPv6 rules with a source-less
+form are indistinguishable from IPv4 in `show added`: they never satisfy an
+allow, and source-less denies count conservatively. USB tethering/modem exclusion and bridge/bond/VLAN detection
 are based on sysfs membership and interface-name heuristics. Raw
 nftables/iptables tables cannot be overridden safely by adding rules in another
 table, hence detection/report only (L49). Firewalld direct rules apply globally
@@ -286,8 +300,10 @@ cargo test -p oc-firewall --test release_overrides -- --ignored --nocapture
 Ignored container test with real ufw, real firewalld and real nftables in
 rootless Podman (own network namespace with NET_ADMIN inside, neighbours
 1/10/11, user rules, conflict/rollback, low file-size limit, concurrent rule
-insertion, no-LAN close, blocked states, foreign tagged lines, delete-by-comment,
+insertion, no-LAN close, blocked states, foreign tagged shapes, delete-by-comment,
 user identical rules surviving open/close, ordering with a deny before and after,
+source-less IPv6 leftovers, disabled-ufw close under an unmanaged raw drop, and
+firewalld-active close clearing stored ufw rules,
 ranges/lists/app profiles/destinations/interfaces, LAN-wide allow, disabled-ufw
 close, rich-rule preservation and unmanaged raw drop rules); builds and removes
 its `oc-firewall-test:*` images:

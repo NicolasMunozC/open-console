@@ -467,3 +467,40 @@ fn firewalld_stopped_close_reports_honest_nonzero_without_changing_state() {
     let log = env.read_log("firewalld");
     assert!(log.lines().all(|line| line == "--state"), "{log}");
 }
+
+#[test]
+fn firewalld_active_close_also_removes_stored_ufw_tagged_rules() {
+    let ufw_rules = {
+        let base = 28989u16;
+        let mut s = String::new();
+        for (off, proto) in [
+            (-5i32, "tcp"),
+            (0, "tcp"),
+            (21, "tcp"),
+            (9, "udp"),
+            (10, "udp"),
+            (11, "udp"),
+            (13, "udp"),
+        ] {
+            s.push_str(&format!(
+                "{}\t{}\t{}\t{}\n",
+                (base as i32 + off) as u16,
+                proto,
+                NET,
+                TAG1
+            ));
+        }
+        s
+    };
+    let env = TestEnv::new();
+    env.install_fake("firewalld");
+    env.install_fake("ufw");
+    env.write_state("firewalld", &base_state(&all_direct(1, NET, TAG1)));
+    env.write_state("ufw", &format!("inactive\n{ufw_rules}"));
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (firewalld, removed 7)\n");
+    assert!(stderr(&out).is_empty());
+    assert_eq!(env.read_state("ufw"), "inactive\n");
+    let state = env.read_state("firewalld");
+    assert!(!state.contains(TAG1), "{state}");
+}

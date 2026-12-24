@@ -251,7 +251,7 @@ def log():
         f.write("\t".join(sys.argv[1:]) + "\n")
 
 def control():
-    data = {"fail_status": False, "fail_add": [], "fail_delete": set(), "fail_save": False, "fail_live": False, "slow_add": set(), "abbrev_raw": False}
+    data = {"fail_status": False, "fail_add": [], "fail_delete": set(), "fail_save": False, "fail_live": False, "slow_add": set(), "save_then_fail_add": set(), "save_then_slow_add": set(), "abbrev_raw": False}
     if os.path.exists(control_path):
         for line in open(control_path):
             parts = line.strip().split("\t")
@@ -269,6 +269,10 @@ def control():
                 data["fail_live"] = True
             elif parts[0] == "slow_add" and len(parts) > 1:
                 data["slow_add"].add(parts[1])
+            elif parts[0] == "save_then_fail_add" and len(parts) > 1:
+                data["save_then_fail_add"].add(parts[1])
+            elif parts[0] == "save_then_slow_add" and len(parts) > 1:
+                data["save_then_slow_add"].add(parts[1])
             elif parts[0] == "abbrev_raw":
                 data["abbrev_raw"] = True
     return data
@@ -433,16 +437,28 @@ if len(args) >= 2 and args[0] == "allow":
     if any(p == port and (s is None or s == src) for p, s in ctl["fail_add"]):
         print("ERROR: simulated add failure " + port, file=sys.stderr)
         sys.exit(1)
-    stored_rules = [dict(r) for r in orig_rules] if ctl["fail_save"] else rules
-    result_stored = apply_allow(stored_rules, src, port, proto, tag)
-    if not ctl["fail_save"]:
-        write_rules(state_path, active, stored_rules)
-    if not ctl["fail_live"]:
-        live_copy = [dict(r) for r in live_rules]
-        apply_allow(live_copy, src, port, proto, tag)
-        write_rules(live_path, live_active, live_copy)
-    else:
-        write_rules(live_path, live_active, live_rules)
+    def persist_allow():
+        stored_rules = [dict(r) for r in orig_rules] if ctl["fail_save"] else rules
+        result_stored = apply_allow(stored_rules, src, port, proto, tag)
+        if not ctl["fail_save"]:
+            write_rules(state_path, active, stored_rules)
+        if not ctl["fail_live"]:
+            live_copy = [dict(r) for r in live_rules]
+            apply_allow(live_copy, src, port, proto, tag)
+            write_rules(live_path, live_active, live_copy)
+        else:
+            write_rules(live_path, live_active, live_rules)
+        return result_stored
+    if port in ctl["save_then_slow_add"]:
+        persist_allow()
+        time.sleep(5)
+        print("Rule added")
+        sys.exit(0)
+    if port in ctl["save_then_fail_add"]:
+        persist_allow()
+        print("ERROR: simulated add failure " + port, file=sys.stderr)
+        sys.exit(1)
+    result_stored = persist_allow()
     print("Rule " + ("updated" if result_stored == "updated" else "added"))
     sys.exit(0)
 if len(args) >= 3 and args[0] == "--force" and args[1] == "delete":

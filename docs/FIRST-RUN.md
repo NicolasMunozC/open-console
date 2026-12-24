@@ -262,17 +262,19 @@ state	open
 
 Possible states are `open` (every published port is effectively reachable from
 the LAN subnet, whether by the helper's rules or by equivalent/broader user
-allows such as `ufw allow from <subnet>`), `closed` (none of the seven ports is
-allowed and no blocking rule was found), `partial` (some published ports are
-missing, rules are stale, or foreign tagged lines exist; rules for other ports
-or other private subnets do not cause it), `blocked` (an earlier
-deny/reject/limit rule in any parsed or unparsable form — bare port, range,
-list, app profile, source port/app, destination, interface, route/out — a
-firewalld drop rule, a tagged rule that only applies to an interface such as
-`lo`, or an unevaluable rule may block a published port; `ocd` also prints a
-clear warning line) and `unmanaged` (raw nftables/iptables filtering or
-drop/reject rules detected). Source ports/apps restrict an allow (never satisfy
-a destination port); a deny matches by destination ports, any when absent.
+allows with an explicit IPv4 source such as `ufw allow from <subnet>`),
+`closed` (none of the seven ports is allowed and no blocking rule was found),
+`partial` (some published ports are missing, or rules are stale; rules for
+other ports, other private subnets or foreign tagged shapes do not cause it),
+`blocked` (an earlier deny/reject/limit rule in any parsed or unparsable form —
+bare port, range, list, app profile, source port/app, destination, interface,
+route/out — a firewalld drop rule, or an unevaluable rule may block a published
+port; `ocd` also prints a clear warning line) and `unmanaged` (raw
+nftables/iptables filtering or drop/reject rules detected). A source-less allow
+(including a v6-only leftover printed without a source) never satisfies a
+port; `open` adds its own rule and leaves the user rule untouched. Source
+ports/apps restrict an allow (never satisfy a destination port); a deny matches
+by destination ports, any when absent, and source-less denies still conflict.
 
 To close the rules (for example after removing a console; `console remove`
 does it automatically):
@@ -284,10 +286,12 @@ ocd console firewall 1 close
 `close` and `status` also accept a valid number of a console that no longer
 exists and `close` works even with no LAN subnet configured, so cleanup works
 from the CLI; `open` requires the console to exist and a LAN subnet. When ufw
-is installed but disabled, `close` removes stored tagged rules with `ufw show
-added` and verifies they are gone without enabling ufw; if it cannot, it says
-they remain and exits non-zero. When firewalld is stopped, `close` reports that
-stored permanent tagged rules were not removed or verified and exits non-zero.
+is installed but disabled, `close` first removes stored tagged rules with `ufw
+show added` and verifies they are gone without enabling ufw, whatever other
+firewall is active or detected (including raw drop rules); if it cannot, it
+says they remain and exits non-zero. With firewalld active it clears both. When
+firewalld is stopped, `close` reports that stored permanent tagged rules were
+not removed or verified and exits non-zero.
 
 Any firewall failure never undoes or fails a console add/remove: its stdout
 and exit code stay exactly as before, and one stderr line says what happened
@@ -305,10 +309,12 @@ The helper computes the ports itself: `base-5`, `base` and `base+21` TCP and
 a LAN on a bridge, bond or VLAN with a physical member), tags its ufw rules and
 firewalld direct rules `open-console console <n>`, and reads ufw's rules only
 from `ufw show added` in chain order (`ufw show raw` is not used). A rule is
-ours only in the exact canonical form with the exact tag. An equivalent or
-broader plain user allow (for example `ufw allow from <subnet>`, a matching
+ours only in the exact canonical form with the exact tag. A plain user allow
+with an explicit IPv4 source (for example `ufw allow from <subnet>`, a matching
 range/list or no protocol) satisfies the ports it covers and is left in place;
-`close` leaves it too. A deny/reject/limit rule in any form that may cover a
+`close` leaves it too. A source-less allow such as `ufw allow 28989/tcp` never
+satisfies a port; `open` adds its own rule and leaves the user rule
+byte-identical. A deny/reject/limit rule in any form that may cover a
 published port from the LAN and precedes the effective allow refuses `open`
 with exit `5` and is left untouched. `ufw delete` with the exact specification
 only matches the exact comment, so user rules with another comment are never

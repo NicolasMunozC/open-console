@@ -483,19 +483,16 @@ fn ufw_foreign_tagged_lines_are_tolerated_and_reported() {
     env.write_state("ufw", &state(&initial));
 
     let out = env.run_ok(&["status", "1"]);
-    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tpartial\n");
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tclosed\n");
 
     let out = env.run_ok(&["open", "1"]);
-    assert_eq!(
-        stdout(&out),
-        "console 1: open (ufw, added 6, removed 0, 1 already allowed by a user rule)\n"
-    );
+    assert_eq!(stdout(&out), "console 1: open (ufw, added 7, removed 0)\n");
     let after = env.read_state("ufw");
     assert!(after.contains("28989\ttcp\tany\topen-console console 1"));
     assert!(after.contains("29020\ttcp\t192.168.1.0/24\topen-console console 1\tlimit"));
 
     let out = env.run_ok(&["close", "1"]);
-    assert_eq!(stdout(&out), "console 1: closed (ufw, removed 6)\n");
+    assert_eq!(stdout(&out), "console 1: closed (ufw, removed 7)\n");
     let remaining = env.read_state("ufw");
     assert!(remaining.contains("28989\ttcp\tany\topen-console console 1"));
     assert!(remaining.contains("29020\ttcp\t192.168.1.0/24\topen-console console 1\tlimit"));
@@ -515,23 +512,22 @@ fn ufw_foreign_tagged_lines_are_tolerated_and_reported() {
 }
 
 #[test]
-fn ufw_tagged_loopback_only_rule_is_not_ours_and_blocks_open() {
+fn ufw_tagged_loopback_only_rule_is_not_ours_and_is_left_alone() {
     let env = TestEnv::new();
     env.install_fake("ufw");
     let initial = state(&action_rule(28989, "tcp", NET, TAG1, "allow", "lo"));
     env.write_state("ufw", &initial);
     let out = env.run_ok(&["status", "1"]);
-    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tblocked\n");
-    let out = env.run(&["open", "1"]);
-    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
-    assert!(
-        stderr(&out).contains("only applies to interface 'lo'"),
-        "{}",
-        stderr(&out)
-    );
-    assert_eq!(env.read_state("ufw"), initial);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tclosed\n");
+    let out = env.run_ok(&["open", "1"]);
+    assert_eq!(stdout(&out), "console 1: open (ufw, added 7, removed 0)\n");
+    assert!(env
+        .read_state("ufw")
+        .contains("28989\ttcp\t192.168.1.0/24\topen-console console 1\tallow\tlo"));
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\topen\n");
     let out = env.run_ok(&["close", "1"]);
-    assert_eq!(stdout(&out), "console 1: closed (ufw, unchanged)\n");
+    assert_eq!(stdout(&out), "console 1: closed (ufw, removed 7)\n");
     assert_eq!(env.read_state("ufw"), initial);
 }
 
@@ -1094,5 +1090,142 @@ fn ufw_source_ports_and_apps_restrict_allows_and_deny_matches_destination_ports(
             "{label}"
         );
         assert_eq!(env.read_state("ufw"), initial, "{label}");
+    }
+}
+
+#[test]
+fn ufw_f1_source_less_allows_never_satisfy_and_source_less_denies_conflict() {
+    for show in [
+        "ufw allow 28989/tcp",
+        "ufw allow from any to any port 28989 proto tcp",
+    ] {
+        let env = TestEnv::new();
+        env.install_fake("ufw");
+        let rule_line = custom_rule("28989", "tcp", "any", "", "allow", "", show);
+        let initial = state(&rule_line);
+        env.write_state("ufw", &initial);
+        let out = env.run_ok(&["status", "1"]);
+        assert_eq!(
+            stdout(&out),
+            "console\t1\nbackend\tufw\nstate\tclosed\n",
+            "{show}"
+        );
+        assert!(stderr(&out).is_empty(), "{show}");
+        let out = env.run_ok(&["open", "1"]);
+        assert_eq!(
+            stdout(&out),
+            "console 1: open (ufw, added 7, removed 0)\n",
+            "{show}: {}",
+            stderr(&out)
+        );
+        assert!(stderr(&out).is_empty(), "{show}");
+        let after = env.read_state("ufw");
+        assert!(after.contains(show), "{show}: {after}");
+        assert_eq!(after.matches(TAG1).count(), 7, "{show}: {after}");
+        let out = env.run_ok(&["close", "1"]);
+        assert_eq!(stdout(&out), "console 1: closed (ufw, removed 7)\n");
+        assert_eq!(env.read_state("ufw"), initial, "{show}");
+    }
+
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    let rule_line = custom_rule("28984", "tcp", "any", "", "deny", "", "ufw deny 28984/tcp");
+    let initial = state(&rule_line);
+    env.write_state("ufw", &initial);
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tblocked\n");
+    let out = env.run(&["open", "1"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    assert!(stdout(&out).is_empty());
+    assert_eq!(
+        stderr(&out),
+        "oc-firewall: failed to open console 1: conflict with a user rule (DENY): ufw deny 28984/tcp\n"
+    );
+    assert_eq!(env.read_state("ufw"), initial);
+}
+
+#[test]
+fn ufw_f2_close_clears_stored_ufw_rules_despite_unmanaged_raw_firewall() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    env.install_fake("iptables");
+    let ufw_initial = format!("inactive\n{}", all_rules(1, NET, TAG1));
+    env.write_state("ufw", &ufw_initial);
+    env.write_state("iptables", "-P INPUT DROP\n");
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (ufw, removed 7)\n");
+    assert!(stderr(&out).is_empty());
+    assert_eq!(env.read_state("ufw"), "inactive\n");
+    assert_eq!(env.read_state("iptables"), "-P INPUT DROP\n");
+
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    env.install_fake("iptables");
+    env.write_state("ufw", "inactive\n");
+    env.write_state("iptables", "-P INPUT DROP\n");
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (ufw, unchanged)\n");
+    assert!(stderr(&out).is_empty());
+    assert_eq!(env.read_state("ufw"), "inactive\n");
+    assert_eq!(env.read_state("iptables"), "-P INPUT DROP\n");
+}
+
+#[test]
+fn ufw_f3_foreign_tagged_shape_never_makes_partial_and_is_not_deleted() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    let foreign = custom_rule(
+        "30000",
+        "tcp",
+        "any",
+        TAG1,
+        "allow",
+        "",
+        &format!("ufw allow 30000/tcp comment '{TAG1}'"),
+    );
+    let initial = format!("{}{}", all_rules(1, NET, TAG1), foreign);
+    env.write_state("ufw", &state(&initial));
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\topen\n");
+    let out = env.run_ok(&["open", "1"]);
+    assert_eq!(stdout(&out), "console 1: open (ufw, unchanged)\n");
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (ufw, removed 7)\n");
+    let after = env.read_state("ufw");
+    assert!(
+        after.contains(&format!("ufw allow 30000/tcp comment '{TAG1}'")),
+        "{after}"
+    );
+    assert_eq!(
+        after.lines().filter(|line| line.contains(TAG1)).count(),
+        1,
+        "{after}"
+    );
+}
+
+#[test]
+fn ufw_rollback_removes_saved_rule_after_add_failure_and_timeout() {
+    let cases = [
+        ("save_then_fail_add\t29010\n", None),
+        (
+            "save_then_slow_add\t29010\n",
+            Some(("OCF_TEST_TIMEOUT_MS", "200")),
+        ),
+    ];
+    for (control, timeout) in cases {
+        let env = TestEnv::new();
+        env.install_fake("ufw");
+        env.write_state("ufw", "active\n");
+        env.set_control("ufw", control);
+        let out = match timeout {
+            Some((key, value)) => env.run_with(&["open", "1"], &[(key, value)]),
+            None => env.run(&["open", "1"]),
+        };
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert!(stdout(&out).is_empty());
+        let err = stderr(&out);
+        assert!(err.contains("failed to open console 1"), "{control}: {err}");
+        assert!(err.contains("rolled back"), "{control}: {err}");
+        assert_eq!(env.read_state("ufw"), "active\n", "{control}");
     }
 }

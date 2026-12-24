@@ -48,9 +48,11 @@ The helper is a security boundary whose caller is untrusted:
     ours only in the exact canonical form with the exact tag
     `allow from <subnet> to any port <p> proto <tcp|udp> comment "open-console
     console <n>"` (compatible with the seven manual rules of FIRST-RUN d). A
-    plain equivalent allow or a broader allow covering the whole LAN subnet and
-    port satisfies the port, is left and reported; unparsable allows neither
-    satisfy a port nor break commands. Any deny/reject/limit rule that may match
+    plain equivalent allow satisfies the port only with an explicit IPv4 source
+    covering the whole LAN subnet and the port; it is left and reported. A
+    source-less allow (including IPv6-only leftovers printed without a source)
+    never satisfies: `open` adds our own rule and leaves the user rule intact;
+    unparsable allows neither satisfy a port nor break commands. Any deny/reject/limit rule that may match
     a published port from any address of the LAN and precedes the effective
     allow (bare ports, both/missing protocol, ranges, lists, app profiles,
     source ports/apps, destinations, interfaces, log types, in/out/route,
@@ -58,18 +60,25 @@ The helper is a security boundary whose caller is untrusted:
     `open` with exit `5` before any change and reporting `blocked`. A source
     port/app restricts an allow (never satisfies a destination port); a deny
     matches by its destination ports (any when absent), and a destination app
-    profile stays unknown. `partial` depends only on the seven published ports;
-    unrelated rules never cause it. Deletion is always by rule
+    profile stays unknown. Source-less denies keep counting as conflicts.
+    `partial` depends only on the seven published ports; unrelated rules,
+    including a foreign shape reusing our tag, never cause it and are never
+    deleted by us. Deletion is always by rule
     specification with the exact comment (never by rule number); in ufw 0.36.2
     (checked in the container) a wrong comment does not delete and omitting the
     comment would match any comment, so the helper always includes it. Stored
     rules are re-listed from `ufw show added` after every mutation, rollback and
     timeout, and results are reported from observed state. `ufw show raw` is not
-    read. With ufw installed but disabled, `close` removes stored tagged rules
-    by specification and verifies them without enabling ufw, or reports that
-    they remain and exits non-zero. Custom chains outside ufw's own rules
-    (`before.rules`, `after.rules`, Docker, Tailscale, other tables) are not
-    evaluated: a documented limit.
+    read. With ufw installed but disabled, `close` first removes stored tagged
+    rules by specification and verifies them without enabling ufw, whatever
+    other firewall is active or detected (including unmanaged raw drops), and
+    when firewalld is active clears both; it never advises adding rules for
+    `close`, and reports remaining rules with a non-zero exit. Rollback derives
+    what to undo from observed state (ours now minus ours initially), so a rule
+    saved by a failed or timed-out `ufw allow` is removed too. A newline in a
+    comment fails safe; a root actor adding the identical rule during `open` is
+    a documented race. Custom chains outside ufw's own rules (`before.rules`,
+    `after.rules`, Docker, Tailscale, other tables) are not evaluated.
   - **firewalld:** rich rules cannot carry our tag, so the helper never treats
     them as its own nor modifies/removes them. When firewalld is stopped,
     `close` reports honestly that stored permanent tagged rules were not removed
