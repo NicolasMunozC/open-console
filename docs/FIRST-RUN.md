@@ -260,10 +260,19 @@ backend	ufw
 state	open
 ```
 
-Possible states are `open`, `closed`, `partial`, `blocked` (an earlier
-deny/reject, a firewalld drop rule or a tagged rule that only applies to `lo`
-blocks a published port; `ocd` also prints a clear warning line) and `unmanaged`
-(raw nftables/iptables filtering or drop/reject rules detected).
+Possible states are `open` (every published port is effectively reachable from
+the LAN subnet, whether by the helper's rules or by equivalent/broader user
+allows such as `ufw allow from <subnet>`), `closed` (none of the seven ports is
+allowed and no blocking rule was found), `partial` (some published ports are
+missing, rules are stale, or foreign tagged lines exist; rules for other ports
+or other private subnets do not cause it), `blocked` (an earlier
+deny/reject/limit rule in any parsed or unparsable form — bare port, range,
+list, app profile, source port/app, destination, interface, route/out — a
+firewalld drop rule, a tagged rule that only applies to an interface such as
+`lo`, or an unevaluable rule may block a published port; `ocd` also prints a
+clear warning line) and `unmanaged` (raw nftables/iptables filtering or
+drop/reject rules detected). Source ports/apps restrict an allow (never satisfy
+a destination port); a deny matches by destination ports, any when absent.
 
 To close the rules (for example after removing a console; `console remove`
 does it automatically):
@@ -274,7 +283,11 @@ ocd console firewall 1 close
 
 `close` and `status` also accept a valid number of a console that no longer
 exists and `close` works even with no LAN subnet configured, so cleanup works
-from the CLI; `open` requires the console to exist and a LAN subnet.
+from the CLI; `open` requires the console to exist and a LAN subnet. When ufw
+is installed but disabled, `close` removes stored tagged rules with `ufw show
+added` and verifies they are gone without enabling ufw; if it cannot, it says
+they remain and exits non-zero. When firewalld is stopped, `close` reports that
+stored permanent tagged rules were not removed or verified and exits non-zero.
 
 Any firewall failure never undoes or fails a console add/remove: its stdout
 and exit code stay exactly as before, and one stderr line says what happened
@@ -290,17 +303,25 @@ The helper computes the ports itself: `base-5`, `base` and `base+21` TCP and
 `base+9`, `+10`, `+11`, `+13` UDP (for console 1: 28984, 28989, 29010 TCP and
 28998, 28999, 29000, 29002 UDP). It allows only the local LAN subnet (including
 a LAN on a bridge, bond or VLAN with a physical member), tags its ufw rules and
-firewalld direct rules `open-console console <n>`, and checks for a same-tuple
-user rule before changing anything. An equivalent user allow is left in place
-and `close` leaves it too; a deny/reject/limit or blocking rule refuses `open`
-with exit `5` and is left untouched. `28990` (Sunshine web UI, `base+1`) is
-published on `127.0.0.1` only and is never opened. Rules you added by hand
-following the old section d carry the same exact tag (`open-console console
-<n>`) and form, so the helper recognises them: `open` reuses them instead of
-duplicating, `status` reports `open`, and `close` removes them. On firewalld
-the helper uses tagged direct rules and never modifies rich rules (including
-yours for other subnets); firewalld rich rules cannot carry a comment, so they
-are never guessed to be ours.
+firewalld direct rules `open-console console <n>`, and reads ufw's rules only
+from `ufw show added` in chain order (`ufw show raw` is not used). A rule is
+ours only in the exact canonical form with the exact tag. An equivalent or
+broader plain user allow (for example `ufw allow from <subnet>`, a matching
+range/list or no protocol) satisfies the ports it covers and is left in place;
+`close` leaves it too. A deny/reject/limit rule in any form that may cover a
+published port from the LAN and precedes the effective allow refuses `open`
+with exit `5` and is left untouched. `ufw delete` with the exact specification
+only matches the exact comment, so user rules with another comment are never
+replaced or removed; deleting ufw rules never uses rule numbers. `28990`
+(Sunshine web UI, `base+1`) is published on `127.0.0.1` only and is never
+opened. Rules you added by hand following section d carry the same exact tag
+(`open-console console <n>`) and form, so the helper recognises them: `open`
+reuses them instead of duplicating, `status` reports `open`, and `close`
+removes them. On firewalld the helper uses tagged direct rules and never
+modifies rich rules (including yours for other subnets); firewalld rich rules
+cannot carry a comment, so they are never guessed to be ours. **Limit:** custom
+chains outside ufw's own rules (`before.rules`, `after.rules`, Docker,
+Tailscale or other firewall tables) are not evaluated by the helper.
 
 ### Manual ufw fallback
 

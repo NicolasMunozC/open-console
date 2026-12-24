@@ -29,7 +29,9 @@ pub struct OpFailure {
 
 pub enum Backend {
     Ufw(UfwBackend),
+    UfwInactive(UfwBackend),
     Firewalld(FirewalldBackend),
+    FirewalldStopped,
     Unmanaged(RawKind),
     None,
 }
@@ -205,6 +207,18 @@ fn firewalld_state(path: &Path) -> Result<ServiceState, String> {
     }
 }
 
+fn firewalld_offline_has_our_rules(path: &Path) -> bool {
+    let offline = path.with_file_name("firewall-offline-cmd");
+    match run_tool(
+        &offline,
+        &["--direct", "--get-all-rules"],
+        command_timeout(),
+    ) {
+        Ok(out) if out.code == Some(0) => out.stdout.contains("open-console console "),
+        _ => false,
+    }
+}
+
 fn detect_raw() -> Result<Backend, String> {
     if let Some(nft) = find_nft() {
         match run_tool(&nft, &["list", "ruleset"], command_timeout()) {
@@ -250,6 +264,14 @@ fn detect_raw() -> Result<Backend, String> {
 }
 
 pub fn detect_backend() -> Result<Backend, String> {
+    detect_backend_for(false)
+}
+
+pub fn detect_close_backend() -> Result<Backend, String> {
+    detect_backend_for(true)
+}
+
+fn detect_backend_for(close: bool) -> Result<Backend, String> {
     let ufw_path = find_ufw();
     let firewalld_path = find_firewalld();
     let ufw = match &ufw_path {
@@ -273,6 +295,25 @@ pub fn detect_backend() -> Result<Backend, String> {
                 tool: firewalld_path.expect("firewalld active implies path"),
             }))
         }
-        (ServiceState::Inactive, ServiceState::Inactive) => detect_raw(),
+        (ServiceState::Inactive, ServiceState::Inactive) => {
+            let raw = detect_raw()?;
+            if close && matches!(raw, Backend::None) {
+                if let (Some(ufw), Some(firewalld)) = (&ufw_path, &firewalld_path) {
+                    if firewalld_offline_has_our_rules(firewalld) {
+                        return Ok(Backend::FirewalldStopped);
+                    }
+                    return Ok(Backend::UfwInactive(UfwBackend {
+                        tool: ufw.clone(),
+                    }));
+                }
+                if let Some(path) = ufw_path {
+                    return Ok(Backend::UfwInactive(UfwBackend { tool: path }));
+                }
+                if firewalld_path.is_some() {
+                    return Ok(Backend::FirewalldStopped);
+                }
+            }
+            Ok(raw)
+        }
     }
 }

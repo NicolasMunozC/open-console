@@ -330,23 +330,6 @@ exec /usr/sbin/ufw "$@"
     assert "dpt:28984" not in run(["ufw", "show", "raw"]).stdout
     print("PASS ufw B2: unraisable hard file-size limit fails safely")
 
-    # B2: live-only divergence (real ufw with a low limit) is reported, never hidden.
-    ufw_reset()
-    subprocess.run(
-        [
-            "/bin/sh",
-            "-c",
-            f'ulimit -f 0; ufw allow from {NET} to any port 28989 proto tcp comment "{TAG1}"',
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert ufw_by_tag(parse_ufw_rules(), TAG1) == [], parse_ufw_rules()
-    assert "dpt:28989" in run(["ufw", "show", "raw"]).stdout
-    expect_status(("ufw", "partial"))
-    print("PASS ufw B2: live/stored divergence reported as partial")
-
     # B3: a concurrent insertion between listing and deletion cannot redirect
     # the delete to a user rule; deletion is by rule specification.
     ufw_reset()
@@ -356,26 +339,33 @@ exec /usr/sbin/ufw "$@"
     write_wrapper(
         wrapper,
         f"""#!/bin/sh
-if [ "$1" = "status" ] && [ "$2" = "numbered" ] && [ ! -f /tmp/oc-injected ]; then
-  touch /tmp/oc-injected
-  /usr/sbin/ufw status numbered
-  /usr/sbin/ufw insert 1 deny from {NET} to any port 30000 proto tcp comment "concurrent user rule" >/dev/null
-  exit 0
+if [ "$1" = "show" ] && [ "$2" = "added" ]; then
+  if [ ! -f /tmp/oc-first ]; then
+    touch /tmp/oc-first
+  elif [ ! -f /tmp/oc-injected ]; then
+    touch /tmp/oc-injected
+    /usr/sbin/ufw insert 1 deny from {NET} to any port 30000 proto tcp comment "concurrent user rule" >/dev/null
+  fi
 fi
 exec /usr/sbin/ufw "$@"
 """,
     )
-    try:
-        os.unlink("/tmp/oc-injected")
-    except FileNotFoundError:
-        pass
+    for path in ("/tmp/oc-first", "/tmp/oc-injected"):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
     expect_helper(
         ["close", "1"],
         "console 1: closed (ufw, removed 7)\n",
         {"OCF_TEST_UFW": wrapper},
     )
     os.unlink(wrapper)
-    os.unlink("/tmp/oc-injected")
+    for path in ("/tmp/oc-first", "/tmp/oc-injected"):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
     state = parse_ufw_rules()
     assert ufw_by_tag(state, TAG1) == [], state
     assert any(
@@ -444,8 +434,11 @@ exec /usr/sbin/ufw "$@"
     ufw_allow(28989, "tcp", TAG1, source="any")
     ufw_allow(29020, "tcp", TAG1, action="limit")
     expect_status(("ufw", "partial"))
-    expect_helper(["open", "1"], "console 1: open (ufw, added 7, removed 0)\n")
-    expect_helper(["close", "1"], "console 1: closed (ufw, removed 7)\n")
+    expect_helper(
+        ["open", "1"],
+        "console 1: open (ufw, added 6, removed 0, 1 already allowed by a user rule)\n",
+    )
+    expect_helper(["close", "1"], "console 1: closed (ufw, removed 6)\n")
     state = parse_ufw_rules()
     assert any(
         r["port"] == 28989 and r["comment"] == TAG1 and r["source"] == "Anywhere"
@@ -466,6 +459,295 @@ exec /usr/sbin/ufw "$@"
         for r in parse_ufw_rules()
     )
     print("PASS ufw B7: tagged Anywhere/LIMIT lines tolerated")
+
+    # Lead 1: deny/reject/limit forms without protocol, ranges, lists,
+    # application profiles, destinations and interfaces are evaluated and
+    # reported as conflicts before changing anything.
+    lead1_cases = [
+        ("bare-port", lambda: run(["ufw", "deny", "28989"])),
+        (
+            "range",
+            lambda: run(
+                ["ufw", "deny", "from", NET, "to", "any", "port", "28980:29010", "proto", "tcp"]
+            ),
+        ),
+        (
+            "list",
+            lambda: run(
+                ["ufw", "deny", "from", NET, "to", "any", "port", "28984,28989", "proto", "tcp"]
+            ),
+        ),
+        (
+            "destination",
+            lambda: run(
+                ["ufw", "deny", "from", NET, "to", "192.168.50.5", "port", "28989", "proto", "tcp"]
+            ),
+        ),
+        (
+            "interface",
+            lambda: run(
+                ["ufw", "deny", "in", "on", "lo", "from", NET, "to", "any", "port", "28989", "proto", "tcp"]
+            ),
+        ),
+    ]
+    for label, seed in lead1_cases:
+        ufw_reset()
+        seed()
+        before = run(["ufw", "status", "numbered"]).stdout
+        expect_status(("ufw", "blocked"))
+        proc = helper_run(["open", "1"])
+        assert proc.returncode == 5, (label, proc.returncode, proc.stdout, proc.stderr)
+        assert proc.stdout == "", (label, proc.stdout)
+        assert "conflict with a user rule" in proc.stderr, (label, proc.stderr)
+        assert run(["ufw", "status", "numbered"]).stdout == before, label
+    app_profile = "/etc/ufw/applications.d/oc-console-test"
+    with open(app_profile, "w") as f:
+        f.write(
+            "[oc-console-test]\ntitle=Open Console test\n"
+            "description=Open Console test port\nports=28984/tcp\n"
+        )
+    try:
+        ufw_reset()
+        run(["ufw", "deny", "oc-console-test"])
+        before = run(["ufw", "status", "numbered"]).stdout
+        expect_status(("ufw", "blocked"))
+        proc = helper_run(["open", "1"])
+        assert proc.returncode == 5, (proc.returncode, proc.stdout, proc.stderr)
+        assert "conflict with a user rule" in proc.stderr, proc.stderr
+        assert run(["ufw", "status", "numbered"]).stdout == before
+    finally:
+        os.unlink(app_profile)
+    print("PASS ufw lead 1: bare port, range, list, app profile, destination and interface deny forms conflict")
+
+    # Grammar: a source port/app restricts an allow and never satisfies a
+    # destination port; a deny matches by its destination ports (any when
+    # absent), including source/destination port together and app sides.
+    ufw_reset()
+    source_port_allow = f"ufw allow from {NET} port 49284 to any port 28989 proto tcp"
+    run(["ufw", "allow", "from", NET, "port", "49284", "to", "any", "port", "28989", "proto", "tcp"])
+    assert source_port_allow in run(["ufw", "show", "added"]).stdout
+    expect_status(("ufw", "closed"))
+    expect_helper(["open", "1"], "console 1: open (ufw, added 7, removed 0)\n")
+    added = run(["ufw", "show", "added"]).stdout
+    assert source_port_allow in added, added
+    assert added.count(TAG1) == 7, added
+    expect_status(("ufw", "open"))
+    expect_helper(["close", "1"], "console 1: closed (ufw, removed 7)\n")
+    added = run(["ufw", "show", "added"]).stdout
+    assert source_port_allow in added and TAG1 not in added, added
+    expect_status(("ufw", "closed"))
+
+    for label, cmd, expected_line in [
+        (
+            "source port only, destination any",
+            ["ufw", "deny", "from", "any", "port", "53"],
+            "ufw deny from any port 53",
+        ),
+        (
+            "source and destination port",
+            ["ufw", "deny", "from", NET, "port", "53", "to", "any", "port", "28989", "proto", "tcp"],
+            f"ufw deny from {NET} port 53 to any port 28989 proto tcp",
+        ),
+    ]:
+        ufw_reset()
+        run(cmd)
+        before = run(["ufw", "show", "added"]).stdout
+        assert expected_line in before, (label, before)
+        expect_status(("ufw", "blocked"))
+        proc = helper_run(["open", "1"])
+        assert proc.returncode == 5, (label, proc.returncode, proc.stdout, proc.stderr)
+        assert proc.stdout == "", (label, proc.stdout)
+        assert "conflict with a user rule" in proc.stderr, (label, proc.stderr)
+        assert run(["ufw", "show", "added"]).stdout == before, label
+
+    ufw_reset()
+    unrelated_deny = f"ufw deny from {NET} port 53 to any port 30000 proto tcp"
+    run(["ufw", "deny", "from", NET, "port", "53", "to", "any", "port", "30000", "proto", "tcp"])
+    assert unrelated_deny in run(["ufw", "show", "added"]).stdout
+    expect_status(("ufw", "closed"))
+    expect_helper(["open", "1"], "console 1: open (ufw, added 7, removed 0)\n")
+    expect_helper(["close", "1"], "console 1: closed (ufw, removed 7)\n")
+    assert unrelated_deny in run(["ufw", "show", "added"]).stdout
+    assert TAG1 not in run(["ufw", "show", "added"]).stdout
+
+    app_dest = "/etc/ufw/applications.d/oc-console-test"
+    app_src = "/etc/ufw/applications.d/oc-source-test"
+    with open(app_dest, "w") as f:
+        f.write(
+            "[oc-console-test]\ntitle=Open Console test\n"
+            "description=Open Console test port\nports=28984/tcp\n"
+        )
+    with open(app_src, "w") as f:
+        f.write(
+            "[oc-source-test]\ntitle=Open Console source\n"
+            "description=Open Console source port\nports=49284/tcp\n"
+        )
+    try:
+        for label, cmd, expected_line in [
+            (
+                "allow source app",
+                ["ufw", "allow", "from", NET, "app", "oc-source-test"],
+                f"ufw allow from {NET} app oc-source-test",
+            ),
+            (
+                "allow destination app",
+                ["ufw", "allow", "from", NET, "to", "any", "app", "oc-console-test"],
+                f"ufw allow from {NET} to any app oc-console-test",
+            ),
+        ]:
+            ufw_reset()
+            run(cmd)
+            assert expected_line in run(["ufw", "show", "added"]).stdout, label
+            expect_status(("ufw", "closed"))
+            expect_helper(["open", "1"], "console 1: open (ufw, added 7, removed 0)\n")
+            added = run(["ufw", "show", "added"]).stdout
+            assert expected_line in added and added.count(TAG1) == 7, (label, added)
+            expect_helper(["close", "1"], "console 1: closed (ufw, removed 7)\n")
+            added = run(["ufw", "show", "added"]).stdout
+            assert expected_line in added and TAG1 not in added, (label, added)
+            expect_status(("ufw", "closed"))
+
+        for label, cmd, expected_line in [
+            (
+                "deny source app",
+                ["ufw", "deny", "from", NET, "app", "oc-source-test"],
+                f"ufw deny from {NET} app oc-source-test",
+            ),
+            (
+                "deny destination app",
+                ["ufw", "deny", "from", NET, "to", "any", "app", "oc-console-test"],
+                f"ufw deny from {NET} to any app oc-console-test",
+            ),
+        ]:
+            ufw_reset()
+            run(cmd)
+            before = run(["ufw", "show", "added"]).stdout
+            assert expected_line in before, (label, before)
+            expect_status(("ufw", "blocked"))
+            proc = helper_run(["open", "1"])
+            assert proc.returncode == 5, (label, proc.returncode, proc.stdout, proc.stderr)
+            assert proc.stdout == "", (label, proc.stdout)
+            assert "conflict with a user rule" in proc.stderr, (label, proc.stderr)
+            assert run(["ufw", "show", "added"]).stdout == before, label
+    finally:
+        os.unlink(app_dest)
+        os.unlink(app_src)
+    print("PASS ufw grammar: source/destination ports and apps are side-sensitive and conservative")
+
+    # Lead 2: a LAN-wide allow satisfies all seven ports; rules for other
+    # subnets or ports never cause partial.
+    ufw_reset()
+    run(["ufw", "allow", "from", NET])
+    expect_status(("ufw", "open"))
+    expect_helper(
+        ["open", "1"],
+        "console 1: open (ufw, unchanged, 7 already allowed by a user rule)\n",
+    )
+    expect_helper(["close", "1"], "console 1: closed (ufw, unchanged)\n")
+    expect_status(("ufw", "open"))
+    ufw_reset()
+    run(["ufw", "allow", "from", "10.0.0.0/24", "to", "any", "port", "28984", "proto", "tcp", "comment", "other"])
+    expect_status(("ufw", "closed"))
+    expect_helper(["open", "1"], "console 1: open (ufw, added 7, removed 0)\n")
+    expect_status(("ufw", "open"))
+    assert any(
+        r["port"] == 28984 and r["source"] == "10.0.0.0/24" for r in parse_ufw_rules()
+    )
+    print("PASS ufw lead 2: LAN-wide allow satisfies; unrelated rules ignored")
+
+    # Lead 3: real ufw delete matches the exact comment, and a user's identical
+    # tuple rule survives open and close untouched.
+    ufw_reset()
+    ufw_allow(28989, "tcp", "user comment")
+    proc = run(
+        [
+            "ufw",
+            "--force",
+            "delete",
+            "allow",
+            "from",
+            NET,
+            "to",
+            "any",
+            "port",
+            "28989",
+            "proto",
+            "tcp",
+            "comment",
+            "wrong comment",
+        ],
+        check=False,
+    )
+    assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+    assert "Could not delete non-existent rule" in proc.stdout, proc.stdout
+    assert any(
+        r["port"] == 28989 and r["comment"] == "user comment" for r in parse_ufw_rules()
+    )
+    ufw_reset()
+    ufw_allow(28989, "tcp", "user identical")
+    expect_helper(
+        ["open", "1"],
+        "console 1: open (ufw, added 6, removed 0, 1 already allowed by a user rule)\n",
+    )
+    state = parse_ufw_rules()
+    assert [r["comment"] for r in state if r["port"] == 28989 and r["proto"] == "tcp"] == [
+        "user identical"
+    ], state
+    assert ufw_by_tag(state, TAG1) == sorted(
+        (p, pr, NET) for p, pr in EXPECTED_PORTS if not (p == 28989 and pr == "tcp")
+    ), state
+    expect_status(("ufw", "open"))
+    expect_helper(["close", "1"], "console 1: closed (ufw, removed 6)\n")
+    state = parse_ufw_rules()
+    assert [r["comment"] for r in state if r["port"] == 28989 and r["proto"] == "tcp"] == [
+        "user identical"
+    ], state
+    assert ufw_by_tag(state, TAG1) == [], state
+    print("PASS ufw lead 3: delete matches comment; user identical rule survives open/close")
+
+    # Lead 4: close with ufw installed but disabled removes stored tagged rules
+    # without enabling ufw; enabling afterwards does not restore them.
+    ufw_reset()
+    expect_helper(["open", "1"], "console 1: open (ufw, added 7, removed 0)\n")
+    run(["ufw", "disable"])
+    expect_helper(["close", "1"], "console 1: closed (ufw, removed 7)\n")
+    assert "Status: inactive" in run(["ufw", "status"]).stdout
+    assert TAG1 not in run(["ufw", "show", "added"]).stdout
+    run(["ufw", "--force", "enable"])
+    assert TAG1 not in run(["ufw", "show", "added"]).stdout
+    expect_status(("ufw", "closed"))
+    print("PASS ufw lead 4: disabled close removes stored rules without enabling")
+
+    # Ordering: a deny before the effective allow conflicts; a deny after an
+    # effective allow does not block and is left untouched by close.
+    ufw_reset()
+    run(["ufw", "deny", "from", "any", "to", "any", "port", "28984", "proto", "tcp"])
+    before = run(["ufw", "status", "numbered"]).stdout
+    expect_status(("ufw", "blocked"))
+    proc = helper_run(["open", "1"])
+    assert proc.returncode == 5, (proc.returncode, proc.stdout, proc.stderr)
+    assert "conflict with a user rule" in proc.stderr, proc.stderr
+    assert run(["ufw", "status", "numbered"]).stdout == before
+    ufw_reset()
+    expect_helper(["open", "1"], "console 1: open (ufw, added 7, removed 0)\n")
+    run(["ufw", "deny", "from", "any", "to", "any", "port", "28989", "proto", "tcp"])
+    added = run(["ufw", "show", "added"]).stdout.splitlines()
+    allow_idx = next(
+        i
+        for i, line in enumerate(added)
+        if "allow from " + NET in line and "to any port 28989 proto tcp" in line
+    )
+    deny_idx = next(i for i, line in enumerate(added) if line.strip() == "ufw deny 28989/tcp")
+    assert allow_idx < deny_idx, added
+    expect_status(("ufw", "open"))
+    expect_helper(["open", "1"], "console 1: open (ufw, unchanged)\n")
+    before_close = run(["ufw", "show", "added"]).stdout
+    expect_helper(["close", "1"], "console 1: closed (ufw, removed 7)\n")
+    after_close = run(["ufw", "show", "added"]).stdout
+    assert "ufw deny 28989/tcp" in after_close, after_close
+    assert TAG1 not in after_close, after_close
+    assert before_close != after_close
+    print("PASS ufw ordering: deny before conflicts; deny after effective allow is harmless")
 
 
 def rich(port, proto, net=NET, action="accept"):

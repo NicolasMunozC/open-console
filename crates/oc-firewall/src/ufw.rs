@@ -1,11 +1,10 @@
 use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use crate::backend::{expected_keys, run_checked, OpFailure, OpOutcome, RuleKey};
 use crate::net::{validate_lan_subnet, LanSubnet, Subnet};
 use crate::ports::{published_ports, tag, Proto};
-
-type OwnedSnapshot = (Vec<UfwRule>, BTreeSet<RuleKey>, BTreeSet<RuleKey>);
 
 pub struct UfwBackend {
     pub tool: PathBuf,
@@ -17,6 +16,7 @@ enum UfwAction {
     Deny,
     Reject,
     Limit,
+    Unknown,
 }
 
 impl UfwAction {
@@ -26,27 +26,127 @@ impl UfwAction {
             UfwAction::Deny => "DENY",
             UfwAction::Reject => "REJECT",
             UfwAction::Limit => "LIMIT",
+            UfwAction::Unknown => "UNKNOWN",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UfwSource {
+    Any,
+    Subnet(Subnet),
+    OtherV6,
+    Unknown,
+}
+
+impl UfwSource {
+    fn covers(self, inner: Subnet) -> bool {
+        match self {
+            UfwSource::Any => true,
+            UfwSource::Subnet(outer) => subnet_covers(outer, inner),
+            UfwSource::OtherV6 | UfwSource::Unknown => false,
+        }
+    }
+
+    fn overlaps(self, inner: Subnet) -> bool {
+        match self {
+            UfwSource::Any => true,
+            UfwSource::Subnet(outer) => subnet_covers(outer, inner) || subnet_covers(inner, outer),
+            UfwSource::OtherV6 => false,
+            UfwSource::Unknown => true,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum UfwSource {
+enum PortSpec {
     Any,
-    Subnet(Subnet),
-    Other(String),
+    Ranges(Vec<(u16, u16)>),
+    Unknown,
 }
 
-impl UfwSource {
-    fn covers(&self, inner: &Subnet) -> bool {
+impl PortSpec {
+    fn may_match(&self, port: u16) -> bool {
         match self {
-            UfwSource::Any => true,
-            UfwSource::Subnet(outer) => subnet_covers(*outer, *inner),
-            UfwSource::Other(_) => false,
+            PortSpec::Any | PortSpec::Unknown => true,
+            PortSpec::Ranges(ranges) => ranges.iter().any(|(a, b)| *a <= port && port <= *b),
         }
     }
-    fn same_as(&self, inner: &Subnet) -> bool {
-        matches!(self, UfwSource::Subnet(outer) if outer == inner)
+
+    fn covers(&self, port: u16) -> bool {
+        match self {
+            PortSpec::Any => true,
+            PortSpec::Ranges(ranges) => ranges.iter().any(|(a, b)| *a <= port && port <= *b),
+            PortSpec::Unknown => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProtoSpec {
+    Any,
+    One(Proto),
+    Unknown,
+}
+
+impl ProtoSpec {
+    fn may_match(self, proto: Proto) -> bool {
+        match self {
+            ProtoSpec::Any | ProtoSpec::Unknown => true,
+            ProtoSpec::One(p) => p == proto,
+        }
+    }
+
+    fn covers(self, proto: Proto) -> bool {
+        match self {
+            ProtoSpec::Any => true,
+            ProtoSpec::One(p) => p == proto,
+            ProtoSpec::Unknown => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct UfwRule {
+    action: UfwAction,
+    source: UfwSource,
+    ports: PortSpec,
+    proto: ProtoSpec,
+    tag: Option<String>,
+    interface: Option<String>,
+    restricted: bool,
+    raw: String,
+}
+
+impl UfwRule {
+    fn unknown(raw: &str) -> Self {
+        UfwRule {
+            action: UfwAction::Unknown,
+            source: UfwSource::Unknown,
+            ports: PortSpec::Unknown,
+            proto: ProtoSpec::Unknown,
+            tag: None,
+            interface: None,
+            restricted: true,
+            raw: raw.to_string(),
+        }
+    }
+
+    fn is_plain_allow_covering(&self, subnet: Subnet, port: u16, proto: Proto) -> bool {
+        self.action == UfwAction::Allow
+            && !self.restricted
+            && self.source.covers(subnet)
+            && self.ports.covers(port)
+            && self.proto.covers(proto)
+    }
+
+    fn may_block(&self, subnet: Subnet, port: u16, proto: Proto) -> bool {
+        matches!(
+            self.action,
+            UfwAction::Deny | UfwAction::Reject | UfwAction::Limit | UfwAction::Unknown
+        ) && self.source.overlaps(subnet)
+            && self.ports.may_match(port)
+            && self.proto.may_match(proto)
     }
 }
 
@@ -62,85 +162,10 @@ fn subnet_covers(outer: Subnet, inner: Subnet) -> bool {
     (u32::from(inner.network) & mask) == u32::from(outer.network)
 }
 
-#[derive(Clone, Debug)]
-struct UfwRule {
-    port: Option<u16>,
-    proto: Option<Proto>,
-    action: UfwAction,
-    source: UfwSource,
-    iface: Option<String>,
-    tag: String,
-    raw: String,
-}
-
-impl UfwRule {
-    fn matches_port_proto(&self, port: u16, proto: Proto) -> bool {
-        match (self.port, self.proto) {
-            (None, None) => true,
-            (Some(rule_port), Some(rule_proto)) => rule_port == port && rule_proto == proto,
-            (None, Some(rule_proto)) => rule_proto == proto,
-            (Some(rule_port), None) => rule_port == port,
-        }
-    }
-    fn covers_key(&self, subnet: Subnet, port: u16, proto: Proto) -> bool {
-        if self.iface.is_some() {
-            return false;
-        }
-        self.matches_port_proto(port, proto) && self.source.covers(&subnet)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
-    Allow,
-    Block,
-    None,
-}
-
-fn evaluate(
-    rules: &[UfwRule],
-    subnet: Subnet,
-    port: u16,
-    proto: Proto,
-) -> (Verdict, Option<&UfwRule>) {
-    for rule in rules {
-        if !rule.covers_key(subnet, port, proto) {
-            continue;
-        }
-        return match rule.action {
-            UfwAction::Allow => (Verdict::Allow, Some(rule)),
-            UfwAction::Deny | UfwAction::Reject | UfwAction::Limit => (Verdict::Block, Some(rule)),
-        };
-    }
-    (Verdict::None, None)
-}
-
 fn published_set(console: u32) -> BTreeSet<(u16, Proto)> {
     published_ports(console)
         .map(|ports| ports.into_iter().map(|p| (p.port, p.proto)).collect())
         .unwrap_or_default()
-}
-
-fn is_ours(rule: &UfwRule, console: u32, wanted_tag: &str) -> Option<RuleKey> {
-    let ports = published_set(console);
-    if rule.tag != wanted_tag
-        || rule.action != UfwAction::Allow
-        || rule.iface.is_some()
-        || !ports.contains(&(rule.port?, rule.proto?))
-    {
-        return None;
-    }
-    let UfwSource::Subnet(subnet) = rule.source else {
-        return None;
-    };
-    if validate_lan_subnet(subnet).is_err() {
-        return None;
-    }
-    Some(RuleKey {
-        subnet: subnet.to_string(),
-        port: rule.port?,
-        proto: rule.proto?,
-    })
 }
 
 fn describe_key(key: &RuleKey) -> String {
@@ -151,28 +176,421 @@ fn format_failure(action: &str, key: &RuleKey, err: &str) -> String {
     format!("{action} {}: {err}", describe_key(key))
 }
 
+fn split_shell(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut single = false;
+    let mut double = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if single {
+            if ch == '\'' {
+                single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if double {
+            if ch == '"' {
+                double = false;
+            } else if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                single = true;
+                in_token = true;
+            }
+            '"' => {
+                double = true;
+                in_token = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                    in_token = true;
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    out.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        out.push(current);
+    }
+    out
+}
+
+fn parse_ports(expr: &str) -> PortSpec {
+    if expr == "any" {
+        return PortSpec::Any;
+    }
+    let mut ranges = Vec::new();
+    for part in expr.split(',') {
+        if part.is_empty() {
+            return PortSpec::Unknown;
+        }
+        if let Some((a, b)) = part.split_once(':') {
+            let (Ok(a), Ok(b)) = (a.parse::<u16>(), b.parse::<u16>()) else {
+                return PortSpec::Unknown;
+            };
+            if a > b {
+                return PortSpec::Unknown;
+            }
+            ranges.push((a, b));
+        } else if let Ok(port) = part.parse::<u16>() {
+            ranges.push((port, port));
+        } else {
+            return PortSpec::Unknown;
+        }
+    }
+    if ranges.is_empty() {
+        PortSpec::Unknown
+    } else {
+        PortSpec::Ranges(ranges)
+    }
+}
+
+fn parse_proto(raw: &str) -> ProtoSpec {
+    match raw {
+        "any" => ProtoSpec::Any,
+        other => match Proto::parse(other) {
+            Some(proto) => ProtoSpec::One(proto),
+            None => ProtoSpec::Unknown,
+        },
+    }
+}
+
+fn parse_port_token(token: &str, ports: &mut PortSpec, proto: &mut ProtoSpec) {
+    let (expr, suffix) = match token.split_once('/') {
+        Some((expr, suffix)) => (expr, Some(suffix)),
+        None => (token, None),
+    };
+    *ports = parse_ports(expr);
+    if let Some(suffix) = suffix {
+        *proto = parse_proto(suffix);
+    }
+}
+
+fn parse_source(raw: &str) -> UfwSource {
+    if raw == "any" {
+        return UfwSource::Any;
+    }
+    if let Ok(subnet) = Subnet::parse(raw) {
+        return UfwSource::Subnet(subnet);
+    }
+    if let Ok(ip) = raw.parse::<Ipv4Addr>() {
+        return UfwSource::Subnet(Subnet {
+            network: ip,
+            prefix: 32,
+        });
+    }
+    if raw.contains(':') {
+        UfwSource::OtherV6
+    } else {
+        UfwSource::Unknown
+    }
+}
+
+fn parse_rule_line(line: &str) -> UfwRule {
+    let raw = line.trim().to_string();
+    let tokens = split_shell(&raw);
+    if tokens.first().map(String::as_str) != Some("ufw") {
+        return UfwRule::unknown(&raw);
+    }
+    let mut i = 1;
+    let mut restricted = false;
+    if tokens.get(i).map(String::as_str) == Some("route") {
+        restricted = true;
+        i += 1;
+    }
+    let action = match tokens.get(i).map(String::as_str) {
+        Some("allow") => UfwAction::Allow,
+        Some("deny") => UfwAction::Deny,
+        Some("reject") => UfwAction::Reject,
+        Some("limit") => UfwAction::Limit,
+        _ => return UfwRule::unknown(&raw),
+    };
+    i += 1;
+    let mut source = UfwSource::Any;
+    let mut ports = PortSpec::Any;
+    let mut proto = ProtoSpec::Any;
+    let mut tag = None;
+    let mut interface = None;
+    // 0 = none, 1 = source side, 2 = destination side, 3 = short target.
+    let mut side = 0u8;
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            "in" | "out" => {
+                if tokens.get(i + 1).map(String::as_str) == Some("on") && i + 2 < tokens.len() {
+                    interface = Some(tokens[i + 2].clone());
+                    restricted = true;
+                    i += 3;
+                } else {
+                    restricted = true;
+                    i += 1;
+                }
+            }
+            "on" if i + 1 < tokens.len() => {
+                interface = Some(tokens[i + 1].clone());
+                restricted = true;
+                i += 2;
+            }
+            "on" => {
+                restricted = true;
+                i += 1;
+            }
+            "log" | "log-all" => i += 1,
+            "from" if i + 1 < tokens.len() => {
+                if side != 0 {
+                    restricted = true;
+                }
+                source = parse_source(&tokens[i + 1]);
+                side = 1;
+                i += 2;
+            }
+            "to" if i + 1 < tokens.len() => {
+                if side == 2 || side == 3 {
+                    restricted = true;
+                }
+                if tokens[i + 1] != "any" {
+                    restricted = true;
+                }
+                side = 2;
+                i += 2;
+            }
+            "port" if i + 1 < tokens.len() => {
+                match side {
+                    1 => restricted = true,
+                    2 => parse_port_token(&tokens[i + 1], &mut ports, &mut proto),
+                    _ => {
+                        if side == 3 {
+                            restricted = true;
+                        }
+                        side = 3;
+                        parse_port_token(&tokens[i + 1], &mut ports, &mut proto);
+                    }
+                }
+                i += 2;
+            }
+            "app" if i + 1 < tokens.len() => {
+                match side {
+                    1 => restricted = true,
+                    2 => ports = PortSpec::Unknown,
+                    _ => {
+                        if side == 3 {
+                            restricted = true;
+                        }
+                        side = 3;
+                        ports = PortSpec::Unknown;
+                    }
+                }
+                i += 2;
+            }
+            "proto" if i + 1 < tokens.len() => {
+                proto = parse_proto(&tokens[i + 1]);
+                i += 2;
+            }
+            "comment" if i + 1 < tokens.len() => {
+                tag = Some(tokens[i + 1].clone());
+                i += 2;
+            }
+            _ => {
+                if side == 0 && interface.is_none() {
+                    side = 3;
+                    parse_port_token(&tokens[i], &mut ports, &mut proto);
+                } else {
+                    restricted = true;
+                }
+                i += 1;
+            }
+        }
+    }
+    UfwRule {
+        action,
+        source,
+        ports,
+        proto,
+        tag,
+        interface,
+        restricted,
+        raw,
+    }
+}
+
+fn parse_added(text: &str) -> Vec<UfwRule> {
+    let mut rules = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("Added user rules") || trimmed == "(None)" {
+            continue;
+        }
+        rules.push(if trimmed.starts_with("ufw ") {
+            parse_rule_line(trimmed)
+        } else {
+            UfwRule::unknown(trimmed)
+        });
+    }
+    rules
+}
+
+fn canonical_line(key: &RuleKey, rule_tag: &str) -> String {
+    format!(
+        "ufw allow from {} to any port {} proto {} comment '{}'",
+        key.subnet,
+        key.port,
+        key.proto.as_str(),
+        rule_tag
+    )
+}
+
+fn is_ours(rule: &UfwRule, console: u32, wanted_tag: &str) -> Option<RuleKey> {
+    if rule.action != UfwAction::Allow || rule.restricted || rule.tag.as_deref() != Some(wanted_tag)
+    {
+        return None;
+    }
+    let UfwSource::Subnet(subnet) = rule.source else {
+        return None;
+    };
+    if validate_lan_subnet(subnet).is_err() {
+        return None;
+    }
+    let PortSpec::Ranges(ranges) = &rule.ports else {
+        return None;
+    };
+    if ranges.len() != 1 || ranges[0].0 != ranges[0].1 {
+        return None;
+    }
+    let port = ranges[0].0;
+    let ProtoSpec::One(proto) = rule.proto else {
+        return None;
+    };
+    if !published_set(console).contains(&(port, proto)) {
+        return None;
+    }
+    let key = RuleKey {
+        subnet: subnet.to_string(),
+        port,
+        proto,
+    };
+    if rule.raw != canonical_line(&key, wanted_tag) {
+        return None;
+    }
+    Some(key)
+}
+
+fn ours_in(rules: &[UfwRule], console: u32, rule_tag: &str) -> BTreeSet<RuleKey> {
+    rules
+        .iter()
+        .filter_map(|rule| is_ours(rule, console, rule_tag))
+        .collect()
+}
+
+fn has_foreign_tag(rules: &[UfwRule], console: u32, rule_tag: &str) -> bool {
+    rules.iter().any(|rule| {
+        rule.tag.as_deref() == Some(rule_tag) && is_ours(rule, console, rule_tag).is_none()
+    })
+}
+
+#[derive(Default)]
+struct KeyEval {
+    conflict: Option<String>,
+    allowed: bool,
+    user_satisfied: bool,
+}
+
+impl KeyEval {
+    fn blocked(conflict: String) -> Self {
+        Self {
+            conflict: Some(conflict),
+            ..Self::default()
+        }
+    }
+    fn allowed(user_satisfied: bool) -> Self {
+        Self {
+            allowed: true,
+            user_satisfied,
+            ..Self::default()
+        }
+    }
+}
+
+fn tagged_restricted_conflict(
+    rule: &UfwRule,
+    rule_tag: &str,
+    subnet: Subnet,
+    port: u16,
+    proto: Proto,
+) -> Option<String> {
+    if rule.tag.as_deref() != Some(rule_tag)
+        || rule.action != UfwAction::Allow
+        || !rule.restricted
+        || !rule.source.overlaps(subnet)
+        || !rule.ports.may_match(port)
+        || !rule.proto.may_match(proto)
+    {
+        return None;
+    }
+    Some(match rule.interface.as_deref() {
+        Some(iface) => format!(
+            "conflict with a user rule (tagged rule only applies to interface '{iface}'): {}",
+            rule.raw
+        ),
+        None => format!(
+            "conflict with a user rule (tagged restricted rule): {}",
+            rule.raw
+        ),
+    })
+}
+
+fn evaluate_key(rules: &[UfwRule], console: u32, rule_tag: &str, key: &RuleKey) -> KeyEval {
+    let Some(subnet) = Subnet::parse(&key.subnet).ok() else {
+        return KeyEval::blocked(format!("invalid LAN subnet '{}'", key.subnet));
+    };
+    for rule in rules {
+        if is_ours(rule, console, rule_tag).as_ref() == Some(key) {
+            return KeyEval::allowed(false);
+        }
+        if let Some(detail) =
+            tagged_restricted_conflict(rule, rule_tag, subnet, key.port, key.proto)
+        {
+            return KeyEval::blocked(detail);
+        }
+        if rule.action == UfwAction::Allow {
+            if rule.is_plain_allow_covering(subnet, key.port, key.proto) {
+                return KeyEval::allowed(true);
+            }
+        } else if rule.may_block(subnet, key.port, key.proto) {
+            return KeyEval::blocked(format!(
+                "conflict with a user rule ({}): {}",
+                rule.action.as_str(),
+                rule.raw
+            ));
+        }
+    }
+    KeyEval::default()
+}
+
 impl UfwBackend {
     fn list_rules(&self) -> Result<Vec<UfwRule>, String> {
-        let out = run_checked(&self.tool, &["status", "numbered"], "ufw status numbered")?;
-        Ok(parse_numbered(&out))
-    }
-
-    fn list_live_allows(&self) -> Result<BTreeSet<RuleKey>, String> {
-        let out = run_checked(&self.tool, &["show", "raw"], "ufw show raw")?;
-        Ok(parse_live_allows(&out))
-    }
-
-    fn live_for_console(&self, live: &BTreeSet<RuleKey>, console: u32) -> BTreeSet<RuleKey> {
-        let ports = published_set(console);
-        live.iter()
-            .filter(|key| {
-                ports.contains(&(key.port, key.proto))
-                    && Subnet::parse(&key.subnet)
-                        .ok()
-                        .is_some_and(|s| validate_lan_subnet(s).is_ok())
-            })
-            .cloned()
-            .collect()
+        let out = run_checked(&self.tool, &["show", "added"], "ufw show added")?;
+        Ok(parse_added(&out))
     }
 
     fn delete_by_spec(&self, key: &RuleKey, rule_tag: &str) -> Result<(), String> {
@@ -221,66 +639,6 @@ impl UfwBackend {
         .map(|_| ())
     }
 
-    fn observed_ours(&self, console: u32, rule_tag: &str) -> Result<OwnedSnapshot, String> {
-        let rules = self.list_rules()?;
-        let mut ours = BTreeSet::new();
-        for rule in &rules {
-            if let Some(key) = is_ours(rule, console, rule_tag) {
-                ours.insert(key);
-            }
-        }
-        let live = self.live_for_console(&self.list_live_allows()?, console);
-        Ok((rules, ours, live))
-    }
-
-    fn verify_added(&self, console: u32, rule_tag: &str, key: &RuleKey) -> Result<(), String> {
-        let (rules, _, _) = self.observed_ours(console, rule_tag)?;
-        let stored_present = rules
-            .iter()
-            .any(|rule| is_ours(rule, console, rule_tag).as_ref() == Some(key));
-        let live_present = self.list_live_allows()?.contains(key);
-        if !stored_present && !live_present {
-            return Err(format!(
-                "mutation was not observed in ufw stored or live rules for {}",
-                describe_key(key)
-            ));
-        }
-        if !stored_present {
-            return Err(format!(
-                "ufw live rules differ from stored rules: {} is active but not persisted",
-                describe_key(key)
-            ));
-        }
-        if !live_present {
-            return Err(format!(
-                "ufw live rules differ from stored rules: {} is persisted but not active",
-                describe_key(key)
-            ));
-        }
-        Ok(())
-    }
-
-    fn verify_deleted(&self, console: u32, rule_tag: &str, key: &RuleKey) -> Result<(), String> {
-        let (rules, _, _) = self.observed_ours(console, rule_tag)?;
-        let stored_present = rules
-            .iter()
-            .any(|rule| is_ours(rule, console, rule_tag).as_ref() == Some(key));
-        let live_present = self.list_live_allows()?.contains(key);
-        if stored_present {
-            return Err(format!(
-                "delete was not observed in ufw stored rules for {}",
-                describe_key(key)
-            ));
-        }
-        if live_present && !Self::other_allow_covers(&rules, console, rule_tag, key) {
-            return Err(format!(
-                "ufw live rules differ from stored rules: {} is still active after delete",
-                describe_key(key)
-            ));
-        }
-        Ok(())
-    }
-
     fn check_ours_now(&self, console: u32, rule_tag: &str, key: &RuleKey) -> Result<bool, String> {
         let rules = self.list_rules()?;
         Ok(rules
@@ -288,15 +646,26 @@ impl UfwBackend {
             .any(|rule| is_ours(rule, console, rule_tag).as_ref() == Some(key)))
     }
 
-    fn other_allow_covers(rules: &[UfwRule], console: u32, rule_tag: &str, key: &RuleKey) -> bool {
-        let Some(subnet) = Subnet::parse(&key.subnet).ok() else {
-            return false;
-        };
-        rules.iter().any(|rule| {
-            is_ours(rule, console, rule_tag).is_none()
-                && rule.action == UfwAction::Allow
-                && rule.covers_key(subnet, key.port, key.proto)
-        })
+    fn verify_added(&self, console: u32, rule_tag: &str, key: &RuleKey) -> Result<(), String> {
+        if self.check_ours_now(console, rule_tag, key)? {
+            Ok(())
+        } else {
+            Err(format!(
+                "mutation was not observed in ufw rules for {}",
+                describe_key(key)
+            ))
+        }
+    }
+
+    fn verify_deleted(&self, console: u32, rule_tag: &str, key: &RuleKey) -> Result<(), String> {
+        if self.check_ours_now(console, rule_tag, key)? {
+            Err(format!(
+                "delete was not observed in ufw rules for {}",
+                describe_key(key)
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -305,7 +674,6 @@ impl UfwBackend {
         console: u32,
         rule_tag: &str,
         initial_ours: &BTreeSet<RuleKey>,
-        initial_live: &BTreeSet<RuleKey>,
         applied_adds: &[RuleKey],
         applied_removes: &[RuleKey],
         cause: &str,
@@ -324,9 +692,10 @@ impl UfwBackend {
                 failures.push(format_failure("could not restore", key, &err));
             }
         }
-        match self.observed_ours(console, rule_tag) {
-            Ok((_, final_ours, final_live)) => {
-                if final_ours == *initial_ours && final_live == *initial_live {
+        match self.list_rules() {
+            Ok(rules) => {
+                let final_ours = ours_in(&rules, console, rule_tag);
+                if final_ours == *initial_ours {
                     OpFailure {
                         code: 1,
                         message: format!(
@@ -343,25 +712,11 @@ impl UfwBackend {
                         .difference(initial_ours)
                         .map(describe_key)
                         .collect();
-                    let live_missing: Vec<String> = initial_live
-                        .difference(&final_live)
-                        .map(describe_key)
-                        .collect();
-                    let live_extra: Vec<String> = final_live
-                        .difference(initial_live)
-                        .map(describe_key)
-                        .collect();
                     if !missing.is_empty() {
-                        diff.push(format!("missing stored rules: {}", missing.join(", ")));
+                        diff.push(format!("missing rules: {}", missing.join(", ")));
                     }
                     if !extra.is_empty() {
-                        diff.push(format!("extra stored rules: {}", extra.join(", ")));
-                    }
-                    if !live_missing.is_empty() {
-                        diff.push(format!("missing live rules: {}", live_missing.join(", ")));
-                    }
-                    if !live_extra.is_empty() {
-                        diff.push(format!("extra live rules: {}", live_extra.join(", ")));
+                        diff.push(format!("extra rules: {}", extra.join(", ")));
                     }
                     if !failures.is_empty() {
                         diff.push(failures.join("; "));
@@ -397,105 +752,37 @@ impl UfwBackend {
         };
         let expected = expected_keys(console, subnets);
         let rules = self.list_rules().map_err(fail)?;
-        let initial_live_all = self.list_live_allows().map_err(fail)?;
-        let initial_live = self.live_for_console(&initial_live_all, console);
-        let mut initial_ours = BTreeSet::new();
-        let mut stale: BTreeSet<RuleKey> = BTreeSet::new();
-        let mut foreign_tagged = Vec::new();
-        for rule in &rules {
-            if rule.tag == rule_tag {
-                if let Some(key) = is_ours(rule, console, &rule_tag) {
-                    initial_ours.insert(key.clone());
-                    if !expected.contains(&key) {
-                        stale.insert(key);
-                    }
-                } else {
-                    foreign_tagged.push(rule.raw.clone());
-                }
-            }
-        }
-        // Refuse any user conflict before changing a single rule.
-        let mut conflicts: Vec<String> = Vec::new();
-        let mut satisfied: BTreeSet<RuleKey> = BTreeSet::new();
-        let mut missing: Vec<RuleKey> = Vec::new();
+        let initial_ours = ours_in(&rules, console, &rule_tag);
+        let stale: BTreeSet<RuleKey> = initial_ours
+            .iter()
+            .filter(|key| !expected.contains(*key))
+            .cloned()
+            .collect();
+        let mut conflicts = Vec::new();
+        let mut satisfied = BTreeSet::new();
+        let mut missing = Vec::new();
         for key in &expected {
-            let Some(subnet) = Subnet::parse(&key.subnet).ok() else {
-                continue;
-            };
-            let (verdict, blocking) = evaluate(&rules, subnet, key.port, key.proto);
-            let exact_user: Vec<&UfwRule> = rules
-                .iter()
-                .filter(|rule| {
-                    rule.iface.is_none()
-                        && rule.port == Some(key.port)
-                        && rule.proto == Some(key.proto)
-                        && rule.source.same_as(&subnet)
-                        && is_ours(rule, console, &rule_tag).is_none()
-                })
-                .collect();
-            let exact_ours = rules.iter().any(|rule| {
-                rule.iface.is_none()
-                    && rule.port == Some(key.port)
-                    && rule.proto == Some(key.proto)
-                    && rule.source.same_as(&subnet)
-                    && is_ours(rule, console, &rule_tag).as_ref() == Some(key)
-            });
-            let exact_user_conflict = exact_user
-                .iter()
-                .find(|rule| rule.action != UfwAction::Allow);
-            if let Some(rule) = exact_user_conflict {
-                conflicts.push(format!(
-                    "conflict with a user rule ({}): {}",
-                    rule.action.as_str(),
-                    rule.raw
-                ));
+            let eval = evaluate_key(&rules, console, &rule_tag, key);
+            if let Some(detail) = eval.conflict {
+                conflicts.push(detail);
                 continue;
             }
-            let exact_user_allow = exact_user
-                .iter()
-                .any(|rule| rule.action == UfwAction::Allow);
-            let loopback_only = rules.iter().find(|rule| {
-                rule.tag == rule_tag
-                    && is_ours(rule, console, &rule_tag).is_none()
-                    && rule.iface.is_some()
-                    && rule.port == Some(key.port)
-                    && rule.proto == Some(key.proto)
-                    && rule.source.same_as(&subnet)
-            });
-            if let Some(rule) = loopback_only {
-                conflicts.push(format!(
-                    "conflict with a user rule (tagged rule only applies to interface '{}'): {}",
-                    rule.iface.as_deref().unwrap_or("?"),
-                    rule.raw
-                ));
-                continue;
-            }
-            if verdict == Verdict::Block {
-                if let Some(rule) = blocking {
-                    conflicts.push(format!(
-                        "conflict with a user rule ({}): {}",
-                        rule.action.as_str(),
-                        rule.raw
-                    ));
+            if eval.allowed {
+                if eval.user_satisfied {
+                    satisfied.insert(key.clone());
                 }
-                continue;
+            } else {
+                missing.push(key.clone());
             }
-            if exact_user_allow {
-                satisfied.insert(key.clone());
-                continue;
-            }
-            if exact_ours {
-                continue;
-            }
-            missing.push(key.clone());
         }
         if !conflicts.is_empty() {
+            conflicts.sort();
+            conflicts.dedup();
             return Err(OpFailure {
                 code: 5,
                 message: format!("failed to open console {console}: {}", conflicts.join("; ")),
             });
         }
-
         if missing.is_empty() && stale.is_empty() {
             return Ok(OpOutcome {
                 added: 0,
@@ -518,7 +805,6 @@ impl UfwBackend {
                         console,
                         &rule_tag,
                         &initial_ours,
-                        &initial_live,
                         &applied_adds,
                         &applied_removes,
                         &cause,
@@ -531,7 +817,6 @@ impl UfwBackend {
                     console,
                     &rule_tag,
                     &initial_ours,
-                    &initial_live,
                     &applied_adds,
                     &applied_removes,
                     &cause,
@@ -544,7 +829,6 @@ impl UfwBackend {
                     console,
                     &rule_tag,
                     &initial_ours,
-                    &initial_live,
                     &applied_adds,
                     &applied_removes,
                     &cause,
@@ -553,77 +837,37 @@ impl UfwBackend {
         }
 
         for key in &missing {
-            match self.list_rules() {
-                Ok(now) => {
-                    let Some(subnet) = Subnet::parse(&key.subnet).ok() else {
-                        continue;
-                    };
-                    if let Some(rule) = now.iter().find(|rule| {
-                        rule.iface.is_none()
-                            && rule.port == Some(key.port)
-                            && rule.proto == Some(key.proto)
-                            && rule.source.same_as(&subnet)
-                            && is_ours(rule, console, &rule_tag).is_none()
-                            && rule.action != UfwAction::Allow
-                    }) {
-                        let cause = format!(
-                            "conflict with a user rule ({}): {}",
-                            rule.action.as_str(),
-                            rule.raw
-                        );
-                        return Err(self.rollback(
-                            console,
-                            &rule_tag,
-                            &initial_ours,
-                            &initial_live,
-                            &applied_adds,
-                            &applied_removes,
-                            &cause,
-                        ));
-                    }
-                    let exact_user_allow = now.iter().any(|rule| {
-                        rule.iface.is_none()
-                            && rule.port == Some(key.port)
-                            && rule.proto == Some(key.proto)
-                            && rule.source.same_as(&subnet)
-                            && is_ours(rule, console, &rule_tag).is_none()
-                            && rule.action == UfwAction::Allow
-                    });
-                    if exact_user_allow {
-                        satisfied.insert(key.clone());
-                        continue;
-                    }
-                    if let (Verdict::Block, Some(rule)) =
-                        evaluate(&now, subnet, key.port, key.proto)
-                    {
-                        let cause = format!(
-                            "conflict with a user rule ({}): {}",
-                            rule.action.as_str(),
-                            rule.raw
-                        );
-                        return Err(self.rollback(
-                            console,
-                            &rule_tag,
-                            &initial_ours,
-                            &initial_live,
-                            &applied_adds,
-                            &applied_removes,
-                            &cause,
-                        ));
-                    }
-                }
+            let now = match self.list_rules() {
+                Ok(now) => now,
                 Err(err) => {
                     let cause = format!("cannot re-check {}: {err}", describe_key(key));
                     return Err(self.rollback(
                         console,
                         &rule_tag,
                         &initial_ours,
-                        &initial_live,
                         &applied_adds,
                         &applied_removes,
                         &cause,
                     ));
                 }
+            };
+            let eval = evaluate_key(&now, console, &rule_tag, key);
+            if let Some(detail) = eval.conflict {
+                let cause = detail;
+                return Err(self.rollback(
+                    console,
+                    &rule_tag,
+                    &initial_ours,
+                    &applied_adds,
+                    &applied_removes,
+                    &cause,
+                ));
+            }
+            if eval.allowed {
+                if eval.user_satisfied {
+                    satisfied.insert(key.clone());
+                }
+                continue;
             }
             if let Err(err) = self.add_key(key, &rule_tag) {
                 let cause = format!("cannot add {}: {err}", describe_key(key));
@@ -631,7 +875,6 @@ impl UfwBackend {
                     console,
                     &rule_tag,
                     &initial_ours,
-                    &initial_live,
                     &applied_adds,
                     &applied_removes,
                     &cause,
@@ -644,7 +887,6 @@ impl UfwBackend {
                     console,
                     &rule_tag,
                     &initial_ours,
-                    &initial_live,
                     &applied_adds,
                     &applied_removes,
                     &cause,
@@ -652,55 +894,45 @@ impl UfwBackend {
             }
         }
 
-        // Report from the observed final state, not from our intentions.
-        let (final_rules, final_ours, final_live) =
-            self.observed_ours(console, &rule_tag).map_err(|err| {
-                self.rollback(
-                    console,
-                    &rule_tag,
-                    &initial_ours,
-                    &initial_live,
-                    &applied_adds,
-                    &applied_removes,
-                    &format!("cannot verify final state: {err}"),
-                )
-            })?;
-        let mut final_satisfied = BTreeSet::new();
-        for key in &expected {
-            let Some(subnet) = Subnet::parse(&key.subnet).ok() else {
-                continue;
-            };
-            let (verdict, blocking) = evaluate(&final_rules, subnet, key.port, key.proto);
-            if verdict == Verdict::Block {
-                let rule = blocking.map(|rule| rule.raw.clone()).unwrap_or_default();
-                let cause = format!("postcondition blocked by a user rule: {rule}");
+        let final_rules = match self.list_rules() {
+            Ok(rules) => rules,
+            Err(err) => {
+                let cause = format!("cannot verify final state: {err}");
                 return Err(self.rollback(
                     console,
                     &rule_tag,
                     &initial_ours,
-                    &initial_live,
                     &applied_adds,
                     &applied_removes,
                     &cause,
                 ));
             }
-            let exact_user_allow = final_rules.iter().any(|rule| {
-                rule.iface.is_none()
-                    && rule.port == Some(key.port)
-                    && rule.proto == Some(key.proto)
-                    && rule.source.same_as(&subnet)
-                    && is_ours(rule, console, &rule_tag).is_none()
-                    && rule.action == UfwAction::Allow
-            });
-            if exact_user_allow {
-                final_satisfied.insert(key.clone());
+        };
+        let final_ours = ours_in(&final_rules, console, &rule_tag);
+        let mut final_satisfied = BTreeSet::new();
+        for key in &expected {
+            let eval = evaluate_key(&final_rules, console, &rule_tag, key);
+            if let Some(detail) = eval.conflict {
+                let cause = format!("postcondition {detail}");
+                return Err(self.rollback(
+                    console,
+                    &rule_tag,
+                    &initial_ours,
+                    &applied_adds,
+                    &applied_removes,
+                    &cause,
+                ));
+            }
+            if eval.allowed {
+                if eval.user_satisfied {
+                    final_satisfied.insert(key.clone());
+                }
             } else if !final_ours.contains(key) {
                 let cause = format!("expected rule {} was not observed", describe_key(key));
                 return Err(self.rollback(
                     console,
                     &rule_tag,
                     &initial_ours,
-                    &initial_live,
                     &applied_adds,
                     &applied_removes,
                     &cause,
@@ -713,7 +945,6 @@ impl UfwBackend {
                 console,
                 &rule_tag,
                 &initial_ours,
-                &initial_live,
                 &applied_adds,
                 &applied_removes,
                 &cause,
@@ -721,17 +952,12 @@ impl UfwBackend {
         }
         let added_observed = missing_set
             .iter()
-            .filter(|key| final_ours.contains(*key))
-            .count()
-            + final_satisfied
-                .iter()
-                .filter(|key| missing_set.contains(*key))
-                .count();
+            .filter(|key| final_ours.contains(*key) || final_satisfied.contains(*key))
+            .count();
         let removed_observed = stale
             .iter()
             .filter(|key| !final_ours.contains(*key))
             .count();
-        let _ = final_live;
         Ok(OpOutcome {
             added: added_observed,
             removed: removed_observed,
@@ -746,12 +972,7 @@ impl UfwBackend {
             message: format!("failed to close console {console}: {message}"),
         };
         let rules = self.list_rules().map_err(fail)?;
-        let mut initial_ours = BTreeSet::new();
-        for rule in &rules {
-            if let Some(key) = is_ours(rule, console, &rule_tag) {
-                initial_ours.insert(key);
-            }
-        }
+        let initial_ours = ours_in(&rules, console, &rule_tag);
         if initial_ours.is_empty() {
             return Ok(OpOutcome {
                 added: 0,
@@ -780,36 +1001,11 @@ impl UfwBackend {
             }
         }
         let final_rules = self.list_rules().map_err(fail)?;
-        let mut final_ours = BTreeSet::new();
-        for rule in &final_rules {
-            if let Some(key) = is_ours(rule, console, &rule_tag) {
-                final_ours.insert(key);
-            }
-        }
-        let live = match self.list_live_allows() {
-            Ok(live) => Some(live),
-            Err(err) => {
-                failures.push(format!("could not verify live rules: {err}"));
-                None
-            }
-        };
-        let mut removed = 0usize;
-        for key in &attempted {
-            let stored_gone = !final_ours.contains(key);
-            let other_allow = Self::other_allow_covers(&final_rules, console, &rule_tag, key);
-            let live_gone = live
-                .as_ref()
-                .map(|live| !live.contains(key) || other_allow)
-                .unwrap_or(false);
-            if stored_gone && live_gone {
-                removed += 1;
-            } else if stored_gone && live.is_some() && !live_gone {
-                failures.push(format!(
-                    "live rule {} remains after delete",
-                    describe_key(key)
-                ));
-            }
-        }
+        let final_ours = ours_in(&final_rules, console, &rule_tag);
+        let removed = attempted
+            .iter()
+            .filter(|key| !final_ours.contains(*key))
+            .count();
         let remaining = final_ours.len();
         if remaining == 0 && failures.is_empty() {
             Ok(OpOutcome {
@@ -821,8 +1017,7 @@ impl UfwBackend {
             Err(OpFailure {
                 code: 4,
                 message: format!(
-                    "partially closed console {console}: removed {removed} rule(s), {} rule(s) remain, failed {}: {}",
-                    remaining,
+                    "partially closed console {console}: removed {removed} rule(s), {remaining} rule(s) remain, failed {}: {}",
                     failures.len(),
                     failures.join("; ")
                 ),
@@ -831,8 +1026,7 @@ impl UfwBackend {
             Err(OpFailure {
                 code: 1,
                 message: format!(
-                    "failed to close console {console}: {} rule(s) remain: {}",
-                    remaining,
+                    "failed to close console {console}: {remaining} rule(s) remain: {}",
                     failures.join("; ")
                 ),
             })
@@ -843,222 +1037,25 @@ impl UfwBackend {
         let rule_tag = tag(console);
         let rules = self.list_rules()?;
         let expected = expected_keys(console, subnets);
-        let live = self.live_for_console(&self.list_live_allows()?, console);
-        let mut any_ours = false;
-        let mut stale_ours = false;
-        let mut foreign_tagged = false;
-        let mut our_keys = BTreeSet::new();
-        for rule in &rules {
-            if rule.tag == rule_tag {
-                match is_ours(rule, console, &rule_tag) {
-                    Some(key) => {
-                        any_ours = true;
-                        our_keys.insert(key.clone());
-                        if !expected.contains(&key) {
-                            stale_ours = true;
-                        }
-                    }
-                    None => foreign_tagged = true,
-                }
-            }
-        }
+        let initial_ours = ours_in(&rules, console, &rule_tag);
+        let stale = initial_ours.iter().any(|key| !expected.contains(key));
+        let foreign = has_foreign_tag(&rules, console, &rule_tag);
         let mut allowed = 0usize;
-        let mut blocked = false;
         for key in &expected {
-            let Some(subnet) = Subnet::parse(&key.subnet).ok() else {
-                continue;
-            };
-            match evaluate(&rules, subnet, key.port, key.proto) {
-                (Verdict::Block, _) => blocked = true,
-                (Verdict::Allow, _) => {
-                    allowed += 1;
-                }
-                (Verdict::None, _) => {
-                    if rules.iter().any(|rule| {
-                        rule.tag == rule_tag
-                            && is_ours(rule, console, &rule_tag).is_none()
-                            && rule.iface.is_some()
-                            && rule.port == Some(key.port)
-                            && rule.proto == Some(key.proto)
-                            && rule.source.same_as(&subnet)
-                    }) {
-                        blocked = true;
-                    }
-                }
+            let eval = evaluate_key(&rules, console, &rule_tag, key);
+            if eval.conflict.is_some() {
+                return Ok("blocked");
+            }
+            if eval.allowed {
+                allowed += 1;
             }
         }
-        if blocked {
-            return Ok("blocked");
-        }
-        let live_matches = expected
-            .iter()
-            .all(|key| allowed_key(&rules, key).is_some_and(|_| true) && live.contains(key))
-            && live.iter().all(|key| expected.contains(key));
-        if allowed == expected.len() && !stale_ours && !foreign_tagged && live_matches {
+        if allowed == expected.len() && !stale && !foreign {
             return Ok("open");
         }
-        let live_has_any = live.iter().any(|key| expected.contains(key));
-        if allowed == 0 && !any_ours && !foreign_tagged && !live_has_any {
+        if allowed == 0 && !stale && !foreign {
             return Ok("closed");
         }
         Ok("partial")
     }
-}
-
-fn allowed_key(rules: &[UfwRule], key: &RuleKey) -> Option<()> {
-    let subnet = Subnet::parse(&key.subnet).ok()?;
-    match evaluate(rules, subnet, key.port, key.proto).0 {
-        Verdict::Allow => Some(()),
-        _ => None,
-    }
-}
-
-fn parse_numbered(text: &str) -> Vec<UfwRule> {
-    let mut rules = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('[') {
-            continue;
-        }
-        let Some(close) = trimmed.find(']') else {
-            continue;
-        };
-        if trimmed[1..close].trim().parse::<usize>().is_err() {
-            continue;
-        }
-        let rest = trimmed[close + 1..].trim_start();
-        let (body, comment) = match rest.find(" # ") {
-            Some(idx) => (&rest[..idx], rest[idx + 3..].trim()),
-            None => (rest, ""),
-        };
-        let tokens: Vec<&str> = body.split_whitespace().collect();
-        if tokens.len() < 4 || tokens[0].contains("(v6)") {
-            continue;
-        }
-        let (port, proto) = match tokens[0].split_once('/') {
-            Some((port_raw, proto_raw)) => {
-                let Ok(port) = port_raw.parse::<u16>() else {
-                    continue;
-                };
-                let Some(proto) = Proto::parse(proto_raw) else {
-                    continue;
-                };
-                (Some(port), Some(proto))
-            }
-            None => {
-                if tokens[0] == "Anywhere" || tokens[0] == "any" {
-                    (None, None)
-                } else {
-                    // Port ranges or services are foreign lines we never manage.
-                    continue;
-                }
-            }
-        };
-        let mut action = None;
-        let mut action_idx = None;
-        for (idx, token) in tokens.iter().enumerate().skip(1) {
-            let parsed = match *token {
-                "ALLOW" => Some(UfwAction::Allow),
-                "DENY" => Some(UfwAction::Deny),
-                "REJECT" => Some(UfwAction::Reject),
-                "LIMIT" => Some(UfwAction::Limit),
-                _ => None,
-            };
-            if let Some(parsed) = parsed {
-                action = Some(parsed);
-                action_idx = Some(idx);
-                break;
-            }
-        }
-        let (Some(action), Some(idx)) = (action, action_idx) else {
-            continue;
-        };
-        if tokens.get(idx + 1) != Some(&"IN") {
-            continue;
-        }
-        let iface = tokens[..idx]
-            .windows(2)
-            .find(|pair| pair[0] == "on")
-            .map(|pair| pair[1].to_string());
-        let Some(source_raw) = tokens.get(idx + 2) else {
-            continue;
-        };
-        if source_raw.contains("v6") {
-            continue;
-        }
-        let source =
-            if *source_raw == "Anywhere" || *source_raw == "any" || *source_raw == "0.0.0.0/0" {
-                UfwSource::Any
-            } else if let Ok(subnet) = Subnet::parse(source_raw) {
-                UfwSource::Subnet(subnet)
-            } else if let Ok(ip) = source_raw.parse() {
-                UfwSource::Subnet(Subnet {
-                    network: ip,
-                    prefix: 32,
-                })
-            } else {
-                UfwSource::Other((*source_raw).to_string())
-            };
-        rules.push(UfwRule {
-            port,
-            proto,
-            action,
-            source,
-            iface,
-            tag: comment.to_string(),
-            raw: trimmed.to_string(),
-        });
-    }
-    rules
-}
-
-fn parse_live_allows(text: &str) -> BTreeSet<RuleKey> {
-    let mut out = BTreeSet::new();
-    let mut in_chain = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("Chain ") {
-            in_chain = trimmed.starts_with("Chain ufw-user-input");
-            continue;
-        }
-        if trimmed.starts_with("IPV6") {
-            in_chain = false;
-            continue;
-        }
-        if !in_chain {
-            continue;
-        }
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        if tokens.len() < 9 || tokens[0].parse::<u64>().is_err() {
-            continue;
-        }
-        let target = tokens[2];
-        if target != "ACCEPT" {
-            continue;
-        }
-        let Some(proto) = Proto::parse(tokens[3]) else {
-            continue;
-        };
-        let in_iface = tokens[5];
-        if in_iface != "*" {
-            continue;
-        }
-        let source = tokens[7];
-        let Ok(subnet) = Subnet::parse(source) else {
-            continue;
-        };
-        let Some(port) = tokens.iter().find_map(|token| {
-            token
-                .strip_prefix("dpt:")
-                .and_then(|port| port.parse::<u16>().ok())
-        }) else {
-            continue;
-        };
-        out.insert(RuleKey {
-            subnet: subnet.to_string(),
-            port,
-            proto,
-        });
-    }
-    out
 }

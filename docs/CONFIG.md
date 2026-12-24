@@ -81,11 +81,15 @@ ports itself and edits only its own exact tagged rules; install it and its
 polkit policy once with the commands in `crates/oc-firewall/README.md`. The
 policy uses `auth_admin` for every session (no `auth_admin_keep`, since each
 CLI invocation is a separate process). Its complete contract, backend rules
-(ufw specification deletes and stored/live verification, firewalld tagged
-direct rules that never touch rich rules, raw nftables/iptables reported
-unmanaged), network detection (physical devices and bridges/bonds/VLANs with a
-physical member; container/VM/tunnel/VPN/USB-tethering exclusions) and exit
-codes live in `crates/oc-firewall/README.md` and ADR 0004.
+(ufw rules read from `ufw show added` in chain order, exact-tag ownership,
+conservative deny/reject/limit conflict detection, specification deletes with
+the exact comment and disabled-ufw close, firewalld tagged direct rules that
+never touch rich rules and honest non-zero close when stopped, raw
+nftables/iptables reported unmanaged), network detection (physical devices and
+bridges/bonds/VLANs with a physical member; container/VM/tunnel/VPN/USB-tethering
+exclusions), limits (custom chains outside ufw's own rules such as
+`before.rules` or Docker are not evaluated) and exit codes live in
+`crates/oc-firewall/README.md` and ADR 0004.
 
 - `ocd console add` opens the new console's ports after the console is created;
   `ocd console remove <n>` closes them after the console is removed. Both
@@ -99,13 +103,27 @@ codes live in `crates/oc-firewall/README.md` and ADR 0004.
   config (existing consoles created before the helper was installed are opened
   with it). `close` and `status` accept any valid console number `1..=8`,
   including a console that no longer exists, so cleanup works from the CLI.
-- `open` refuses to replace or delete conflicting user firewall rules: a same
-  tuple deny/reject/limit or earlier blocking rule (ufw), a drop/reject rich
-  rule (firewalld), or a tagged rule that only applies to `lo` makes the helper
-  exit `5` naming the rule, changing nothing. Equivalent user ufw allows are
-  left in place and reported as already allowed; `close` leaves them too.
-  Foreign tagged lines (source `Anywhere`, `LIMIT`, other interface/port) are
-  tolerated and reported (`partial`/`blocked`), never a parse failure.
+- `open` refuses to replace or delete conflicting user firewall rules: any
+  deny/reject/limit rule that may cover a published port from the LAN and
+  precedes the effective allow (bare port, range, list, app profile, source
+  port/app, destination, interface, route/out or unparsable form; ufw; source
+  ports/apps restrict allows and denies match by destination ports, any when
+  absent), a drop/reject
+  rich rule (firewalld), or a tagged rule that only applies to an interface
+  such as `lo` makes the helper exit `5` naming the rule, changing nothing.
+  Equivalent or broader plain user ufw allows (including `ufw allow from
+  <subnet>`) are left in place and reported as already allowed; `close` leaves
+  them too. Unrelated rules for other ports or other private subnets do not
+  make the state `partial`. Foreign tagged lines (source `Anywhere`, `LIMIT`,
+  other interface/port) are tolerated and reported (`partial`/`blocked`), never
+  a parse failure. Custom chains outside ufw's own rules (`before.rules`, Docker,
+  other tables) are not evaluated.
+- With ufw installed but disabled, `close` removes stored tagged rules with
+  `ufw show added` and verifies them without enabling ufw, or reports that they
+  remain and exits non-zero. With firewalld stopped, `close` reports honestly
+  that stored permanent rules were not removed or verified and exits non-zero
+  unless it can establish through `firewall-offline-cmd` that none of ours
+  remain.
 - `status` first runs the helper directly without root (read-only). If it exits
   `6` (the only reason is "status requires root"), `ocd` reruns it through
   `pkexec` for the authoritative answer, which may prompt for a password. Any

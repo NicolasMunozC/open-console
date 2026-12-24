@@ -251,7 +251,7 @@ def log():
         f.write("\t".join(sys.argv[1:]) + "\n")
 
 def control():
-    data = {"fail_status": False, "fail_add": [], "fail_delete": set(), "fail_save": False, "fail_live": False, "slow_add": set()}
+    data = {"fail_status": False, "fail_add": [], "fail_delete": set(), "fail_save": False, "fail_live": False, "slow_add": set(), "abbrev_raw": False}
     if os.path.exists(control_path):
         for line in open(control_path):
             parts = line.strip().split("\t")
@@ -269,6 +269,8 @@ def control():
                 data["fail_live"] = True
             elif parts[0] == "slow_add" and len(parts) > 1:
                 data["slow_add"].add(parts[1])
+            elif parts[0] == "abbrev_raw":
+                data["abbrev_raw"] = True
     return data
 
 def parse_rules(text):
@@ -283,7 +285,9 @@ def parse_rules(text):
             while len(parts) < 4: parts.append("")
             action = parts[4] if len(parts) > 4 and parts[4] else "allow"
             iface = parts[5] if len(parts) > 5 else ""
-            rules.append({"port": parts[0], "proto": parts[1], "source": parts[2], "tag": parts[3], "action": action, "iface": iface})
+            show = parts[6] if len(parts) > 6 else ""
+            sport = parts[7] if len(parts) > 7 else ""
+            rules.append({"port": parts[0], "proto": parts[1], "source": parts[2], "tag": parts[3], "action": action, "iface": iface, "show": show, "sport": sport})
     return active, rules
 
 def write_rules(path, active, rules):
@@ -291,7 +295,13 @@ def write_rules(path, active, rules):
         f.write("active\n" if active else "inactive\n")
         for r in rules:
             base_fields = [r["port"], r["proto"], r["source"], r["tag"]]
-            if r["action"] == "allow" and not r["iface"]:
+            show = r.get("show", "")
+            sport = r.get("sport", "")
+            if sport:
+                f.write("\t".join(base_fields + [r["action"], r["iface"], show, sport]) + "\n")
+            elif show:
+                f.write("\t".join(base_fields + [r["action"], r["iface"], show]) + "\n")
+            elif r["action"] == "allow" and not r["iface"]:
                 f.write("\t".join(base_fields) + "\n")
             else:
                 f.write("\t".join(base_fields + [r["action"], r["iface"]]) + "\n")
@@ -306,8 +316,8 @@ def read_live(stored_active, stored_rules):
         return stored_active, [dict(r) for r in stored_rules]
     return parse_rules(open(live_path).read())
 
-def tuple_matches(r, src, port, proto, iface=""):
-    return r["source"] == src and r["port"] == port and r["proto"] == proto and r["iface"] == iface
+def tuple_matches(r, src, port, proto, iface="", sport=""):
+    return r["source"] == src and r["port"] == port and r["proto"] == proto and r["iface"] == iface and r.get("sport", "") == sport
 
 def apply_allow(rules, src, port, proto, tag, iface=""):
     for r in rules:
@@ -315,12 +325,12 @@ def apply_allow(rules, src, port, proto, tag, iface=""):
             r["action"] = "allow"
             r["tag"] = tag
             return "updated"
-    rules.append({"port": port, "proto": proto, "source": src, "tag": tag, "action": "allow", "iface": iface})
+    rules.append({"port": port, "proto": proto, "source": src, "tag": tag, "action": "allow", "iface": iface, "show": "", "sport": ""})
     return "added"
 
 def apply_remove(rules, src, port, proto, tag, iface="", require_tag=True):
     for i, r in enumerate(rules):
-        if tuple_matches(r, src, port, proto, iface) and r["action"] == "allow" and (not require_tag or r["tag"] == tag):
+        if tuple_matches(r, src, port, proto, iface, "") and r["action"] == "allow" and (not require_tag or r["tag"] == tag):
             del rules[i]
             return True
     return False
@@ -350,10 +360,42 @@ if args == ["status", "numbered"]:
     print()
     action_names = {"allow": "ALLOW", "deny": "DENY", "reject": "REJECT", "limit": "LIMIT"}
     for i, r in enumerate(rules, 1):
-        target = r["port"] + "/" + r["proto"] + ((" on " + r["iface"]) if r["iface"] else "")
+        if r["port"]:
+            target = r["port"] + (("/" + r["proto"]) if r["proto"] else "")
+        elif r["proto"]:
+            target = r["proto"]
+        else:
+            target = "Anywhere"
+        if r["iface"]:
+            target += " on " + r["iface"]
         action = action_names.get(r["action"], r["action"].upper()) + " IN"
         tag = (" # " + r["tag"]) if r["tag"] else ""
         print("[%2d] %-28s %-12s%-26s%s" % (i, target, action, display_source(r["source"]), tag))
+    sys.exit(0)
+if args == ["show", "added"]:
+    print("Added user rules (see 'ufw status' for running firewall):")
+    if not rules:
+        print("(None)")
+    for r in rules:
+        show = r.get("show", "")
+        if show:
+            print(show)
+            continue
+        parts = ["ufw", r["action"]]
+        if r["iface"]:
+            parts += ["in", "on", r["iface"]]
+        source = r["source"]
+        if source in ("any", "Anywhere", "0.0.0.0/0"):
+            parts += ["from", "any"]
+        elif source:
+            parts += ["from", source]
+        if r["port"]:
+            parts += ["to", "any", "port", r["port"]]
+        if r["proto"]:
+            parts += ["proto", r["proto"]]
+        if r["tag"]:
+            parts += ["comment", "'" + r["tag"] + "'"]
+        print(" ".join(parts))
     sys.exit(0)
 if args == ["show", "raw"]:
     print("IPV4 (raw):")
@@ -370,7 +412,8 @@ if args == ["show", "raw"]:
         extra = ""
         if r["proto"] in ("tcp", "udp") and r["port"]:
             extra = r["proto"] + " dpt:" + r["port"]
-        print("       0        0 %-10s %-4s --  %-6s *       %-20s 0.0.0.0/0            %s" % (target, r["proto"], in_iface, source, extra))
+        counters = "      12K        3M" if ctl["abbrev_raw"] else "       0        0"
+        print("%s %-10s %-4s --  %-6s *       %-20s 0.0.0.0/0            %s" % (counters, target, r["proto"], in_iface, source, extra))
     print()
     sys.exit(0)
 if len(args) >= 2 and args[0] == "allow":

@@ -447,3 +447,23 @@ fn firewalld_close_works_without_lan() {
     assert_eq!(stdout(&out), "console 1: closed (firewalld, removed 7)\n");
     assert!(direct_rules(&env.read_state("firewalld")).is_empty());
 }
+
+#[test]
+fn firewalld_stopped_close_reports_honest_nonzero_without_changing_state() {
+    let env = TestEnv::new();
+    env.install_fake("firewalld");
+    let initial = "inactive\ndefault\tpublic\nzones\tpublic\n";
+    env.write_state("firewalld", initial);
+    let out = env.run(&["close", "1"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(stdout(&out).is_empty());
+    let err = stderr(&out);
+    assert!(
+        err.contains("firewalld is installed but not running"),
+        "{err}"
+    );
+    assert!(err.contains("not removed or verified"), "{err}");
+    assert_eq!(env.read_state("firewalld"), initial);
+    let log = env.read_log("firewalld");
+    assert!(log.lines().all(|line| line == "--state"), "{log}");
+}

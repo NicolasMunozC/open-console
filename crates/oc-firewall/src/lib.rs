@@ -14,7 +14,7 @@ mod ufw;
 
 use std::collections::HashSet;
 
-use backend::{detect_backend, Backend, OpFailure, OpOutcome};
+use backend::{detect_backend, detect_close_backend, Backend, OpFailure, OpOutcome};
 use ports::parse_console;
 
 pub fn init_process() -> bool {
@@ -191,6 +191,9 @@ fn run_status(console: u32) -> i32 {
                 Err(message) => return runtime_error(&message),
             },
         ),
+        Backend::UfwInactive(_) | Backend::FirewalldStopped => {
+            return runtime_error("inactive firewall backend returned for status")
+        }
     };
     write_stdout(&format!(
         "console\t{console}\nbackend\t{kind}\nstate\t{state}\n"
@@ -238,7 +241,12 @@ fn run_change(open: bool, consoles: &[u32]) -> i32 {
         Ok(lock) => lock,
         Err(message) => return runtime_error(&message),
     };
-    let backend = match detect_backend() {
+    let detected = if open {
+        detect_backend()
+    } else {
+        detect_close_backend()
+    };
+    let backend = match detected {
         Ok(backend) => backend,
         Err(message) => {
             drop(lock);
@@ -269,7 +277,7 @@ fn run_change(open: bool, consoles: &[u32]) -> i32 {
                 vec![Output::Stderr(format!("oc-firewall: {combined}\n"))],
             )
         }
-        Backend::Ufw(ufw) => {
+        Backend::Ufw(ufw) | Backend::UfwInactive(ufw) => {
             let kind = "ufw";
             run_console_loop(kind, consoles, |console| {
                 if open {
@@ -293,6 +301,14 @@ fn run_change(open: bool, consoles: &[u32]) -> i32 {
                 }
             })
         }
+        Backend::FirewalldStopped => run_console_loop("firewalld", consoles, |console| {
+            Err(OpFailure {
+                code: 1,
+                message: format!(
+                    "failed to close console {console}: firewalld is installed but not running; stored permanent tagged rules were not removed or verified"
+                ),
+            })
+        }),
     };
     // Release the lock before writing output, so a caller holding a full
     // stdout pipe cannot block another oc-firewall run.

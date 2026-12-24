@@ -43,21 +43,39 @@ The helper is a security boundary whose caller is untrusted:
   caller-supplied hard limit cannot be raised (no `CAP_SYS_RESOURCE`), it fails
   before changing the firewall instead of producing a false success.
 - It supports active ufw and active firewalld:
-  - **ufw:** manages only rules in the exact tagged form
+  - **ufw:** `ufw show added` is the only source of ufw rules (all rule forms,
+    in chain order, no counters, also works while ufw is disabled). A rule is
+    ours only in the exact canonical form with the exact tag
     `allow from <subnet> to any port <p> proto <tcp|udp> comment "open-console
-    console <n>"` (compatible with the seven manual rules of FIRST-RUN d).
-    Rules are one-per-tuple in ufw, so before adding it checks the same tuple:
-    an equivalent user allow satisfies the port, is left and reported; a
-    deny/reject/limit or blocking rule refuses `open` with exit `5` before any
-    change. Deletion is always by rule specification with the exact comment
-    (never by rule number), with the tag re-checked immediately before; only a
-    tiny concurrent external-change window remains. Stored (`ufw status
-    numbered`) and live (`ufw show raw`) rules are both re-listed after every
-    mutation, rollback and timeout, and results are reported from observed
-    state; divergence between live and stored is reported, never hidden.
+    console <n>"` (compatible with the seven manual rules of FIRST-RUN d). A
+    plain equivalent allow or a broader allow covering the whole LAN subnet and
+    port satisfies the port, is left and reported; unparsable allows neither
+    satisfy a port nor break commands. Any deny/reject/limit rule that may match
+    a published port from any address of the LAN and precedes the effective
+    allow (bare ports, both/missing protocol, ranges, lists, app profiles,
+    source ports/apps, destinations, interfaces, log types, in/out/route,
+    `any`, unparsable) is proven unrelated or treated as a conflict, refusing
+    `open` with exit `5` before any change and reporting `blocked`. A source
+    port/app restricts an allow (never satisfies a destination port); a deny
+    matches by its destination ports (any when absent), and a destination app
+    profile stays unknown. `partial` depends only on the seven published ports;
+    unrelated rules never cause it. Deletion is always by rule
+    specification with the exact comment (never by rule number); in ufw 0.36.2
+    (checked in the container) a wrong comment does not delete and omitting the
+    comment would match any comment, so the helper always includes it. Stored
+    rules are re-listed from `ufw show added` after every mutation, rollback and
+    timeout, and results are reported from observed state. `ufw show raw` is not
+    read. With ufw installed but disabled, `close` removes stored tagged rules
+    by specification and verifies them without enabling ufw, or reports that
+    they remain and exits non-zero. Custom chains outside ufw's own rules
+    (`before.rules`, `after.rules`, Docker, Tailscale, other tables) are not
+    evaluated: a documented limit.
   - **firewalld:** rich rules cannot carry our tag, so the helper never treats
-    them as its own nor modifies/removes them. It manages firewalld **direct**
-    rules in runtime and permanent mode with the exact comment tag:
+    them as its own nor modifies/removes them. When firewalld is stopped,
+    `close` reports honestly that stored permanent tagged rules were not removed
+    or verified and exits non-zero (unless it can establish through
+    `firewall-offline-cmd` that none of ours remain). It manages firewalld
+    **direct** rules in runtime and permanent mode with the exact comment tag:
     `ipv4 filter INPUT 0 -s <subnet> -p <proto> --dport <p> -m comment
     --comment "open-console console <n>" -j ACCEPT`. Only direct rules with the
     exact tag and canonical shape are removed, so a user's rich rule for another
@@ -88,9 +106,10 @@ The helper is a security boundary whose caller is untrusted:
 - A bug in the helper is a root security boundary bug: keep it small (std +
   libc only), argument-validated and covered by CLI tests plus an ignored
   rootless-Podman integration test with real ufw, firewalld and nftables.
-- ufw's live/stored split is verified with `ufw show raw` in addition to `ufw
-  status numbered`; a low inherited file-size limit is reset, and an
-  unraisable hard limit fails safely.
+- ufw rules are read only from `ufw show added` (chain order, no counters); a
+  low inherited file-size limit is reset, and an unraisable hard limit fails
+  safely. Custom ufw `before.rules`/`after.rules`, Docker/Tailscale chains and
+  other tables are outside the helper's view and must be reported by the user.
 - firewalld direct rules are global to INPUT (not zone-scoped); rich rules stay
   entirely user-owned.
 - The human installs the binary and policy with sudo (commands in

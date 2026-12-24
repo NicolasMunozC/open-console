@@ -486,13 +486,16 @@ fn ufw_foreign_tagged_lines_are_tolerated_and_reported() {
     assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tpartial\n");
 
     let out = env.run_ok(&["open", "1"]);
-    assert_eq!(stdout(&out), "console 1: open (ufw, added 7, removed 0)\n");
+    assert_eq!(
+        stdout(&out),
+        "console 1: open (ufw, added 6, removed 0, 1 already allowed by a user rule)\n"
+    );
     let after = env.read_state("ufw");
     assert!(after.contains("28989\ttcp\tany\topen-console console 1"));
     assert!(after.contains("29020\ttcp\t192.168.1.0/24\topen-console console 1\tlimit"));
 
     let out = env.run_ok(&["close", "1"]);
-    assert_eq!(stdout(&out), "console 1: closed (ufw, removed 7)\n");
+    assert_eq!(stdout(&out), "console 1: closed (ufw, removed 6)\n");
     let remaining = env.read_state("ufw");
     assert!(remaining.contains("28989\ttcp\tany\topen-console console 1"));
     assert!(remaining.contains("29020\ttcp\t192.168.1.0/24\topen-console console 1\tlimit"));
@@ -533,24 +536,16 @@ fn ufw_tagged_loopback_only_rule_is_not_ours_and_blocks_open() {
 }
 
 #[test]
-fn ufw_live_and_stored_divergence_is_detected() {
+fn ufw_unobserved_add_fails_and_rolls_back() {
     let env = TestEnv::new();
     env.install_fake("ufw");
     env.write_state("ufw", "active\n");
     env.set_control("ufw", "fail_save\n");
     let out = env.run(&["open", "1"]);
-    assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
-    let err = stderr(&out);
-    assert!(err.contains("live rules differ from stored rules"), "{err}");
-    assert!(parsed_rules(&env.read_state("ufw")).is_empty());
-
-    let env = TestEnv::new();
-    env.install_fake("ufw");
-    env.write_state("ufw", "active\n");
-    env.set_control("ufw", "fail_live\n");
-    let out = env.run(&["open", "1"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    assert!(stderr(&out).contains("rolled back"), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("mutation was not observed"), "{err}");
+    assert!(err.contains("rolled back"), "{err}");
     assert!(parsed_rules(&env.read_state("ufw")).is_empty());
 }
 
@@ -576,7 +571,8 @@ fn ufw_inherited_file_size_limit_is_reset() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(parsed_rules(&env.read_state("ufw")).len(), 7);
     let raw = env.read_log("ufw");
-    assert!(raw.contains("show\traw"), "{raw}");
+    assert!(raw.contains("show\tadded"), "{raw}");
+    assert!(!raw.contains("show\traw"), "{raw}");
 }
 
 #[repr(C)]
@@ -602,4 +598,501 @@ fn ufw_tool_timeout_rolls_back_from_observed_state() {
     assert!(err.contains("timed out"), "{err}");
     assert!(err.contains("rolled back"), "{err}");
     assert!(parsed_rules(&env.read_state("ufw")).is_empty());
+}
+
+fn custom_rule(
+    port: &str,
+    proto: &str,
+    source: &str,
+    tag: &str,
+    action: &str,
+    iface: &str,
+    show: &str,
+) -> String {
+    format!("{port}\t{proto}\t{source}\t{tag}\t{action}\t{iface}\t{show}\n")
+}
+
+fn with_sport(rule: String, sport: &str) -> String {
+    format!("{}\t{sport}\n", rule.trim_end_matches('\n'))
+}
+
+#[test]
+fn ufw_lead1_deny_forms_block_status_and_refuse_open_before_changing() {
+    let cases: Vec<(String, &str, String, String)> = vec![
+        (
+            "deny".to_string(),
+            "bare port without protocol",
+            custom_rule("28989", "", "any", "", "deny", "", "ufw deny 28989"),
+            "ufw deny 28989".to_string(),
+        ),
+        (
+            "deny".to_string(),
+            "port range",
+            custom_rule(
+                "28980:29010",
+                "tcp",
+                NET,
+                "",
+                "deny",
+                "",
+                &format!("ufw deny from {NET} to any port 28980:29010 proto tcp"),
+            ),
+            format!("ufw deny from {NET} to any port 28980:29010 proto tcp"),
+        ),
+        (
+            "deny".to_string(),
+            "port list",
+            custom_rule(
+                "28984,28989",
+                "tcp",
+                NET,
+                "",
+                "deny",
+                "",
+                &format!("ufw deny from {NET} to any port 28984,28989 proto tcp"),
+            ),
+            format!("ufw deny from {NET} to any port 28984,28989 proto tcp"),
+        ),
+        (
+            "limit".to_string(),
+            "application profile",
+            custom_rule(
+                "oc-console-test",
+                "",
+                "any",
+                "",
+                "limit",
+                "",
+                "ufw limit oc-console-test",
+            ),
+            "ufw limit oc-console-test".to_string(),
+        ),
+        (
+            "deny".to_string(),
+            "destination address",
+            custom_rule(
+                "192.168.50.5 28989",
+                "tcp",
+                NET,
+                "",
+                "deny",
+                "",
+                &format!("ufw deny from {NET} to 192.168.50.5 port 28989 proto tcp"),
+            ),
+            format!("ufw deny from {NET} to 192.168.50.5 port 28989 proto tcp"),
+        ),
+        (
+            "deny".to_string(),
+            "interface",
+            custom_rule(
+                "28989",
+                "tcp",
+                NET,
+                "",
+                "deny",
+                "eth0",
+                &format!("ufw deny in on eth0 from {NET} to any port 28989 proto tcp"),
+            ),
+            format!("ufw deny in on eth0 from {NET} to any port 28989 proto tcp"),
+        ),
+        (
+            "reject".to_string(),
+            "range with no protocol",
+            custom_rule(
+                "28980:29010",
+                "",
+                NET,
+                "",
+                "reject",
+                "",
+                &format!("ufw reject from {NET} to any port 28980:29010"),
+            ),
+            format!("ufw reject from {NET} to any port 28980:29010"),
+        ),
+    ];
+    for (action, label, rule_line, show) in cases {
+        let env = TestEnv::new();
+        env.install_fake("ufw");
+        let initial = state(&rule_line);
+        env.write_state("ufw", &initial);
+
+        let status = env.run_ok(&["status", "1"]);
+        assert_eq!(
+            stdout(&status),
+            "console\t1\nbackend\tufw\nstate\tblocked\n",
+            "{label}: stderr {}",
+            stderr(&status)
+        );
+        assert!(stderr(&status).is_empty(), "{label}");
+
+        let out = env.run(&["open", "1"]);
+        assert_eq!(out.status.code(), Some(5), "{label}: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "{label}");
+        assert_eq!(
+            stderr(&out),
+            format!(
+                "oc-firewall: failed to open console 1: conflict with a user rule ({}): {show}\n",
+                action.to_uppercase()
+            ),
+            "{label}"
+        );
+        assert_eq!(env.read_state("ufw"), initial, "{label}");
+
+        let close = env.run_ok(&["close", "1"]);
+        assert_eq!(
+            stdout(&close),
+            "console 1: closed (ufw, unchanged)\n",
+            "{label}"
+        );
+        assert_eq!(env.read_state("ufw"), initial, "{label}");
+    }
+}
+
+#[test]
+fn ufw_lead2_lan_wide_allow_is_open_and_unrelated_rules_do_not_cause_partial() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    let broad = custom_rule(
+        "",
+        "",
+        NET,
+        "",
+        "allow",
+        "",
+        &format!("ufw allow from {NET}"),
+    );
+    let initial = state(&broad);
+    env.write_state("ufw", &initial);
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\topen\n");
+    assert!(stderr(&out).is_empty());
+    let out = env.run_ok(&["open", "1"]);
+    assert_eq!(
+        stdout(&out),
+        "console 1: open (ufw, unchanged, 7 already allowed by a user rule)\n"
+    );
+    assert!(stderr(&out).is_empty());
+    assert_eq!(env.read_state("ufw"), initial);
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (ufw, unchanged)\n");
+    assert!(stderr(&out).is_empty());
+    assert_eq!(env.read_state("ufw"), initial);
+
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    let other_net = custom_rule(
+        "28984",
+        "tcp",
+        "10.0.0.0/24",
+        "other",
+        "allow",
+        "",
+        "ufw allow from 10.0.0.0/24 to any port 28984 proto tcp comment 'other'",
+    );
+    env.write_state("ufw", &state(&other_net));
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\tclosed\n");
+    let out = env.run_ok(&["open", "1"]);
+    assert_eq!(stdout(&out), "console 1: open (ufw, added 7, removed 0)\n");
+    let after = env.read_state("ufw");
+    assert!(after.contains("10.0.0.0/24"), "{after}");
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\topen\n");
+}
+
+#[test]
+fn ufw_lead3_same_tuple_user_rule_survives_open_and_close() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    let user = rule(28989, "tcp", NET, "user comment");
+    let initial = state(&user);
+    env.write_state("ufw", &initial);
+    let out = env.run_ok(&["open", "1"]);
+    assert_eq!(
+        stdout(&out),
+        "console 1: open (ufw, added 6, removed 0, 1 already allowed by a user rule)\n"
+    );
+    let after_open = env.read_state("ufw");
+    assert!(
+        after_open.contains("28989\ttcp\t192.168.1.0/24\tuser comment"),
+        "{after_open}"
+    );
+    assert!(
+        !after_open.contains(&format!("28989\ttcp\t192.168.1.0/24\t{TAG1}")),
+        "{after_open}"
+    );
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (ufw, removed 6)\n");
+    assert!(env
+        .read_state("ufw")
+        .contains("28989\ttcp\t192.168.1.0/24\tuser comment"));
+    assert!(!env.read_state("ufw").contains(TAG1));
+}
+
+#[test]
+fn ufw_lead4_disabled_ufw_close_removes_stored_tagged_rules_without_enabling() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    let initial = format!("inactive\n{}", all_rules(1, NET, TAG1));
+    env.write_state("ufw", &initial);
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (ufw, removed 7)\n");
+    assert!(stderr(&out).is_empty());
+    assert_eq!(env.read_state("ufw"), "inactive\n");
+    let log = env.read_log("ufw");
+    assert!(!log_contains(&log, "enable"), "{log}");
+    assert!(
+        !log.lines().any(|line| line.starts_with("allow\t")),
+        "{log}"
+    );
+    let out = env.run_ok(&["close", "1"]);
+    assert_eq!(stdout(&out), "console 1: closed (ufw, unchanged)\n");
+    assert!(stderr(&out).is_empty());
+    assert_eq!(env.read_state("ufw"), "inactive\n");
+}
+
+#[test]
+fn ufw_lead5_abbreviated_raw_counters_do_not_hide_rules_and_raw_is_not_read() {
+    let env = TestEnv::new();
+    env.install_fake("ufw");
+    env.write_state("ufw", &state(&all_rules(1, NET, TAG1)));
+    env.set_control("ufw", "abbrev_raw\n");
+    let out = env.run_ok(&["status", "1"]);
+    assert_eq!(stdout(&out), "console\t1\nbackend\tufw\nstate\topen\n");
+    assert!(stderr(&out).is_empty());
+    let out = env.run_ok(&["open", "1"]);
+    assert_eq!(stdout(&out), "console 1: open (ufw, unchanged)\n");
+    let log = env.read_log("ufw");
+    assert!(!log_contains(&log, "show\traw"), "{log}");
+}
+
+#[test]
+fn ufw_source_ports_and_apps_restrict_allows_and_deny_matches_destination_ports() {
+    let allow_cases = [
+        (
+            "source port equals a published port",
+            with_sport(
+                custom_rule(
+                    "28989",
+                    "tcp",
+                    NET,
+                    "",
+                    "allow",
+                    "",
+                    &format!("ufw allow from {NET} port 28989"),
+                ),
+                "28989",
+            ),
+        ),
+        (
+            "source and destination port",
+            with_sport(
+                custom_rule(
+                    "28989",
+                    "tcp",
+                    NET,
+                    "",
+                    "allow",
+                    "",
+                    &format!("ufw allow from {NET} port 49284 to any port 28989 proto tcp"),
+                ),
+                "49284",
+            ),
+        ),
+        (
+            "source app profile",
+            with_sport(
+                custom_rule(
+                    "28989",
+                    "tcp",
+                    NET,
+                    "",
+                    "allow",
+                    "",
+                    &format!("ufw allow from {NET} app oc-source-test"),
+                ),
+                "app",
+            ),
+        ),
+        (
+            "destination app profile",
+            with_sport(
+                custom_rule(
+                    "28989",
+                    "tcp",
+                    NET,
+                    "",
+                    "allow",
+                    "",
+                    &format!("ufw allow from {NET} to any app oc-console-test"),
+                ),
+                "app",
+            ),
+        ),
+    ];
+    for (label, rule_line) in allow_cases {
+        let env = TestEnv::new();
+        env.install_fake("ufw");
+        let initial = state(&rule_line);
+        env.write_state("ufw", &initial);
+        let out = env.run_ok(&["status", "1"]);
+        assert_eq!(
+            stdout(&out),
+            "console\t1\nbackend\tufw\nstate\tclosed\n",
+            "{label}: stderr {}",
+            stderr(&out)
+        );
+        assert!(stderr(&out).is_empty(), "{label}");
+        let out = env.run_ok(&["open", "1"]);
+        assert_eq!(
+            stdout(&out),
+            "console 1: open (ufw, added 7, removed 0)\n",
+            "{label}: stderr {}",
+            stderr(&out)
+        );
+        assert!(stderr(&out).is_empty(), "{label}");
+        let after_open = env.read_state("ufw");
+        assert!(after_open.contains(&rule_line), "{label}: {after_open}");
+        assert_eq!(after_open.matches(TAG1).count(), 7, "{label}: {after_open}");
+        let out = env.run_ok(&["close", "1"]);
+        assert_eq!(
+            stdout(&out),
+            "console 1: closed (ufw, removed 7)\n",
+            "{label}"
+        );
+        assert_eq!(env.read_state("ufw"), initial, "{label}");
+    }
+
+    let deny_conflicts = [
+        (
+            "source port only, destination any",
+            custom_rule("53", "", "any", "", "deny", "", "ufw deny from any port 53"),
+            "ufw deny from any port 53",
+        ),
+        (
+            "source port with our destination port",
+            custom_rule(
+                "30000",
+                "tcp",
+                NET,
+                "",
+                "deny",
+                "",
+                &format!("ufw deny from {NET} port 53 to any port 28989 proto tcp"),
+            ),
+            &format!("ufw deny from {NET} port 53 to any port 28989 proto tcp"),
+        ),
+        (
+            "source app, destination any",
+            custom_rule(
+                "30000",
+                "tcp",
+                NET,
+                "",
+                "deny",
+                "",
+                &format!("ufw deny from {NET} app oc-source-test"),
+            ),
+            &format!("ufw deny from {NET} app oc-source-test"),
+        ),
+        (
+            "destination app",
+            custom_rule(
+                "30000",
+                "tcp",
+                NET,
+                "",
+                "deny",
+                "",
+                &format!("ufw deny from {NET} to any app oc-console-test"),
+            ),
+            &format!("ufw deny from {NET} to any app oc-console-test"),
+        ),
+    ];
+    for (label, rule_line, show) in deny_conflicts {
+        let env = TestEnv::new();
+        env.install_fake("ufw");
+        let initial = state(&rule_line);
+        env.write_state("ufw", &initial);
+        let out = env.run_ok(&["status", "1"]);
+        assert_eq!(
+            stdout(&out),
+            "console\t1\nbackend\tufw\nstate\tblocked\n",
+            "{label}: stderr {}",
+            stderr(&out)
+        );
+        assert!(stderr(&out).is_empty(), "{label}");
+        let out = env.run(&["open", "1"]);
+        assert_eq!(out.status.code(), Some(5), "{label}: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "{label}");
+        assert_eq!(
+            stderr(&out),
+            format!(
+                "oc-firewall: failed to open console 1: conflict with a user rule (DENY): {show}\n"
+            ),
+            "{label}"
+        );
+        assert_eq!(env.read_state("ufw"), initial, "{label}");
+        let out = env.run_ok(&["close", "1"]);
+        assert_eq!(
+            stdout(&out),
+            "console 1: closed (ufw, unchanged)\n",
+            "{label}"
+        );
+        assert_eq!(env.read_state("ufw"), initial, "{label}");
+    }
+
+    let deny_unrelated = [
+        (
+            "source port with another destination port",
+            custom_rule(
+                "30000",
+                "tcp",
+                NET,
+                "",
+                "deny",
+                "",
+                &format!("ufw deny from {NET} port 53 to any port 30000 proto tcp"),
+            ),
+        ),
+        (
+            "source app with another destination port",
+            custom_rule(
+                "30000",
+                "tcp",
+                NET,
+                "",
+                "deny",
+                "",
+                &format!("ufw deny from {NET} app oc-source-test to any port 30000 proto tcp"),
+            ),
+        ),
+    ];
+    for (label, rule_line) in deny_unrelated {
+        let env = TestEnv::new();
+        env.install_fake("ufw");
+        let initial = state(&rule_line);
+        env.write_state("ufw", &initial);
+        let out = env.run_ok(&["status", "1"]);
+        assert_eq!(
+            stdout(&out),
+            "console\t1\nbackend\tufw\nstate\tclosed\n",
+            "{label}: stderr {}",
+            stderr(&out)
+        );
+        let out = env.run_ok(&["open", "1"]);
+        assert_eq!(
+            stdout(&out),
+            "console 1: open (ufw, added 7, removed 0)\n",
+            "{label}: stderr {}",
+            stderr(&out)
+        );
+        let out = env.run_ok(&["close", "1"]);
+        assert_eq!(
+            stdout(&out),
+            "console 1: closed (ufw, removed 7)\n",
+            "{label}"
+        );
+        assert_eq!(env.read_state("ufw"), initial, "{label}");
+    }
 }
