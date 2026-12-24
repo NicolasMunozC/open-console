@@ -131,14 +131,13 @@ impl GameProvider for SteamProvider {
     }
 
     fn normalize_id(&self, raw: &str) -> Result<String, String> {
+        let invalid = || format!("invalid game id '{}'", crate::text::bounded_echo(raw, 32));
         if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(format!("invalid game id '{raw}'"));
+            return Err(invalid());
         }
-        let value: u32 = raw
-            .parse()
-            .map_err(|_| format!("invalid game id '{raw}'"))?;
+        let value: u32 = raw.parse().map_err(|_| invalid())?;
         if value == 0 {
-            return Err(format!("invalid game id '{raw}'"));
+            return Err(invalid());
         }
         Ok(value.to_string())
     }
@@ -217,15 +216,7 @@ impl GameProvider for SteamProvider {
 
     fn parse_details(&self, id: &str, body: &[u8]) -> Result<Option<GameText>, String> {
         let root: Value = serde_json::from_slice(body).map_err(|err| err.to_string())?;
-        let entry = root.get(id).or_else(|| {
-            let object = root.as_object()?;
-            if object.len() == 1 {
-                object.values().next()
-            } else {
-                None
-            }
-        });
-        let Some(entry) = entry else {
+        let Some(entry) = root.get(id) else {
             return Ok(None);
         };
         if entry.get("success").and_then(Value::as_bool) != Some(true) {

@@ -153,14 +153,14 @@ pub struct SavesListing {
 }
 
 pub fn parse_appid(raw: &str) -> Result<u32, SavesError> {
+    let echoed = crate::text::bounded_echo(raw, 32);
+    let invalid = || SavesError::InvalidGameId(echoed.clone());
     if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(SavesError::InvalidGameId(raw.to_string()));
+        return Err(invalid());
     }
-    let value: u32 = raw
-        .parse()
-        .map_err(|_| SavesError::InvalidGameId(raw.to_string()))?;
+    let value: u32 = raw.parse().map_err(|_| invalid())?;
     if value == 0 {
-        return Err(SavesError::InvalidGameId(raw.to_string()));
+        return Err(invalid());
     }
     Ok(value)
 }
