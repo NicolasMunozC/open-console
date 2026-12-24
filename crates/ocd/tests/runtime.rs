@@ -863,6 +863,8 @@ fn exec_commands_map_exit_codes_use_argv_and_reject_garbage_status() {
             running: false,
             session_ready: true,
             busy: false,
+            game: None,
+            game_state_known: false,
         }
     );
     assert_eq!(
@@ -942,6 +944,8 @@ fn exec_commands_map_exit_codes_use_argv_and_reject_garbage_status() {
             running: true,
             session_ready: false,
             busy: false,
+            game: None,
+            game_state_known: false,
         }
     );
 

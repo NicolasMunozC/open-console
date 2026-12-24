@@ -251,6 +251,7 @@ watch_mode() { # appid pid start logfile offset identity
     exit 1
 }
 
+adapter=""
 case "$source" in
     steam)
         [[ "$game" =~ ^[0-9]+$ ]] || die "invalid Steam appid '$game'"
@@ -261,7 +262,13 @@ case "$source" in
         exit $?
         ;;
     *)
-        die "unknown launch source '$source' (supported: steam)"
+        if [[ "$source" =~ ^[a-z][a-z0-9_-]{0,15}$ ]]; then
+            adapter="/usr/local/lib/oc-profile/sources/$source"
+        fi
+        if [ -z "$adapter" ] || [ ! -x "$adapter" ]; then
+            die "unknown launch source '$source' (supported: steam)"
+        fi
+        [[ "$game" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "invalid game id '$game'"
         ;;
 esac
 
@@ -269,6 +276,16 @@ mkdir -p "$LOGDIR" "$HOME/.local/share/open-console/pressure-vessel" \
     || die "cannot create profile directories"
 export PRESSURE_VESSEL_VARIABLE_DIR="$HOME/.local/share/open-console/pressure-vessel"
 [ -S "$RUNTIME/bus" ] || die "profile D-Bus socket is missing"
+
+# Non-Steam source: its adapter lives next to the launch code and starts the
+# game command through the source-neutral default (launch process tree) rule.
+if [ "$source" != "steam" ]; then
+    setsid "$adapter" "$game" </dev/null
+    rc=$?
+    [ "$rc" = 0 ] || die "launch source '$source' failed (rc $rc)"
+    printf 'launch started by source %s\n' "$source"
+    exit 0
+fi
 
 # Read the daemon pidfile only if it is a regular non-symlink file, with a
 # timeout so a planted FIFO can never hang launch.

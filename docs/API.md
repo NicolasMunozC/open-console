@@ -20,7 +20,7 @@ Contract for phase 1 (`ocd serve`, T5e2). The daemon speaks HTTP/1.1 with JSON o
 
 - One daemon per user. A lock file `$XDG_RUNTIME_DIR/open-console/ocd.lock` refuses a second daemon with a clear error. A stale socket left by a crash is replaced after taking the lock (see the socket replacement rule above).
 - Before serving operations, `ocd` rebuilds state from running containers. While podman is not answering it retries with backoff and every request except `GET /status` and config additions returns `503 daemon_not_ready`.
-- `SIGTERM` and `SIGINT` stop the daemon cleanly and remove its sockets; console containers keep running. A restarted daemon rebuilds from those containers and the slot sockets are recreated under `/run/oc-api`.
+- `SIGTERM` and `SIGINT` stop the daemon cleanly and remove its sockets; console containers keep running. A restarted daemon rebuilds from those containers and the slot sockets are recreated under `/run/oc-api`. The rebuild also restores each active console's `game` (`source`, `id`, `state`) from the helper status, so the game state in `opening`, `running` or `closing` survives an `ocd` restart.
 - One operation in flight per console, taken before any blocking thread is used and released when the operation ends, not when its client leaves. Admin lifecycle operations (`POST /consoles/{n}/start`, `stop`, `DELETE /consoles/{n}/profile` release) have priority: if an operation is already running they register as the next operation and wait for it to finish, bounded by that running operation's own timeouts (normal podman commands: 90 s default client timeout; profile stop: 20 s helper timeout; background inspect/status commands: 5 s each). While an admin lifecycle operation is pending, new slot requests and rechecks on that console return `409 console_busy`, a pending slot request yields to it, and a slot can delay admin by at most its one running operation. Other user operations (slot pick/release/launch, admin pick/launch) return `409 console_busy` if another user operation is active or an admin is pending; they wait only for an in-flight background recheck. Rechecks always return/skip as `console_busy` when the console is busy. The blocking thread pool is bounded (`32` threads). A client disconnect during a slow operation does not cancel it or drop its reservation. Read routes (`/status`, `/profiles`, `/consoles`, `/games`, events) never wait on an operation, and one slow console does not block other consoles.
 - Detection is event-driven: the daemon keeps one long-lived `podman events --format json --filter label=open-console.console` process. Only exact container-down statuses (`died`, `stop`, `stopped`, `remove`, `cleanup`) for a container carrying our `open-console.console` label wake a recheck of that console immediately; foreign containers, malformed JSON lines and all other statuses (including real Podman `create`, `init`, `start`, `attach`, `exec`, `exec_died`, and `kill`) are ignored. If the stream ends it is restarted with backoff (250 ms doubling to 30 s), and the child is killed with the daemon on clean shutdown and on `SIGKILL` (no orphan). A background recheck skips a busy console, gives its own 5 s timeout to each inspect/status podman command, and aborts between steps when a user/admin operation is pending so that operation skips ahead.
 - A slow periodic safety pass remains: every 30 s by default for `Active` and running idle consoles, and faster with backoff for `Unknown` consoles (2 s doubling to 30 s). A vanished idle console stops showing as running and can be started again. Library change checks only read Steam manifests, at the 30 s pass and after a pick. State changes and library change warnings are published as events.
@@ -56,7 +56,7 @@ Every error response has the same shape:
 | 404 | `not_found`, `console_not_found`, `profile_not_found`, `saves_not_found`, `game_not_found`, `image_not_found` |
 | 405 | `method_not_allowed` |
 | 408 | `request_timeout` |
-| 409 | `console_busy`, `console_has_session`, `console_not_active`, `console_not_running`, `console_already_running`, `console_not_unknown`, `console_pending`, `profile_in_use`, `profile_may_be_in_use`, `profile_home_missing`, `profile_not_mounted`, `library_in_use`, `launch_requires_active`, `contract_mismatch`, `update_not_available`, `stale_operation`, `rebuild_already_done`, `config_in_use`, `port_busy`, `path_overlap`, `container_conflict`, `invalid_saves_path`, `saves_already_present`, `game_running_on_pc`, `legacy_profile_layer`, `helper_usage_or_state`, `helper_profile_not_mounted` |
+| 409 | `console_busy`, `console_has_session`, `console_not_active`, `console_not_running`, `console_already_running`, `console_not_unknown`, `console_pending`, `profile_in_use`, `profile_may_be_in_use`, `profile_home_missing`, `profile_not_mounted`, `library_in_use`, `launch_requires_active`, `game_running`, `no_game`, `game_mismatch`, `contract_mismatch`, `update_not_available`, `stale_operation`, `rebuild_already_done`, `config_in_use`, `port_busy`, `path_overlap`, `container_conflict`, `invalid_saves_path`, `saves_already_present`, `game_running_on_pc`, `legacy_profile_layer`, `helper_usage_or_state`, `helper_profile_not_mounted` |
 | 413 | `body_too_large` |
 | 507 | `insufficient_space` |
 | 500 | `internal_error`, `config_write_failed`, `helper_setup_failed`, `helper_stray_state`, `helper_unexpected_exit`, `invalid_port_block`, `port_probe_failed`, `invalid_mount_path`, `subgid_invalid`, `io_error`, `user_lookup_failed`, `container_not_removed`, `stop_unconfirmed` |
@@ -83,10 +83,14 @@ Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `Orche
 {"state":"idle"}
 {"state":"switching","profile":"b","old_profile":"a","access":"play"}
 {"state":"stop_failed","profiles":["a"]}
+// Session while a launched game is tracked (name is optional)
+{"state":"active","profile":"a","access":"play",
+ "game":{"source":"steam","id":"332310","name":"LEGO Worlds","state":"running"}}
 ```
 
 - Profile `state`: `free`, `in_use`, `conflict`, `unknown`. `message` is present when relevant; in-use text is always `en uso en <console display name>`. A profile reserved by a saves import is shown as `in_use` with message `importing saves` (no console fields) and is unavailable to picks and other imports.
 - Session `state`: `idle`, `starting`, `active`, `switching`, `stopping`, `stop_failed`, `start_failed`, `blocked`, `unknown`. `access` is `play` or `update`.
+- Session `game` (optional, absent when no game was launched or after it ended): `source`, `id`, optional `name`, and `state` `opening` | `running` | `closing`. It is source-neutral (`source` + `id`); Steam is currently the only source. `opening` starts when `launch` is accepted and never turns into a failure by time alone (cold Steam, updates and dialogs can take minutes); `running` is reported by the image when the game processes are seen; `closing` is set by `close-game` (or profile/console stop) until the game ends. The state is stored in the console and restored by `ocd` after a daemon restart; the launcher can restart freely because it reads the slot API.
 - Console:
 
 ```json
@@ -223,14 +227,34 @@ Returns the resolved image bytes with the detected `Content-Type` (`image/jpeg`,
 
 ### `POST /consoles/{n}/launch`
 
-Request: `{"source":"steam","id":"332310"}`. Requires an active profile.
+Request: `{"source":"steam","id":"332310"}`. Requires an active profile. On success the session `game` becomes `opening`. Launching the same source/id again keeps the existing behaviour (the launch request is sent again); launching a different game while one is `opening`, `running` or `closing` is refused with `409 game_running`, naming the open game. If the source refuses or fails before the game ever ran, the game is cleared and a `game_ended` event with reason `failed` and a short safe message is published.
 
 ```json
 // 200
 {"console":1,"launched":{"source":"steam","id":"332310"}}
 // 409 when no profile is active
 {"error":{"code":"launch_requires_active","message":"console 1 has no active profile; pick one first"}}
+// 409 when another game is already open
+{"error":{"code":"game_running","message":"game steam:332310 is already running; close it first"}}
 ```
+
+### `POST /consoles/{n}/close-game`
+
+Admin equivalent of the slot `POST /session/close-game`. Ends only the launched game: asks it to end, waits a bounded time (10 s by default) and then forces it. It never closes the source itself (Steam stays signed in and running), the profile or the console. While the game is `opening` it cancels the opening as far as the source allows and reports truthfully what happened; `opening` is not turned into a failure by waiting. Calling it while `closing` is idempotent (same `200` with the current truthful outcome); with no tracked game it returns `409 no_game`.
+
+```json
+// 200 (outcome: closed | cancelled | cancel_requested)
+{"console":1,"source":"steam","id":"332310","outcome":"closed",
+ "message":"the game was closed"}
+// 200 while opening, when the source already received the request
+{"console":1,"source":"steam","id":"332310","outcome":"cancel_requested",
+ "message":"the launch request was cancelled as far as the source allows; the game may still start and will be closed if it does"}
+// 409 with no game
+{"error":{"code":"no_game","message":"console 1 has no game to close"}}
+```
+
+- `closed`: the game process(es) ended after the request. `cancelled`: the opening was cancelled before any game process ran. `cancel_requested`: the source already holds the request and cannot unsend it; if the game starts, the image closes it and the end event reason is `closed`.
+- Profile release (`DELETE /consoles/{n}/profile`), profile pick/switch and console stop keep working in every game state (`opening`, `running`, `closing`) and clear the game (end reason `closed`). The end event is published once when the game leaves the session.
 
 ### `POST /config/reload`
 
@@ -325,6 +349,32 @@ Request: `{"source":"steam","id":"332310"}`.
 
 `200 {"launched":{"source":"steam","id":"332310"}}`.
 
+Same rules as the admin launch: the session gains `game` in state `opening`; another game while one is `opening`, `running` or `closing` returns `409 game_running` naming it; the same game keeps today's behaviour.
+
+### `POST /session/close-game`
+
+Ends only the game (see the admin endpoint for outcomes). Slot response omits `console`:
+
+```json
+{"source":"steam","id":"332310","outcome":"closed","message":"the game was closed"}
+```
+
+`409 no_game` with no tracked game; idempotent while `closing`.
+
+### `POST /session/game-state`
+
+Internal report endpoint written by the console image's long-lived game watcher (not by the launcher page). Reports come from the environment where games run and are treated as untrusted: the body is bounded by the normal request limit, source/id/state/reason/message are validated and length-bounded (`message` at most 512 bytes, sanitized to printable bounded text for `failed`; unknown fields are rejected), and a report whose source/id does not match the game currently tracked for this console returns `409 game_mismatch` without changing anything. A report can only affect this console's own game state.
+
+Request:
+
+```json
+{"state":"running","source":"steam","id":"332310"}
+{"state":"ended","source":"steam","id":"332310","reason":"failed",
+ "message":"the source ended before the game started"}
+```
+
+`state` is `opening` | `running` | `closing` | `ended`; `ended` requires `reason` `exited` | `failed` and `closed` is only ever derived from `closing` (a player-requested close). Response: `200 {"ok":true,"changed":<bool>}`.
+
 ### `GET /events`
 
 WebSocket. See [Events](#events).
@@ -354,10 +404,22 @@ Then changes are sent in order with no gap between the snapshot and subsequent e
 - Slot snapshots: `{"ready":true,"console_name":"TV comedor","profiles":[...],"session":{...}}` with slot profile entries only (no homes, paths or other console details).
 - State events are published when a reservation is taken (starting/stopping) and when it ends, whatever the outcome; a client that subscribes mid-pick gets the correction if it fails.
 - A library warning describes a changed app or an unreadable library while a console has it mounted; slot sockets receive warnings only for their own console and never a host path.
+- Game state changes are additive events sent to the admin socket and to the owning slot socket:
+
+```json
+{"type":"game","seq":16,"console":1,"source":"steam","id":"332310","state":"opening"}
+{"type":"game","seq":17,"console":1,"source":"steam","id":"332310","state":"running"}
+{"type":"game_ended","seq":18,"console":1,"source":"steam","id":"332310","reason":"closed"}
+{"type":"game_ended","seq":19,"console":1,"source":"steam","id":"332310","reason":"failed",
+ "message":"the source ended before the game started"}
+```
+
+  `type: "game"` is emitted whenever the game starts or its state changes (`opening`, `running`, `closing`; optional `name` when known). `type: "game_ended"` is emitted once when it ends with `reason`: `exited` (game ended/crashed by itself), `closed` (asked by the player through `close-game`, profile release/pick/switch or console stop) or `failed` (the source ended or refused before the game ever ran), with a short safe `message` only for `failed`. The session snapshot carries the same `game` object; after the end `game` is absent. State events also carry the new snapshot.
+
 - A `game_details` event is additive and sent to all connected clients when new details are stored for a game:
 
 ```json
-{"type":"game_details","seq":15,"source":"steam","id":"332310"}
+{"type":"game_details","seq":20,"source":"steam","id":"332310"}
 ```
 
 - `seq` is monotonic per daemon. A client that cannot keep up has its bounded queue filled and is dropped; other clients and requests are unaffected.

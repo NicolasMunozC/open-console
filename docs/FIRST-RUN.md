@@ -487,11 +487,35 @@ ocd status
 ```
 
 Expected: `picked profile 'a' for console 1`, then
-`launched steam:332310 in console 1`; `ocd status` shows the profile `in_use`
-and the console session `active`. In the stream, Steam starts in the console
-(Big Picture, already signed in as the phase-0 account of profile A) and then
-the game starts. `session launch` succeeding means the request was handed to
-Steam, not that the game already rendered; give it a minute.
+`launched steam:332310 in console 1`; `ocd status` shows the profile `in_use`,
+the console session `active` and an additive `game` line with
+`steam 332310 opening` (the slot `GET /session` also carries `game`). In the
+stream, Steam starts in the console (Big Picture, already signed in as the
+phase-0 account of profile A) and then the game starts; when the image sees
+the game processes the state becomes `running`, and it disappears when the
+game ends. `session launch` succeeding means the request was handed to Steam
+(or queued for a cold Steam), not that the game already rendered; give it a
+minute. `opening` never turns into a failure just by waiting. Launching a
+different game while one is `opening`, `running` or `closing` is refused with
+`409 game_running` naming the open game (the same game keeps today's
+behaviour).
+
+Close only the game (Steam stays signed in and running, as do the profile and
+console):
+
+```sh
+ocd session close-game 1
+```
+
+Expected: `closed steam:332310 in console 1`, and the game ends while Steam
+remains open in the stream; the session `game` field disappears. The helper
+asks the game to end, waits up to 10 s and only then forces it. Called while
+the game is still `opening`, it cancels as far as Steam allows and reports
+truthfully: `close requested for ...: the launch request was cancelled as far
+as the source allows; the game may still start and will be closed if it does`.
+Calling it again while `closing` is idempotent; with no game it fails clearly
+with `no game`. Games started from Steam's own window (not through Open
+Console) are out of scope and are not tracked or closed by this command.
 
 Check:
 
@@ -514,9 +538,10 @@ ocd status
 ```
 
 Expected: the stream keeps playing, `open-console-1` is still `Up`, and after
-the restart `ocd status` shows console 1 still running with the same session.
-(A restarted daemon rebuilds its state from the running container; the console
-is never killed with the unit.)
+the restart `ocd status` shows console 1 still running with the same session
+and the same `game` state (`opening`, `running` or `closing`). A restarted
+daemon rebuilds its state from the running container, including the game
+tracked by the console's watcher; the console is never killed with the unit.
 
 Switch profile (release, then pick; the stream and Sunshine stay up):
 
@@ -526,7 +551,8 @@ ocd session pick 1 b
 ocd session launch 1 steam 332310
 ```
 
-Expected: `released console 1` (Steam is asked to shut down, up to 20 s),
+Expected: `released console 1` (Steam is asked to shut down, up to 20 s; any
+open game is closed and cleared first, in `opening`, `running` or `closing`),
 `picked profile 'b' for console 1`, then the launch line. In the stream Steam
 from profile A disappears and profile B's Steam appears when launched. Picking
 while another profile is still active fails with
@@ -544,7 +570,8 @@ podman ps --filter label=open-console.console=1
 
 Expected: `released console 1`, `stopped console 1`, and Podman lists nothing:
 the container `open-console-1` is removed. `ocd status` shows console 1
-`stopped`.
+`stopped`; release and console stop keep working in every game state and
+clear the game.
 
 ## g. What to report back
 

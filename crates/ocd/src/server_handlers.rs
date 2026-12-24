@@ -13,7 +13,10 @@ use crate::daemon::{
 use crate::details::{details_language, details_online};
 use crate::error::OcdError;
 use crate::images::resolve_image;
-use crate::orchestrator::{GameSource, Orchestrator, OrchestratorError, RecheckOutcome};
+use crate::orchestrator::{
+    valid_game_id_token, valid_game_source_token, GameReport, GameSource, Orchestrator,
+    OrchestratorError, RecheckOutcome, ReportedEndReason, ReportedGame,
+};
 use crate::profile::validate_profile_for_config;
 use crate::providers::{GameProvider, GameSummary, ImageKind};
 use crate::registry::RegistryError;
@@ -166,6 +169,7 @@ pub fn build_admin_router(daemon: Arc<DaemonState>) -> Router {
             post(admin_pick).delete(admin_release),
         )
         .route("/consoles/{n}/launch", post(admin_launch))
+        .route("/consoles/{n}/close-game", post(admin_close_game))
         .route("/games", get(games))
         .route("/games/{source}/{id}", get(game_detail))
         .route("/games/{source}/{id}/images/{image}", get(game_image))
@@ -193,6 +197,8 @@ pub fn build_slot_router(daemon: Arc<DaemonState>, console: u32) -> Router {
         .route("/games/{source}/{id}", get(game_detail))
         .route("/games/{source}/{id}/images/{image}", get(game_image))
         .route("/session/launch", post(slot_launch))
+        .route("/session/close-game", post(slot_close_game))
+        .route("/session/game-state", post(slot_game_state))
         .route("/events", get(ws_events))
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed)
@@ -612,6 +618,146 @@ async fn admin_launch(
         "console": console,
         "launched": {"source": request.source, "id": request.id}
     })))
+}
+
+fn close_game_json(
+    console: u32,
+    report: &crate::orchestrator::GameCloseReport,
+    admin: bool,
+) -> Value {
+    if admin {
+        json!({
+            "console": console,
+            "source": report.source,
+            "id": report.id,
+            "outcome": report.outcome,
+            "message": report.message,
+        })
+    } else {
+        json!({
+            "source": report.source,
+            "id": report.id,
+            "outcome": report.outcome,
+            "message": report.message,
+        })
+    }
+}
+
+async fn admin_close_game(
+    State(ctx): State<Ctx>,
+    AxumPath(n): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    let console = parse_console(&n)?;
+    let report = run_orchestrator(
+        &ctx.daemon,
+        console,
+        false,
+        RequestPriority::User,
+        move |orch| orch.close_game(console),
+    )
+    .await?;
+    Ok(Json(close_game_json(console, &report, true)))
+}
+
+async fn slot_close_game(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    let EventScope::Slot(console) = ctx.scope else {
+        return Err(ApiError::not_found("route not found"));
+    };
+    let report = run_orchestrator(
+        &ctx.daemon,
+        console,
+        true,
+        RequestPriority::User,
+        move |orch| orch.close_game(console),
+    )
+    .await?;
+    Ok(Json(close_game_json(console, &report, false)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GameStateReportRequest {
+    source: String,
+    id: String,
+    state: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+async fn slot_game_state(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    let EventScope::Slot(console) = ctx.scope else {
+        return Err(ApiError::not_found("route not found"));
+    };
+    let request: GameStateReportRequest = parse_json(&body)?;
+    if !valid_game_source_token(&request.source) {
+        return Err(ApiError::bad_request("invalid game source"));
+    }
+    if !valid_game_id_token(&request.id) {
+        return Err(ApiError::bad_request("invalid game id"));
+    }
+    if request
+        .message
+        .as_deref()
+        .is_some_and(|message| message.len() > 512)
+    {
+        return Err(ApiError::bad_request("game report message is too long"));
+    }
+    let state = match request.state.as_str() {
+        "opening" | "running" | "closing" => {
+            if request.reason.is_some() || request.message.is_some() {
+                return Err(ApiError::bad_request(
+                    "reason and message are only valid for ended reports",
+                ));
+            }
+            match request.state.as_str() {
+                "opening" => ReportedGame::Opening,
+                "running" => ReportedGame::Running,
+                _ => ReportedGame::Closing,
+            }
+        }
+        "ended" => {
+            let reason = match request.reason.as_deref() {
+                Some("exited") => ReportedEndReason::Exited,
+                Some("failed") => ReportedEndReason::Failed,
+                Some(other) => {
+                    return Err(ApiError::bad_request(format!(
+                        "invalid end reason '{other}'"
+                    )))
+                }
+                None => return Err(ApiError::bad_request("ended reports require a reason")),
+            };
+            if request.message.is_some() && !matches!(reason, ReportedEndReason::Failed) {
+                return Err(ApiError::bad_request(
+                    "only failed reports may carry a message",
+                ));
+            }
+            ReportedGame::Ended {
+                reason,
+                message: request.message,
+            }
+        }
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "invalid game state '{other}'"
+            )))
+        }
+    };
+    let report = GameReport {
+        source: request.source,
+        id: request.id,
+        state,
+    };
+    let changed = ctx
+        .daemon
+        .orchestrator
+        .apply_game_report(console, report)
+        .map_err(ApiError::from)?;
+    Ok(Json(json!({"ok": true, "changed": changed})))
 }
 
 async fn slot_pick(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, ApiError> {

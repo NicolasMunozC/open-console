@@ -94,6 +94,51 @@ print("%s %s %s %s" % (d["profile"] if d["profile"] is not None else "-",
     read -r S_PROFILE S_RUNNING S_READY S_BUSY <<<"$line"
 }
 
+game_state_of() { # container; sets GAME_SOURCE GAME_ID GAME_STATE
+    local c=$1 json line
+    json=$(podman exec -u 0 "$c" oc-profile status --json 2>"$TMP/stderr") \
+        || fail "status --json failed in $c: $(cat "$TMP/stderr")"
+    line=$(printf '%s' "$json" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+assert d.get("game_state_known") is True, "game_state_known missing"
+g=d.get("game")
+if g is None:
+    print("- - -")
+else:
+    assert isinstance(g, dict)
+    assert isinstance(g.get("source"), str) and g["source"]
+    assert isinstance(g.get("id"), str) and g["id"]
+    assert g.get("state") in ("opening","running","closing"), g
+    print("%s %s %s" % (g["source"], g["id"], g["state"]))
+') || fail "status --json has invalid game field: $json"
+    read -r GAME_SOURCE GAME_ID GAME_STATE <<<"$line"
+}
+
+wait_game_state() { # container source id state ticks
+    local c=$1 want_s=$2 want_id=$3 want_state=$4 ticks=${5:-100} i
+    for i in $(seq 1 "$ticks"); do
+        game_state_of "$c"
+        if [ "$GAME_SOURCE" = "$want_s" ] && [ "$GAME_ID" = "$want_id" ] && [ "$GAME_STATE" = "$want_state" ]; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    fail "game state in $c did not become '$want_s $want_id $want_state' (last '$GAME_SOURCE $GAME_ID $GAME_STATE')"
+}
+
+wait_game_absent() { # container ticks
+    local c=$1 ticks=${2:-100} i
+    for i in $(seq 1 "$ticks"); do
+        game_state_of "$c"
+        if [ "$GAME_SOURCE" = "-" ] && [ "$GAME_ID" = "-" ] && [ "$GAME_STATE" = "-" ]; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    fail "game state in $c did not clear (last '$GAME_SOURCE $GAME_ID $GAME_STATE')"
+}
+
 wait_session() {
     local c=$1 running
     for _ in $(seq 1 150); do
@@ -1878,6 +1923,303 @@ assert_grep "$(cat "$HOME_A/fake-steam.log" 2>/dev/null || true)" 'invoke -shutd
     "stop during launch skipped Steam shutdown"
 assert_eq "$(podman inspect -f '{{.State.ExitCode}}' "$STOP_C")" "0" "stop during launch did not exit 0"
 pass "podman stop during launch outwaits the lock and shuts Steam down (${t0}-${t1}s)"
+
+# --- T6b2: source-neutral game state and closing ---------------------------
+STATE3="$TMP/state3"
+mkdir -p "$STATE3"
+C3="${PREFIX}-c3"
+GAME_API_DIR="$TMP/game-api"
+GAME_API_LOG="$TMP/game-api.log"
+mkdir -p "$GAME_API_DIR"
+chmod 0755 "$GAME_API_DIR"
+: > "$GAME_API_LOG"
+cat > "$TMP/game-api.py" <<'GAMEPY'
+import os, socket, sys
+path, log = sys.argv[1], sys.argv[2]
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(path)
+os.chmod(path, 0o666)
+s.listen(16)
+while True:
+    c, _ = s.accept()
+    data = b""
+    try:
+        while b"\r\n\r\n" not in data:
+            chunk = c.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        head, _, rest = data.partition(b"\r\n\r\n")
+        length = 0
+        for line in head.split(b"\r\n"):
+            if line.lower().startswith(b"content-length:"):
+                length = int(line.split(b":", 1)[1].strip())
+        while len(rest) < length:
+            chunk = c.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        with open(log, "ab") as f:
+            f.write(rest[:length] + b"\n")
+            f.flush()
+        body = b'{"ok":true,"changed":true}'
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                  + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+    finally:
+        c.close()
+GAMEPY
+python3 "$TMP/game-api.py" "$GAME_API_DIR/ocd.sock" "$GAME_API_LOG" >/dev/null 2>&1 &
+GAME_API_PID=$!
+EXTRA_PIDS+=("$GAME_API_PID")
+for _ in $(seq 1 80); do [ -S "$GAME_API_DIR/ocd.sock" ] && break; sleep 0.05; done
+[ -S "$GAME_API_DIR/ocd.sock" ] || fail "T6b2 game API test server did not start"
+rm -rf "$HOME_A/.oc-test"
+rm -f "$HOME_A"/.oc-test-game "$HOME_A"/.oc-test-game-cmd "$HOME_A"/.oc-test-source-cmd \
+    "$HOME_A"/.oc-test-steam-kill "$HOME_A"/.oc-test-boot-delay \
+    "$HOME_A"/.oc-test-cold-lost-url "$HOME_A"/.oc-test-request-fail \
+    "$HOME_A"/.oc-test-request-hang "$HOME_A"/.oc-test-stubborn \
+    "$HOME_A"/.oc-test-no-confirm "$HOME_A"/.oc-test-warm-drop-once
+rm -rf "$HOME_A/.local/share/Steam/logs"
+: > "$HOME_A/fake-steam.log"
+start_console "$C3" "$STATE3" "$PROFILES" "$LIB" "$HOSTDEV" 4 29689 "$GAME_API_DIR"
+run_ok "$C3" oc-profile pick a
+game_state_of "$C3"
+assert_eq "$GAME_STATE" "-" "initial game state absent"
+
+write_game_cmd() { # body
+    cat > "$HOME_A/.oc-test-game-cmd"
+    chmod 0755 "$HOME_A/.oc-test-game-cmd"
+}
+
+touch "$HOME_A/.oc-test-game"
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+echo 2 > "$HOME_A/.oc-test-boot-delay"
+run_ok "$C3" oc-profile launch steam 100
+assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "T6b2 cold launch not queued"
+wait_game_state "$C3" steam 100 opening 30
+sleep 1.2
+game_state_of "$C3"
+assert_eq "$GAME_STATE" "opening" "opening failed by time alone before Steam was ready"
+wait_game_state "$C3" steam 100 running 60
+pass "T6b2 cold Steam stays opening (no time cut) and becomes running when the reaper starts the game"
+rm -f "$HOME_A/.oc-test-boot-delay"
+run_ok "$C3" oc-profile close-game --timeout 5
+assert_grep "$LAST_OUT" '^outcome=closed$' "closing running game did not report closed"
+wait_game_absent "$C3" 60
+assert_not_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' "closing game closed Steam"
+assert_eq "$(grep -c 'invoke -gamepadui' "$HOME_A/fake-steam.log")" "1" "closing game restarted Steam"
+pass "T6b2 closing the game leaves Steam signed in and running"
+
+write_game_cmd <<'GCMD'
+#!/bin/bash
+sleep 0.8
+exit 0
+GCMD
+: > "$HOME_A/fake-steam.log"
+run_ok "$C3" oc-profile launch steam 200
+wait_game_state "$C3" steam 200 running 30
+wait_game_absent "$C3" 80
+assert_eq "$(grep -c 'invoke -gamepadui' "$HOME_A/fake-steam.log" || true)" "0" "game exit restarted Steam"
+assert_not_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' "game exit closed Steam"
+pass "T6b2 game exit is recognized while Steam stays running"
+
+write_game_cmd <<'GCMD'
+#!/bin/bash
+sleep 0.8
+kill -KILL $$
+GCMD
+run_ok "$C3" oc-profile launch steam 300
+wait_game_state "$C3" steam 300 running 30
+wait_game_absent "$C3" 80
+pass "T6b2 game crash is recognized as game end"
+
+cat > "$HOME_A/.oc-test-game-cmd" <<'GCMD'
+#!/bin/bash
+trap 'printf "term-ignored\n" >> "$HOME/.oc-test/game-events.log"' TERM
+setsid bash -c 'trap "" TERM; exec -a oc-test-fork-marker sleep 300' &
+while :; do sleep 0.2; done
+GCMD
+chmod 0755 "$HOME_A/.oc-test-game-cmd"
+rm -f "$HOME_A/.oc-test/game-events.log"
+run_ok "$C3" oc-profile launch steam 400
+wait_game_state "$C3" steam 400 running 40
+podman exec -u 0 "$C3" sh -c 'ps -eo args | grep -q "[o]c-test-fork-marker"' \
+    || fail "forked game child did not appear"
+t0=$(date +%s)
+run_ok "$C3" oc-profile close-game --timeout 1
+t1=$(date +%s)
+assert_grep "$LAST_OUT" '^outcome=closed$' "ignoring game close outcome"
+[ $((t1 - t0)) -ge 1 ] || fail "close did not wait before forcing (${t0}-${t1}s)"
+wait_game_absent "$C3" 60
+assert_grep "$(cat "$HOME_A/.oc-test/game-events.log")" 'term-ignored' "first close request was not a graceful TERM"
+if podman exec -u 0 "$C3" sh -c 'ps -eo args | grep -q "[o]c-test-fork-marker"'; then
+    fail "game child survived forced close"
+fi
+pass "T6b2 closing asks first, waits, forces a TERM-ignoring game and kills forked children"
+
+cat > "$HOME_A/.oc-test-source-cmd" <<'SCMD'
+#!/bin/bash
+setsid bash -c 'exec -a oc-test-tree-game sleep 300' &
+exit 0
+SCMD
+chmod 0755 "$HOME_A/.oc-test-source-cmd"
+run_ok "$C3" oc-profile launch cmd 77
+assert_grep "$LAST_OUT" 'launch started by source cmd' "non-Steam source adapter did not launch"
+wait_game_state "$C3" cmd 77 running 50
+sleep 0.5
+game_state_of "$C3"
+assert_eq "$GAME_STATE" "running" "default rule lost wrapper-launched game after wrapper exit"
+podman exec -u 0 "$C3" sh -c 'ps -eo args | grep -q "[o]c-test-tree-game"' \
+    || fail "default rule game process missing"
+run_ok "$C3" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "default rule close outcome"
+wait_game_absent "$C3" 60
+if podman exec -u 0 "$C3" sh -c 'ps -eo args | grep -q "[o]c-test-tree-game"'; then
+    fail "default rule game survived close"
+fi
+pass "T6b2 default rule tracks a non-Steam command after an early-exiting wrapper and closes it"
+
+# Steam dying while opening: opening never becomes failed by time alone, but
+# source death before the game ran does.
+rm -f "$HOME_A/.oc-test-cold-lost-url" "$HOME_A/.oc-test-steam-kill"
+run_ok "$C3" oc-profile stop --timeout 10
+run_ok "$C3" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+touch "$HOME_A/.oc-test-cold-lost-url"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C3" oc-profile launch steam 500
+wait_game_state "$C3" steam 500 opening 30
+sleep 1.0
+game_state_of "$C3"
+assert_eq "$GAME_STATE" "opening" "opening failed by time alone"
+touch "$HOME_A/.oc-test-steam-kill"
+wait_game_absent "$C3" 100
+assert_grep "$(cat "$HOME_A/fake-steam.log")" 'steam-dying' "fake Steam did not die while opening"
+rm -f "$HOME_A/.oc-test-cold-lost-url" "$HOME_A/.oc-test-steam-kill"
+pass "T6b2 Steam dying while opening ends the game as failed, not by time alone"
+
+# Steam dying while running: the game had run, so it stays running until its
+# own processes end, and can still be closed without Steam.
+run_ok "$C3" oc-profile stop --timeout 10
+run_ok "$C3" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/fake-steam.log"
+run_ok "$C3" oc-profile launch steam 501
+wait_game_state "$C3" steam 501 running 80
+touch "$HOME_A/.oc-test-steam-kill"
+wait_log_grep "$HOME_A/fake-steam.log" 'steam-dying' "fake Steam did not die while running"
+sleep 2
+game_state_of "$C3"
+assert_eq "$GAME_STATE" "running" "source death after the game ran hid or failed the running game"
+run_ok "$C3" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "close after Steam death outcome"
+wait_game_absent "$C3" 60
+rm -f "$HOME_A/.oc-test-steam-kill"
+pass "T6b2 Steam dying while running leaves the game running until it ends and still closes it"
+
+# Closing while opening: cancel as far as Steam allows and say so truthfully.
+run_ok "$C3" oc-profile stop --timeout 10
+run_ok "$C3" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+echo 2 > "$HOME_A/.oc-test-boot-delay"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C3" oc-profile launch steam 600
+wait_game_state "$C3" steam 600 opening 30
+run_ok "$C3" oc-profile close-game --timeout 1
+assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "closing while opening did not report truthful cancel_requested"
+game_state_of "$C3"
+assert_eq "$GAME_STATE" "closing" "closing while opening did not enter closing"
+wait_game_absent "$C3" 120
+assert_not_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' "closing while opening closed Steam"
+rm -f "$HOME_A/.oc-test-boot-delay"
+before_steam=$(grep -c 'invoke -gamepadui' "$HOME_A/fake-steam.log")
+run_ok "$C3" oc-profile launch steam 601
+wait_game_state "$C3" steam 601 running 40
+assert_eq "$(grep -c 'invoke -gamepadui' "$HOME_A/fake-steam.log")" "$before_steam" "Steam restarted after closing while opening"
+run_ok "$C3" oc-profile close-game --timeout 2
+wait_game_absent "$C3" 60
+pass "T6b2 closing while opening withdraws what Steam allows, reports truthfully and keeps Steam running"
+
+# Release/stop work in every state and clear the game.
+run_ok "$C3" oc-profile stop --timeout 10
+run_ok "$C3" oc-profile pick a
+echo 2 > "$HOME_A/.oc-test-boot-delay"
+run_ok "$C3" oc-profile launch steam 700
+wait_game_state "$C3" steam 700 opening 30
+run_ok "$C3" oc-profile stop --timeout 5
+parse_status "$C3"
+assert_eq "$S_PROFILE" "-" "stop in opening kept profile"
+wait_game_absent "$C3" 20
+rm -f "$HOME_A/.oc-test-boot-delay"
+
+run_ok "$C3" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+run_ok "$C3" oc-profile launch steam 701
+wait_game_state "$C3" steam 701 running 40
+run_ok "$C3" oc-profile stop --timeout 5
+parse_status "$C3"
+assert_eq "$S_PROFILE" "-" "stop in running kept profile"
+wait_game_absent "$C3" 20
+
+run_ok "$C3" oc-profile pick a
+echo 2 > "$HOME_A/.oc-test-boot-delay"
+run_ok "$C3" oc-profile launch steam 702
+wait_game_state "$C3" steam 702 opening 30
+run_ok "$C3" oc-profile close-game --timeout 1
+assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "closing state before stop"
+game_state_of "$C3"
+assert_eq "$GAME_STATE" "closing" "not closing before stop"
+run_ok "$C3" oc-profile stop --timeout 5
+parse_status "$C3"
+assert_eq "$S_PROFILE" "-" "stop in closing kept profile"
+wait_game_absent "$C3" 20
+rm -f "$HOME_A/.oc-test-boot-delay"
+pass "T6b2 profile stop works in opening, running and closing and clears the game"
+
+# Console stop in closing state still exits 0 and clears the game with the
+# container gone.
+run_ok "$C3" oc-profile pick a
+echo 2 > "$HOME_A/.oc-test-boot-delay"
+run_ok "$C3" oc-profile launch steam 703
+wait_game_state "$C3" steam 703 opening 30
+run_ok "$C3" oc-profile close-game --timeout 1
+game_state_of "$C3"
+assert_eq "$GAME_STATE" "closing" "not closing before console stop"
+timeout 45 podman stop -t 40 "$C3" >/dev/null \
+    || fail "console stop during closing state failed or timed out"
+assert_eq "$(podman inspect -f '{{.State.ExitCode}}' "$C3")" "0" "console stop during closing did not exit 0"
+rm -f "$HOME_A/.oc-test-boot-delay"
+pass "T6b2 console stop works in closing state and clears the game"
+
+# The long-lived image watcher reported its transitions to the slot socket.
+GAME_API_BODY=$(cat "$GAME_API_LOG")
+assert_grep "$GAME_API_BODY" '"state":"opening","source":"steam","id":"100"' "watcher did not report opening"
+assert_grep "$GAME_API_BODY" '"state":"running","source":"steam","id":"100"' "watcher did not report running"
+assert_grep "$GAME_API_BODY" '"state":"ended","source":"steam","id":"500","reason":"failed"' "watcher did not report failed source death"
+assert_grep "$GAME_API_BODY" '"state":"ended","source":"steam","id":"400","reason":"exited"' "watcher did not report closed game end"
+assert_grep "$GAME_API_BODY" '"state":"ended","source":"cmd","id":"77","reason":"exited"' "watcher did not report non-Steam end"
+kill "$GAME_API_PID" 2>/dev/null || true
+wait "$GAME_API_PID" 2>/dev/null || true
+pass "T6b2 image watcher reports state changes to the slot socket"
 
 # Requested INT stop exits 0 (TERM is covered by the P3 stop above).
 podman kill --signal INT "$C1" >/dev/null

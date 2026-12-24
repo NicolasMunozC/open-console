@@ -113,6 +113,7 @@ case "$LOG_MAX_BYTES" in ''|*[!0-9]*) LOG_MAX_BYTES=1048576 ;; esac
 session_outer=""
 session_pid1=""
 broker_supervisor=""
+watch_supervisor=""
 stop_requested=0
 stop_console() {
     if [ "$stop_requested" = 1 ]; then return; fi
@@ -127,9 +128,11 @@ stop_console() {
     if [ -n "$session_pid1" ]; then kill -TERM "$session_pid1" 2>/dev/null || true; fi
     if [ -n "$session_outer" ]; then kill -TERM "$session_outer" 2>/dev/null || true; fi
     if [ -n "$broker_supervisor" ]; then kill -TERM "$broker_supervisor" 2>/dev/null || true; fi
+    if [ -n "$watch_supervisor" ]; then kill -TERM "$watch_supervisor" 2>/dev/null || true; fi
 }
 cleanup_exit() {
     if [ -n "$broker_supervisor" ]; then kill -TERM "$broker_supervisor" 2>/dev/null || true; fi
+    if [ -n "$watch_supervisor" ]; then kill -TERM "$watch_supervisor" 2>/dev/null || true; fi
 }
 trap stop_console TERM INT
 trap cleanup_exit EXIT
@@ -145,6 +148,15 @@ chmod 0600 /run/oc-ctl/broker.log
     --max-bytes "$LOG_MAX_BYTES" --fifo-dir /run/oc-ctl -- /usr/local/bin/oc-input-broker &
 broker_supervisor=$!
 log "input broker supervisor pid $broker_supervisor"
+
+# One long-lived source-neutral game watcher for this console. It observes the
+# active profile process tree and reports game state changes to ocd.
+: > /run/oc-ctl/game-watch.log
+chmod 0600 /run/oc-ctl/game-watch.log
+/usr/local/lib/oc-supervise.sh --log /run/oc-ctl/game-watch.log \
+    --max-bytes "$LOG_MAX_BYTES" --fifo-dir /run/oc-ctl -- /usr/local/bin/oc-game-watch &
+watch_supervisor=$!
+log "game watcher supervisor pid $watch_supervisor"
 
 # Root-only session readiness marker; the session gets a write fd to it before
 # it drops privileges, so root never opens a session-writable path.

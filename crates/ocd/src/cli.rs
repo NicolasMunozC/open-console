@@ -37,6 +37,7 @@ commands:\n\
 \x20 session pick <n> <profile>\n\
 \x20 session release <n>\n\
 \x20 session launch <n> <source> <id>\n\
+\x20 session close-game <n>\n\
 \x20 games       list installed games\n";
 
 pub fn run_cli<I>(args: I) -> ExitCode
@@ -532,6 +533,31 @@ fn run_session(args: &[String]) -> Result<(), OcdError> {
             println!("launched {source}:{id} in console {index}");
             Ok(())
         }
+        Some("close-game") => {
+            if args.len() != 2 {
+                return Err(OcdError::usage("usage: ocd session close-game <n>"));
+            }
+            let index = parse_console_number(&args[1..2], "close-game")?;
+            let response = admin_call("POST", &format!("/consoles/{index}/close-game"), None)?;
+            let source = response.get("source").and_then(Value::as_str).unwrap_or("");
+            let id = response.get("id").and_then(Value::as_str).unwrap_or("");
+            let outcome = response
+                .get("outcome")
+                .and_then(Value::as_str)
+                .unwrap_or("closed");
+            let message = response
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if outcome == "cancel_requested" {
+                println!("close requested for {source}:{id} in console {index}: {message}");
+            } else if outcome == "cancelled" {
+                println!("cancelled {source}:{id} in console {index}");
+            } else {
+                println!("closed {source}:{id} in console {index}");
+            }
+            Ok(())
+        }
         None => Err(OcdError::usage("missing session subcommand")),
         Some(other) => Err(OcdError::usage(format!(
             "unknown session subcommand '{other}'"
@@ -615,6 +641,12 @@ fn cli_status() -> Result<(), OcdError> {
                     "console\t{index}\t{name}\t{port}\t{}\t{session}",
                     if running { "running" } else { "stopped" }
                 );
+                if let Some(game) = entry.get("session").and_then(|session| session.get("game")) {
+                    let source = game.get("source").and_then(Value::as_str).unwrap_or("");
+                    let id = game.get("id").and_then(Value::as_str).unwrap_or("");
+                    let state = game.get("state").and_then(Value::as_str).unwrap_or("");
+                    println!("game\t{index}\t{source}\t{id}\t{state}");
+                }
             }
         }
     }

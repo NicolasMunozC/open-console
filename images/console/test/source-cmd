@@ -1,0 +1,10 @@
+#!/bin/bash
+# Test-only non-Steam source adapter (copied only into the test image). It
+# starts the executable script in the profile HOME as the game command so the
+# source-neutral default process-tree rule can be exercised.
+set -u
+game=${1:-}
+cmd="$HOME/.oc-test-source-cmd"
+[ -x "$cmd" ] || { printf 'test source command missing\n' >&2; exit 1; }
+setsid "$cmd" "$game" >> "$HOME/.oc-test-source.log" 2>&1 </dev/null &
+exit 0

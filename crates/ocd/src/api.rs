@@ -320,6 +320,15 @@ impl From<OrchestratorError> for ApiError {
             OrchestratorError::LaunchRequiresActive { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "launch_requires_active", message)
             }
+            OrchestratorError::GameRunning { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "game_running", message)
+            }
+            OrchestratorError::NoGame { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "no_game", message)
+            }
+            OrchestratorError::GameMismatch { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "game_mismatch", message)
+            }
             OrchestratorError::ProfileHomeMissing { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "profile_home_missing", message)
             }
@@ -364,6 +373,8 @@ pub fn slot_error(err: ApiError) -> ApiError {
         "console_has_session" => "the console already has a session".to_string(),
         "console_not_active" => "the console has no active profile".to_string(),
         "launch_requires_active" => "pick a profile first".to_string(),
+        "no_game" => "no game is running".to_string(),
+        "game_running" | "game_mismatch" => err.message.clone(),
         "update_not_available" => "Update is not available yet".to_string(),
         "library_in_use" => "the library is in use".to_string(),
         "port_busy" => "the console cannot start because a port is busy".to_string(),

@@ -396,11 +396,23 @@ impl RuntimeError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct HelperGame {
+    pub source: String,
+    pub id: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConsoleStatus {
     pub profile: Option<String>,
     pub running: bool,
     pub session_ready: bool,
     pub busy: bool,
+    #[serde(default)]
+    pub game: Option<HelperGame>,
+    #[serde(default)]
+    pub game_state_known: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1407,6 +1419,24 @@ impl PodmanRuntime {
             &["launch".to_string(), source.to_string(), game.to_string()],
         )?;
         Ok(())
+    }
+
+    pub fn exec_close_game(
+        &self,
+        console: u32,
+        expected_instance: &str,
+        timeout_secs: u64,
+    ) -> Result<String, RuntimeError> {
+        let result = self.exec_profile(
+            console,
+            expected_instance,
+            &[
+                "close-game".to_string(),
+                "--timeout".to_string(),
+                timeout_secs.to_string(),
+            ],
+        )?;
+        Ok(result.stdout)
     }
 
     pub fn exec_stop(

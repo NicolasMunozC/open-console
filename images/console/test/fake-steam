@@ -157,11 +157,65 @@ console_log() {
     mkdir -p "$HOME/.local/share/Steam/logs"
     printf '%s\n' "$*" >> "$CONSOLE_LOG"
 }
+write_reaper() {
+    local reaper="$HOME/.oc-test/reaper"
+    mkdir -p "$HOME/.oc-test"
+    cat > "$reaper" <<'REAPER'
+#!/bin/bash
+# Test stand-in for Steam's per-game reaper (basename reaper, argv carries
+# SteamLaunch AppId=<id> -- <game command...>).
+trap 'true' TERM
+cmd=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --) shift; cmd=("$@"); break ;;
+    esac
+    shift
+done
+if [ "${#cmd[@]}" -gt 0 ]; then
+    "${cmd[@]}" &
+    child=$!
+    wait "$child"
+fi
+exit 0
+REAPER
+    chmod 0755 "$reaper"
+}
+
+start_game_process() { # appid
+    local appid=$1
+    [ -f "$HOME/.oc-test-game" ] || return 0
+    write_reaper
+    local reaper="$HOME/.oc-test/reaper"
+    local cmd="$HOME/.oc-test-game-cmd"
+    local pidfile="$HOME/.oc-test/game-$appid.pid"
+    mkdir -p "$HOME/.oc-test"
+    if [ -f "$pidfile" ]; then
+        local old=""
+        read -r old < "$pidfile" 2>/dev/null || old=""
+        if [[ "${old:-}" =~ ^[0-9]+$ ]] && kill -0 "$old" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    if [ ! -x "$cmd" ]; then
+        cmd=/bin/sleep
+    fi
+    if [ "$cmd" = /bin/sleep ]; then
+        setsid bash "$reaper" SteamLaunch "AppId=$appid" -- /bin/sleep 300 \
+            >>"$HOME/.oc-test/game.log" 2>&1 </dev/null &
+    else
+        setsid bash "$reaper" SteamLaunch "AppId=$appid" -- "$cmd" "$appid" \
+            >>"$HOME/.oc-test/game.log" 2>&1 </dev/null &
+    fi
+    printf '%s\n' "$!" > "$pidfile"
+}
+
 deliver_url() { # url
     local appid=${1##*/}
     console_log "ExecuteSteamURL: \"steam://rungameid/$appid\""
     console_log "GameAction [AppID $appid, ActionID 1] : LaunchApp changed task to CheckShaderDepotManifest with \"\""
     write_report
+    start_game_process "$appid"
 }
 sleep_pid=""
 fake_cleanup() {
@@ -220,6 +274,10 @@ for arg in "$@"; do
                 sleep_pid=$!
                 wait "$sleep_pid" 2>/dev/null || true
                 sleep_pid=""
+                if [ -f "$HOME/.oc-test-steam-kill" ]; then
+                    printf 'steam-dying\n' >> "$LOG"
+                    exit 9
+                fi
             done
             ;;
         -shutdown)

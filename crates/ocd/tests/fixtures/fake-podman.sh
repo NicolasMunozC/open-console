@@ -190,6 +190,8 @@ case "$cmd" in
       else
         printf '{"profile":null,"running":false,"session_ready":true,"busy":false}\n'
       fi
+    elif [ -f "$control/oc-profile.$sub.stdout" ]; then
+      cat "$control/oc-profile.$sub.stdout"
     fi
     exit 0
     ;;

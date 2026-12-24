@@ -34,6 +34,190 @@ impl GameSource {
             Self::Steam => "steam",
         }
     }
+
+    pub fn name(self) -> &'static str {
+        self.container_arg()
+    }
+}
+
+pub const DEFAULT_CLOSE_GAME_TIMEOUT_SECS: u64 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameState {
+    Opening,
+    Running,
+    Closing,
+}
+
+impl GameState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Opening => "opening",
+            Self::Running => "running",
+            Self::Closing => "closing",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "opening" => Some(Self::Opening),
+            "running" => Some(Self::Running),
+            "closing" => Some(Self::Closing),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameRecord {
+    pub source: String,
+    pub id: String,
+    pub name: Option<String>,
+    pub state: GameState,
+}
+
+impl GameRecord {
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(name) if !name.is_empty() => format!("'{name}' ({}:{})", self.source, self.id),
+            _ => format!("{}:{}", self.source, self.id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameEndReason {
+    Exited,
+    Closed,
+    Failed,
+}
+
+impl GameEndReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exited => "exited",
+            Self::Closed => "closed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameChange {
+    Changed {
+        console: u32,
+        game: GameRecord,
+    },
+    Ended {
+        console: u32,
+        source: String,
+        id: String,
+        name: Option<String>,
+        reason: GameEndReason,
+        message: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReportedEndReason {
+    Exited,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReportedGame {
+    Opening,
+    Running,
+    Closing,
+    Ended {
+        reason: ReportedEndReason,
+        message: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameReport {
+    pub source: String,
+    pub id: String,
+    pub state: ReportedGame,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameCloseReport {
+    pub source: String,
+    pub id: String,
+    pub outcome: String,
+    pub message: String,
+}
+
+pub fn valid_game_source_token(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() => {}
+        _ => return false,
+    }
+    raw.len() <= 32
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+pub fn valid_game_id_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+
+pub fn sanitize_failed_message(raw: Option<&str>) -> String {
+    let mut out = String::new();
+    let mut last_space = false;
+    for ch in raw.unwrap_or("").chars() {
+        let safe = if ch.is_control() { ' ' } else { ch };
+        if safe == ' ' {
+            if out.is_empty() || last_space {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        if out.chars().count() >= 120 {
+            break;
+        }
+        out.push(safe);
+    }
+    let trimmed = out.trim_end();
+    if trimmed.is_empty() {
+        "the game source ended before the game started".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_outcome(stdout: &str, was_opening: bool) -> (String, String) {
+    let mut outcome = None;
+    for line in stdout.lines().rev() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("outcome=") {
+            if matches!(value, "closed" | "cancelled" | "cancel_requested") {
+                outcome = Some(value.to_string());
+            }
+            break;
+        }
+    }
+    let outcome = outcome.unwrap_or_else(|| {
+        if was_opening {
+            "cancel_requested".to_string()
+        } else {
+            "closed".to_string()
+        }
+    });
+    let message = match outcome.as_str() {
+        "closed" => "the game was closed".to_string(),
+        "cancelled" => "the opening was cancelled before the game started".to_string(),
+        _ => "the launch request was cancelled as far as the source allows; the game may still start and will be closed if it does".to_string(),
+    };
+    (outcome, message)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +235,9 @@ pub enum OrchestratorError {
     ConsolePending { console: u32 },
     ContractMismatch { console: u32 },
     LaunchRequiresActive { console: u32 },
+    GameRunning { console: u32, game: String },
+    NoGame { console: u32 },
+    GameMismatch { console: u32 },
     ProfileHomeMissing { profile: String, path: PathBuf },
     ProfileNotMounted { console: u32, profile: String },
     ConfigReload(String),
@@ -99,6 +286,13 @@ impl fmt::Display for OrchestratorError {
             ),
             Self::LaunchRequiresActive { console } => {
                 write!(f, "console {console} has no active profile; pick one first")
+            }
+            Self::GameRunning { game, .. } => {
+                write!(f, "game {game} is already running; close it first")
+            }
+            Self::NoGame { console } => write!(f, "console {console} has no game to close"),
+            Self::GameMismatch { console } => {
+                write!(f, "console {console} reported a game state that does not match the current game")
             }
             Self::ProfileHomeMissing { profile, path } => write!(
                 f,
@@ -181,6 +375,7 @@ struct State {
     /// Present while the console holds a profile/library mount; `None` means
     /// the library could not be read for the baseline.
     snapshots: BTreeMap<u32, Option<LibrarySnapshot>>,
+    games: BTreeMap<u32, GameRecord>,
     rebuilt: bool,
 }
 
@@ -233,6 +428,7 @@ fn config_is_additions_only(current: &Config, candidate: &Config) -> bool {
 }
 
 type ConfigPersist = Box<dyn FnOnce(&Config) -> Result<(), OcdError> + Send>;
+type GameObserver = Arc<dyn Fn(GameChange) + Send + Sync>;
 
 pub struct Orchestrator {
     config: RwLock<Config>,
@@ -242,6 +438,7 @@ pub struct Orchestrator {
     console_locks: Mutex<BTreeMap<u32, Arc<Mutex<()>>>>,
     rebuild_lock: RwLock<()>,
     state_observer: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    game_observer: RwLock<Option<GameObserver>>,
 }
 
 impl Orchestrator {
@@ -255,6 +452,7 @@ impl Orchestrator {
             console_locks: Mutex::new(BTreeMap::new()),
             rebuild_lock: RwLock::new(()),
             state_observer: RwLock::new(None),
+            game_observer: RwLock::new(None),
         }
     }
 
@@ -275,6 +473,171 @@ impl Orchestrator {
             .clone();
         if let Some(observer) = observer {
             observer();
+        }
+    }
+
+    pub fn set_game_observer(&self, observer: GameObserver) {
+        *self
+            .game_observer
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
+    }
+
+    fn notify_game_observer(&self, change: GameChange) {
+        let observer = self
+            .game_observer
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(observer) = observer {
+            observer(change);
+        }
+    }
+
+    pub fn game_for(&self, console: u32) -> Option<GameRecord> {
+        self.lock_state().games.get(&console).cloned()
+    }
+
+    fn set_game(&self, console: u32, game: GameRecord) {
+        let changed = {
+            let mut state = self.lock_state();
+            let previous = state.games.insert(console, game.clone());
+            previous.as_ref() != Some(&game)
+        };
+        if changed {
+            self.notify_game_observer(GameChange::Changed { console, game });
+            self.notify_state_observer();
+        }
+    }
+
+    fn clear_game(&self, console: u32, reason: GameEndReason, message: Option<String>) -> bool {
+        let removed = self.lock_state().games.remove(&console);
+        if let Some(game) = removed {
+            self.notify_game_observer(GameChange::Ended {
+                console,
+                source: game.source,
+                id: game.id,
+                name: game.name,
+                reason,
+                message: if reason == GameEndReason::Failed {
+                    message
+                } else {
+                    None
+                },
+            });
+            self.notify_state_observer();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn begin_closing_game(&self, console: u32) -> Option<GameRecord> {
+        let previous = self.game_for(console)?;
+        if previous.state != GameState::Closing {
+            self.set_game(
+                console,
+                GameRecord {
+                    state: GameState::Closing,
+                    ..previous.clone()
+                },
+            );
+        }
+        Some(previous)
+    }
+
+    fn restore_game_if_closing(&self, console: u32, previous: Option<GameRecord>) {
+        let Some(previous) = previous else {
+            return;
+        };
+        let need_restore = self.lock_state().games.get(&console).is_some_and(|game| {
+            game.source == previous.source
+                && game.id == previous.id
+                && game.state == GameState::Closing
+        });
+        if need_restore {
+            self.set_game(console, previous);
+        }
+    }
+
+    fn clear_game_on_console_end(&self, console: u32) {
+        let Some(game) = self.game_for(console) else {
+            return;
+        };
+        match game.state {
+            GameState::Closing => {
+                self.clear_game(console, GameEndReason::Closed, None);
+            }
+            GameState::Opening => {
+                self.clear_game(
+                    console,
+                    GameEndReason::Failed,
+                    Some("the console ended before the game started".to_string()),
+                );
+            }
+            GameState::Running => {
+                self.clear_game(console, GameEndReason::Exited, None);
+            }
+        }
+    }
+
+    fn sync_game_from_helper(&self, console: u32, status: &ConsoleStatus) {
+        if !status.game_state_known {
+            return;
+        }
+        let current = self.game_for(console);
+        let Some(helper) = status.game.as_ref() else {
+            if let Some(game) = current {
+                let (reason, message) = match game.state {
+                    GameState::Closing => (GameEndReason::Closed, None),
+                    GameState::Opening => (
+                        GameEndReason::Failed,
+                        Some("the source ended before the game started".to_string()),
+                    ),
+                    GameState::Running => (GameEndReason::Exited, None),
+                };
+                self.clear_game(console, reason, message);
+            }
+            return;
+        };
+        if !valid_game_source_token(&helper.source) || !valid_game_id_token(&helper.id) {
+            return;
+        }
+        let Some(state) = GameState::parse(&helper.state) else {
+            return;
+        };
+        match current {
+            None => {
+                self.set_game(
+                    console,
+                    GameRecord {
+                        source: helper.source.clone(),
+                        id: helper.id.clone(),
+                        name: None,
+                        state,
+                    },
+                );
+            }
+            Some(game) if game.source == helper.source && game.id == helper.id => {
+                let next_state = match (game.state, state) {
+                    (GameState::Opening, GameState::Running) => GameState::Running,
+                    (GameState::Opening, GameState::Closing)
+                    | (GameState::Running, GameState::Closing) => GameState::Closing,
+                    (GameState::Closing, _) => GameState::Closing,
+                    (GameState::Running, GameState::Opening) => GameState::Running,
+                    (state, _) => state,
+                };
+                if next_state != game.state {
+                    self.set_game(
+                        console,
+                        GameRecord {
+                            state: next_state,
+                            ..game
+                        },
+                    );
+                }
+            }
+            Some(_) => {}
         }
     }
 
@@ -748,6 +1111,7 @@ impl Orchestrator {
         if raw_entry.is_none() && !config_known {
             return Err(OrchestratorError::UnknownConsole { console });
         }
+        let previous_game = self.begin_closing_game(console);
         let entry = match raw_entry {
             Some(entry) => {
                 if let Some(detail) = entry.conflict {
@@ -772,15 +1136,20 @@ impl Orchestrator {
         };
         if matches!(state, SessionState::Idle) {
             let Some(entry) = entry else {
+                self.clear_game(console, GameEndReason::Closed, None);
                 return Ok(());
             };
             match self.runtime().stop(console, &entry.instance) {
                 Ok(()) => {
                     self.lock_state().running.remove(&console);
                     self.remove_snapshot(console);
+                    self.clear_game(console, GameEndReason::Closed, None);
                     Ok(())
                 }
-                Err(err) => Err(OrchestratorError::Runtime(err)),
+                Err(err) => {
+                    self.restore_game_if_closing(console, previous_game);
+                    Err(OrchestratorError::Runtime(err))
+                }
             }
         } else {
             let Some(entry) = entry else {
@@ -800,10 +1169,12 @@ impl Orchestrator {
                     ticket.confirm_success()?;
                     self.lock_state().running.remove(&console);
                     self.remove_snapshot(console);
+                    self.clear_game(console, GameEndReason::Closed, None);
                     Ok(())
                 }
                 Err(err) => {
                     drop(ticket);
+                    self.restore_game_if_closing(console, previous_game);
                     Err(OrchestratorError::Runtime(err))
                 }
             }
@@ -838,10 +1209,12 @@ impl Orchestrator {
         self.check_profile_mounted_and_home(console, profile, &entry)?;
         let ticket = self.registry.begin_pick(console, profile, access)?;
         self.capture_library_snapshot(console);
+        let previous_game = self.begin_closing_game(console);
         self.notify_state_observer();
         match self.runtime().exec_pick(console, &entry.instance, profile) {
             Ok(()) => {
                 ticket.confirm_success()?;
+                self.clear_game(console, GameEndReason::Closed, None);
                 Ok(())
             }
             Err(err) => {
@@ -851,15 +1224,20 @@ impl Orchestrator {
                     self.remove_snapshot(console);
                     if exists == Some(false) {
                         self.lock_state().running.remove(&console);
+                        self.clear_game_on_console_end(console);
+                    } else {
+                        self.restore_game_if_closing(console, previous_game);
                     }
                     Err(OrchestratorError::Runtime(err))
                 } else if exists == Some(false) {
                     ticket.confirm_failure()?;
                     self.remove_snapshot(console);
                     self.lock_state().running.remove(&console);
+                    self.clear_game_on_console_end(console);
                     Err(OrchestratorError::Runtime(err))
                 } else {
                     drop(ticket);
+                    self.restore_game_if_closing(console, previous_game);
                     Err(OrchestratorError::Runtime(err))
                 }
             }
@@ -889,6 +1267,7 @@ impl Orchestrator {
         self.check_profile_mounted_and_home(console, profile, &entry)?;
         let switch_ticket = self.registry.begin_switch(console, profile, access)?;
         self.ensure_library_baseline(console);
+        let previous_game = self.begin_closing_game(console);
         self.notify_state_observer();
         match self
             .runtime()
@@ -899,6 +1278,7 @@ impl Orchestrator {
                 match self.runtime().exec_pick(console, &entry.instance, profile) {
                     Ok(()) => {
                         start_ticket.confirm_success()?;
+                        self.clear_game(console, GameEndReason::Closed, None);
                         Ok(())
                     }
                     Err(err) => {
@@ -908,10 +1288,14 @@ impl Orchestrator {
                             self.remove_snapshot(console);
                             if exists == Some(false) {
                                 self.lock_state().running.remove(&console);
+                                self.clear_game_on_console_end(console);
+                            } else {
+                                self.restore_game_if_closing(console, previous_game);
                             }
                             Err(OrchestratorError::Runtime(err))
                         } else {
                             drop(start_ticket);
+                            self.restore_game_if_closing(console, previous_game);
                             Err(OrchestratorError::Runtime(err))
                         }
                     }
@@ -924,8 +1308,10 @@ impl Orchestrator {
                     start_ticket.confirm_failure()?;
                     self.remove_snapshot(console);
                     self.lock_state().running.remove(&console);
+                    self.clear_game_on_console_end(console);
                 } else {
                     drop(switch_ticket);
+                    self.restore_game_if_closing(console, previous_game);
                 }
                 Err(OrchestratorError::Runtime(err))
             }
@@ -942,9 +1328,11 @@ impl Orchestrator {
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let running_entry = self.resolve_running_entry_strict(console)?;
         let ticket = self.registry.begin_release(console)?;
+        let previous_game = self.begin_closing_game(console);
         self.notify_state_observer();
         let Some(entry) = running_entry else {
             drop(ticket);
+            self.restore_game_if_closing(console, previous_game);
             return Err(OrchestratorError::ConsoleNotRunning { console });
         };
         match self
@@ -954,6 +1342,7 @@ impl Orchestrator {
             Ok(()) => {
                 ticket.confirm_success()?;
                 self.remove_snapshot(console);
+                self.clear_game(console, GameEndReason::Closed, None);
                 Ok(())
             }
             Err(err) => {
@@ -962,9 +1351,11 @@ impl Orchestrator {
                     ticket.confirm_success()?;
                     self.remove_snapshot(console);
                     self.lock_state().running.remove(&console);
+                    self.clear_game(console, GameEndReason::Closed, None);
                     Ok(())
                 } else {
                     drop(ticket);
+                    self.restore_game_if_closing(console, previous_game);
                     Err(OrchestratorError::Runtime(err))
                 }
             }
@@ -1005,6 +1396,28 @@ impl Orchestrator {
         if !active {
             return Err(OrchestratorError::LaunchRequiresActive { console });
         }
+        let source_name = source.name().to_string();
+        let existing = self.game_for(console);
+        if let Some(game) = &existing {
+            if game.source != source_name || game.id != id {
+                return Err(OrchestratorError::GameRunning {
+                    console,
+                    game: game.label(),
+                });
+            }
+        }
+        let started_new = existing.is_none();
+        if started_new {
+            self.set_game(
+                console,
+                GameRecord {
+                    source: source_name.clone(),
+                    id: id.to_string(),
+                    name: None,
+                    state: GameState::Opening,
+                },
+            );
+        }
         match self
             .runtime()
             .exec_launch(console, &entry.instance, source.container_arg(), id)
@@ -1018,6 +1431,149 @@ impl Orchestrator {
                     ticket.confirm_success()?;
                     self.remove_snapshot(console);
                     self.lock_state().running.remove(&console);
+                }
+                if started_new {
+                    let still_opening = self.lock_state().games.get(&console).is_some_and(|game| {
+                        game.source == source_name
+                            && game.id == id
+                            && game.state == GameState::Opening
+                    });
+                    if still_opening {
+                        self.clear_game(
+                            console,
+                            GameEndReason::Failed,
+                            Some("the source did not start the game".to_string()),
+                        );
+                    }
+                }
+                Err(OrchestratorError::Runtime(err))
+            }
+        }
+    }
+
+    pub fn apply_game_report(
+        &self,
+        console: u32,
+        report: GameReport,
+    ) -> Result<bool, OrchestratorError> {
+        let current = self.lock_state().games.get(&console).cloned();
+        let Some(current) = current else {
+            return Ok(false);
+        };
+        if current.source != report.source || current.id != report.id {
+            return Err(OrchestratorError::GameMismatch { console });
+        }
+        match report.state {
+            ReportedGame::Opening => Ok(false),
+            ReportedGame::Running => {
+                if current.state == GameState::Opening {
+                    self.set_game(
+                        console,
+                        GameRecord {
+                            state: GameState::Running,
+                            ..current
+                        },
+                    );
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            ReportedGame::Closing => {
+                if current.state != GameState::Closing {
+                    self.set_game(
+                        console,
+                        GameRecord {
+                            state: GameState::Closing,
+                            ..current
+                        },
+                    );
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            ReportedGame::Ended { reason, message } => {
+                let (reason, message) = if current.state == GameState::Closing {
+                    (GameEndReason::Closed, None)
+                } else if current.state == GameState::Opening
+                    && matches!(reason, ReportedEndReason::Failed)
+                {
+                    (
+                        GameEndReason::Failed,
+                        Some(sanitize_failed_message(message.as_deref())),
+                    )
+                } else {
+                    (GameEndReason::Exited, None)
+                };
+                Ok(self.clear_game(console, reason, message))
+            }
+        }
+    }
+
+    pub fn close_game(&self, console: u32) -> Result<GameCloseReport, OrchestratorError> {
+        let _op = self
+            .rebuild_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.begin_operation()?;
+        if !self
+            .config_snapshot()
+            .consoles
+            .iter()
+            .any(|entry| entry.index == console)
+        {
+            return Err(OrchestratorError::UnknownConsole { console });
+        }
+        let lock = self.console_lock(console);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = self
+            .game_for(console)
+            .ok_or(OrchestratorError::NoGame { console })?;
+        let entry = self
+            .resolve_running_entry(console)?
+            .ok_or(OrchestratorError::ConsoleNotRunning { console })?;
+        let was_opening = current.state == GameState::Opening;
+        if current.state != GameState::Closing {
+            self.set_game(
+                console,
+                GameRecord {
+                    state: GameState::Closing,
+                    ..current.clone()
+                },
+            );
+        }
+        match self.runtime().exec_close_game(
+            console,
+            &entry.instance,
+            DEFAULT_CLOSE_GAME_TIMEOUT_SECS,
+        ) {
+            Ok(stdout) => {
+                let (mut outcome, mut message) = parse_outcome(&stdout, was_opening);
+                let still_present = self
+                    .game_for(console)
+                    .is_some_and(|game| game.source == current.source && game.id == current.id);
+                if still_present && (outcome == "closed" || outcome == "cancelled") {
+                    self.clear_game(console, GameEndReason::Closed, None);
+                } else if !still_present && outcome == "cancel_requested" {
+                    outcome = "closed".to_string();
+                    message = "the game was closed".to_string();
+                }
+                Ok(GameCloseReport {
+                    source: current.source,
+                    id: current.id,
+                    outcome,
+                    message,
+                })
+            }
+            Err(err) => {
+                let still_closing = self.lock_state().games.get(&console).is_some_and(|game| {
+                    game.source == current.source
+                        && game.id == current.id
+                        && game.state == GameState::Closing
+                });
+                if still_closing && current.state != GameState::Closing {
+                    self.set_game(console, current);
                 }
                 Err(OrchestratorError::Runtime(err))
             }
@@ -1081,6 +1637,7 @@ impl Orchestrator {
                 }
                 self.remove_snapshot(console);
                 self.lock_state().running.remove(&console);
+                self.clear_game_on_console_end(console);
                 return Ok(RecheckOutcome::Vanished);
             }
         };
@@ -1103,6 +1660,7 @@ impl Orchestrator {
                         .resolve_unknown(console, None, LibraryAccess::Play)?;
                 }
                 self.remove_snapshot(console);
+                self.clear_game_on_console_end(console);
                 return Ok(RecheckOutcome::Idle);
             }
             ContainerLifecycle::Running => {}
@@ -1135,6 +1693,7 @@ impl Orchestrator {
                             self.registry
                                 .resolve_unknown(console, None, LibraryAccess::Play)?;
                             self.remove_snapshot(console);
+                            self.clear_game_on_console_end(console);
                             Ok(RecheckOutcome::Idle)
                         } else {
                             Ok(RecheckOutcome::Idle)
@@ -1147,6 +1706,7 @@ impl Orchestrator {
                                 SessionState::Active(held) if held.profile == profile
                             );
                             if same_profile {
+                                self.sync_game_from_helper(console, &status);
                                 return Ok(RecheckOutcome::Active { profile });
                             }
                             return Ok(RecheckOutcome::Unknown);
@@ -1163,6 +1723,7 @@ impl Orchestrator {
                             LibraryAccess::Play,
                         )?;
                         self.capture_library_snapshot(console);
+                        self.sync_game_from_helper(console, &status);
                         Ok(RecheckOutcome::Active { profile })
                     }
                     StatusClass::StartFailed(profile) => {
@@ -1201,6 +1762,7 @@ impl Orchestrator {
                         }
                         self.remove_snapshot(console);
                         self.lock_state().running.remove(&console);
+                        self.clear_game_on_console_end(console);
                         Ok(RecheckOutcome::Vanished)
                     }
                     Ok(true) | Err(_) => Ok(RecheckOutcome::Unknown),
@@ -1233,6 +1795,7 @@ impl Orchestrator {
         let mut unreadable = Vec::new();
         let mut vanished = Vec::new();
         let mut running: BTreeMap<u32, RunningConsole> = BTreeMap::new();
+        let mut games: BTreeMap<u32, GameRecord> = BTreeMap::new();
 
         for console in listed.consoles {
             match self.runtime().inspect(console) {
@@ -1315,6 +1878,23 @@ impl Orchestrator {
                                 StatusClass::Idle => {}
                                 StatusClass::Observed(profile) => {
                                     if mounted_profiles.contains(&profile) {
+                                        if let Some(game) = &status.game {
+                                            if valid_game_source_token(&game.source)
+                                                && valid_game_id_token(&game.id)
+                                            {
+                                                if let Some(state) = GameState::parse(&game.state) {
+                                                    games.insert(
+                                                        console,
+                                                        GameRecord {
+                                                            source: game.source.clone(),
+                                                            id: game.id.clone(),
+                                                            name: None,
+                                                            state,
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
                                         observed.push(ObservedSession {
                                             console,
                                             profile,
@@ -1367,6 +1947,7 @@ impl Orchestrator {
             let mut state = self.lock_state();
             state.running = running;
             state.snapshots.clear();
+            state.games = games;
             state.rebuilt = true;
         }
         let registry_snapshot = self.registry.snapshot();

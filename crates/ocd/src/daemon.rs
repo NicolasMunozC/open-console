@@ -8,7 +8,7 @@ use crate::discovery::Discovery;
 use crate::error::OcdError;
 use crate::games::GamesCache;
 use crate::library::LibraryWarning;
-use crate::orchestrator::Orchestrator;
+use crate::orchestrator::{GameChange, GameRecord, Orchestrator};
 use crate::providers::{default_registry, ProviderRegistry};
 use crate::registry::{ProfileState, RegistrySnapshot, SessionState};
 use crate::runtime::{PodmanRuntime, RuntimeConfig};
@@ -312,12 +312,13 @@ impl DaemonState {
             .iter()
             .map(|console| {
                 let state = session_state(snapshot, console.index);
+                let game = self.orchestrator.game_for(console.index);
                 json!({
                     "index": console.index,
                     "name": console.name,
                     "port": console.port,
                     "running": running.contains(&console.index),
-                    "session": session_json(&state),
+                    "session": session_json(&state, game.as_ref()),
                 })
             })
             .collect()
@@ -338,7 +339,8 @@ impl DaemonState {
 
     pub fn session_json_for(&self, console: u32) -> Value {
         let snapshot = self.orchestrator.snapshot();
-        json!({ "session": session_json(&session_state(&snapshot, console)) })
+        let game = self.orchestrator.game_for(console);
+        json!({ "session": session_json(&session_state(&snapshot, console), game.as_ref()) })
     }
 
     pub fn snapshot_value(&self, scope: EventScope) -> Value {
@@ -358,11 +360,12 @@ impl DaemonState {
                 let config = self.orchestrator.config_snapshot();
                 let snapshot = self.orchestrator.snapshot();
                 let console_name = console_name(&config, console);
+                let game = self.orchestrator.game_for(console);
                 json!({
                     "ready": self.ready(),
                     "console_name": console_name,
                     "profiles": self.profiles_values(&config, &snapshot, true),
-                    "session": session_json(&session_state(&snapshot, console)),
+                    "session": session_json(&session_state(&snapshot, console), game.as_ref()),
                 })
             }
         }
@@ -473,6 +476,69 @@ impl DaemonState {
                 inner.subscribers.remove(id);
             }
             failed.clear();
+        }
+    }
+
+    pub fn publish_game_event(&self, change: GameChange) {
+        let mut inner = self.event_lock();
+        inner.next_seq += 1;
+        let seq = inner.next_seq;
+        let (console, payload) = match change {
+            GameChange::Changed { console, game } => {
+                let mut object = json!({
+                    "type": "game",
+                    "seq": seq,
+                    "console": console,
+                    "source": game.source,
+                    "id": game.id,
+                    "state": game.state.as_str(),
+                });
+                if let Some(name) = game.name {
+                    object["name"] = json!(name);
+                }
+                (console, object.to_string())
+            }
+            GameChange::Ended {
+                console,
+                source,
+                id,
+                name,
+                reason,
+                message,
+            } => {
+                let mut object = json!({
+                    "type": "game_ended",
+                    "seq": seq,
+                    "console": console,
+                    "source": source,
+                    "id": id,
+                    "reason": reason.as_str(),
+                });
+                if let Some(name) = name {
+                    object["name"] = json!(name);
+                }
+                if let Some(message) = message {
+                    object["message"] = json!(message);
+                }
+                (console, object.to_string())
+            }
+        };
+        let mut failed = Vec::new();
+        for (&id, sub) in &inner.subscribers {
+            let deliver = match sub.scope {
+                EventScope::Admin => true,
+                EventScope::Slot(own) => own == console,
+            };
+            if !deliver {
+                continue;
+            }
+            if sub.tx.try_send(payload.clone()).is_err() {
+                let _ = sub.cancel.send(true);
+                failed.push(id);
+            }
+        }
+        for id in failed {
+            inner.subscribers.remove(&id);
         }
     }
 
@@ -826,8 +892,20 @@ fn access_name(access: crate::registry::LibraryAccess) -> &'static str {
     }
 }
 
-pub fn session_json(state: &SessionState) -> Value {
-    match state {
+fn game_json(game: &GameRecord) -> Value {
+    let mut object = json!({
+        "source": game.source,
+        "id": game.id,
+        "state": game.state.as_str(),
+    });
+    if let Some(name) = &game.name {
+        object["name"] = json!(name);
+    }
+    object
+}
+
+pub fn session_json(state: &SessionState, game: Option<&GameRecord>) -> Value {
+    let mut object = match state {
         SessionState::Idle => json!({"state": "idle"}),
         SessionState::Starting(held) => json!({
             "state": "starting", "profile": held.profile, "access": access_name(held.access)
@@ -849,7 +927,11 @@ pub fn session_json(state: &SessionState) -> Value {
             "profiles": held.iter().map(|h| h.profile.clone()).collect::<Vec<_>>(),
         }),
         SessionState::Unknown => json!({"state": "unknown"}),
+    };
+    if let Some(game) = game {
+        object["game"] = game_json(game);
     }
+    object
 }
 
 pub fn console_name(config: &Config, console: u32) -> Option<String> {
@@ -1257,6 +1339,12 @@ pub fn run_serve() -> Result<(), OcdError> {
     orchestrator.set_state_observer(Arc::new(move || {
         if let Some(state) = weak_state.upgrade() {
             state.publish_state();
+        }
+    }));
+    let weak_game_state = Arc::downgrade(&state);
+    orchestrator.set_game_observer(Arc::new(move |change| {
+        if let Some(state) = weak_game_state.upgrade() {
+            state.publish_game_event(change);
         }
     }));
 

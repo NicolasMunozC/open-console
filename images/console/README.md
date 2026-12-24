@@ -9,8 +9,9 @@ Covered specs: **S3** (one isolated session; picking a profile builds its
 mount/pid sandbox inside the same session without restarting Sunshine),
 **S5** (the PC library is the source; profiles only write their own layer; Play
 mode freezes game files), **S8** (desktop untouched; the PC Steam library is
-only a read-only overlay lower, never written). Update/consolidate is deferred
-to T5h.
+only a read-only overlay lower, never written), **S12/S13** game state and
+closing are source-neutral (`source` + `id`) with per-source recognition rules
+next to the launch code. Update/consolidate is deferred to T5h.
 
 ## Build
 
@@ -91,6 +92,17 @@ rootless containers cannot grant them.
   requested stop can take is about 29 s**: 27 s bounded helper call plus 2 s
   bounded session shutdown, leaving 16 s margin under `ocd`'s 45 s `podman
   stop` grace. `ocd` uses `podman stop -t 45` (any value above 29 s works).
+- Game watcher: one long-lived source-neutral `oc-game-watch` per console,
+  supervised with the same bounded log helper and restarted with backoff. It
+  runs as root of the slot user namespace in the container's root mount
+  namespace, scans only the active profile's process tree, and keeps
+  `/run/oc-ctl/game-state` for `oc-profile status --json` and daemon restarts.
+  On changes it reports to the host `ocd` over the slot socket
+  (`/run/oc-api/ocd.sock`, `POST /session/game-state`); `ocd` validates and
+  bounds those untrusted reports (a mismatched report changes nothing, so the
+  worst a hostile game can do is misreport its own console's state). The
+  watcher never reads window names and stays idle-cheap (no per-tick podman
+  exec, no busy loop).
 - Supervision and bounded logs: PipeWire/WirePlumber/pulse and the input
   broker restart with exponential backoff (1 s doubling to 30 s) through
   `oc-supervise.sh`. While a service runs, its output streams through a FIFO
@@ -125,15 +137,17 @@ id inside the container).
 | Command | Behaviour |
 | --- | --- |
 | `oc-profile pick <id>` | Stop the active profile (if any), clean its Play layer, create the profile's fresh mount+PID namespace and private runtime dir, self-check the view, drop to uid 1000 (`no_new_privs`, empty bounding set) and start the idle profile session (own D-Bus session + reaper, no Steam). |
-| `oc-profile launch <source> <game>` | Refuse with no active profile; first source `steam <appid>` (numeric appid). Root `nsenter`s the profile's pinned mount+PID namespaces, executes `launch.sh` as uid 1000 with the profile groups, clean env, no caps and no inherited root fds, under a timeout. That script seeds `libraryfolders.vdf` with `/library` and sets `PRESSURE_VESSEL_VARIABLE_DIR` under the profile HOME. **Cold Steam:** passes the URL on Steam's own command line (`steam -gamepadui steam://rungameid/<appid>`), records `~/.local/share/Steam/logs/console_log.txt` position/identity, checks Steam stays alive briefly, starts a bounded background watcher inside the profile namespaces and returns the distinct success `Steam is starting, launch queued` without holding the helper lock through a slow boot. The watcher records rotation/missing files, waits up to 180 s for a new `ExecuteSteamURL` or `GameAction [AppID <appid>` line, and if the real main-process `ExecCommandLine` line containing `-gamepadui` appears (with a 10 s grace) but no URL arrived resends once. A second launch while that cold Steam is still booting returns the distinct success `Steam is starting, launch already queued` immediately without sending another request (if the pending launch was already delivered, it proceeds as warm); a launch for a different game while the cold launch is still pending fails immediately with a clear one-line error. **Warm Steam:** sends `steam steam://rungameid/<appid>` to completion (bounded, 5 s), waits 3 s for a new confirmation line, resends once if absent, and waits 4 s more; failure/exits/hang fail closed. Log reads are bounded, regular-file-only, non-symlink and timeout-guarded. Success means **handed to Steam** (or queued for cold Steam), not that the game started. Launch never starts the game process itself; it sends at most one automatic resend of the same request (warm Steam after 3 s without a confirmation line, cold watcher once after Steam logs it is up plus a 10 s grace). Because a slow Steam can still receive both the original request and that resend, Open Console does not guarantee that Steam sees a request only once; Steam decides whether a repeated request starts or focuses the game. A new source adds one validation branch and one launch-script case. |
-| `oc-profile stop [--timeout <s>]` | `--timeout` is decimal seconds (leading zeros like `09` work), range 0..3600, validated before locking or changing state. Ask Steam to shut down via the same nsenter+uid-1000 path (`stop.sh`), wait up to `<s>` (default 20), then kill the profile PID namespace and confirm nothing survives. A survivor fails closed (rc 5) and the profile stays active. |
-| `oc-profile status --json` | Valid JSON with required keys: `{"profile":<id|null>,"running":<bool>,"session_ready":<bool>,"busy":<bool>}`. `busy` is true while another `pick`/`launch`/`stop` holds the helper lock; status tries the lock without waiting, never blocks and never makes a concurrent operation fail. While a `pick` is in flight or after the helper was killed mid-pick before `active` was written, the pending profile is reported as `profile=<id>`, `running=false` and `busy=false` when the lock is free; `stop` cleans its processes, mounts and pins so the next `pick` works. |
+| `oc-profile launch <source> <game>` | Refuse with no active profile; first source `steam <appid>` (numeric appid). A new source adds one validation branch in `oc-profile` and its adapter script under `/usr/local/lib/oc-profile/sources/<source>` (tested by the test image's `cmd` source); unknown sources still fail rc 2. Before starting launch, `oc-profile` writes the game intent and its recognition rule to the watcher and waits for acknowledgement: Steam's rule lives in that source branch (`m:reaper:SteamLaunch:AppId=<id>:a:-gamepadui`: processes whose argv basename is `reaper` carrying `SteamLaunch` and `AppId=<id>`, with Steam's `-gamepadui` client as source liveness), any other source uses the default `tree` rule (new PIDs in the active profile tree relative to a baseline taken at launch, so it also catches games after an early-exiting wrapper). Root `nsenter`s the profile's pinned mount+PID namespaces, executes `launch.sh` as uid 1000 with the profile groups, clean env, no caps and no inherited root fds, under a timeout. That script seeds `libraryfolders.vdf` with `/library` and sets `PRESSURE_VESSEL_VARIABLE_DIR` under the profile HOME. **Cold Steam:** passes the URL on Steam's own command line (`steam -gamepadui steam://rungameid/<appid>`), records `~/.local/share/Steam/logs/console_log.txt` position/identity, checks Steam stays alive briefly, starts a bounded background watcher inside the profile namespaces and returns the distinct success `Steam is starting, launch queued` without holding the helper lock through a slow boot. The watcher records rotation/missing files, waits up to 180 s for a new `ExecuteSteamURL` or `GameAction [AppID <appid>` line, and if the real main-process `ExecCommandLine` line containing `-gamepadui` appears (with a 10 s grace) but no URL arrived resends once. A second launch while that cold Steam is still booting returns the distinct success `Steam is starting, launch already queued` immediately without sending another request (if the pending launch was already delivered, it proceeds as warm); a launch for a different game while the cold launch is still pending fails immediately with a clear one-line error. **Warm Steam:** sends `steam steam://rungameid/<appid>` to completion (bounded, 5 s), waits 3 s for a new confirmation line, resends once if absent, and waits 4 s more; failure/exits/hang fail closed. Log reads are bounded, regular-file-only, non-symlink and timeout-guarded. Success means **handed to Steam** (or queued for cold Steam), not that the game started. Launch never starts the game process itself; it sends at most one automatic resend of the same request (warm Steam after 3 s without a confirmation line, cold watcher once after Steam logs it is up plus a 10 s grace). Because a slow Steam can still receive both the original request and that resend, Open Console does not guarantee that Steam sees a request only once; Steam decides whether a repeated request starts or focuses the game. A new source adds one validation branch and one launch-script case. |
+| `oc-profile close-game [--timeout <s>]` | Ends only the launched game without closing Steam, the profile or the console. `--timeout` is decimal seconds (leading zeros work), range 0..3600, default 10. Refused rc 2 with a one-line error when no game is active. `running`: asks the game to end (SIGTERM to the tracked game processes, including forked children), waits up to `<s>`, then forces SIGKILL and confirms the tracked processes are gone (`outcome=closed`); Steam is never signalled. `opening`: runs the source-side cancellation next to launch (`close-game.sh`; for Steam it stops the local cold-launch watcher/resend and removes the pending record) and reports truthfully `outcome=cancel_requested` when Steam already holds the request, leaving the game in `closing` so a late start is closed automatically. `closing`: idempotent, returns the truthful current outcome. The watcher never closes Steam, the profile or the container. |
+| `oc-profile stop [--timeout <s>]` | `--timeout` is decimal seconds (leading zeros like `09` work), range 0..3600, validated before locking or changing state. Ask Steam to shut down via the same nsenter+uid-1000 path (`stop.sh`), wait up to `<s>` (default 20), then kill the profile PID namespace and confirm nothing survives. A survivor fails closed (rc 5) and the profile stays active. On success it also clears the watcher game state silently. |
+| `oc-profile status --json` | Valid JSON with required keys: `{"profile":<id|null>,"running":<bool>,"session_ready":<bool>,"busy":<bool>,"game_state_known":<bool>,"game":<game|null>}`. `game` is `{"source":<string>,"id":<string>,"state":"opening"|"running"|"closing"}` or null; `ocd` uses it to restore the game after a daemon restart and as a reconciliation fallback. `busy` is true while another `pick`/`launch`/`close-game`/`stop` holds the helper lock; status tries the lock without waiting, never blocks and never makes a concurrent operation fail. While a `pick` is in flight or after the helper was killed mid-pick before `active` was written, the pending profile is reported as `profile=<id>`, `running=false` and `busy=false` when the lock is free; `stop` cleans its processes, mounts and pins so the next `pick` works. |
 
 Exit codes: `0` ok, `2` usage or state, `3` profile not mounted, `4` setup
 failed, `5` stray state (untracked profile process, stale pins or surviving
-stop). Errors are one clear line on stderr. `pick`, `launch` and `stop` are
-serialized by a bounded `flock` inside the container; a lock timeout is a
-one-line error. There is no file channel between root and a profile. Profile
+stop). Errors are one clear line on stderr. `pick`, `launch`, `close-game`, `stop` and the watcher state updates are
+serialized by a bounded `flock` inside the container (the watcher itself only
+talks to the helper through the small `/run/oc-ctl/game-*` control files); a
+lock timeout is a one-line error. There is no file channel between root and a profile. Profile
 processes run as uid 1000 with `NoNewPrivs=1` and `CapBnd=0`; zombies are not
 counted as alive, and stray detection uses session/profile PID-namespace
 ancestry so session children (including nested sandbox namespaces) are not
@@ -196,6 +210,28 @@ profile can still be running: socket binds use `openat2` without symlink
 following and require a real Unix socket; launch/stop run after dropping to
 uid 1000 in the profile namespaces.
 
+### Game state and closing (T6b2)
+
+`ocd` tracks one optional `game` per session (`source`, `id`, optional `name`,
+`state` `opening` | `running` | `closing`). Launching sets `opening` and never
+turns it into `failed` by time alone; the watcher reports `running` when the
+source's game processes appear and `ended` (`exited` or `failed` before the
+game ever ran) when they disappear, or the source dies while still opening.
+Reasons `closed` come from a player request (`close-game`, profile release or
+pick/switch, console stop). Closing asks first (SIGTERM), waits a bounded time
+and forces SIGKILL only for the tracked game processes; Steam's daemon is never
+in that set, so Steam stays signed in and running, and the profile and console
+stay up. While `opening`, the source's cancellation runs next to launch; Steam
+cannot unsend a URL already handed over, so the truthful outcome is
+`cancel_requested` and the late start is force-closed when it appears.
+Release/pick/stop clear the game and watcher state. `game_state` survives an
+`ocd` restart (restored from `status --json`) and a launcher restart (slot API).
+
+Games started some other way inside Steam's own window are out of scope: they
+are not launched by Open Console, so no game state is created or tracked and
+`close-game` returns `no_game`; the launcher still follows their windows, but
+Open Console will not claim or close them.
+
 ## Host input setup
 
 Once per host, the human installs the groups `oc-console-1..8` and the udev
@@ -252,7 +288,16 @@ retention without newlines, and negligible CPU at 20 KB/s. Stop with an
 active profile verifies `podman stop -t 40` delivers `-shutdown` and exits 0,
 a stop during a launch outwaits the launch lock and still shuts Steam down, a
 held lock and a hung Steam both end within the documented bound, and an idle
-container stays prompt.
+container stays prompt. T6b2 adds: a fake Steam that stays running and starts
+`reaper SteamLaunch AppId=<id>` with a real game child; cold start staying
+`opening` (no time failure) until the reaper starts; game exit and crash
+recognized while Steam stays signed in; closing running leaves Steam running;
+a TERM-ignoring game and its forked children are asked first, waited and
+forced; a non-Steam `cmd` source through an early-exiting wrapper uses the
+default process-tree rule; Steam dying while opening ends `failed`, while
+running it leaves the game tracked until closed; closing while opening
+reports `cancel_requested` truthfully and still closes a late start; profile
+stop and console stop in `opening`, `running` and `closing` all clear the game.
 
 ## What stays unproven until a human runs it
 
@@ -265,6 +310,18 @@ container stays prompt.
   behavior with hidden PC `workshop`/`temp`/`downloading`/`sourcemods` (now
   the profile's writable `lib-upper` dirs), and migration of an existing
   legacy `lib-upper` (manual archive required).
+- Real Steam process shape for game recognition/closing: the stand-in copies
+  the recorded `.../steamrt64/reaper SteamLaunch AppId=<id>` launcher and a
+  game child, but only Nicolas on the PC can confirm that (a) the real
+  reaper/Proton tree appears with that `AppId` and stays below the reaper,
+  (b) SIGTERM to the game tree lets a real Proton game save and exit (or is
+  ignored and needs the forced SIGKILL), (c) Steam remains signed in and
+  running with no game after `close-game`, and (d) Steam's own windows and
+  dialogs/question timeouts behave like the stand-in. Also unproven: the
+  watcher's report reaching `ocd` over `/run/oc-api/ocd.sock` in a real slot
+  (the image suite exercises helper state; `ocd` tests exercise the report
+  endpoint), and real games launched from Steam's own window (out of scope,
+  expected untracked).
 - Real `ocd` talking on `/run/oc-api` (the tests use a host Unix-socket
   server) and real Podman slot-API mount/lifecycle behavior.
 - Broker stale-bind cleanup and supervised restarts against a real

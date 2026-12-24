@@ -920,7 +920,7 @@ fn cli_and_all_routes_work_over_unix_sockets() {
     let admin_launch = f.admin(
         "POST",
         "/consoles/1/launch",
-        Some(r#"{"source":"steam","id":"200"}"#),
+        Some(r#"{"source":"steam","id":"100"}"#),
     );
     assert_eq!(admin_launch.status, 200, "{}", admin_launch.body);
     let out = f.cli(&["session", "launch", "1", "steam", "100"]);
@@ -3147,4 +3147,434 @@ fn games_cache_max_age_sees_in_place_manifest_edit() {
         let response = f.slot(1, "GET", "/games", None);
         response.status == 200 && response.body.contains("Fake Game Renamed")
     });
+}
+
+fn read_matching_event(ws: &mut WsClient, mut matches: impl FnMut(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for event");
+        ws.set_timeout(remaining.min(Duration::from_secs(1)));
+        match ws.read_json() {
+            Ok(event) => {
+                if matches(&event) {
+                    return event;
+                }
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(err) => panic!("event stream failed: {err}"),
+        }
+    }
+}
+
+#[test]
+fn t6b2_session_game_launch_guard_reports_and_close_game() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    f.pick(1, "a");
+    assert!(f.slot(1, "GET", "/session", None).json()["session"]
+        .get("game")
+        .is_none());
+    let no_game = f.slot(1, "POST", "/session/close-game", None);
+    assert_error(&no_game, 409, "no_game");
+    let no_game_admin = f.admin("POST", "/consoles/1/close-game", None);
+    assert_error(&no_game_admin, 409, "no_game");
+
+    let mut ws_admin = WsClient::connect(&f.world.admin_socket(), "/events");
+    let mut ws_slot = WsClient::connect(&f.world.slot_socket(1), "/events");
+    assert_eq!(ws_admin.read_json().unwrap()["type"], "snapshot");
+    assert_eq!(ws_slot.read_json().unwrap()["type"], "snapshot");
+
+    let launched = f.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"steam","id":"100"}"#),
+    );
+    assert_eq!(launched.status, 200, "{}", launched.body);
+    let session = f.slot(1, "GET", "/session", None).json();
+    assert_eq!(session["session"]["game"]["source"], "steam");
+    assert_eq!(session["session"]["game"]["id"], "100");
+    assert_eq!(session["session"]["game"]["state"], "opening");
+    assert_eq!(f.session_state(1)["game"]["state"], "opening");
+
+    let opening = read_matching_event(&mut ws_slot, |event| {
+        event["type"] == "game"
+            && event["source"] == "steam"
+            && event["id"] == "100"
+            && event["state"] == "opening"
+    });
+    assert_eq!(opening["console"], 1);
+
+    let refused = f.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"steam","id":"200"}"#),
+    );
+    assert_error(&refused, 409, "game_running");
+    assert!(refused.body.contains("100"), "{}", refused.body);
+    let refused_admin = f.admin(
+        "POST",
+        "/consoles/1/launch",
+        Some(r#"{"source":"steam","id":"200"}"#),
+    );
+    assert_error(&refused_admin, 409, "game_running");
+    assert!(refused_admin.body.contains("100"), "{}", refused_admin.body);
+    assert_eq!(f.session_state(1)["game"]["id"], "100");
+
+    // Launching the same game again keeps today's behaviour.
+    let before = f.fake.invocations().len();
+    let same = f.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"steam","id":"100"}"#),
+    );
+    assert_eq!(same.status, 200, "{}", same.body);
+    assert!(f.fake.invocations().len() > before);
+    assert_eq!(f.session_state(1)["game"]["state"], "opening");
+
+    let reported = f.slot(
+        1,
+        "POST",
+        "/session/game-state",
+        Some(r#"{"state":"running","source":"steam","id":"100"}"#),
+    );
+    assert_eq!(reported.status, 200, "{}", reported.body);
+    assert_eq!(f.session_state(1)["game"]["state"], "running");
+    let running = read_matching_event(&mut ws_slot, |event| {
+        event["type"] == "game" && event["state"] == "running"
+    });
+    assert_eq!(running["source"], "steam");
+    assert_eq!(running["id"], "100");
+
+    // A mismatched or invalid report cannot change the game.
+    let mismatch = f.slot(
+        1,
+        "POST",
+        "/session/game-state",
+        Some(r#"{"state":"ended","source":"steam","id":"999","reason":"exited"}"#),
+    );
+    assert_eq!(mismatch.status, 409, "{}", mismatch.body);
+    assert_eq!(f.session_state(1)["game"]["state"], "running");
+    let invalid = f.slot(
+        1,
+        "POST",
+        "/session/game-state",
+        Some(r#"{"state":"weird","source":"steam","id":"100"}"#),
+    );
+    assert_error(&invalid, 400, "bad_request");
+
+    let closed = f.slot(1, "POST", "/session/close-game", None);
+    assert_eq!(closed.status, 200, "{}", closed.body);
+    let closed_json = closed.json();
+    assert_eq!(closed_json["outcome"], "closed");
+    assert_eq!(closed_json["source"], "steam");
+    assert_eq!(closed_json["id"], "100");
+    assert!(f
+        .fake
+        .invocations()
+        .iter()
+        .any(|call| call.iter().any(|arg| arg == "close-game")));
+    assert!(f.slot(1, "GET", "/session", None).json()["session"]
+        .get("game")
+        .is_none());
+    let ended = read_matching_event(&mut ws_admin, |event| {
+        event["type"] == "game_ended" && event["id"] == "100"
+    });
+    assert_eq!(ended["source"], "steam");
+    assert_eq!(ended["reason"], "closed");
+    assert!(
+        ended.get("message").is_none(),
+        "closed must not carry a failure message: {ended}"
+    );
+    // Closing the already closed game is a clear error.
+    let again = f.slot(1, "POST", "/session/close-game", None);
+    assert_error(&again, 409, "no_game");
+}
+
+#[test]
+fn t6b2_game_failed_report_and_launch_failure_are_safe_and_bounded() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    f.pick(1, "a");
+    let mut ws = WsClient::connect(&f.world.slot_socket(1), "/events");
+    assert_eq!(ws.read_json().unwrap()["type"], "snapshot");
+
+    let launched = f.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"steam","id":"100"}"#),
+    );
+    assert_eq!(launched.status, 200, "{}", launched.body);
+    let long_message = format!("source\t died\n\u{0007}{}", "x".repeat(400));
+    let body = json!({
+        "state": "ended",
+        "source": "steam",
+        "id": "100",
+        "reason": "failed",
+        "message": long_message,
+    })
+    .to_string();
+    let response = f.slot(1, "POST", "/session/game-state", Some(&body));
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(f.slot(1, "GET", "/session", None).json()["session"]
+        .get("game")
+        .is_none());
+    let ended = read_matching_event(&mut ws, |event| event["type"] == "game_ended");
+    assert_eq!(ended["reason"], "failed");
+    let message = ended["message"].as_str().expect("failed message");
+    assert!(!message.is_empty());
+    assert!(message.len() <= 120, "message not bounded: {message:?}");
+    assert!(
+        !message.chars().any(|c| c.is_control()),
+        "unsafe message: {message:?}"
+    );
+
+    // A helper launch failure before the game ever ran ends with failed.
+    f.fake.set("oc-profile.launch.rc", "4");
+    f.fake.set(
+        "oc-profile.launch.stderr",
+        "[oc-profile] launch steam 200 in profile 'a' failed: secret host path /home/nope\n",
+    );
+    let response = f.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"steam","id":"200"}"#),
+    );
+    assert_eq!(response.status, 500, "{}", response.body);
+    assert!(f.slot(1, "GET", "/session", None).json()["session"]
+        .get("game")
+        .is_none());
+    let failed = read_matching_event(&mut ws, |event| {
+        event["type"] == "game_ended" && event["id"] == "200"
+    });
+    assert_eq!(failed["reason"], "failed");
+    let message = failed["message"].as_str().expect("failed message");
+    assert!(!message.contains("/home"), "{message}");
+    assert!(!message.contains("secret"), "{message}");
+    f.fake.clear("oc-profile.launch.rc");
+    f.fake.clear("oc-profile.launch.stderr");
+}
+
+#[test]
+fn t6b2_closing_while_opening_is_truthful_idempotent_and_never_times_out_opening() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "40");
+    });
+    f.start_console(1);
+    f.pick(1, "a");
+    let mut ws = WsClient::connect(&f.world.admin_socket(), "/events");
+    assert_eq!(ws.read_json().unwrap()["type"], "snapshot");
+
+    let launched = f.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"steam","id":"100"}"#),
+    );
+    assert_eq!(launched.status, 200, "{}", launched.body);
+    // Opening never turns into failed by time alone, even with fast rechecks.
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(f.session_state(1)["game"]["state"], "opening");
+
+    f.fake
+        .set("oc-profile.close-game.stdout", "outcome=cancel_requested\n");
+    let first = f.slot(1, "POST", "/session/close-game", None);
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.json()["outcome"], "cancel_requested");
+    assert_eq!(f.session_state(1)["game"]["state"], "closing");
+    let closing = read_matching_event(&mut ws, |event| {
+        event["type"] == "game" && event["state"] == "closing"
+    });
+    assert_eq!(closing["id"], "100");
+
+    // Idempotent while still closing: no error and the same truthful outcome.
+    let second = f.admin("POST", "/consoles/1/close-game", None);
+    assert_eq!(second.status, 200, "{}", second.body);
+    assert_eq!(second.json()["outcome"], "cancel_requested");
+    assert_eq!(f.session_state(1)["game"]["state"], "closing");
+    assert_eq!(second.json()["message"], first.json()["message"]);
+
+    // A different launch is still refused while closing.
+    let refused = f.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"steam","id":"200"}"#),
+    );
+    assert_error(&refused, 409, "game_running");
+
+    // The game starts and is force-closed by the watcher: end reason is closed.
+    let ended_report = f.slot(
+        1,
+        "POST",
+        "/session/game-state",
+        Some(r#"{"state":"ended","source":"steam","id":"100","reason":"exited"}"#),
+    );
+    assert_eq!(ended_report.status, 200, "{}", ended_report.body);
+    assert!(f.slot(1, "GET", "/session", None).json()["session"]
+        .get("game")
+        .is_none());
+    let ended = read_matching_event(&mut ws, |event| event["type"] == "game_ended");
+    assert_eq!(ended["reason"], "closed");
+    f.fake.clear("oc-profile.close-game.stdout");
+}
+
+#[test]
+fn t6b2_game_clears_on_release_and_stop_and_survives_daemon_restart() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    f.fake.set("ps.out", "1\n");
+    f.pick(1, "a");
+
+    // Restart of ocd in each state restores the game from helper status.
+    for (state, report_state) in [
+        ("opening", None),
+        ("running", Some("running")),
+        ("closing", None),
+    ] {
+        if state == "opening" {
+            let launched = f.slot(
+                1,
+                "POST",
+                "/session/launch",
+                Some(r#"{"source":"steam","id":"100"}"#),
+            );
+            assert_eq!(launched.status, 200, "{}", launched.body);
+        }
+        if let Some(report_state) = report_state {
+            let response = f.slot(
+                1,
+                "POST",
+                "/session/game-state",
+                Some(&json!({"state": report_state, "source": "steam", "id": "100"}).to_string()),
+            );
+            assert_eq!(response.status, 200, "{}", response.body);
+        }
+        if state == "closing" {
+            f.fake
+                .set("oc-profile.close-game.stdout", "outcome=cancel_requested\n");
+            let response = f.slot(1, "POST", "/session/close-game", None);
+            assert_eq!(response.status, 200, "{}", response.body);
+            f.fake.clear("oc-profile.close-game.stdout");
+        }
+        assert_eq!(f.session_state(1)["game"]["state"], state);
+        let status = json!({
+            "profile": "a", "running": true, "session_ready": true, "busy": false,
+            "game": {"source": "steam", "id": "100", "state": state}
+        })
+        .to_string();
+        f.fake.status_file("open-console-1", &status);
+        f.terminate_gracefully();
+        f.start_with(|cmd| {
+            cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+        });
+        assert_eq!(
+            f.session_state(1)["game"]["state"],
+            state,
+            "game did not survive ocd restart in state {state}"
+        );
+        assert_eq!(f.session_state(1)["game"]["source"], "steam");
+        assert_eq!(f.session_state(1)["game"]["id"], "100");
+    }
+
+    let mut ws = WsClient::connect(&f.world.admin_socket(), "/events");
+    assert_eq!(ws.read_json().unwrap()["type"], "snapshot");
+    // Release works while a game is closing and clears it with reason closed.
+    let released = f.slot(1, "DELETE", "/session/profile", None);
+    assert_eq!(released.status, 200, "{}", released.body);
+    assert_eq!(f.session_state(1)["state"], "idle");
+    assert!(f.session_state(1).get("game").is_none());
+    let ended = read_matching_event(&mut ws, |event| event["type"] == "game_ended");
+    assert_eq!(ended["reason"], "closed");
+
+    // Launch again and stop the console; stop clears the game too.
+    f.pick(1, "a");
+    let launched = f.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"steam","id":"100"}"#),
+    );
+    assert_eq!(launched.status, 200, "{}", launched.body);
+    assert_eq!(f.session_state(1)["game"]["state"], "opening");
+    let stopped = f.admin("POST", "/consoles/1/stop", None);
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    assert_eq!(
+        f.admin("GET", "/consoles", None).json()["consoles"][0]["running"],
+        false
+    );
+    assert!(
+        f.admin("GET", "/consoles", None).json()["consoles"][0]["session"]
+            .get("game")
+            .is_none()
+    );
+    let ended = read_matching_event(&mut ws, |event| {
+        event["type"] == "game_ended" && event["reason"] == "closed"
+    });
+    assert_eq!(ended["id"], "100");
+}
+
+#[test]
+fn t6b2_cli_close_game_and_help() {
+    let help = TestEnv::new().ocd(&["help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(
+        stdout(&help).contains("session close-game <n>"),
+        "{}",
+        stdout(&help)
+    );
+    let no_daemon = TestEnv::new().ocd(&["session", "close-game", "1"]);
+    assert_eq!(no_daemon.status.code(), Some(1));
+    assert!(
+        stderr(&no_daemon).contains("no daemon"),
+        "{}",
+        stderr(&no_daemon)
+    );
+
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    f.pick(1, "a");
+    let out = f.cli(&["session", "launch", "1", "steam", "100"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let report = f.slot(
+        1,
+        "POST",
+        "/session/game-state",
+        Some(r#"{"state":"running","source":"steam","id":"100"}"#),
+    );
+    assert_eq!(report.status, 200, "{}", report.body);
+    let out = f.cli(&["session", "close-game", "1"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("steam:100"), "{text}");
+    assert!(text.contains("closed"), "{text}");
+    assert!(f.slot(1, "GET", "/session", None).json()["session"]
+        .get("game")
+        .is_none());
+    let out = f.cli(&["session", "close-game", "1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("no game"), "{}", stderr(&out));
 }

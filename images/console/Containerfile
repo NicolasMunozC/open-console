@@ -7,12 +7,13 @@
 
 FROM docker.io/library/archlinux:latest AS build
 RUN pacman -Sy --noconfirm --needed gcc linux-api-headers && pacman -Scc --noconfirm
-COPY oc-devtag.c reaper.c oc-socket-bind.c oc-pid.c oc-log-cap.c /src/
+COPY oc-devtag.c reaper.c oc-socket-bind.c oc-pid.c oc-log-cap.c oc-game-watch.c /src/
 RUN gcc -O2 -Wall -Wextra -shared -fPIC -o /out-oc-devtag.so /src/oc-devtag.c -ldl \
     && gcc -O2 -Wall -Wextra -o /out-oc-reaper /src/reaper.c \
     && gcc -O2 -Wall -Wextra -o /out-oc-socket-bind /src/oc-socket-bind.c \
     && gcc -O2 -Wall -Wextra -o /out-oc-pid /src/oc-pid.c \
-    && gcc -O2 -Wall -Wextra -o /out-oc-log-cap /src/oc-log-cap.c
+    && gcc -O2 -Wall -Wextra -o /out-oc-log-cap /src/oc-log-cap.c \
+    && gcc -O2 -Wall -Wextra -o /out-oc-game-watch /src/oc-game-watch.c
 
 FROM docker.io/library/archlinux:latest
 
@@ -59,6 +60,7 @@ COPY --from=build /out-oc-reaper /usr/local/bin/oc-reaper
 COPY --from=build /out-oc-socket-bind /usr/local/lib/oc-profile/oc-socket-bind
 COPY --from=build /out-oc-pid /usr/local/lib/oc-profile/oc-pid
 COPY --from=build /out-oc-log-cap /usr/local/lib/oc-log-cap
+COPY --from=build /out-oc-game-watch /usr/local/bin/oc-game-watch
 COPY root-entrypoint.sh /usr/local/bin/oc-slot-root
 COPY session.sh /usr/local/bin/oc-slot-session
 COPY input-broker.sh /usr/local/bin/oc-input-broker
@@ -67,6 +69,7 @@ COPY setup-a.sh /usr/local/lib/oc-profile/setup-a.sh
 COPY tool-dirs.sh /usr/local/lib/oc-profile/tool-dirs.sh
 COPY profile-session.sh /usr/local/bin/oc-profile-session
 COPY launch.sh /usr/local/lib/oc-profile/launch.sh
+COPY close-game.sh /usr/local/lib/oc-profile/close-game.sh
 COPY stop.sh /usr/local/lib/oc-profile/stop.sh
 COPY oc-supervise.sh /usr/local/lib/oc-supervise.sh
 COPY oc-log-cap.sh /usr/local/lib/oc-log-cap.sh
@@ -74,7 +77,8 @@ RUN chmod 0755 /usr/local/bin/oc-slot-root /usr/local/bin/oc-slot-session \
         /usr/local/bin/oc-input-broker /usr/local/bin/oc-profile \
         /usr/local/lib/oc-profile/setup-a.sh /usr/local/lib/oc-profile/tool-dirs.sh \
         /usr/local/lib/oc-profile/oc-socket-bind /usr/local/lib/oc-profile/oc-pid \
-        /usr/local/lib/oc-profile/launch.sh /usr/local/lib/oc-profile/stop.sh \
+        /usr/local/lib/oc-profile/launch.sh /usr/local/lib/oc-profile/close-game.sh \
+        /usr/local/lib/oc-profile/stop.sh /usr/local/bin/oc-game-watch \
         /usr/local/lib/oc-supervise.sh /usr/local/lib/oc-log-cap \
         /usr/local/lib/oc-log-cap.sh \
         /usr/local/bin/oc-profile-session /usr/local/bin/oc-reaper
