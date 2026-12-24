@@ -1,0 +1,336 @@
+import { describe, it, expect, afterEach } from 'vitest';
+import { baseState, makeManualBridge, mountApp, sampleGame, sampleProfile, text } from './helpers.js';
+
+let cleanup = [];
+afterEach(async () => {
+  for (const c of cleanup.reverse()) await c();
+  cleanup = [];
+  document.body.innerHTML = '';
+});
+
+async function boot(bridge) {
+  const h = await mountApp(bridge);
+  cleanup.push(h.destroy);
+  return h;
+}
+
+function profilesState(over = {}) {
+  return baseState({
+    screen: 'profiles',
+    profiles: [
+      sampleProfile({ id: 'alex', name: 'Alex', status: 'free' }),
+      sampleProfile({ id: 'bea', name: 'Bea', status: 'in_use', where: 'TV comedor' }),
+      sampleProfile({ id: 'ciro', name: 'Ciro', status: 'unavailable' }),
+    ],
+    ...over,
+  });
+}
+
+function gamesState(over = {}) {
+  const games = [
+    sampleGame({ key: 'steam:1', name: 'LEGO Worlds', source: 'Steam' }),
+    sampleGame({
+      key: 'gog:2',
+      name: 'Hollow Knight',
+      source: 'GOG',
+      description: 'Baja a un reino subterráneo.',
+      genres: ['Acción'],
+      developer: 'Team Cherry',
+    }),
+  ];
+  return baseState({
+    screen: 'games',
+    profile: sampleProfile(),
+    games,
+    ...over,
+  });
+}
+
+describe('launcher page flow', () => {
+  it('renders loading at first paint before any state arrives', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    expect(h.target.querySelector('[data-screen]')?.getAttribute('data-screen')).toBe('loading');
+    expect(text(h.target)).toMatch(/Cargando/);
+  });
+
+  it('shows profiles, blocks in-use and unavailable ones, and picks a free one', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(profilesState());
+    expect(text(h.target)).toContain('¿Quién juega?');
+    const items = h.target.querySelectorAll('[data-profile-id]');
+    expect(items).toHaveLength(3);
+    expect(text(items[1])).toContain('En uso en TV comedor');
+    expect(text(items[2])).toContain('No disponible');
+
+    // initial focus is on Alex (free)
+    expect(document.activeElement?.getAttribute('data-profile-id')).toBe('alex');
+
+    await h.input('right');
+    expect(document.activeElement?.getAttribute('data-profile-id')).toBe('bea');
+    await h.input('accept');
+    expect(bridge.actions).toEqual([]);
+    expect(text(h.target)).toContain('Bea está en uso en TV comedor');
+    expect(text(h.target)).toMatch(/Elige otro perfil/);
+
+    await h.input('right');
+    expect(document.activeElement?.getAttribute('data-profile-id')).toBe('ciro');
+    await h.input('accept');
+    expect(bridge.actions).toEqual([]);
+    expect(text(h.target)).toContain('Ciro no está disponible');
+
+    await h.input('right');
+    expect(document.activeElement?.getAttribute('data-profile-id')).toBe('alex');
+    await h.input('accept');
+    expect(bridge.actions).toEqual([{ action: 'pick_profile', arg: 'alex' }]);
+  });
+
+  it('keeps focus on the same profile id when the list changes order or shrinks', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(profilesState());
+    await h.input('right');
+    expect(document.activeElement?.getAttribute('data-profile-id')).toBe('bea');
+
+    await h.push(
+      profilesState({
+        profiles: [
+          sampleProfile({ id: 'ciro', name: 'Ciro', status: 'unavailable' }),
+          sampleProfile({ id: 'alex', name: 'Alex', status: 'free' }),
+          sampleProfile({ id: 'bea', name: 'Bea', status: 'in_use', where: 'TV comedor' }),
+        ],
+      }),
+    );
+    expect(document.activeElement?.getAttribute('data-profile-id')).toBe('bea');
+
+    await h.push(
+      profilesState({
+        profiles: [sampleProfile({ id: 'ciro', name: 'Ciro', status: 'unavailable' })],
+      }),
+    );
+    expect(document.activeElement?.getAttribute('data-profile-id')).toBe('ciro');
+  });
+
+  it('shows the focused game details, source label and no separate play button', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    const state = gamesState({
+      games: [
+        sampleGame({
+          key: 'steam:1',
+          name: 'LEGO Worlds',
+          source: 'Steam',
+          description: 'Explora mundos de piezas.',
+          genres: ['Aventura', 'Construcción'],
+          developer: 'TT Games',
+        }),
+        sampleGame({ key: 'gog:2', name: 'Hollow Knight', source: 'GOG' }),
+      ],
+    });
+    await h.push(state);
+    expect(text(h.target)).toContain('LEGO Worlds');
+    expect(text(h.target)).toContain('Explora mundos de piezas.');
+    expect(text(h.target)).toContain('Aventura');
+    expect(text(h.target)).toContain('TT Games');
+    expect(text(h.target.querySelector('.gmeta'))).toContain('Steam');
+    expect(text(h.target.querySelector('.hints'))).toContain('Jugar');
+    expect(h.target.querySelector('.ginfo button')).toBeNull();
+
+    await h.input('right');
+    expect(text(h.target.querySelector('.ginfo'))).toContain('Hollow Knight');
+    expect(text(h.target.querySelector('.gmeta'))).toContain('GOG');
+
+    await h.input('accept');
+    expect(bridge.actions).toEqual([{ action: 'launch', arg: 'gog:2' }]);
+  });
+
+  it('keeps focus on the same game key when the list changes and clamps when it shrinks', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(gamesState());
+    await h.input('right');
+    expect(document.activeElement?.getAttribute('data-game-key')).toBe('gog:2');
+
+    await h.push(
+      gamesState({
+        games: [
+          sampleGame({ key: 'gog:2', name: 'Hollow Knight', source: 'GOG' }),
+          sampleGame({ key: 'steam:1', name: 'LEGO Worlds', source: 'Steam' }),
+        ],
+      }),
+    );
+    expect(document.activeElement?.getAttribute('data-game-key')).toBe('gog:2');
+
+    await h.push(
+      gamesState({
+        games: [sampleGame({ key: 'steam:1', name: 'LEGO Worlds', source: 'Steam' })],
+      }),
+    );
+    expect(document.activeElement?.getAttribute('data-game-key')).toBe('steam:1');
+  });
+
+  it('virtualizes a hundred games and reaches the last one quickly', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    const games = Array.from({ length: 100 }, (_, i) =>
+      sampleGame({
+        key: `manual:${i}`,
+        name: `Juego ${i}`,
+        source: i % 2 ? 'Steam' : 'Añadido a mano',
+      }),
+    );
+    await h.push(gamesState({ games }));
+    expect(h.target.querySelectorAll('[data-game-key]').length).toBeLessThan(30);
+    expect(h.target.querySelectorAll('img').length).toBeLessThan(30);
+
+    for (let i = 0; i < 99; i++) await h.input('right');
+    expect(document.activeElement?.getAttribute('data-game-key')).toBe('manual:99');
+    expect(h.target.querySelectorAll('[data-game-key]').length).toBeLessThan(30);
+    expect(text(h.target.querySelector('.cue'))).toContain('100 de 100');
+  });
+
+  it('jumps pages with prev/next in games and profiles', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    const games = Array.from({ length: 12 }, (_, i) =>
+      sampleGame({ key: `s:${i}`, name: `Juego ${i}`, source: 'Steam' }),
+    );
+    await h.push(gamesState({ games }));
+    await h.input('next');
+    expect(document.activeElement?.getAttribute('data-game-key')).toBe('s:4');
+    await h.input('next');
+    expect(document.activeElement?.getAttribute('data-game-key')).toBe('s:8');
+    await h.input('prev');
+    expect(document.activeElement?.getAttribute('data-game-key')).toBe('s:4');
+  });
+
+  it('shows empty profiles, empty games, no pad and reconnecting without blocking playing', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(profilesState({ profiles: [] }));
+    expect(text(h.target)).toMatch(/No hay perfiles/);
+    expect(h.target.querySelectorAll('[data-profile-id]')).toHaveLength(0);
+
+    await h.push(gamesState({ games: [] }));
+    expect(text(h.target)).toMatch(/No hay juegos instalados/);
+    expect(h.target.querySelector('[data-game-key]')).toBeNull();
+    await h.input('back');
+    expect(bridge.actions).toEqual([{ action: 'leave_profile' }]);
+    bridge.clearActions();
+
+    await h.push(
+      gamesState({
+        screen: 'playing',
+        game: { key: 'steam:1', name: 'LEGO Worlds', state: 'running' },
+        connection: 'reconnecting',
+        pad: { connected: false },
+      }),
+    );
+    expect(h.target.querySelector('[data-screen]')?.getAttribute('data-screen')).toBe('playing');
+    expect(text(h.target)).toMatch(/Sin conexión con la consola/);
+    expect(text(h.target)).toMatch(/Sin mando conectado/);
+    expect(text(h.target)).toMatch(/LEGO Worlds/);
+  });
+
+  it('shows opening, closing, loading and error screens with their actions', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(
+      baseState({
+        screen: 'opening_profile',
+        profile: sampleProfile({ id: 'alex', name: 'Alex' }),
+        profiles: [sampleProfile()],
+      }),
+    );
+    expect(text(h.target)).toContain('Preparando el perfil de Alex');
+    expect(text(h.target)).toContain('Cancelar');
+    await h.input('accept');
+    expect(bridge.actions).toEqual([{ action: 'cancel_opening' }]);
+    bridge.clearActions();
+
+    await h.push(
+      gamesState({
+        screen: 'opening_game',
+        game: { key: 'steam:1', name: 'LEGO Worlds', state: 'opening' },
+      }),
+    );
+    expect(text(h.target)).toContain('Abriendo LEGO Worlds');
+    await h.input('back');
+    expect(bridge.actions).toEqual([{ action: 'cancel_opening' }]);
+    bridge.clearActions();
+
+    await h.push(gamesState({ screen: 'closing_game', game: { key: 'steam:1', name: 'LEGO Worlds', state: 'closing' } }));
+    expect(text(h.target)).toContain('Cerrando LEGO Worlds');
+
+    await h.push(gamesState({ screen: 'closing_profile' }));
+    expect(text(h.target)).toContain('Cerrando el perfil');
+
+    await h.push(baseState({ screen: 'loading' }));
+    expect(text(h.target)).toContain('Cargando');
+  });
+
+  it('maps error codes to readable text, never raw codes, and handles retry and dismiss', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(
+      baseState({
+        screen: 'error',
+        profiles: [sampleProfile()],
+        error: { code: 'profile_home_missing', retry: true },
+      }),
+    );
+    expect(text(h.target)).not.toContain('profile_home_missing');
+    expect(text(h.target)).toMatch(/No se encontró el perfil/);
+    const buttons = h.target.querySelectorAll('.btn');
+    expect(buttons.length).toBe(2);
+    expect(document.activeElement).toBe(buttons[0]);
+    expect(text(buttons[0])).toBe('Reintentar');
+    await h.input('accept');
+    expect(bridge.actions).toEqual([{ action: 'retry' }]);
+    bridge.clearActions();
+
+    await h.input('right');
+    expect(document.activeElement).toBe(buttons[1]);
+    await h.input('accept');
+    expect(bridge.actions).toEqual([{ action: 'dismiss_error' }]);
+    bridge.clearActions();
+
+    await h.push(
+      baseState({
+        screen: 'error',
+        profiles: [sampleProfile()],
+        error: { code: 'unknown_xyz', retry: false },
+      }),
+    );
+    expect(text(h.target)).not.toContain('unknown_xyz');
+    expect(text(h.target)).toMatch(/Algo no salió como esperaba/);
+    const retryLess = h.target.querySelectorAll('.btn');
+    expect(retryLess.length).toBe(1);
+    expect(document.activeElement).toBe(retryLess[0]);
+    await h.input('back');
+    expect(bridge.actions).toEqual([{ action: 'dismiss_error' }]);
+    bridge.clearActions();
+
+    // error during a game keeps the profile and labels the dismiss action accordingly
+    await h.push(
+      gamesState({
+        screen: 'error',
+        error: { code: 'game_not_found', retry: true },
+        game: undefined,
+      }),
+    );
+    expect(text(h.target)).toContain('Volver a los juegos');
+  });
+
+  it('uses English strings from locale and falls back to English for unknown locales', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(profilesState({ locale: 'en' }));
+    expect(text(h.target)).toContain('Who is playing?');
+    await h.push(profilesState({ locale: 'fr-FR' }));
+    expect(text(h.target)).toContain('Who is playing?');
+    await h.push(profilesState({ locale: 'es-AR' }));
+    expect(text(h.target)).toContain('¿Quién juega?');
+  });
+});

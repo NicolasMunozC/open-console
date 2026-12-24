@@ -3,3 +3,7 @@ spikes/.state/
 
 # Rust build output
 /target/
+
+# Launcher page (T6c2)
+launcher/page/node_modules/
+launcher/page/dist/
