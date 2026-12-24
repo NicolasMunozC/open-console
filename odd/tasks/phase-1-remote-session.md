@@ -36,7 +36,12 @@ Risky mechanisms (mounting a profile into a running slot, the launcher UI inside
 | T5f | S9 | worker + human | install the unit; real run with Moonlight and Steam (docs/FIRST-RUN.md) | item 5 | done (human run, L39-L41) | 42a69d0 |
 | T5g | S4, S8 | worker | none | none | done | f85488b |
 | T5i | S6, S11 | worker | none | item 1 | done (human run, L48) | 6ce6b8f, c848dea, e39f569, 6a6e77c, 7b1bf8a |
-| T6 | S4, S9 | worker | none | none | pending | |
+| T6 | S4, S7, S9 | umbrella of T6a-T6e | choose the design | none | in progress | |
+| T6a | S4, S9 | worker (spike) | none | none | in progress | |
+| T6b | S4, S7 | worker | none | item 3 | pending | |
+| T6c | S4, S7, S9 | worker | choose the design | none | pending (after the design) | |
+| T6d | S1, S3, S8 | worker | none | item 2 | pending (after T6a, T6c) | |
+| T6e | S2, S4, S7 | human run | phone with Moonlight | none | pending | |
 | T7 | S2, S4, S7 | inline + human | Moonlight on the TV, one hour of play | none | pending | |
 | T8 | S2 | umbrella of T8a-T8c | install polkit policy, run on phones | item 2 | done | |
 | T8a | S2, S8 | worker | see consoles listed in Moonlight | none | done (real Moonlight pending) | 2711e31 |
@@ -60,6 +65,11 @@ Risky mechanisms (mounting a profile into a running slot, the launcher UI inside
 - T5e2: `ocd serve`: admin and slot-scoped sockets, events, CLI commands over the admin socket; `docs/API.md` completed. Contract in L32.
 - T5f: systemd user unit; end-to-end run by Nicolas.
 - T6: console launcher (Tauri 2) inside the slot: profile picker (in-use profiles locked, S7) → own grid of the profile's Steam games → launch; gamepad navigation; talks only to the slot-scoped `ocd` socket.
+- T6a (spike `spikes/07-launcher-window`): prove inside a slot, without Steam or a GPU, how the launcher and a game share the screen and the pad: the launcher takes focus at start with no input, a game window opened by a profile comes to the front, the launcher knows when a game window appears and disappears, comes back to the front by itself, can be brought up over a running game with a pad combination, and never reacts to the pad while a game is in front.
+- T6b: what `ocd` lacks for the launcher: the PC's local Steam covers served read-only on the slot socket, and whatever launch or game state T6a shows that the launcher cannot learn by itself.
+- T6c: `crates/oc-launcher` (Tauri 2): Rust side owns the slot socket, events and pad (evdev); the page is the chosen design. Tested against a fake socket.
+- T6d: launcher in the console image: build stage, WebKitGTK, started and restarted by the session without ending the stream; image tests.
+- T6e: end-to-end run by Nicolas with the phone, including L62's automatic discovery.
 - T7 (after T8): Sunshine `apps.json` entry «Open Console» opens the launcher; end-to-end from Moonlight on the TV; one-hour play test by Nicolas; desktop unaffected.
 - T8 (spike + worker): console networking — `oc-firewall` pkexec/polkit helper (open/close a console's block for the LAN, ufw/firewalld/nftables/none) and per-console mDNS via the host Avahi socket with a per-console Sunshine name; prove Moonlight lists two consoles by name and connects
 - T8a: `ocd` announces every running console on the LAN through the host's Avahi over D-Bus (`_nvstream._tcp`, the console's name, its base port) and withdraws it when the console stops; nothing from the host's Avahi or D-Bus enters the slot (L49).
@@ -131,3 +141,4 @@ Risky mechanisms (mounting a profile into a running slot, the launcher UI inside
 - L60: native review of 18cd2e6..HEAD declined at the consent prompt. Clippy and all workspace tests pass (parent). Merged to `main`; `wip/t8-firewall-leads` deleted. Next: Nicolas installs the helper and policy with sudo and tests with the phone.
 - L61 (human run, Nicolas, 2026-12-24): helper and policy installed; `ocd console firewall 1`: status open, close removed 7, open added 7, status open. Then `console start 1` and the phone: "Listo, si llegue y se abrio open console en el celular, se veia negro porque entiendo que aun no tenemos el launcher". Black is expected: the slot shows nothing before T6. Not said explicitly: whether the console appeared in Moonlight by itself. T8 done. T6 starts.
 - L62 (user, about L61): "Ya la tenia de antes, se me olvido borrarla". So the console appearing in Moonlight by itself is still not checked on a real phone; do it in the next phone run (forget the console in Moonlight first).
+- L63 (T6 map): the slot socket already gives profiles (with "en uso en <name>"), pick, release, games, launch and events. Missing: covers, and any sign that a game started or ended. Windows and pad sharing between launcher and game are unproven, so a spike goes first (T6a). Parent decisions: the page never touches the socket or the pad, the Rust side does; native Wayland window; changing profile is release then pick; the grid shows every game installed on the PC, since nothing local says which ones an account can play (L15), and a failed launch is explained; covers come from the PC's own Steam files, with a drawn tile as fallback, and no internet service.
