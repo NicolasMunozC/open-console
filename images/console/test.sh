@@ -516,11 +516,52 @@ if [ -n "$OLD_PRODUCT_ID" ] && [ "$OLD_PRODUCT_ID" != "$NEW_PRODUCT_ID" ]; then
         podman rmi "$OLD_PRODUCT_ID" >/dev/null 2>&1 || true
     fi
 fi
-podman build -q -t "$TEST_IMAGE" -f "$DIR/test/Containerfile" "$DIR" >/dev/null
+podman build -q --build-arg "PRODUCT_IMAGE=$PRODUCT_IMAGE" -t "$TEST_IMAGE" -f "$DIR/test/Containerfile" "$DIR" >/dev/null
 if ! podman run --rm --entrypoint /bin/sh "$TEST_IMAGE" -c '[ ! -s /etc/machine-id ]' >/dev/null 2>&1; then
     fail "machine-id must not be baked into the image"
 fi
 pass "test image built (session + Steam stand-ins only)"
+cat > "$TMP/game-api.py" <<'GAMEPY'
+import os, socket, sys
+path, log = sys.argv[1], sys.argv[2]
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(path)
+os.chmod(path, 0o666)
+s.listen(16)
+while True:
+    c, _ = s.accept()
+    data = b""
+    try:
+        while b"\r\n\r\n" not in data:
+            chunk = c.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        head, _, rest = data.partition(b"\r\n\r\n")
+        length = 0
+        for line in head.split(b"\r\n"):
+            if line.lower().startswith(b"content-length:"):
+                length = int(line.split(b":", 1)[1].strip())
+        while len(rest) < length:
+            chunk = c.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        with open(log, "ab") as f:
+            f.write(rest[:length] + b"\n")
+            f.flush()
+        body = b'{"ok":true,"changed":true}'
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                  + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+    finally:
+        c.close()
+GAMEPY
+
+if [ -z "${OC_TEST_ONLY_T6B2:-}" ]; then
 
 C1="${PREFIX}-c1"
 start_console "$C1" "$STATE1" "$PROFILES" "$LIB" "$HOSTDEV" 1 29289
@@ -1935,45 +1976,6 @@ GAME_API_LOG="$TMP/game-api.log"
 mkdir -p "$GAME_API_DIR"
 chmod 0755 "$GAME_API_DIR"
 : > "$GAME_API_LOG"
-cat > "$TMP/game-api.py" <<'GAMEPY'
-import os, socket, sys
-path, log = sys.argv[1], sys.argv[2]
-try:
-    os.unlink(path)
-except FileNotFoundError:
-    pass
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(path)
-os.chmod(path, 0o666)
-s.listen(16)
-while True:
-    c, _ = s.accept()
-    data = b""
-    try:
-        while b"\r\n\r\n" not in data:
-            chunk = c.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-        head, _, rest = data.partition(b"\r\n\r\n")
-        length = 0
-        for line in head.split(b"\r\n"):
-            if line.lower().startswith(b"content-length:"):
-                length = int(line.split(b":", 1)[1].strip())
-        while len(rest) < length:
-            chunk = c.recv(4096)
-            if not chunk:
-                break
-            rest += chunk
-        with open(log, "ab") as f:
-            f.write(rest[:length] + b"\n")
-            f.flush()
-        body = b'{"ok":true,"changed":true}'
-        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
-                  + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
-    finally:
-        c.close()
-GAMEPY
 python3 "$TMP/game-api.py" "$GAME_API_DIR/ocd.sock" "$GAME_API_LOG" >/dev/null 2>&1 &
 GAME_API_PID=$!
 EXTRA_PIDS+=("$GAME_API_PID")
@@ -2132,12 +2134,16 @@ wait_game_absent "$C3" 60
 rm -f "$HOME_A/.oc-test-steam-kill"
 pass "T6b2 Steam dying while running leaves the game running until it ends and still closes it"
 
-# Closing while opening: cancel as far as Steam allows and say so truthfully.
+# Closing while opening: the opening ends at once for the player, reports
+# truthfully what the source allows and keeps Steam running; a second close is
+# no_game, and a late start is guarded (detailed J2/J3 below).
 run_ok "$C3" oc-profile stop --timeout 10
 run_ok "$C3" oc-profile pick a
+rm -f "$HOME_A/.oc-test/late-started"
 write_game_cmd <<'GCMD'
 #!/bin/bash
-exec sleep 300
+echo started >> "$HOME/.oc-test/late-started"
+exec -a oc-test-old-close-marker sleep 300
 GCMD
 echo 2 > "$HOME_A/.oc-test-boot-delay"
 : > "$HOME_A/fake-steam.log"
@@ -2146,8 +2152,28 @@ wait_game_state "$C3" steam 600 opening 30
 run_ok "$C3" oc-profile close-game --timeout 1
 assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "closing while opening did not report truthful cancel_requested"
 game_state_of "$C3"
-assert_eq "$GAME_STATE" "closing" "closing while opening did not enter closing"
-wait_game_absent "$C3" 120
+assert_eq "$GAME_STATE" "-" "cancelled opening did not end at once for the player"
+expect_rc 2 "$C3" oc-profile close-game --timeout 1
+assert_grep "$LAST_ERR" 'no game' "second close after cancelled opening was not no_game"
+late_seen=0
+late_closed=0
+for _ in $(seq 1 100); do
+    if [ -f "$HOME_A/.oc-test/late-started" ]; then late_seen=1; break; fi
+    sleep 0.1
+done
+if [ "$late_seen" = 1 ]; then
+    for _ in $(seq 1 100); do
+        if ! podman exec -u 0 "$C3" sh -c 'ps -eo args | grep -q "[o]c-test-old-close-marker"'; then
+            late_closed=1
+            break
+        fi
+        sleep 0.1
+    done
+fi
+assert_eq "$late_seen" "1" "late start of cancelled opening never appeared (guard test invalid)"
+assert_eq "$late_closed" "1" "late start of cancelled opening was not closed by the watcher guard"
+game_state_of "$C3"
+assert_eq "$GAME_STATE" "-" "late start of cancelled opening appeared as game state"
 assert_not_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' "closing while opening closed Steam"
 rm -f "$HOME_A/.oc-test-boot-delay"
 before_steam=$(grep -c 'invoke -gamepadui' "$HOME_A/fake-steam.log")
@@ -2156,7 +2182,7 @@ wait_game_state "$C3" steam 601 running 40
 assert_eq "$(grep -c 'invoke -gamepadui' "$HOME_A/fake-steam.log")" "$before_steam" "Steam restarted after closing while opening"
 run_ok "$C3" oc-profile close-game --timeout 2
 wait_game_absent "$C3" 60
-pass "T6b2 closing while opening withdraws what Steam allows, reports truthfully and keeps Steam running"
+pass "T6b2 closing while opening ends at once, is truthful, guards a late start and keeps Steam running"
 
 # Release/stop work in every state and clear the game.
 run_ok "$C3" oc-profile stop --timeout 10
@@ -2183,33 +2209,44 @@ assert_eq "$S_PROFILE" "-" "stop in running kept profile"
 wait_game_absent "$C3" 20
 
 run_ok "$C3" oc-profile pick a
-echo 2 > "$HOME_A/.oc-test-boot-delay"
+cat > "$HOME_A/.oc-test-game-cmd" <<'GCMD'
+#!/bin/bash
+trap '' TERM
+while :; do sleep 0.2; done
+GCMD
+chmod 0755 "$HOME_A/.oc-test-game-cmd"
 run_ok "$C3" oc-profile launch steam 702
-wait_game_state "$C3" steam 702 opening 30
-run_ok "$C3" oc-profile close-game --timeout 1
-assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "closing state before stop"
-game_state_of "$C3"
+wait_game_state "$C3" steam 702 running 40
+( podman exec -u 0 "$C3" oc-profile close-game --timeout 3 >"$TMP/close702.out" 2>"$TMP/close702.err"; echo $? >"$TMP/close702.rc" ) &
+close702=$!
+for _ in $(seq 1 50); do game_state_of "$C3"; [ "$GAME_STATE" = closing ] && break; sleep 0.1; done
 assert_eq "$GAME_STATE" "closing" "not closing before stop"
 run_ok "$C3" oc-profile stop --timeout 5
 parse_status "$C3"
 assert_eq "$S_PROFILE" "-" "stop in closing kept profile"
+wait "$close702" 2>/dev/null || true
 wait_game_absent "$C3" 20
-rm -f "$HOME_A/.oc-test-boot-delay"
 pass "T6b2 profile stop works in opening, running and closing and clears the game"
 
-# Console stop in closing state still exits 0 and clears the game with the
-# container gone.
+# Console stop in closing state (a running game being closed) still exits 0
+# and clears the game with the container gone.
 run_ok "$C3" oc-profile pick a
-echo 2 > "$HOME_A/.oc-test-boot-delay"
+cat > "$HOME_A/.oc-test-game-cmd" <<'GCMD'
+#!/bin/bash
+trap '' TERM
+while :; do sleep 0.2; done
+GCMD
+chmod 0755 "$HOME_A/.oc-test-game-cmd"
 run_ok "$C3" oc-profile launch steam 703
-wait_game_state "$C3" steam 703 opening 30
-run_ok "$C3" oc-profile close-game --timeout 1
-game_state_of "$C3"
+wait_game_state "$C3" steam 703 running 40
+( podman exec -u 0 "$C3" oc-profile close-game --timeout 4 >"$TMP/close703.out" 2>"$TMP/close703.err"; echo $? >"$TMP/close703.rc" ) &
+close703=$!
+for _ in $(seq 1 50); do game_state_of "$C3"; [ "$GAME_STATE" = closing ] && break; sleep 0.1; done
 assert_eq "$GAME_STATE" "closing" "not closing before console stop"
 timeout 45 podman stop -t 40 "$C3" >/dev/null \
     || fail "console stop during closing state failed or timed out"
 assert_eq "$(podman inspect -f '{{.State.ExitCode}}' "$C3")" "0" "console stop during closing did not exit 0"
-rm -f "$HOME_A/.oc-test-boot-delay"
+wait "$close703" 2>/dev/null || true
 pass "T6b2 console stop works in closing state and clears the game"
 
 # The long-lived image watcher reported its transitions to the slot socket.
@@ -2223,12 +2260,541 @@ kill "$GAME_API_PID" 2>/dev/null || true
 wait "$GAME_API_PID" 2>/dev/null || true
 pass "T6b2 image watcher reports state changes to the slot socket"
 
+fi
+
+# ======================= T6b2 follow-up: state machine (L79) ==============
+STATE4="$TMP/state4"
+mkdir -p "$STATE4"
+C4="${PREFIX}-c4"
+GAME_API4_DIR="$TMP/game-api4"
+GAME_API4_LOG="$TMP/game-api4.log"
+mkdir -p "$GAME_API4_DIR"
+chmod 0755 "$GAME_API4_DIR"
+: > "$GAME_API4_LOG"
+python3 "$TMP/game-api.py" "$GAME_API4_DIR/ocd.sock" "$GAME_API4_LOG" >/dev/null 2>&1 &
+GAME_API4_PID=$!
+EXTRA_PIDS+=("$GAME_API4_PID")
+for _ in $(seq 1 80); do [ -S "$GAME_API4_DIR/ocd.sock" ] && break; sleep 0.05; done
+[ -S "$GAME_API4_DIR/ocd.sock" ] || fail "T6b2 follow-up game API server did not start"
+rm -rf "$HOME_A/.oc-test"
+rm -f "$HOME_A"/.oc-test-game "$HOME_A"/.oc-test-game-cmd "$HOME_A"/.oc-test-source-cmd \
+    "$HOME_A"/.oc-test-steam-kill "$HOME_A"/.oc-test-boot-delay \
+    "$HOME_A"/.oc-test-cold-lost-url "$HOME_A"/.oc-test-launch-delay \
+    "$HOME_A"/.oc-test-term-helper "$HOME_A"/.oc-test-request-fail \
+    "$HOME_A"/.oc-test-request-hang "$HOME_A"/.oc-test-stubborn \
+    "$HOME_A"/.oc-test-no-confirm "$HOME_A"/.oc-test-warm-drop-once
+rm -rf "$HOME_A/.local/share/Steam/logs"
+: > "$HOME_A/fake-steam.log"
+start_console "$C4" "$STATE4" "$PROFILES" "$LIB" "$HOSTDEV" 6 29989 "$GAME_API4_DIR"
+run_ok "$C4" oc-profile pick a
+touch "$HOME_A/.oc-test-game"
+
+write_game_cmd() { # body
+    cat > "$HOME_A/.oc-test-game-cmd"
+    chmod 0755 "$HOME_A/.oc-test-game-cmd"
+}
+
+# J1: a slow launch (no source process yet) must not fail opening by time.
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+echo 3 > "$HOME_A/.oc-test-launch-delay"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 778
+assert_grep "$LAST_OUT" 'Steam is starting' "J1 slow launch did not queue"
+rm -f "$HOME_A/.oc-test-launch-delay"
+wait_game_state "$C4" steam 778 running 180
+run_ok "$C4" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "J1 close outcome"
+wait_game_absent "$C4" 60
+pass "J1: slow launch stays opening (never failed by time) and then runs"
+
+# J2: cancelled opening ends at once; second close is no_game, not closing for ever.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+touch "$HOME_A/.oc-test-cold-lost-url"
+echo 1 > "$HOME_A/.oc-test-boot-delay"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 500
+wait_game_state "$C4" steam 500 opening 40
+run_ok "$C4" oc-profile close-game --timeout 1
+assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "J2 cancel outcome"
+game_state_of "$C4"
+assert_eq "$GAME_STATE" "-" "J2 cancelled opening stuck in closing or visible"
+expect_rc 2 "$C4" oc-profile close-game --timeout 1
+assert_grep "$LAST_ERR" 'no game' "J2 second close not no_game"
+rm -f "$HOME_A/.oc-test-cold-lost-url" "$HOME_A/.oc-test-boot-delay"
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+pass "J2a: cold lost-URL close ends at once, second close is no_game"
+
+# J2b: short-lived game is recognized (Steam polls often while opening); an
+# instant miss still lets the player cancel and never stays closing.
+write_game_cmd <<'GCMD'
+#!/bin/bash
+sleep 0.08
+exit 0
+GCMD
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 501
+wait_game_absent "$C4" 100
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exit 0
+GCMD
+run_ok "$C4" oc-profile launch steam 502
+sleep 1
+game_state_of "$C4"
+if [ "$GAME_STATE" = opening ]; then
+    run_ok "$C4" oc-profile close-game --timeout 1
+    assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "J2 instant-exit cancel outcome"
+fi
+wait_game_absent "$C4" 60
+# Tree rule: the end of the launched command settles an instant-exit game.
+cat > "$HOME_A/.oc-test-source-cmd" <<'SCMD'
+#!/bin/bash
+exit 0
+SCMD
+chmod 0755 "$HOME_A/.oc-test-source-cmd"
+run_ok "$C4" oc-profile launch cmd 78
+wait_game_absent "$C4" 100
+pass "J2b: short-lived game ends for Steam and the tree rule; cancel always works"
+
+# J3: cancelling an opening and opening the same game again is a new opening;
+# without the second launch the late start is guarded and never shown running.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec -a oc-test-j3-marker sleep 300
+GCMD
+echo 3 > "$HOME_A/.oc-test-boot-delay"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 600
+wait_game_state "$C4" steam 600 opening 40
+run_ok "$C4" oc-profile close-game --timeout 1
+assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "J3 first cancel outcome"
+wait_game_absent "$C4" 20
+run_ok "$C4" oc-profile launch steam 600
+rm -f "$HOME_A/.oc-test-boot-delay"
+wait_game_state "$C4" steam 600 running 100
+podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[o]c-test-j3-marker"' \
+    || fail "J3 second opening game was not running"
+sleep 1.2
+game_state_of "$C4"
+assert_eq "$GAME_STATE" "running" "J3 guard of first launch killed the second opening"
+run_ok "$C4" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "J3 second opening close outcome"
+wait_game_absent "$C4" 60
+
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+rm -f "$HOME_A/.oc-test/j3-late-started"
+write_game_cmd <<'GCMD'
+#!/bin/bash
+echo started >> "$HOME/.oc-test/j3-late-started"
+exec -a oc-test-j3-late sleep 300
+GCMD
+echo 3 > "$HOME_A/.oc-test-boot-delay"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 601
+rm -f "$HOME_A/.oc-test-boot-delay"
+wait_game_state "$C4" steam 601 opening 40
+run_ok "$C4" oc-profile close-game --timeout 1
+assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "J3 late cancel outcome"
+late_seen=0
+late_closed=0
+for _ in $(seq 1 100); do
+    game_state_of "$C4"
+    assert_eq "$GAME_STATE" "-" "J3 late start of cancelled opening was shown as game"
+    if [ -f "$HOME_A/.oc-test/j3-late-started" ]; then late_seen=1; break; fi
+    sleep 0.1
+done
+if [ "$late_seen" = 1 ]; then
+    for _ in $(seq 1 100); do
+        game_state_of "$C4"
+        assert_eq "$GAME_STATE" "-" "J3 late start of cancelled opening was shown as game"
+        if ! podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[o]c-test-j3-late"'; then
+            late_closed=1
+            break
+        fi
+        sleep 0.1
+    done
+fi
+assert_eq "$late_seen" "1" "J3 late start of cancelled opening never appeared (guard test invalid)"
+assert_eq "$late_closed" "1" "J3 late start of cancelled opening was not closed"
+assert_not_grep "$(cat "$HOME_A/fake-steam.log" 2>/dev/null || true)" 'invoke -shutdown' "J3 guard closed Steam"
+pass "J3: same-game relaunch is a new opening and a late cancelled start is guarded closed unseen"
+
+
+# J4 helpers: kill the watcher and wait for the supervisor's replacement.
+watcher_pid() { podman exec -u 0 "$C4" sh -c 'pgrep -x oc-game-watch | head -n1' 2>/dev/null || true; }
+kill_watcher_and_wait() {
+    local old new
+    old=$(watcher_pid)
+    [ -n "$old" ] || fail "J4: no watcher running"
+    podman exec -u 0 "$C4" pkill -KILL -x oc-game-watch >/dev/null 2>&1 || true
+    # The supervisor backs off exponentially up to 30 s across repeated kills.
+    for _ in $(seq 1 420); do
+        new=$(watcher_pid)
+        if [ -n "$new" ] && [ "$new" != "$old" ]; then return 0; fi
+        sleep 0.1
+    done
+    fail "J4: watcher did not restart"
+}
+
+# J4 running Steam rule.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 610
+wait_game_state "$C4" steam 610 running 60
+kill_watcher_and_wait
+sleep 0.5
+game_state_of "$C4"
+assert_eq "$GAME_SOURCE/$GAME_ID/$GAME_STATE" "steam/610/running" "J4 watcher restart lost running Steam game"
+run_ok "$C4" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "J4 Steam close after watcher restart"
+wait_game_absent "$C4" 60
+sleep 1.2
+game_state_of "$C4"
+assert_eq "$GAME_STATE" "-" "J4 ended Steam game came back after watcher restart"
+assert_not_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' "J4 Steam was killed by close-game"
+pass "J4: watcher restart in running Steam state continues and closes only the game"
+
+# J4 running tree rule: closing the game must not take Steam (baseline kept).
+cat > "$HOME_A/.oc-test-source-cmd" <<'SCMD'
+#!/bin/bash
+setsid bash -c 'exec -a oc-test-j4-tree sleep 300' &
+exit 0
+SCMD
+chmod 0755 "$HOME_A/.oc-test-source-cmd"
+run_ok "$C4" oc-profile launch cmd 79
+wait_game_state "$C4" cmd 79 running 50
+kill_watcher_and_wait
+sleep 0.5
+game_state_of "$C4"
+assert_eq "$GAME_SOURCE/$GAME_ID/$GAME_STATE" "cmd/79/running" "J4 watcher restart lost running tree game"
+podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "steam -gamepadui"' \
+    || fail "J4 Steam not running before tree close"
+run_ok "$C4" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "J4 tree close after watcher restart"
+wait_game_absent "$C4" 60
+podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "steam -gamepadui"' \
+    || fail "J4 closing tree game killed Steam (baseline lost)"
+assert_not_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' "J4 tree close closed Steam"
+pass "J4: watcher restart in running tree state keeps baseline and closes only the game"
+
+# J4 opening Steam rule.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec -a oc-test-j4-open sleep 300
+GCMD
+echo 2 > "$HOME_A/.oc-test-boot-delay"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 611
+wait_game_state "$C4" steam 611 opening 40
+kill_watcher_and_wait
+sleep 0.2
+game_state_of "$C4"
+assert_eq "$GAME_SOURCE/$GAME_ID" "steam/611" "J4 watcher restart in opening lost game"
+rm -f "$HOME_A/.oc-test-boot-delay"
+wait_game_state "$C4" steam 611 running 80
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+pass "J4: watcher restart in Steam opening keeps opening and then tracks running"
+
+# J4 opening tree rule (slow driver script, then delay in launch helper).
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+cat > "$HOME_A/.oc-test-source-cmd" <<'SCMD'
+#!/bin/bash
+setsid bash -c 'exec -a oc-test-j4-tree-open sleep 300' &
+exit 0
+SCMD
+chmod 0755 "$HOME_A/.oc-test-source-cmd"
+echo 2 > "$HOME_A/.oc-test-launch-delay"
+( podman exec -u 0 "$C4" oc-profile launch cmd 80 >"$TMP/j4open.out" 2>"$TMP/j4open.err"; echo $? >"$TMP/j4open.rc" ) &
+j4open=$!
+for _ in $(seq 1 80); do game_state_of "$C4"; [ "$GAME_STATE" = opening ] && break; sleep 0.02; done
+assert_eq "$GAME_STATE" "opening" "J4 tree launch did not reach opening"
+kill_watcher_and_wait
+rm -f "$HOME_A/.oc-test-launch-delay"
+wait_game_state "$C4" cmd 80 running 100
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+wait "$j4open" 2>/dev/null || true
+pass "J4: watcher restart in tree opening keeps opening and then tracks running"
+
+# J4 ended while the watcher was dead: no ended game comes back (Steam and tree).
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+cat > "$HOME_A/.oc-test-source-cmd" <<'SCMD'
+#!/bin/bash
+setsid bash -c 'exec -a oc-test-j4-dead sleep 300' &
+exit 0
+SCMD
+chmod 0755 "$HOME_A/.oc-test-source-cmd"
+run_ok "$C4" oc-profile launch cmd 81
+wait_game_state "$C4" cmd 81 running 50
+kill_watcher_and_wait
+podman exec -u 0 "$C4" pkill -KILL -f oc-test-j4-dead >/dev/null 2>&1 || true
+wait_game_absent "$C4" 80
+sleep 1.2
+game_state_of "$C4"
+assert_eq "$GAME_STATE" "-" "J4 ended tree game came back after watcher restart"
+podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "steam -gamepadui"' \
+    || fail "J4 ended-while-dead close killed Steam"
+run_ok "$C4" oc-profile stop --timeout 10
+pass "J4: a tree game ended while the watcher was dead stays ended and Steam survives"
+
+# J4 closing Steam and tree: watcher restart continues the bounded force close.
+# Start a fresh console container so the supervisor's restart backoff (kept
+# across rapid kills by design) is back at 1 s and fits the close wait.
+run_ok "$C4" oc-profile stop --timeout 10 || true
+podman rm -f "$C4" >/dev/null 2>&1 || true
+start_console "$C4" "$STATE4" "$PROFILES" "$LIB" "$HOSTDEV" 6 29989 "$GAME_API4_DIR"
+run_ok "$C4" oc-profile pick a
+: > "$HOME_A/fake-steam.log"
+cat > "$HOME_A/.oc-test-game-cmd" <<'GCMD'
+#!/bin/bash
+trap '' TERM
+while :; do sleep 0.2; done
+GCMD
+chmod 0755 "$HOME_A/.oc-test-game-cmd"
+run_ok "$C4" oc-profile launch steam 612
+wait_game_state "$C4" steam 612 running 50
+( podman exec -u 0 "$C4" oc-profile close-game --timeout 3 >"$TMP/j4close.out" 2>"$TMP/j4close.err"; echo $? >"$TMP/j4close.rc" ) &
+j4close=$!
+for _ in $(seq 1 50); do game_state_of "$C4"; [ "$GAME_STATE" = closing ] && break; sleep 0.1; done
+assert_eq "$GAME_STATE" "closing" "J4 closing Steam state not reached"
+kill_watcher_and_wait
+wait "$j4close" 2>/dev/null || true
+assert_eq "$(cat "$TMP/j4close.rc")" "0" "J4 close-game failed after watcher restart: $(cat "$TMP/j4close.err")"
+assert_grep "$(cat "$TMP/j4close.out")" '^outcome=closed$' "J4 close-game outcome after watcher restart"
+wait_game_absent "$C4" 60
+assert_not_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' "J4 closing state restart closed Steam"
+
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+: > "$HOME_A/fake-steam.log"
+cat > "$HOME_A/.oc-test-source-cmd" <<'SCMD'
+#!/bin/bash
+setsid bash -c 'trap "" TERM; exec -a oc-test-j4-tree-close bash -c "while :; do sleep 0.2; done"' &
+exit 0
+SCMD
+chmod 0755 "$HOME_A/.oc-test-source-cmd"
+run_ok "$C4" oc-profile launch cmd 82
+wait_game_state "$C4" cmd 82 running 50
+( podman exec -u 0 "$C4" oc-profile close-game --timeout 3 >"$TMP/j4close2.out" 2>"$TMP/j4close2.err"; echo $? >"$TMP/j4close2.rc" ) &
+j4close2=$!
+for _ in $(seq 1 50); do game_state_of "$C4"; [ "$GAME_STATE" = closing ] && break; sleep 0.1; done
+assert_eq "$GAME_STATE" "closing" "J4 closing tree state not reached"
+kill_watcher_and_wait
+wait "$j4close2" 2>/dev/null || true
+assert_eq "$(cat "$TMP/j4close2.rc")" "0" "J4 tree close-game failed after watcher restart: $(cat "$TMP/j4close2.err")"
+assert_grep "$(cat "$TMP/j4close2.out")" '^outcome=closed$' "J4 tree close-game outcome after watcher restart"
+wait_game_absent "$C4" 60
+podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "steam -gamepadui"' \
+    || fail "J4 closing state tree restart killed Steam"
+pass "J4: watcher restart in both closing rules completes the bounded close and leaves Steam"
+
+# Reused pid identity: a tracked pid whose start time does not match is not
+# mistaken for the old game (edit the persisted record while watcher is dead).
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+cat > "$HOME_A/.oc-test-source-cmd" <<'SCMD'
+#!/bin/bash
+setsid bash -c 'exec -a oc-test-j4-reuse sleep 300' &
+exit 0
+SCMD
+chmod 0755 "$HOME_A/.oc-test-source-cmd"
+run_ok "$C4" oc-profile launch cmd 83
+wait_game_state "$C4" cmd 83 running 50
+old_w=$(watcher_pid)
+[ -n "$old_w" ] || fail "J4: no watcher for reused pid test"
+podman exec -u 0 "$C4" pkill -KILL -x oc-game-watch >/dev/null 2>&1 || true
+podman exec -u 0 "$C4" sh -c '
+    old=$(cat /run/oc-ctl/game-state)
+    gamepids=$(printf "%s\n" "$old" | awk "/^t /{print \$2}")
+    # Replace the tracked pid with a live unrelated process (Steam) and a
+    # wrong start time while the watcher is dead: identity must be rejected.
+    sp=$(pgrep -f "steam -gamepadui" | head -n1)
+    printf "%s\n" "$old" | sed -E "/^t /c\ t $sp 1 0" > /run/oc-ctl/game-state.tmp
+    mv /run/oc-ctl/game-state.tmp /run/oc-ctl/game-state
+    for gp in $gamepids; do kill -KILL "$gp" 2>/dev/null || true; done
+'
+for _ in $(seq 1 420); do
+    new_w=$(watcher_pid)
+    if [ -n "$new_w" ] && [ "$new_w" != "$old_w" ]; then break; fi
+    sleep 0.1
+done
+[ -n "${new_w:-}" ] && [ "$new_w" != "$old_w" ] || fail "J4: watcher did not restart after reused pid edit"
+sleep 0.8
+game_state_of "$C4"
+assert_eq "$GAME_STATE" "-" "J4 mismatched start time was mistaken for the game"
+podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "steam -gamepadui"' \
+    || fail "J4 reused pid mismatch killed Steam"
+run_ok "$C4" oc-profile stop --timeout 10
+pass "J4: persisted pid identity checks start time; a reused pid is not mistaken"
+
+# (b) Cost with many processes: cheap scan without re-reading every command line.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+cat > "$HOME_A/.oc-test-game-cmd" <<'GCMD'
+#!/bin/bash
+for i in $(seq 1 600); do sleep 300 & done
+wait
+GCMD
+chmod 0755 "$HOME_A/.oc-test-game-cmd"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 620
+wait_game_state "$C4" steam 620 running 120
+sleep 0.3
+wp=$(podman exec -u 0 "$C4" sh -c 'pgrep -x oc-game-watch | head -n1')
+[ -n "$wp" ] || fail "b: watcher missing"
+sleeps=$(podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -c "^sleep 300$" || true')
+[ "${sleeps:-0}" -ge 590 ] || fail "b: expected ~600 game processes, got $sleeps"
+hz=$(getconf CLK_TCK)
+t0=$(podman exec -u 0 "$C4" sh -c "awk '{print \$14+\$15}' /proc/$wp/stat")
+sleep 4
+t1=$(podman exec -u 0 "$C4" sh -c "awk '{print \$14+\$15}' /proc/$wp/stat" 2>/dev/null || echo "$t0")
+pct=$(python3 -c "print(f'{($t1-$t0)/$hz/4*100:.1f}')")
+printf '[test] T6b2 watcher CPU with %s processes: %s%% of a core\n' "$sleeps" "$pct"
+python3 -c "import sys; sys.exit(0 if $pct <= 8.0 else 1)" \
+    || fail "b: watcher CPU with many processes too high: ${pct}% of a core"
+run_ok "$C4" oc-profile close-game --timeout 3
+assert_grep "$LAST_OUT" '^outcome=closed$' "b: close with 600 processes"
+wait_game_absent "$C4" 80
+pass "b: watcher cost stays low with 600 processes (${pct}% of a core)"
+
+# (a) One end request per process, then the wait, then force; processes the
+# game starts meanwhile are included.
+cat > "$HOME_A/.oc-test-term-helper" <<'HELPER'
+#!/bin/bash
+kind=$1
+log="$HOME/.oc-test/term.log"
+trap 'echo "term-$kind-$$" >> "$log"' TERM
+if [ "$kind" = late ]; then echo "started-$$" >> "$log"; fi
+while :; do sleep 0.2; done
+HELPER
+chmod 0755 "$HOME_A/.oc-test-term-helper"
+cat > "$HOME_A/.oc-test-game-cmd" <<'GCMD'
+#!/bin/bash
+log="$HOME/.oc-test/term.log"
+helper="$HOME/.oc-test-term-helper"
+trap 'echo "term-parent-$$" >> "$log"; setsid "$helper" late &' TERM
+setsid "$helper" child &
+while :; do sleep 0.2; done
+GCMD
+chmod 0755 "$HOME_A/.oc-test-game-cmd"
+rm -f "$HOME_A/.oc-test/term.log"
+run_ok "$C4" oc-profile launch steam 621
+wait_game_state "$C4" steam 621 running 60
+run_ok "$C4" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "a: close outcome"
+wait_game_absent "$C4" 60
+TERMLOG=$(cat "$HOME_A/.oc-test/term.log" 2>/dev/null || true)
+assert_eq "$(printf '%s\n' "$TERMLOG" | grep -c '^term-parent-' || true)" "1" "a: parent got more than one TERM: $TERMLOG"
+assert_eq "$(printf '%s\n' "$TERMLOG" | grep -c '^term-child-' || true)" "1" "a: child got more than one TERM: $TERMLOG"
+assert_eq "$(printf '%s\n' "$TERMLOG" | grep -c '^started-' || true)" "1" "a: parent spawned wrong number of late children: $TERMLOG"
+assert_eq "$(printf '%s\n' "$TERMLOG" | grep -c '^term-late-' || true)" "1" "a: late child did not get exactly one TERM: $TERMLOG"
+if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[o]c-test-term-helper"'; then
+    fail "a: a game process started during closing survived"
+fi
+pass "a: each game process is asked to end once and late children are included and forced"
+
+# Probe: source dying during closing still closes only the game, bounded.
+write_game_cmd <<'GCMD'
+#!/bin/bash
+trap '' TERM
+while :; do sleep 0.2; done
+GCMD
+rm -f "$HOME_A/.oc-test-steam-kill"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 630
+wait_game_state "$C4" steam 630 running 50
+( podman exec -u 0 "$C4" oc-profile close-game --timeout 3 >"$TMP/close630.out" 2>"$TMP/close630.err"; echo $? >"$TMP/close630.rc" ) &
+close630=$!
+for _ in $(seq 1 50); do game_state_of "$C4"; [ "$GAME_STATE" = closing ] && break; sleep 0.1; done
+touch "$HOME_A/.oc-test-steam-kill"
+wait_log_grep "$HOME_A/fake-steam.log" 'steam-dying' "probe: fake Steam did not die during closing"
+wait "$close630" 2>/dev/null || true
+assert_eq "$(cat "$TMP/close630.rc")" "0" "probe: close-game failed when Steam died during closing: $(cat "$TMP/close630.err")"
+assert_grep "$(cat "$TMP/close630.out")" '^outcome=closed$' "probe: close outcome when source died during closing"
+wait_game_absent "$C4" 60
+rm -f "$HOME_A/.oc-test-steam-kill"
+run_ok "$C4" oc-profile stop --timeout 5
+pass "probe: source dying during closing still closes the game bounded"
+
+# Probe: zombie children are not counted as alive game processes.
+run_ok "$C4" oc-profile pick a
+cat > "$HOME_A/.oc-test-game-cmd" <<'GCMD'
+#!/usr/bin/env python3
+import os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if os.fork() == 0:
+    os._exit(0)
+while True:
+    time.sleep(1)
+GCMD
+chmod 0755 "$HOME_A/.oc-test-game-cmd"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 640
+wait_game_state "$C4" steam 640 running 60
+sleep 0.3
+zcount=$(podman exec -u 0 "$C4" sh -c 'n=0; for p in /proc/[0-9]*; do s=$(awk "/^State:/{print \$2; exit}" "$p/status" 2>/dev/null || true); [ "$s" = Z ] && n=$((n+1)); done; echo "$n"')
+[ "${zcount:-0}" -ge 1 ] || fail "probe: could not create a zombie child"
+run_ok "$C4" oc-profile close-game --timeout 1
+assert_grep "$LAST_OUT" '^outcome=closed$' "probe: close with zombie child outcome"
+wait_game_absent "$C4" 40
+pass "probe: zombie process (${zcount} present) is not counted as a live game"
+
+# Probe: release/pick during a running close (the close holds the helper lock
+# for its timeout; pick waits for it instead of racing it).
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+trap '' TERM
+while :; do sleep 0.2; done
+GCMD
+rm -f "$HOME_A/.oc-test-boot-delay"
+run_ok "$C4" oc-profile launch steam 641
+wait_game_state "$C4" steam 641 running 40
+( podman exec -u 0 "$C4" oc-profile close-game --timeout 3 >"$TMP/close641.out" 2>"$TMP/close641.err"; echo $? >"$TMP/close641.rc" ) &
+close641=$!
+for _ in $(seq 1 50); do game_state_of "$C4"; [ "$GAME_STATE" = closing ] && break; sleep 0.1; done
+assert_eq "$GAME_STATE" "closing" "probe: closing state not reached before pick"
+run_ok "$C4" oc-profile pick a
+wait "$close641" 2>/dev/null || true
+assert_eq "$(cat "$TMP/close641.rc")" "0" "probe: close-game while pick waited failed: $(cat "$TMP/close641.err")"
+wait_game_absent "$C4" 20
+run_ok "$C4" oc-profile stop --timeout 5
+pass "probe: release/pick during a running close finishes cleanly"
+
+kill "$GAME_API4_PID" 2>/dev/null || true
+wait "$GAME_API4_PID" 2>/dev/null || true
+
+if [ -z "${OC_TEST_ONLY_T6B2:-}" ]; then
 # Requested INT stop exits 0 (TERM is covered by the P3 stop above).
 podman kill --signal INT "$C1" >/dev/null
 wait_real_stopped "$C1" || fail "console did not stop on INT"
 int_rc=$(podman inspect -f '{{.State.ExitCode}}' "$C1")
 assert_eq "$int_rc" "0" "requested INT stop must exit 0"
 pass "requested INT stop exits 0"
+fi
 
 # --- T6d: launcher Tauri program in the real product session -------------
 # Real product session (labwc, Xwayland, Sunshine, WebKitGTK launcher, held

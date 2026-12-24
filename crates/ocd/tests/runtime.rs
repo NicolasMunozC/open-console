@@ -517,17 +517,26 @@ fn local_preconditions_refuse_before_any_podman_command() {
 fn start_timeout_kills_the_child_and_cleans_up_the_container() {
     let env = TestEnv::new();
     let (mut config, fake, console, profiles) = fixture(&env);
-    config.command_timeout = Duration::from_millis(100);
+    // The same command timeout covers the timeout kill and the cleanup
+    // commands (inspect, rm, container exists). A busy PC can take a moment
+    // for each of those, so give them real room while keeping the limit far
+    // below the 30 s command sleep it must enforce.
+    config.command_timeout = Duration::from_secs(1);
     let rt = runtime(config);
     fake.set("run.prebuild", "1");
-    fake.set("run.sleep", "5");
+    fake.set("run.sleep", "30");
     let started = Instant::now();
     let err = rt.start(&console, &profiles).expect_err("timeout");
     assert!(matches!(err, RuntimeError::Timeout { .. }), "{err}");
     assert!(err.to_string().contains("timed out"), "{err}");
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "timeout was not enforced"
+        elapsed >= Duration::from_millis(900),
+        "timeout returned too early to have waited for the limit: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "timeout was not enforced (30 s sleep should be killed): {elapsed:?}"
     );
     std::thread::sleep(Duration::from_millis(50));
     assert!(

@@ -91,7 +91,7 @@ Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `Orche
 
 - Profile `state`: `free`, `in_use`, `conflict`, `unknown`. `message` is present when relevant; in-use text is always `en uso en <console display name>`. A profile reserved by a saves import is shown as `in_use` with message `importing saves` (no console fields) and is unavailable to picks and other imports.
 - Session `state`: `idle`, `starting`, `active`, `switching`, `stopping`, `stop_failed`, `start_failed`, `blocked`, `unknown`. `access` is `play` or `update`.
-- Session `game` (optional, absent when no game was launched or after it ended): `source`, `id`, optional `name`, and `state` `opening` | `running` | `closing`. It is source-neutral (`source` + `id`); Steam is currently the only source. `opening` starts when `launch` is accepted and never turns into a failure by time alone (cold Steam, updates and dialogs can take minutes); `running` is reported by the image when the game processes are seen; `closing` is set by `close-game` (or profile/console stop) until the game ends. The state is stored in the console and restored by `ocd` after a daemon restart; the launcher can restart freely because it reads the slot API.
+- Session `game` (optional, absent when no game was launched or after it ended): `source`, `id`, optional `name`, and `state` `opening` | `running` | `closing`. It is source-neutral (`source` + `id`); Steam is currently the only source. `opening` starts when `launch` is accepted and never turns into a failure by time alone (cold Steam, updates and dialogs can take minutes); it fails only when the source or launch is known to have ended before the game ran. `running` is reported by the image when the game processes are seen. `closing` is set while a running game closes; that close is bounded (ask each process once, wait, force). Cancelling an `opening` ends it at once for the player (the game leaves the session with end reason `closed`) while the image keeps an on-disk guard that closes a late start unseen. The state is stored in the console and restored by `ocd` after a daemon restart; the launcher can restart freely because it reads the slot API.
 - Console:
 
 ```json
@@ -228,7 +228,7 @@ Returns the resolved image bytes with the detected `Content-Type` (`image/jpeg`,
 
 ### `POST /consoles/{n}/launch`
 
-Request: `{"source":"steam","id":"332310"}`. Requires an active profile. On success the session `game` becomes `opening`. Launching the same source/id again keeps the existing behaviour (the launch request is sent again); launching a different game while one is `opening`, `running` or `closing` is refused with `409 game_running`, naming the open game. If the source refuses or fails before the game ever ran, the game is cleared and a `game_ended` event with reason `failed` and a short safe message is published.
+Request: `{"source":"steam","id":"332310"}`. Requires an active profile. On success the session `game` becomes `opening`. Launching the same source/id again while it is `opening` or `running` keeps the existing behaviour (the launch request is sent again); while a running game is `closing`, any launch (same or different game) is refused with `409 game_running`, naming the open game; launching a different game while one is `opening`, `running` or `closing` is also `409 game_running`. After a cancelled opening the game is absent, so launching the same game again is a new opening. If the source refuses or fails before the game ever ran, the game is cleared and a `game_ended` event with reason `failed` and a short safe message is published.
 
 ```json
 // 200
@@ -241,20 +241,21 @@ Request: `{"source":"steam","id":"332310"}`. Requires an active profile. On succ
 
 ### `POST /consoles/{n}/close-game`
 
-Admin equivalent of the slot `POST /session/close-game`. Ends only the launched game: asks it to end, waits a bounded time (10 s by default) and then forces it. It never closes the source itself (Steam stays signed in and running), the profile or the console. While the game is `opening` it cancels the opening as far as the source allows and reports truthfully what happened; `opening` is not turned into a failure by waiting. Calling it while `closing` is idempotent (same `200` with the current truthful outcome); with no tracked game it returns `409 no_game`.
+Admin equivalent of the slot `POST /session/close-game`. Ends only the launched game: asks each game process to end once, waits a bounded time (10 s by default; children it starts meanwhile are included) and then forces it. It never closes the source itself (Steam stays signed in and running), the profile or the console. While the game is `opening` it cancels the opening as far as the source allows: the opening ends at once for the player (the game leaves the session with end reason `closed`) and the image keeps an on-disk guard that closes a late start unseen. A close just after the game ended returns `409 no_game` (never an internal helper state error).
 
 ```json
-// 200 (outcome: closed | cancelled | cancel_requested)
+// 200 (outcome: closed | cancel_requested)
 {"console":1,"source":"steam","id":"332310","outcome":"closed",
  "message":"the game was closed"}
 // 200 while opening, when the source already received the request
 {"console":1,"source":"steam","id":"332310","outcome":"cancel_requested",
  "message":"the launch request was cancelled as far as the source allows; the game may still start and will be closed if it does"}
-// 409 with no game
+// 409 with no game (including just after the game ended)
 {"error":{"code":"no_game","message":"console 1 has no game to close"}}
 ```
 
-- `closed`: the game process(es) ended after the request. `cancelled`: the opening was cancelled before any game process ran. `cancel_requested`: the source already holds the request and cannot unsend it; if the game starts, the image closes it and the end event reason is `closed`.
+- `closed`: the running game's process(es) ended after the request. `cancel_requested`: the opening was cancelled as far as the source allows and ended at once for the player; if the source starts it late, the watcher guard closes it unseen. These are the only outcomes.
+- While a close operation is in flight, another operation on the console (including a second close) is `409 console_busy` until it ends. A `closing` state restored after a daemon restart is completed by the helper: the next close call returns its truthful outcome, or `409 no_game` once the game has ended.
 - Profile release (`DELETE /consoles/{n}/profile`), profile pick/switch and console stop keep working in every game state (`opening`, `running`, `closing`) and clear the game (end reason `closed`). The end event is published once when the game leaves the session.
 
 ### `POST /config/reload`
@@ -350,7 +351,7 @@ Request: `{"source":"steam","id":"332310"}`.
 
 `200 {"launched":{"source":"steam","id":"332310"}}`.
 
-Same rules as the admin launch: the session gains `game` in state `opening`; another game while one is `opening`, `running` or `closing` returns `409 game_running` naming it; the same game keeps today's behaviour.
+Same rules as the admin launch: the session gains `game` in state `opening`; a different game while one is `opening`, `running` or `closing`, or any launch while a running game is `closing`, returns `409 game_running` naming it; the same game while `opening` or `running` keeps today's behaviour, and after a cancelled opening it is a new opening.
 
 ### `POST /session/close-game`
 
@@ -360,7 +361,7 @@ Ends only the game (see the admin endpoint for outcomes). Slot response omits `c
 {"source":"steam","id":"332310","outcome":"closed","message":"the game was closed"}
 ```
 
-`409 no_game` with no tracked game; idempotent while `closing`.
+`409 no_game` with no tracked game (including just after it ended); `closed` and `cancel_requested` are the only outcomes.
 
 ### `POST /session/game-state`
 

@@ -1,7 +1,8 @@
 # Test-only thin layer over the product image. It replaces only the console
 # session (no Sunshine/labwc/PipeWire/GPU) and the Steam binary (a stand-in
 # that exercises the real profile mount view); every product script stays.
-FROM localhost/open-console:dev
+ARG PRODUCT_IMAGE=localhost/open-console:dev
+FROM ${PRODUCT_IMAGE}
 USER root
 COPY test/test-session.sh /usr/local/bin/oc-slot-session
 COPY test/fake-steam /usr/bin/steam
