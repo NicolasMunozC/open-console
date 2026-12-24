@@ -35,6 +35,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_WS_MESSAGE_BYTES: usize = 1024;
@@ -43,12 +44,12 @@ const RESPONSE_CHUNK_BYTES: usize = 64 * 1024;
 
 struct PermitGuard {
     _slot: Option<OwnedSemaphorePermit>,
-    _image: Option<OwnedSemaphorePermit>,
 }
 
 struct GuardedBody {
     bytes: Bytes,
     offset: usize,
+    deadline: Instant,
     _guard: PermitGuard,
 }
 
@@ -63,6 +64,12 @@ impl http_body::Body for GuardedBody {
         let this = self.get_mut();
         if this.offset >= this.bytes.len() {
             return Poll::Ready(None);
+        }
+        if Instant::now() >= this.deadline {
+            return Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "response deadline exceeded",
+            ))));
         }
         let end = (this.offset + RESPONSE_CHUNK_BYTES).min(this.bytes.len());
         let chunk = this.bytes.slice(this.offset..end);
@@ -83,6 +90,7 @@ fn guarded_body(bytes: impl Into<Bytes>, guard: PermitGuard) -> Body {
     Body::new(GuardedBody {
         bytes: bytes.into(),
         offset: 0,
+        deadline: Instant::now() + crate::daemon::response_deadline(),
         _guard: guard,
     })
 }
@@ -108,14 +116,6 @@ async fn acquire_slot_permit(ctx: &Ctx) -> Result<Option<OwnedSemaphorePermit>, 
         )),
         EventScope::Admin => Ok(None),
     }
-}
-
-async fn acquire_image_permit(ctx: &Ctx) -> Result<OwnedSemaphorePermit, ApiError> {
-    acquire_permit(
-        ctx.daemon.image_request_semaphore(),
-        "image request limiter is closed",
-    )
-    .await
 }
 
 fn invalid_path() -> ApiError {
@@ -855,7 +855,6 @@ async fn game_detail(
     ensure_ready(&ctx)?;
     let AxumPath((source, id)) = path.map_err(|_| invalid_path())?;
     let slot_permit = acquire_slot_permit(&ctx).await?;
-    let image_permit = acquire_image_permit(&ctx).await?;
     let (provider, canonical_id) = parse_game_provider(&ctx, &source, &id)?;
     let canonical_source = provider.source().to_string();
     let summary = find_listed_game(&ctx, &provider, &canonical_source, &canonical_id).await?;
@@ -869,10 +868,7 @@ async fn game_detail(
     let id_task = canonical_id.clone();
     let language_task = language.clone();
     let ((detail, needs_fetch), permits) = tokio::task::spawn_blocking(move || {
-        let permits = PermitGuard {
-            _slot: slot_permit,
-            _image: Some(image_permit),
-        };
+        let permits = PermitGuard { _slot: slot_permit };
         let mut images = serde_json::Map::new();
         for kind in [ImageKind::Cover, ImageKind::Wide, ImageKind::Logo] {
             if resolve_image(
@@ -969,7 +965,6 @@ async fn game_image(
     ensure_ready(&ctx)?;
     let AxumPath((source, id, image)) = path.map_err(|_| invalid_path())?;
     let slot_permit = acquire_slot_permit(&ctx).await?;
-    let image_permit = acquire_image_permit(&ctx).await?;
     let (provider, canonical_id) = parse_game_provider(&ctx, &source, &id)?;
     let canonical_source = provider.source().to_string();
     let _ = find_listed_game(&ctx, &provider, &canonical_source, &canonical_id).await?;
@@ -980,10 +975,7 @@ async fn game_image(
     let source_task = canonical_source;
     let id_task = canonical_id;
     let (resolved, permits) = tokio::task::spawn_blocking(move || {
-        let permits = PermitGuard {
-            _slot: slot_permit,
-            _image: Some(image_permit),
-        };
+        let permits = PermitGuard { _slot: slot_permit };
         let resolved = resolve_image(
             provider_task.as_ref(),
             &config,

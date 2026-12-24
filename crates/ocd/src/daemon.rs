@@ -38,7 +38,6 @@ use tower::ServiceExt;
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_BLOCKING_THREADS: usize = 32;
 pub const MAX_CONCURRENT_SLOT_REQUESTS: usize = 2;
-pub const MAX_CONCURRENT_IMAGE_REQUESTS: usize = 4;
 
 /// Debug-only pause used by tests to kill a daemon between the atomic config
 /// write and the in-memory apply. Compiled out of release builds.
@@ -71,6 +70,10 @@ pub fn read_timeout() -> Duration {
 
 pub fn write_timeout() -> Duration {
     Duration::from_millis(env_positive("OCD_WRITE_TIMEOUT_MS", 5000, 20) as u64)
+}
+
+pub fn response_deadline() -> Duration {
+    Duration::from_millis(env_positive("OCD_RESPONSE_DEADLINE_MS", 30_000, 20) as u64)
 }
 
 pub fn max_connections_per_socket() -> usize {
@@ -169,7 +172,6 @@ pub struct DaemonState {
     pub details: Arc<DetailsService>,
     pub discovery: Arc<Discovery>,
     slot_request_limits: Vec<Arc<Semaphore>>,
-    image_request_limit: Arc<Semaphore>,
     library_check_inflight: AtomicBool,
     recheck_wake: Notify,
     pub shutdown: watch::Receiver<bool>,
@@ -240,7 +242,6 @@ impl DaemonState {
             slot_request_limits: (0..=crate::console::MAX_CONSOLE_INDEX)
                 .map(|_| Arc::new(Semaphore::new(MAX_CONCURRENT_SLOT_REQUESTS)))
                 .collect(),
-            image_request_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_REQUESTS)),
             library_check_inflight: AtomicBool::new(false),
             recheck_wake: Notify::new(),
             shutdown,
@@ -777,10 +778,6 @@ impl DaemonState {
     /// active or pending operation makes it return `None`.
     pub fn slot_request_semaphore(&self, console: u32) -> Arc<Semaphore> {
         Arc::clone(&self.slot_request_limits[console as usize])
-    }
-
-    pub fn image_request_semaphore(&self) -> Arc<Semaphore> {
-        Arc::clone(&self.image_request_limit)
     }
 
     pub fn try_begin_background_op(self: &Arc<Self>, console: u32) -> Option<ConsoleOpGuard> {

@@ -11,7 +11,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -365,6 +365,10 @@ struct Harness {
 
 impl Harness {
     fn new(manifests: &[(u32, &str)], online: bool) -> Self {
+        Self::with_consoles(manifests, online, &[1])
+    }
+
+    fn with_consoles(manifests: &[(u32, &str)], online: bool, consoles: &[u32]) -> Self {
         let env = TestEnv::new();
         let fake = FakePodman::new(env.temp.path());
         let hostdev = env.temp.path().join("hostdev");
@@ -394,13 +398,25 @@ impl Harness {
         } else {
             "\n[details]\nonline = false\n".to_string()
         };
+        let mut console_config = String::new();
+        for index in consoles {
+            let name = if *index == 1 {
+                "TV comedor".to_string()
+            } else {
+                format!("Console {index}")
+            };
+            let port = 28989 + index.saturating_sub(1) * 100;
+            console_config.push_str(&format!(
+                "[[consoles]]\nindex = {index}\nname = \"{name}\"\nport = {port}\n"
+            ));
+        }
         fs::write(
             env.config_path(),
             format!(
-                "[[profiles]]\nid = \"a\"\nname = \"Profile A\"\nhome = \"{}\"\n\
-                 [[consoles]]\nindex = 1\nname = \"TV comedor\"\nport = 28989\n\
+                "[[profiles]]\nid = \"a\"\nname = \"Profile A\"\nhome = \"{}\"\n{}\
                  [library]\nsteamapps = \"{}\"\n{}",
                 home_a.display(),
+                console_config,
                 library.display(),
                 details
             ),
@@ -1384,6 +1400,170 @@ fn unread_image_answers_do_not_pile_up_in_memory() {
         "daemon RSS grew to {rss} kB while clients did not read"
     );
     drop(streams);
+}
+
+#[test]
+fn trickle_reading_slots_do_not_starve_other_slots_or_admin_images() {
+    const BIG: usize = 10 * 1024 * 1024;
+    let mut h = Harness::with_consoles(&[(100, "Game 100")], false, &[1, 2, 3]);
+    write_file(
+        &h.cache_root().join("100").join("library_600x900.jpg"),
+        &large_jpeg(BIG),
+    );
+    h.start(&[
+        ("OCD_WRITE_TIMEOUT_MS", "10000"),
+        ("OCD_RESPONSE_DEADLINE_MS", "30000"),
+    ]);
+    let warm = h.slot(3, "GET", "/games/steam/100");
+    assert_eq!(warm.status, 200, "{}", warm.text());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for console in [1u32, 1, 2, 2] {
+        let socket = h.env.slot_socket(console);
+        let stop = stop.clone();
+        let ready = ready.clone();
+        handles.push(thread::spawn(move || {
+            let Ok(mut stream) = UnixStream::connect(&socket) else {
+                ready.fetch_add(1, Ordering::SeqCst);
+                return;
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let _ = stream.write_all(
+                b"GET /games/steam/100/images/cover HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            );
+            let mut head = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        ready.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
+                    Ok(read) => head.extend_from_slice(&buf[..read]),
+                }
+            }
+            ready.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                match stream.read(&mut buf[..1024]) {
+                    Ok(0) => break,
+                    Ok(_) => thread::sleep(Duration::from_millis(50)),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }));
+    }
+    wait_until("four trickle readers received headers", || {
+        ready.load(Ordering::SeqCst) == 4
+    });
+
+    let started = Instant::now();
+    let third = h.slot(3, "GET", "/games/steam/100/images/cover");
+    let third_waited = started.elapsed();
+    assert_eq!(third.status, 200, "{}", third.text());
+    assert_eq!(third.body.len(), BIG);
+    assert!(
+        third_waited < Duration::from_secs(1),
+        "third slot image delayed by trickle readers: {third_waited:?}"
+    );
+
+    let started = Instant::now();
+    let admin = h.admin("GET", "/games/steam/100/images/cover");
+    let admin_waited = started.elapsed();
+    assert_eq!(admin.status, 200, "{}", admin.text());
+    assert_eq!(admin.body.len(), BIG);
+    assert!(
+        admin_waited < Duration::from_secs(1),
+        "admin image delayed by trickle readers: {admin_waited:?}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    for handle in handles {
+        let _ = handle.join();
+    }
+}
+
+#[test]
+fn trickle_reading_image_is_dropped_at_total_deadline() {
+    const BIG: usize = 10 * 1024 * 1024;
+    let mut h = Harness::new(&[(100, "Game 100")], false);
+    write_file(
+        &h.cache_root().join("100").join("library_600x900.jpg"),
+        &large_jpeg(BIG),
+    );
+    h.start(&[
+        ("OCD_WRITE_TIMEOUT_MS", "5000"),
+        ("OCD_RESPONSE_DEADLINE_MS", "300"),
+    ]);
+    let socket = h.env.slot_socket(1);
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    stream
+        .write_all(
+            b"GET /games/steam/100/images/cover HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+    let mut head = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut buf) {
+            Ok(0) => panic!("closed before response headers"),
+            Ok(read) => head.extend_from_slice(&buf[..read]),
+            Err(err) => panic!("read response headers: {err}"),
+        }
+    }
+    let started = Instant::now();
+    let mut body_read = 0usize;
+    let mut closed = false;
+    while started.elapsed() < Duration::from_secs(3) {
+        match stream.read(&mut buf) {
+            Ok(0) => {
+                closed = true;
+                break;
+            }
+            Ok(read) => {
+                body_read += read;
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                closed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        closed,
+        "trickle reader was not dropped at total deadline after {:?}",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "trickle reader dropped too late: {:?}",
+        started.elapsed()
+    );
+    assert!(body_read < BIG, "unexpectedly read full image: {body_read}");
 }
 
 #[test]
