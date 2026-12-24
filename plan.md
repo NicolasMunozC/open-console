@@ -207,7 +207,7 @@ Cada fase cierra con un criterio que Nicolas puede probar en su PC.
 | 1. Una sesión remota | `ocd` mínimo que levanta un slot aislado; launcher con selector de perfil dentro de la sesión; resolver los «Pendientes de diseño para la fase 1» | Desde Moonlight en la TV (PC → «Open Console») se abre el launcher, se elige perfil, se juega una hora sin cortes y el escritorio no se entera |
 | 2. Perfiles y multisesión | Perfiles con sus cuentas; biblioteca compartida; planificador de recursos | Dos remotas con perfiles distintos a la vez, sin cruce de audio ni mandos |
 | 3. App de escritorio y consola local | App de configuración; vista consola con mando; sesión local en el monitor | Local y dos remotas a la vez, estables |
-| 4. Biblioteca y robustez | Epic/GOG vía legendary, ROMs con emulador; arranque con el PC; sesión suspendida al desconectar | Todo arranca solo al prender el PC y se reconecta a una sesión suspendida |
+| 4. Biblioteca y robustez | Epic/GOG vía legendary, ROMs con emulador, juegos agregados a mano; arranque con el PC; sesión suspendida al desconectar | Todo arranca solo al prender el PC y se reconecta a una sesión suspendida |
 | 5. Publicación | PKGBUILD, docs de hardware probado, licencia | Se instala en otro PC Arch siguiendo el README |
 
 ## Pendientes de diseño para la fase 1
