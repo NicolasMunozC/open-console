@@ -292,7 +292,7 @@ impl fmt::Display for RuntimeError {
             ),
             Self::MissingImage { image } => write!(
                 f,
-                "container image '{image}' not found; build it with: podman build -t {image} images/console"
+                "container image '{image}' not found; build it with: podman build -t {image} -f images/console/Containerfile ."
             ),
             Self::MissingHostGroup {
                 group,
@@ -509,6 +509,9 @@ pub struct RuntimeConfig {
     /// Host runtime directory; console API directories live under
     /// `<runtime_dir>/consoles/<n>` and are mounted at `/run/oc-api`.
     pub runtime_dir: PathBuf,
+    /// Host IANA timezone name passed as `TZ` (no host path is mounted).
+    /// `None` resolves it from the host's `TZ`/`/etc/timezone`/`/etc/localtime`.
+    pub timezone: Option<String>,
 }
 
 impl Default for RuntimeConfig {
@@ -553,6 +556,7 @@ impl Default for RuntimeConfig {
             logs_tail_lines: 20,
             container_name_prefix: DEFAULT_CONTAINER_NAME_PREFIX.to_string(),
             runtime_dir: default_runtime_dir(),
+            timezone: None,
         }
         .with_env_overrides()
     }
@@ -1699,6 +1703,18 @@ impl PodmanRuntime {
             format!("OC_SLOT_TAG=oc-console-{}", console.index),
             "-e".into(),
             format!("OC_SLOT_GID={container_gid}"),
+        ]);
+        // Slot local time: pass the host's IANA zone name only (no host
+        // timezone file is mounted); the image ships tzdata.
+        let timezone = match self.config.timezone.as_deref() {
+            Some(value) => sanitize_timezone(Some(value)),
+            None => host_timezone(),
+        };
+        if let Some(timezone) = timezone {
+            args.push("-e".into());
+            args.push(format!("TZ={timezone}"));
+        }
+        args.extend([
             "-v".into(),
             format!("{}:/var/lib/oc-slot", state_dir.display()),
             "-v".into(),
@@ -2071,6 +2087,52 @@ fn parse_group_gid(text: &str, group: &str) -> Option<u32> {
     None
 }
 
+/// Keep only a plain IANA timezone name: letters, digits, `_`, `+`, `-` and
+/// `/` separators, bounded length, never absolute or containing `..`.
+fn sanitize_timezone(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty() || value.len() > 64 || value.starts_with('/') || value.contains("..") {
+        return None;
+    }
+    if value
+        .chars()
+        .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-' | '/')))
+    {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+fn timezone_from_sources(
+    env_tz: Option<&str>,
+    etc_timezone: Option<&str>,
+    localtime_target: Option<&str>,
+) -> Option<String> {
+    if let Some(value) = sanitize_timezone(env_tz) {
+        return Some(value);
+    }
+    if let Some(value) = sanitize_timezone(etc_timezone) {
+        return Some(value);
+    }
+    let target = localtime_target?;
+    let name = target.strip_prefix("/usr/share/zoneinfo/")?;
+    sanitize_timezone(Some(name))
+}
+
+/// Resolve the host timezone name without mounting any host file into slots.
+fn host_timezone() -> Option<String> {
+    let env_tz = std::env::var("TZ").ok();
+    let etc_timezone = std::fs::read_to_string("/etc/timezone").ok();
+    let localtime = std::fs::read_link("/etc/localtime")
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    timezone_from_sources(
+        env_tz.as_deref(),
+        etc_timezone.as_deref(),
+        localtime.as_deref(),
+    )
+}
+
 fn parse_passwd(text: &str, user: &str) -> Option<(u32, u32)> {
     for line in text.lines() {
         let line = line.trim();
@@ -2415,3 +2477,49 @@ fn kill_process_group(pid: u32) {
 
 #[cfg(not(unix))]
 fn kill_process_group(_pid: u32) {}
+
+#[cfg(test)]
+mod timezone_tests {
+    use super::*;
+
+    #[test]
+    fn host_timezone_prefers_env_then_etc_timezone_then_localtime_link() {
+        assert_eq!(
+            sanitize_timezone(Some(" Europe/Madrid\n")).as_deref(),
+            Some("Europe/Madrid")
+        );
+        assert_eq!(
+            sanitize_timezone(Some("America/Santiago")).as_deref(),
+            Some("America/Santiago")
+        );
+        assert_eq!(sanitize_timezone(Some("")).as_deref(), None);
+        assert_eq!(sanitize_timezone(Some("../etc/passwd")).as_deref(), None);
+        assert_eq!(sanitize_timezone(Some("/etc/passwd")).as_deref(), None);
+        assert_eq!(
+            timezone_from_sources(
+                Some("America/Santiago"),
+                Some("UTC\n"),
+                Some("/usr/share/zoneinfo/Europe/Madrid")
+            )
+            .as_deref(),
+            Some("America/Santiago")
+        );
+        assert_eq!(
+            timezone_from_sources(
+                None,
+                Some("UTC\n"),
+                Some("/usr/share/zoneinfo/Europe/Madrid")
+            )
+            .as_deref(),
+            Some("UTC")
+        );
+        assert_eq!(
+            timezone_from_sources(None, None, Some("/usr/share/zoneinfo/Europe/Madrid")).as_deref(),
+            Some("Europe/Madrid")
+        );
+        assert_eq!(
+            timezone_from_sources(None, None, Some("/etc/localtime")).as_deref(),
+            None
+        );
+    }
+}

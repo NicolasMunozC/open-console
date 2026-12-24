@@ -15,18 +15,64 @@ next to the launch code. Update/consolidate is deferred to T5h.
 
 ## Build
 
-From the repository root:
+From the repository root (the build context includes `crates/`, `launcher/`
+and `images/console/`; `.containerignore` keeps `target/`, `node_modules`,
+`spikes/.state` and `.git` out of the context):
 
 ```sh
-podman build -t localhost/open-console:dev images/console
+podman build -t localhost/open-console:dev -f images/console/Containerfile .
 ```
 
 The image uses the same pinned Sunshine `v2026.914.233613` as the spikes and
 installs Steam with its 32-bit libraries, labwc, Xwayland, PipeWire/WirePlumber,
-D-Bus and the input broker/devtag. It installs no GPU driver: 64-bit NVIDIA
+D-Bus, the input broker/devtag and the runtime WebKitGTK 4.1 package. The page
+is built in its own stage with `npm ci` from the committed lockfile; the Tauri
+2 launcher program (`launcher/shell`) is built in a stage on the same Arch
+base with `cargo build --release --locked`, and the final image contains only
+the runtime WebKitGTK package and the programs/scripts. The build grows the
+image by about 300 MB (WebKitGTK runtime), as measured in the T6d task. It installs no GPU driver: 64-bit NVIDIA
 userspace comes via CDI and 32-bit NVIDIA libraries are bind-mounted read-only
 by `ocd`. `labwc` and `sunshine` file capabilities are stripped because
 rootless containers cannot grant them.
+
+
+## Launcher in the session (T6d)
+
+`session.sh` starts, in the session's own mount/PID namespace as uid 1000
+(sees `/run/oc-api`, never a profile HOME or console `root/` state):
+
+- a held virtual keyboard device (`oc-vkbd-hold`, `zwp_virtual_keyboard_manager_v1`,
+  no key or pointer events) so headless labwc advertises a keyboard seat and
+  WebKitGTK gets keyboard focus; and
+- the Tauri 2 launcher (`open-console-launcher`) built from `launcher/shell`
+  and `launcher/page` (`app_id` `open-console-launcher`), rendering on Wayland
+  with no `WEBKIT_*` flags (NVIDIA via CDI on the PC; pixman/software when
+  `WLR_RENDERER=pixman` in tests). The mouse cursor is hidden (blank cursor +
+  CSS `cursor: none`).
+
+Both are supervised with `oc-supervise.sh` (own process group, 0.3 s initial
+backoff doubling to 5 s) and bounded logs (`logs/vkbd.log`, `logs/launcher.log`
+under the console `session/` state). A launcher crash or crash loop never ends
+labwc, Sunshine, the stream, the profile or a game; after a crash with a game
+window present the launcher restarts hidden and the SELECT+START chord brings
+it back. The launcher window is created hidden, then shown fullscreen only
+when the window policy says so (it stays hidden after a restart while a game
+or source window exists). The Tauri capability only allows the page to listen
+to `launcher:state`/`launcher:input`; custom commands are `launcher_ready` and
+`launcher_send`. Navigation, new windows, downloads, context menu and devtools
+are disabled, `PermissionResponse::Deny` answers every permission request, the
+CSP is strict (`default-src 'none'; script-src 'self'; ...; connect-src ipc:
+http://ipc.localhost`) and the `oc-image:` scheme is answered only by the logic
+image loader (unknown or malformed ids get 404, never a path). The launcher
+exits cleanly on SIGTERM, releasing the pad (`EVIOCGRAB` fds closed).
+
+What holds for isolation: profile processes live in their own PID and mount
+namespaces, so they cannot see or signal the launcher and do not see
+`/run/oc-api` or the session HOME (verified in `test.sh`). Profiles share the
+console's X11/Wayland sockets and network namespace by accepted design (L20),
+so a profile can still draw windows, listen to the compositor or inject input
+through X11/Wayland like any game; it cannot read or alter launcher files or
+kill it.
 
 ## Container contract (L16/L20)
 
@@ -34,7 +80,10 @@ rootless containers cannot grant them.
   `open-console.version`.
 - Environment: `OC_CONSOLE=<n>`, `OC_PORT=<base port>` (console n =
   `28989 + 100*(n-1)` (below the default Linux ephemeral range)), `OC_NAME=<Sunshine display name>`,
-  `OC_SLOT_TAG=oc-console-<n>`, `OC_SLOT_GID=<2010 + n>`.
+  `OC_SLOT_TAG=oc-console-<n>`, `OC_SLOT_GID=<2010 + n>`, and `TZ=<host IANA timezone name>`
+  (resolved by `ocd` from the host `TZ`/`/etc/timezone`/`/etc/localtime`; only the name is
+  passed, no host path is mounted, and the image ships `tzdata`). The session and
+  launcher inherit it so the launcher clock and game times use the PC local time.
 - Mounts:
   - `/var/lib/oc-slot` (read-write console state, split below)
   - `/run/oc-profiles` with `<id>/home`, `<id>/lib-upper`, `<id>/lib-work`
@@ -299,6 +348,21 @@ running it leaves the game tracked until closed; closing while opening
 reports `cancel_requested` truthfully and still closes a late start; profile
 stop and console stop in `opening`, `running` and `closing` all clear the game.
 
+T6d adds a real-session launcher suite (test image `test/E2E.Containerfile`:
+product session kept, only `/usr/bin/steam` replaced by the fake stand-in plus
+test-only `grim` and `oc-testwin`) driven by a fake slot API on `/run/oc-api`,
+a fake regular pad event file and synthetic X11 game windows in the profile
+namespace, with no GPU/Steam/Moonlight: launcher appears by itself with
+keyboard focus and no input (container start to page ready measured), profiles
+from the API, `oc-image:` 200/404, opening cancel, launching with pad events,
+game window comes to front, no input reaches the launcher while a game is in
+front (RSS and CPU while game front measured), SELECT+START menu, close from
+menu, normal end, crash, launcher killed at profiles/opening_profile/games/
+opening_game/playing/menu (restart hidden over a live game), change profile
+(closes the game first), ocd socket restart/reconnect, error screen, SIGTERM
+clean exit, requested stop exit 0, and screenshots at 1920x1080 and 1280x720
+of profiles/games/opening/menu/error left in `/tmp/oc-slot-shots/`.
+
 ## What stays unproven until a human runs it
 
 - Real Steam honoring a cold command-line URL after boot and writing the
@@ -322,6 +386,13 @@ stop and console stop in `opening`, `running` and `closing` all clear the game.
   (the image suite exercises helper state; `ocd` tests exercise the report
   endpoint), and real games launched from Steam's own window (out of scope,
   expected untracked).
+- Real GPU rendering of the Tauri/WebKitGTK launcher on the slot's NVIDIA GPU
+  (spike 05 verified WebKitGTK on Wayland with no flags; T6d ran with pixman),
+  real Sunshine capture/Moonlight focus and keyboard, real evdev pad hotplug
+  and `EVIOCGRAB` kernel exclusivity, Moonlight SELECT+START reaching the slot,
+  and the real 1920x1080/1280x720/phone layouts with real game art. The image
+  test uses a fake regular pad file, synthetic X11 windows, a fake slot API and
+  software rendering at 1920x1080 and 1280x720.
 - Real `ocd` talking on `/run/oc-api` (the tests use a host Unix-socket
   server) and real Podman slot-API mount/lifecycle behavior.
 - Broker stale-bind cleanup and supervised restarts against a real

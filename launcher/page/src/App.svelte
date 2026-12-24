@@ -379,7 +379,13 @@
       return;
     }
 
-    if (screen === 'opening_profile' || screen === 'opening_game') {
+    if (screen === 'opening_profile') {
+      // The logic cannot cancel a pick once it is in flight; the page does not
+      // offer it and ignores input until the profile opens or fails.
+      return;
+    }
+
+    if (screen === 'opening_game') {
       if (name === 'accept' || name === 'back') send('cancel_opening');
       return;
     }
@@ -559,12 +565,6 @@
         <div class="elapsed">
           {format(strings.openingProfile.elapsed, { seconds: elapsed })}
         </div>
-        <button
-          type="button"
-          class="btn primary focused"
-          data-opening-cancel
-          onclick={() => send('cancel_opening')}
-        >{strings.openingProfile.cancel}</button>
       </section>
     {:else if state.screen === 'opening_game'}
       <section
@@ -714,6 +714,10 @@
     height: 100%;
     overflow: hidden;
     background: var(--bg);
+    cursor: none;
+  }
+  .page :global(*) {
+    cursor: none;
   }
   .atmos {
     position: absolute;

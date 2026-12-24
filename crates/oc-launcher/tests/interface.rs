@@ -2,6 +2,7 @@ mod common;
 
 use common::*;
 use oc_launcher::flow::{ApiRequest, Effect, Flow, FlowEvent};
+use oc_launcher::state::parse_page_action;
 use oc_launcher::state::*;
 use oc_launcher::wire::*;
 use serde_json::Value;
@@ -309,6 +310,104 @@ fn actions_inputs_screens_and_error_codes_are_closed_lists() {
         assert!(seen.insert(code.as_str()), "duplicate error code");
     }
     assert_eq!(seen.len(), 11);
+}
+
+#[test]
+fn page_actions_parse_from_the_tauri_command_arguments() {
+    let id = Value::String("a".into());
+    assert_eq!(
+        parse_page_action("pick_profile", Some(&id)),
+        Some(Action::PickProfile { id: "a".into() })
+    );
+    let key = Value::String("g:737465616d:31".into());
+    assert_eq!(
+        parse_page_action("launch", Some(&key)),
+        Some(Action::Launch {
+            key: "g:737465616d:31".into()
+        })
+    );
+    let null = Value::Null;
+    assert_eq!(
+        parse_page_action("leave_profile", Some(&null)),
+        Some(Action::LeaveProfile)
+    );
+    assert_eq!(
+        parse_page_action("leave_profile", None),
+        Some(Action::LeaveProfile)
+    );
+    assert_eq!(
+        parse_page_action("cancel_opening", Some(&null)),
+        Some(Action::CancelOpening)
+    );
+    assert_eq!(
+        parse_page_action("resume_game", None),
+        Some(Action::ResumeGame)
+    );
+    assert_eq!(
+        parse_page_action("close_game", None),
+        Some(Action::CloseGame)
+    );
+    assert_eq!(parse_page_action("retry", None), Some(Action::Retry));
+    assert_eq!(
+        parse_page_action("dismiss_error", None),
+        Some(Action::DismissError)
+    );
+    // Missing, empty, non-string or oversized arguments and unknown actions
+    // are rejected without touching state.
+    assert_eq!(parse_page_action("pick_profile", None), None);
+    assert_eq!(parse_page_action("pick_profile", Some(&null)), None);
+    assert_eq!(
+        parse_page_action("pick_profile", Some(&Value::from(1))),
+        None
+    );
+    assert_eq!(
+        parse_page_action("pick_profile", Some(&Value::String(String::new()))),
+        None
+    );
+    assert_eq!(
+        parse_page_action(
+            "pick_profile",
+            Some(&Value::String("x".repeat(MAX_ID_BYTES + 33)))
+        ),
+        None
+    );
+    assert_eq!(parse_page_action("launch", Some(&Value::Null)), None);
+    assert_eq!(parse_page_action("launch", Some(&Value::from(true))), None);
+    assert_eq!(
+        parse_page_action("launch", Some(&Value::String("x".repeat(4097)))),
+        None
+    );
+    assert_eq!(parse_page_action("unknown", Some(&id)), None);
+}
+
+#[test]
+fn image_requests_are_canonicalized_and_bad_ones_rejected() {
+    let cover = image_url("steam", "332310", ImageKind::Cover);
+    assert_eq!(
+        normalize_image_request(&cover).as_deref(),
+        Some(cover.as_str())
+    );
+    let local = cover.replacen("oc-image://", "http://oc-image.localhost/", 1);
+    assert_eq!(
+        normalize_image_request(&local).as_deref(),
+        Some(cover.as_str())
+    );
+    for bad in [
+        "file:///etc/passwd",
+        "http://example.com/x",
+        "https://oc-image.localhost/x/y/cover",
+        "oc-image://",
+        "oc-image://00/00/cover",
+        "oc-image://nothex/00/cover",
+        "oc-image://737465616d/333332333130/other",
+        "oc-image://737465616d/333332333130/cover/extra",
+        "oc-image://737465616d/333332333130/cover?x=1",
+        "oc-image://../../etc/passwd",
+        "data:image/png;base64,AAAA",
+        "/games/steam/1/images/cover",
+    ] {
+        assert_eq!(normalize_image_request(bad), None, "bad url: {bad}");
+    }
 }
 
 #[test]

@@ -104,7 +104,7 @@ describe('fake bridge', () => {
     b.dispose();
   });
 
-  it('cancels profile opening and game opening', () => {
+  it('does not cancel profile opening, but cancels game opening', () => {
     const b = make();
     const states = [];
     b.onState((s) => states.push(s));
@@ -115,13 +115,10 @@ describe('fake bridge', () => {
     );
     b.send('pick_profile', profile.id);
     b.send('cancel_opening');
-    expect(last().screen).toBe('profiles');
-    expect(last().profile).toBeFalsy();
-    vi.advanceTimersByTime(FAKE_TRANSITIONS.openingProfileMs * 2);
-
-    b.send('pick_profile', profile.id);
+    expect(last().screen).toBe('opening_profile');
     vi.advanceTimersByTime(FAKE_TRANSITIONS.openingProfileMs);
     expect(last().screen).toBe('games');
+
     const game = last().games[0];
     b.send('launch', game.key);
     b.send('cancel_opening');

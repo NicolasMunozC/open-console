@@ -1,0 +1,32 @@
+{
+  "productName": "open-console-launcher",
+  "version": "0.1.0",
+  "identifier": "io.github.nicolasmunozc.open-console-launcher",
+  "build": { "frontendDist": "../page/dist" },
+  "app": {
+    "withGlobalTauri": false,
+    "enableGTKAppId": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Open Console",
+        "width": 1920,
+        "height": 1080,
+        "fullscreen": true,
+        "decorations": false,
+        "resizable": true,
+        "visible": false,
+        "focus": true,
+        "create": false,
+        "devtools": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src oc-image: http://oc-image.localhost data:; font-src 'self'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.png"]
+  }
+}

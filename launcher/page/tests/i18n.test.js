@@ -89,6 +89,18 @@ describe('i18n', () => {
     }
   });
 
+  it('opening texts do not promise a time in either language', () => {
+    for (const lang of ['es', 'en']) {
+      const s = getStrings(lang);
+      for (const text of [s.openingProfile.body, s.openingGame.body]) {
+        expect(text).not.toMatch(/minuto|minute/i);
+      }
+      expect(s.openingProfile.elapsed.length).toBeGreaterThan(3);
+    }
+    expect(es.openingProfile.body).toContain('Puede tardar un poco');
+    expect(en.openingProfile.body).toMatch(/may take a little while/i);
+  });
+
   it('neutral Spanish avoids voseo', () => {
     const flat = flatten(es);
     for (const value of Object.values(flat)) {

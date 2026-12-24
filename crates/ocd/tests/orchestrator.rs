@@ -117,6 +117,7 @@ fn fixture(env: &TestEnv, command_timeout: Duration) -> Fixture {
         logs_tail_lines: 20,
         container_name_prefix: "open-console-".to_string(),
         runtime_dir: env.temp.path().join("runtime").join("open-console"),
+        timezone: None,
     };
     Fixture {
         fake,

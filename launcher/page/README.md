@@ -6,7 +6,10 @@ L74 change: there is no separate «Jugar» button (the hint says it) and the
 information block stays inside the safe margin.
 
 The page is deliberately self-contained: it has **no network, file or socket
-access**. It receives whole state snapshots and input events, draws them, and
+access**. While a profile opens the page offers no cancel button and ignores
+accept/back; `opening_game` still cancels with `cancel_opening()`. The opening
+texts do not promise a time.
+ It receives whole state snapshots and input events, draws them, and
 sends small actions back through one module (`src/bridge.js`). All logic — the
 slot socket, pad reading, windows and screen ownership — lives in the Rust
 launcher (`crates/oc-launcher`, T6c1); T6d joins both inside the Tauri 2 window.
@@ -97,7 +100,8 @@ the visible controls, with:
 | --- | --- |
 | `profiles` | left/right move (wrap), prev/next move by 3, accept picks a free profile (`pick_profile(id)`); locked profiles show a notice and send nothing |
 | `games` | left/right move (clamp), prev/next move by 4, accept launches (`launch(key)`), back sends `leave_profile()` with no confirmation |
-| `opening_profile`, `opening_game` | accept/back send `cancel_opening()` |
+| `opening_profile` | no action (the logic cannot cancel a pick in flight; the page offers no cancel) |
+| `opening_game` | accept/back send `cancel_opening()` |
 | `playing` | no page action (the game is in front) |
 | `menu` | up/down cycle the three items, accept chooses, back sends `resume_game()`; «Cerrar juego» opens a page confirmation → `close_game()`; «Cambiar perfil» opens a page confirmation → `leave_profile()` |
 | `closing_game`, `closing_profile`, `loading` | ignored |
@@ -188,8 +192,8 @@ scripts; inline `style` attributes are used only for CSS variables referencing
 - Free, in-use (with `where`) and unavailable profiles, with neutral fictional
   names; avatars are a generated data-URI image for one profile and initials
   for the rest.
-- Slow opening: profile 1.8 s, game 4 s, closing game 1.2 s, closing profile
-  0.9 s, initial loading 350 ms.
+- Slow opening: profile 1.8 s (no cancel while it opens), game 4 s, closing
+  game 1.2 s, closing profile 0.9 s, initial loading 350 ms.
 - Picking the profile `Dani` fails with each mapped error code in turn (so every
   error code can be reviewed); retry repeats and cycles, dismiss returns.
 - Keyboard mapping on the dev page: arrows → left/right/up/down, Enter/Space →

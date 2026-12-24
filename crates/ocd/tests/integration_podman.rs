@@ -182,7 +182,7 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
         .expect("run podman");
     assert!(
         product_image.success(),
-        "product image localhost/open-console:dev is missing; build it with: podman build -t localhost/open-console:dev images/console"
+        "product image localhost/open-console:dev is missing; build it with: podman build -t localhost/open-console:dev -f images/console/Containerfile ."
     );
 
     let repo = repo_root();
@@ -285,6 +285,7 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
         logs_tail_lines: 5,
         container_name_prefix: name_prefix,
         runtime_dir: temp.join("runtime/open-console"),
+        timezone: None,
     };
     let config_for_rebuild = config.clone();
     let runtime_config_for_rebuild = runtime_config.clone();
@@ -723,7 +724,7 @@ fn real_podman_import_saves_then_pick_sees_imported_save_and_isolates_profiles()
         .expect("run podman");
     assert!(
         product_image.success(),
-        "product image localhost/open-console:dev is missing; build it with: podman build -t localhost/open-console:dev images/console"
+        "product image localhost/open-console:dev is missing; build it with: podman build -t localhost/open-console:dev -f images/console/Containerfile ."
     );
     let repo = repo_root();
     let context = repo.join("images/console");
@@ -833,6 +834,7 @@ fn real_podman_import_saves_then_pick_sees_imported_save_and_isolates_profiles()
         logs_tail_lines: 5,
         container_name_prefix: name_prefix,
         runtime_dir: temp.join("runtime/open-console"),
+        timezone: None,
     };
     let orch = Orchestrator::new(
         config,

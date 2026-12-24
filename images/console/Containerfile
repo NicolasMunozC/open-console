@@ -1,19 +1,53 @@
-# Open Console product console image (phase 1, T5d1).
+# Open Console product console image (phase 1, T5d1/T6d).
 # One slot container: headless labwc + Xwayland, private PipeWire, Sunshine,
-# Steam and the Steam 32-bit deps, plus the in-container profile helper,
-# library Play overlays, input broker/devtag and per-console state.
-# Build from the repo root with:
-#   podman build -t localhost/open-console:dev images/console
+# Steam and the Steam 32-bit deps, the Tauri 2 launcher (WebKitGTK) and its
+# held virtual keyboard, plus the in-container profile helper, library Play
+# overlays, input broker/devtag and per-console state.
+# Build from the repository root (the context includes crates/ and launcher/;
+# .containerignore keeps target/, node_modules, spikes/.state and .git out):
+#   podman build -t localhost/open-console:dev -f images/console/Containerfile .
 
-FROM docker.io/library/archlinux:latest AS build
-RUN pacman -Sy --noconfirm --needed gcc linux-api-headers && pacman -Scc --noconfirm
-COPY oc-devtag.c reaper.c oc-socket-bind.c oc-pid.c oc-log-cap.c oc-game-watch.c /src/
+FROM docker.io/library/archlinux:latest AS tools
+RUN pacman -Sy --noconfirm --needed gcc linux-api-headers pkgconf wayland wayland-protocols && pacman -Scc --noconfirm
+COPY images/console/oc-devtag.c images/console/reaper.c images/console/oc-socket-bind.c \
+    images/console/oc-pid.c images/console/oc-log-cap.c images/console/oc-game-watch.c \
+    images/console/vkbd-hold.c images/console/virtual-keyboard-unstable-v1.xml /src/
 RUN gcc -O2 -Wall -Wextra -shared -fPIC -o /out-oc-devtag.so /src/oc-devtag.c -ldl \
     && gcc -O2 -Wall -Wextra -o /out-oc-reaper /src/reaper.c \
     && gcc -O2 -Wall -Wextra -o /out-oc-socket-bind /src/oc-socket-bind.c \
     && gcc -O2 -Wall -Wextra -o /out-oc-pid /src/oc-pid.c \
     && gcc -O2 -Wall -Wextra -o /out-oc-log-cap /src/oc-log-cap.c \
-    && gcc -O2 -Wall -Wextra -o /out-oc-game-watch /src/oc-game-watch.c
+    && gcc -O2 -Wall -Wextra -o /out-oc-game-watch /src/oc-game-watch.c \
+    && wayland-scanner client-header /src/virtual-keyboard-unstable-v1.xml /src/virtual-keyboard-unstable-v1-client-protocol.h \
+    && wayland-scanner private-code /src/virtual-keyboard-unstable-v1.xml /src/virtual-keyboard-private.c \
+    && gcc -O2 -Wall -Wextra -o /out-oc-vkbd-hold /src/vkbd-hold.c /src/virtual-keyboard-private.c \
+        $(pkg-config --cflags --libs wayland-client)
+
+# Page build stage: pinned dependencies from the committed lockfile only.
+FROM docker.io/library/node:24-bookworm-slim AS page
+WORKDIR /page
+COPY launcher/page/package.json launcher/page/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+COPY launcher/page/ ./
+RUN npm run build
+
+# Launcher program build stage: same Arch base as the slot so WebKitGTK links
+# against identical library versions; Cargo.lock is used with --locked.
+FROM docker.io/library/archlinux:latest AS shell-builder
+RUN pacman -Sy --noconfirm --needed rust gcc pkgconf webkit2gtk-4.1 gtk3 wayland && pacman -Scc --noconfirm
+# oc-launcher inherits version/edition from the repo workspace; give the
+# build stage a workspace root that only lists it (no other crate needed).
+COPY Cargo.toml /src/Cargo.toml
+RUN sed -i 's#^members = .*#members = ["crates/oc-launcher"]#' /src/Cargo.toml
+COPY crates/oc-launcher /src/crates/oc-launcher
+COPY launcher/shell /src/launcher/shell
+COPY --from=page /page/dist /src/launcher/page/dist
+WORKDIR /src/launcher/shell
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/src/launcher/shell/target \
+    cargo build --release --locked --bin open-console-launcher \
+    && cp /src/launcher/shell/target/release/open-console-launcher /out-open-console-launcher \
+    && ! ldd /out-open-console-launcher | grep 'not found'
 
 FROM docker.io/library/archlinux:latest
 
@@ -30,7 +64,7 @@ RUN printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.c
         pipewire wireplumber pipewire-pulse dbus \
         procps-ng iproute2 openssl-3 util-linux findutils gawk \
         steam lib32-libglvnd lib32-vulkan-icd-loader lib32-pipewire \
-        ttf-dejavu xorg-xwayland \
+        ttf-dejavu xorg-xwayland webkit2gtk-4.1 tzdata \
     && curl -fsSL -o /tmp/sunshine.pkg.tar.zst "$SUNSHINE_PKG" \
     && pacman -U --noconfirm /tmp/sunshine.pkg.tar.zst \
     && rm /tmp/sunshine.pkg.tar.zst \
@@ -55,33 +89,38 @@ RUN useradd -m -u 1000 -G input,video,audio player \
     && sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen \
     && locale-gen
 
-COPY --from=build /out-oc-devtag.so /usr/local/lib/oc-devtag.so
-COPY --from=build /out-oc-reaper /usr/local/bin/oc-reaper
-COPY --from=build /out-oc-socket-bind /usr/local/lib/oc-profile/oc-socket-bind
-COPY --from=build /out-oc-pid /usr/local/lib/oc-profile/oc-pid
-COPY --from=build /out-oc-log-cap /usr/local/lib/oc-log-cap
-COPY --from=build /out-oc-game-watch /usr/local/bin/oc-game-watch
-COPY root-entrypoint.sh /usr/local/bin/oc-slot-root
-COPY session.sh /usr/local/bin/oc-slot-session
-COPY input-broker.sh /usr/local/bin/oc-input-broker
-COPY oc-profile /usr/local/bin/oc-profile
-COPY setup-a.sh /usr/local/lib/oc-profile/setup-a.sh
-COPY tool-dirs.sh /usr/local/lib/oc-profile/tool-dirs.sh
-COPY profile-session.sh /usr/local/bin/oc-profile-session
-COPY launch.sh /usr/local/lib/oc-profile/launch.sh
-COPY close-game.sh /usr/local/lib/oc-profile/close-game.sh
-COPY stop.sh /usr/local/lib/oc-profile/stop.sh
-COPY oc-supervise.sh /usr/local/lib/oc-supervise.sh
-COPY oc-log-cap.sh /usr/local/lib/oc-log-cap.sh
+COPY --from=tools /out-oc-devtag.so /usr/local/lib/oc-devtag.so
+COPY --from=tools /out-oc-reaper /usr/local/bin/oc-reaper
+COPY --from=tools /out-oc-socket-bind /usr/local/lib/oc-profile/oc-socket-bind
+COPY --from=tools /out-oc-pid /usr/local/lib/oc-profile/oc-pid
+COPY --from=tools /out-oc-log-cap /usr/local/lib/oc-log-cap
+COPY --from=tools /out-oc-game-watch /usr/local/bin/oc-game-watch
+COPY --from=tools /out-oc-vkbd-hold /usr/local/bin/oc-vkbd-hold
+COPY --from=shell-builder --chmod=0755 /out-open-console-launcher /usr/local/bin/open-console-launcher
+COPY images/console/root-entrypoint.sh /usr/local/bin/oc-slot-root
+COPY images/console/session.sh /usr/local/bin/oc-slot-session
+COPY images/console/input-broker.sh /usr/local/bin/oc-input-broker
+COPY images/console/oc-profile /usr/local/bin/oc-profile
+COPY images/console/setup-a.sh /usr/local/lib/oc-profile/setup-a.sh
+COPY images/console/tool-dirs.sh /usr/local/lib/oc-profile/tool-dirs.sh
+COPY images/console/profile-session.sh /usr/local/bin/oc-profile-session
+COPY images/console/launch.sh /usr/local/lib/oc-profile/launch.sh
+COPY images/console/close-game.sh /usr/local/lib/oc-profile/close-game.sh
+COPY images/console/stop.sh /usr/local/lib/oc-profile/stop.sh
+COPY images/console/oc-supervise.sh /usr/local/lib/oc-supervise.sh
+COPY images/console/oc-log-cap.sh /usr/local/lib/oc-log-cap.sh
 RUN chmod 0755 /usr/local/bin/oc-slot-root /usr/local/bin/oc-slot-session \
         /usr/local/bin/oc-input-broker /usr/local/bin/oc-profile \
         /usr/local/lib/oc-profile/setup-a.sh /usr/local/lib/oc-profile/tool-dirs.sh \
         /usr/local/lib/oc-profile/oc-socket-bind /usr/local/lib/oc-profile/oc-pid \
         /usr/local/lib/oc-profile/launch.sh /usr/local/lib/oc-profile/close-game.sh \
         /usr/local/lib/oc-profile/stop.sh /usr/local/bin/oc-game-watch \
+        /usr/local/bin/oc-vkbd-hold /usr/local/bin/open-console-launcher \
         /usr/local/lib/oc-supervise.sh /usr/local/lib/oc-log-cap \
         /usr/local/lib/oc-log-cap.sh \
-        /usr/local/bin/oc-profile-session /usr/local/bin/oc-reaper
+        /usr/local/bin/oc-profile-session /usr/local/bin/oc-reaper \
+    && ! ldd /usr/local/bin/oc-vkbd-hold | grep 'not found' \
+    && ! ldd /usr/local/bin/open-console-launcher | grep 'not found'
 
 WORKDIR /
 ENTRYPOINT ["/usr/local/bin/oc-slot-root"]

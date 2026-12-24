@@ -75,6 +75,7 @@ fn fixture(env: &TestEnv) -> (RuntimeConfig, FakePodman, Console, Vec<Profile>) 
         logs_tail_lines: 20,
         container_name_prefix: "open-console-".to_string(),
         runtime_dir: env.temp.path().join("runtime").join("open-console"),
+        timezone: Some("Test/Zone".to_string()),
     };
     let console = Console {
         index: 1,
@@ -211,6 +212,8 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         "OC_SLOT_TAG=oc-console-1".into(),
         "-e".into(),
         "OC_SLOT_GID=2011".into(),
+        "-e".into(),
+        "TZ=Test/Zone".into(),
         "-v".into(),
         format!("{}:/var/lib/oc-slot", state.display()),
         "-v".into(),

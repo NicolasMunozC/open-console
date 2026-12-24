@@ -1,0 +1,9 @@
+# Build context is the repository root:
+#   podman build -t localhost/open-console:dev -f images/console/Containerfile .
+.git
+target
+**/target
+node_modules
+**/node_modules
+launcher/page/dist
+spikes/.state

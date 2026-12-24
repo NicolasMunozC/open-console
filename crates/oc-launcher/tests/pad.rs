@@ -485,3 +485,36 @@ fn randomized_grab_invariant_never_grabs_without_front_and_game() {
         }
     }
 }
+
+#[test]
+fn real_backend_accepts_a_fake_regular_event_file_as_test_pad() {
+    let dir = std::env::temp_dir().join(format!("oc-pad-fake-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("event90");
+    std::fs::File::create(&path).unwrap();
+    let mut hub = PadHub::real(dir.clone());
+    hub.set_front(true);
+    assert!(
+        connected_events(&hub.poll(0)).contains(&true),
+        "fake regular event file was not recognised as a pad"
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    use std::io::Write;
+    file.write_all(&key(BTN_A, 1)).unwrap();
+    file.flush().unwrap();
+    let events = hub.poll(30);
+    assert_eq!(inputs(&events), vec![InputEvent::Accept]);
+    // EOF on a regular file is not device disappearance; the pad stays open.
+    let quiet = hub.poll(60);
+    assert!(connected_events(&quiet).is_empty());
+    assert!(hub.is_connected());
+    // Grab on a fake file succeeds without exercising evdev ioctls.
+    hub.set_game_open(true);
+    hub.poll(90);
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&dir);
+}

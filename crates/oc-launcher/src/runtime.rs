@@ -119,6 +119,7 @@ pub struct Launcher {
     images: ImageLoader,
     stop_tx: watch::Sender<bool>,
     pad_stop: Arc<AtomicBool>,
+    window_shown: watch::Receiver<bool>,
     actor: Option<JoinHandle<()>>,
 }
 
@@ -158,6 +159,7 @@ impl Launcher {
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let (action_tx, action_rx) = mpsc::channel(64);
         let (stop_tx, stop_rx) = watch::channel(false);
+        let (show_tx, show_rx) = watch::channel(false);
         let (details_tx, details_rx) = mpsc::unbounded_channel();
 
         let window_enabled = config.window.enabled;
@@ -213,6 +215,7 @@ impl Launcher {
             pad_front,
             pad_game_open,
             pad_stop: pad_stop.clone(),
+            show_tx,
             pad_thread: Some(pad_thread),
             prefetched: HashSet::new(),
             tasks: JoinSet::new(),
@@ -227,6 +230,7 @@ impl Launcher {
             images,
             stop_tx,
             pad_stop,
+            window_shown: show_rx,
             actor: Some(actor_task),
         }
     }
@@ -245,6 +249,13 @@ impl Launcher {
 
     pub fn window_commands(&self) -> broadcast::Receiver<WindowCommand> {
         self.window_tx.subscribe()
+    }
+
+    /// Replay-safe view of whether the window policy asked to show the
+    /// launcher (set before `ShowLauncher` is broadcast, so a subscriber that
+    /// starts just after `spawn` cannot miss it).
+    pub fn window_shown(&self) -> watch::Receiver<bool> {
+        self.window_shown.clone()
     }
 
     pub fn action(&self, action: Action) -> bool {
@@ -294,6 +305,7 @@ struct Actor {
     pad_front: Arc<AtomicBool>,
     pad_game_open: Arc<AtomicBool>,
     pad_stop: Arc<AtomicBool>,
+    show_tx: watch::Sender<bool>,
     pad_thread: Option<std::thread::JoinHandle<()>>,
     prefetched: HashSet<String>,
     tasks: JoinSet<()>,
@@ -437,7 +449,9 @@ impl Actor {
                         wayland.activate(*id);
                     }
                 }
-                WindowCommand::ShowLauncher => {}
+                WindowCommand::ShowLauncher => {
+                    let _ = self.show_tx.send(true);
+                }
             }
             let _ = self.window_tx.send(command);
         }

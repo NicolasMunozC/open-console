@@ -5,6 +5,7 @@
 //! text; this module only names the facts and the closed error-code list.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const INTERFACE_VERSION: u8 = 1;
 
@@ -224,5 +225,35 @@ impl InputEvent {
             "menu" => Some(InputEvent::Menu),
             _ => None,
         }
+    }
+}
+
+/// Parse one page action as the Tauri host receives it (`launcher_send`):
+/// `arg` is omitted/`null` for actions without arguments. Unknown actions,
+/// wrong or oversized arguments return `None` so the host ignores them without
+/// touching launcher state.
+pub fn parse_page_action(action: &str, arg: Option<&Value>) -> Option<Action> {
+    const MAX_ARG_BYTES: usize = 4096;
+    fn text_arg(arg: Option<&Value>, max: usize) -> Option<&str> {
+        let value = arg?.as_str()?;
+        if value.is_empty() || value.len() > max || value.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        Some(value)
+    }
+    match action {
+        "pick_profile" => Some(Action::PickProfile {
+            id: text_arg(arg, crate::wire::MAX_ID_BYTES + 32)?.to_string(),
+        }),
+        "launch" => Some(Action::Launch {
+            key: text_arg(arg, MAX_ARG_BYTES)?.to_string(),
+        }),
+        "leave_profile" => Some(Action::LeaveProfile),
+        "cancel_opening" => Some(Action::CancelOpening),
+        "resume_game" => Some(Action::ResumeGame),
+        "close_game" => Some(Action::CloseGame),
+        "retry" => Some(Action::Retry),
+        "dismiss_error" => Some(Action::DismissError),
+        _ => None,
     }
 }

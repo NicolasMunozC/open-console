@@ -64,9 +64,13 @@ stop_pid() {
 
 labwc_pid=""
 sunshine_pid=""
+vkbd_sup=""
+launcher_sup=""
 on_stop() {
     trap - TERM INT
     log "stop requested"
+    stop_pid "$launcher_sup"
+    stop_pid "$vkbd_sup"
     stop_pid "$sunshine_pid"
     stop_pid "$labwc_pid"
     exit 0
@@ -74,6 +78,8 @@ on_stop() {
 end_error() { # message status
     local msg=$1 rc=$2
     log "$msg"
+    stop_pid "$launcher_sup"
+    stop_pid "$vkbd_sup"
     stop_pid "$sunshine_pid"
     stop_pid "$labwc_pid"
     exit "$rc"
@@ -116,6 +122,38 @@ done
 export WAYLAND_DISPLAY=wayland-0
 timeout 2 wlr-randr --output HEADLESS-1 --custom-mode "$SLOT_RES" \
     || log "wlr-randr failed; keeping default mode"
+require_labwc
+
+# T6d: headless labwc has no input devices, so wl_seat has no keyboard
+# capability and no client gets keyboard focus. Hold one virtual keyboard
+# device open (no key or pointer events) and supervise it with a short
+# backoff; a crash never ends the stream. Own process group via oc-supervise.
+"$SUPERVISE" --log "$LOGDIR/vkbd.log" --max-bytes "$LOG_MAX_BYTES" \
+    --initial-delay 0.3 --max-delay 5 --fifo-dir "$XDG_RUNTIME_DIR" -- \
+    /usr/local/bin/oc-vkbd-hold &
+vkbd_sup=$!
+for _ in $(seq 1 100); do
+    grep -q 'held virtual keyboard' "$LOGDIR/vkbd.log" 2>/dev/null && break
+    proc_alive "$vkbd_sup" || break
+    sleep 0.05
+done
+if grep -q 'held virtual keyboard' "$LOGDIR/vkbd.log" 2>/dev/null; then
+    log "virtual keyboard holder ready (supervisor pid $vkbd_sup)"
+else
+    log "virtual keyboard holder not ready yet (supervisor pid $vkbd_sup)"
+fi
+require_labwc
+
+# T6d: the launcher runs in the session (uid 1000, sees /run/oc-api, never a
+# profile HOME), supervised with a short backoff in its own process group.
+# A crash or crash loop leaves labwc/Sunshine/the profile/the game untouched;
+# logs are bounded by oc-log-cap through oc-supervise.
+export NO_AT_BRIDGE=1
+"$SUPERVISE" --log "$LOGDIR/launcher.log" --max-bytes "$LOG_MAX_BYTES" \
+    --initial-delay 0.3 --max-delay 5 --fifo-dir "$XDG_RUNTIME_DIR" -- \
+    /usr/local/bin/open-console-launcher &
+launcher_sup=$!
+log "launcher supervisor pid $launcher_sup"
 require_labwc
 
 wait_socket() { # path

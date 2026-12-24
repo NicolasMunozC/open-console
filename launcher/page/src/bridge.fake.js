@@ -483,11 +483,7 @@ export function createFakeBridge(options = {}) {
         return;
       }
       case 'cancel_opening': {
-        if (state.screen === 'opening_profile') {
-          clearTimer();
-          retryTarget = null;
-          setScreen('profiles', { profile: undefined, error: undefined });
-        } else if (state.screen === 'opening_game') {
+        if (state.screen === 'opening_game') {
           clearTimer();
           retryTarget = null;
           setScreen('games', { game: undefined, error: undefined });

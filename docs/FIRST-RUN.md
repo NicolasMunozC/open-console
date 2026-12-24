@@ -18,9 +18,11 @@ What this test proves (specs covered: **S1**, **S2** partially, **S6**, **S8**,
 - the real Steam library is **never written** by a console: it is mounted
   read-only into the console and the game files are read-only inside profiles.
 
-What this test does **not** cover yet: the in-console launcher (T6, so games are
-launched from the terminal here), the entry appearing in Moonlight (T8a is
-installed; T7 runs it on the TV), and the one-hour TV run (T7).
+What this test does **not** cover yet: the launcher's full interactive flow
+with a real pad and real Steam (T6e runs the on-screen pad and real games from
+the launcher), the entry appearing in Moonlight (T8a is installed; T7 runs it
+on the TV), and the one-hour TV run (T7). The launcher now starts in the
+session by itself and shows the profile picker.
 Nothing here writes to the real Steam library
 (`~/.local/share/Steam/steamapps`) and nothing runs the host's `steam`.
 
@@ -97,7 +99,7 @@ sudo groupdel oc-console-8
 ## b. Build the image and `ocd`, install the binary and the service
 
 ```sh
-podman build -t localhost/open-console:dev images/console
+podman build -t localhost/open-console:dev -f images/console/Containerfile .
 cargo build --release -p ocd
 install -Dm755 target/release/ocd ~/.local/bin/ocd
 install -Dm644 packaging/systemd/ocd.service ~/.config/systemd/user/ocd.service
@@ -407,7 +409,7 @@ If it fails, the message names the cause:
   → step a;
 - `host group 'oc-console-1' … cannot be mapped for user … through '/etc/subgid'`
   → check step a's `grep "^$USER:" /etc/subgid`;
-- `container image 'localhost/open-console:dev' not found; build it with: podman build -t localhost/open-console:dev images/console`
+- `container image 'localhost/open-console:dev' not found; build it with: podman build -t localhost/open-console:dev -f images/console/Containerfile .`
   → step b;
 - `console 1 cannot start: port … is busy on the host` → see step c;
 - `uhid device missing: '/dev/uhid'` → the host kernel has no `uhid` module;
@@ -448,11 +450,16 @@ Pair Moonlight (phone or other client on the same LAN):
 4. Moonlight now lists the host (`Open Console 1`) with the app
    `Open Console`.
 
-Connect to the app. Expected: a stream of the console session — an empty dark
-desktop for now, because the in-session launcher is T6. `Failed to create
-client: Daemon not running` in the Sunshine log (no Avahi inside the console)
-is expected and harmless: discovery is published by `ocd` on the host, not by
-Sunshine in the slot.
+Connect to the app. Expected: the Open Console launcher in the stream, full
+screen on the profile picker (the session launcher is T6d; profiles come from
+the slot API, in-use profiles are locked with their console name; the clock
+shows the PC's local time because `ocd` passes the host timezone name as `TZ`). With a real
+pad the launcher navigates with D-pad/stick, A accepts, B goes back, LB/RB
+move by page, and SELECT+START raises the game menu over a running game; in
+this step the terminal commands below still pick and launch so the profile
+flow is proven step by step. `Failed to create client: Daemon not running` in
+the Sunshine log (no Avahi inside the console) is expected and harmless:
+discovery is published by `ocd` on the host, not by Sunshine in the slot.
 
 Keep the stream connected for the next step.
 

@@ -673,6 +673,11 @@ fn eviocgbit(ev: u16, len: usize) -> u64 {
 
 struct RealDevice {
     fd: libc::c_int,
+    /// Test stand-in: a regular `/dev/input/event*` file appended by the
+    /// container test (real evdev nodes are character devices checked with
+    /// ioctls). Their EOF means "no more bytes yet", not device removal, and
+    /// EVIOCGRAB cannot be exercised.
+    fake: bool,
 }
 
 impl Drop for RealDevice {
@@ -742,9 +747,18 @@ impl PadBackend for RealBackend {
             });
         }
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-        let is_char = unsafe { libc::fstat(fd, stat.as_mut_ptr()) == 0 }
-            && unsafe { stat.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFCHR;
-        if !is_char {
+        let have_stat = unsafe { libc::fstat(fd, stat.as_mut_ptr()) == 0 };
+        let mode = if have_stat {
+            unsafe { stat.assume_init() }.st_mode & libc::S_IFMT
+        } else {
+            0
+        };
+        if have_stat && mode == libc::S_IFREG {
+            self.devices
+                .insert(path.to_path_buf(), RealDevice { fd, fake: true });
+            return Ok(());
+        }
+        if !have_stat || mode != libc::S_IFCHR {
             unsafe { libc::close(fd) };
             return Err(OpenError::NotAPad);
         }
@@ -768,7 +782,8 @@ impl PadBackend for RealBackend {
             unsafe { libc::close(fd) };
             return Err(OpenError::NotAPad);
         }
-        self.devices.insert(path.to_path_buf(), RealDevice { fd });
+        self.devices
+            .insert(path.to_path_buf(), RealDevice { fd, fake: false });
         Ok(())
     }
 
@@ -782,7 +797,11 @@ impl PadBackend for RealBackend {
             return Ok(buf[..n as usize].to_vec());
         }
         if n == 0 {
-            return Err(ReadError::Gone);
+            return Err(if device.fake {
+                ReadError::WouldBlock
+            } else {
+                ReadError::Gone
+            });
         }
         let err = std::io::Error::last_os_error();
         Err(match err.raw_os_error() {
@@ -797,6 +816,9 @@ impl PadBackend for RealBackend {
         let Some(device) = self.devices.get(path) else {
             return Err(GrabError::Io);
         };
+        if device.fake {
+            return Ok(());
+        }
         let arg: usize = if grab { 1 } else { 0 };
         let rc = unsafe { libc::ioctl(device.fd, eviocgrab() as _, arg) };
         if rc < 0 {

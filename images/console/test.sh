@@ -10,6 +10,7 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 PRODUCT_IMAGE=${OC_CONSOLE_IMAGE:-localhost/open-console:dev}
 PREFIX="oc-test-$$-${RANDOM}"
 TEST_IMAGE="localhost/open-console-test:${PREFIX}"
+E2E_IMAGE="localhost/open-console-e2e-test:${PREFIX}"
 TMP=$(mktemp -d)
 CONTAINERS=()
 EXTRA_PIDS=()
@@ -27,6 +28,7 @@ cleanup() {
         done
     fi
     [ -n "${TEST_IMAGE:-}" ] && podman rmi -f "$TEST_IMAGE" >/dev/null 2>&1 || true
+    [ -n "${E2E_IMAGE:-}" ] && podman rmi -f "$E2E_IMAGE" >/dev/null 2>&1 || true
     if [ -n "${TMP:-}" ]; then
         # Overlay work dirs are created by container root and are owned by a
         # host subuid; unshare the removal in the same user namespace.
@@ -507,7 +509,7 @@ LIB_BEFORE=$(lib_snapshot "$LIB")
 # --- image ----------------------------------------------------------------
 # Always rebuild the product image so tests never run stale product code.
 OLD_PRODUCT_ID=$(podman image inspect -f '{{.Id}}' "$PRODUCT_IMAGE" 2>/dev/null || true)
-podman build -t "$PRODUCT_IMAGE" "$DIR" >/dev/null
+podman build -t "$PRODUCT_IMAGE" -f "$DIR/Containerfile" "$DIR/../.." >/dev/null
 NEW_PRODUCT_ID=$(podman image inspect -f '{{.Id}}' "$PRODUCT_IMAGE" 2>/dev/null || true)
 if [ -n "$OLD_PRODUCT_ID" ] && [ "$OLD_PRODUCT_ID" != "$NEW_PRODUCT_ID" ]; then
     if [ -z "$(podman image inspect -f '{{if .RepoTags}}{{.RepoTags}}{{end}}' "$OLD_PRODUCT_ID" 2>/dev/null || true)" ]; then
@@ -2227,5 +2229,540 @@ wait_real_stopped "$C1" || fail "console did not stop on INT"
 int_rc=$(podman inspect -f '{{.State.ExitCode}}' "$C1")
 assert_eq "$int_rc" "0" "requested INT stop must exit 0"
 pass "requested INT stop exits 0"
+
+# --- T6d: launcher Tauri program in the real product session -------------
+# Real product session (labwc, Xwayland, Sunshine, WebKitGTK launcher, held
+# virtual keyboard, profile helper) with a fake slot API on /run/oc-api, a
+# fake regular pad event file and synthetic game windows in the profile
+# namespace. No GPU, Steam or Moonlight. Screenshots are left in
+# /tmp/oc-slot-shots/.
+E2E_API_DIR="$TMP/e2e-api"
+E2E_CTL="$TMP/e2e-ctl.sock"
+E2E_PROFILES="$TMP/e2e-profiles"
+E2E_LIB="$TMP/e2e-library"
+E2E_STATE="$TMP/e2e-state"
+SHOTS="/tmp/oc-slot-shots"
+mkdir -p "$E2E_API_DIR" "$E2E_LIB/steamapps/common" "$E2E_STATE" "$SHOTS"
+chmod 0755 "$E2E_API_DIR"
+for p in a b; do
+    mkdir -p "$E2E_PROFILES/$p/home" "$E2E_PROFILES/$p/lib-upper" "$E2E_PROFILES/$p/lib-work"
+    printf 'profile %s\n' "$p" > "$E2E_PROFILES/$p/home/IDENTITY"
+    : > "$E2E_PROFILES/$p/.steamapps-v2"
+done
+
+api_ctl() { # ctl-socket json
+    python3 - "$1" "$2" <<'PYX'
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.sendall((sys.argv[2] + "\n").encode())
+data = b""
+s.settimeout(10)
+while not data.endswith(b"\n"):
+    c = s.recv(65536)
+    if not c:
+        break
+    data += c
+print(data.decode().strip())
+PYX
+}
+api_set() { # key json-value
+    local out
+    out=$(api_ctl "$E2E_CTL" "{\"cmd\":\"set\",\"key\":\"$1\",\"value\":$2}")
+    assert_grep "$out" '"ok": true' "fake API set $1 failed: $out"
+}
+pad_reset() { # container path
+    podman exec -u0 "$1" sh -c "mkdir -p /dev/input; rm -f '$2'; : > '$2'; chmod 0666 '$2'"
+}
+pad_send() { # container path type code value
+    podman exec -u0 "$1" python3 -c 'import struct,sys,time
+p,t,c,v=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4])
+n=time.time(); s=int(n); u=int((n-s)*1e6)
+open(p,"ab",buffering=0).write(struct.pack("<qqHHi",s,u,t,c,v))' "$2" "$3" "$4" "$5"
+}
+pad_key() { # container path code
+    pad_send "$1" "$2" 1 "$3" 1
+    sleep 0.06
+    pad_send "$1" "$2" 1 "$3" 0
+}
+pad_hat() { # container path code value
+    pad_send "$1" "$2" 3 "$3" "$4"
+    sleep 0.06
+    pad_send "$1" "$2" 3 "$3" 0
+}
+pad_chord() { # container path: SELECT(314)+START(315)
+    pad_send "$1" "$2" 1 314 1
+    sleep 0.05
+    pad_send "$1" "$2" 1 315 1
+    sleep 0.08
+    pad_send "$1" "$2" 1 315 0
+    pad_send "$1" "$2" 1 314 0
+}
+session_run() { # container args...
+    local c=$1; shift
+    podman exec -u 0 "$c" nsenter --mount=/run/oc-ctl/session.mnt \
+        --pid=/run/oc-ctl/session.pidns -- \
+        setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all \
+        --bounding-set=-all --no-new-privs -- \
+        env XDG_RUNTIME_DIR=/run/oc-session/run WAYLAND_DISPLAY=wayland-0 \
+        HOME=/var/lib/oc-slot "$@"
+}
+launcher_pid() {
+    session_run "$1" sh -c 'pgrep -f "^/usr/local/bin/open-console-launcher$" | head -n1' | tr -d '\r\n'
+}
+launcher_log() { printf '%s' "$E2E_STATE/session/logs/launcher.log"; }
+wait_log_count() { # file regex min ticks
+    local f=$1 pat=$2 min=$3 ticks=${4:-150} i n
+    for i in $(seq 1 "$ticks"); do
+        if [ -f "$f" ]; then
+            n=$(grep -cE -- "$pat" "$f" 2>/dev/null || true)
+            [ "$n" -ge "$min" ] && return 0
+        fi
+        sleep 0.1
+    done
+    [ -f "$f" ] && tail -80 "$f" >&2 || true
+    fail "launcher log did not reach $min matches of /$pat/"
+}
+last_state() { grep -E 'state: screen=' "$(launcher_log)" 2>/dev/null | tail -n 1 || true; }
+wait_state() { # regex ticks
+    local pat=$1 ticks=${2:-150} i
+    for i in $(seq 1 "$ticks"); do
+        if printf '%s\n' "$(last_state)" | grep -qE -- "$pat"; then return 0; fi
+        sleep 0.1
+    done
+    fail "launcher state did not match /$pat/ (last: $(last_state)); log tail: $(tail -20 "$(launcher_log)" | tr '\n' ' | ')"
+}
+last_focus() { grep -E 'window: focused=' "$(launcher_log)" 2>/dev/null | tail -n 1 || true; }
+wait_focus() { # true|false ticks
+    local want=$1 ticks=${2:-80} i
+    for i in $(seq 1 "$ticks"); do
+        if printf '%s\n' "$(last_focus)" | grep -qE "focused=$want label=main"; then return 0; fi
+        sleep 0.1
+    done
+    fail "launcher focus never became $want (last: $(last_focus))"
+}
+wait_launcher_new() { # old-pid old-ready-count ticks
+    local old=$1 old_count=$2 ticks=${3:-150} i p
+    for i in $(seq 1 "$ticks"); do
+        p=$(launcher_pid "$E2E_C")
+        if [ -n "$p" ] && [ "$p" != "$old" ]; then
+            if [ "$(grep -c 'page: ready' "$(launcher_log)" 2>/dev/null || true)" -ge $((old_count + 1)) ]; then
+                return 0
+            fi
+        fi
+        sleep 0.1
+    done
+    tail -40 "$(launcher_log)" >&2 || true
+    fail "launcher did not restart cleanly (old pid $old)"
+}
+set_mode() { session_run "$E2E_C" wlr-randr --output HEADLESS-1 --custom-mode "$1" >/dev/null; }
+shot_one() { # name width height
+    local name=$1 w=$2 h=$3
+    local out="$SHOTS/$name.png"
+    session_run "$E2E_C" grim - > "$out" || fail "grim failed for $name"
+    python3 - "$out" "$w" "$h" <<'PYX' || fail "screenshot $name has wrong dimensions"
+import struct, sys
+data = open(sys.argv[1], "rb").read(32)
+assert data[:8] == b"\x89PNG\r\n\x1a\n"
+w, h = struct.unpack(">II", data[16:24])
+assert (w, h) == (int(sys.argv[2]), int(sys.argv[3])), (w, h)
+PYX
+}
+shot_pair() { # base-name
+    local name=$1
+    shot_one "$name-1920x1080" 1920 1080
+    set_mode 1280x720
+    sleep 0.8
+    shot_one "$name-1280x720" 1280 720
+    set_mode 1920x1080
+    sleep 0.8
+}
+spawn_testwin() { # container profile title app-id role
+    local c=$1 prof=$2 title=$3 appid=$4 role=$5 i
+    podman exec -d -u 0 "$c" sh -c "exec nsenter --mount=/run/oc-ctl/profile.mnt --pid=/run/oc-ctl/profile.pidns -- setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- env -i HOME=/home/player USER=player LOGNAME=player PATH=/usr/local/bin:/usr/bin:/bin LANG=en_US.UTF-8 DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/tmp/xdg-player OC_PROFILE=$prof /usr/local/bin/oc-testwin --title '$title' --app-id '$appid' --log /home/player/$role.log" >/dev/null
+    for i in $(seq 1 80); do
+        [ -f "$E2E_PROFILES/$prof/home/$role.log" ] \
+            && grep -q 'event=shown' "$E2E_PROFILES/$prof/home/$role.log" 2>/dev/null && return 0
+        sleep 0.1
+    done
+    fail "synthetic game window $title did not appear"
+}
+kill_testwin() { # container signal
+    podman exec -u0 "$1" sh -c "pkill -$2 -f '^/usr/local/bin/oc-testwin ' || true" >/dev/null 2>&1 || true
+}
+
+pass "T6d: launcher E2E fixture ready (fakes only, no GPU/Steam/Moonlight)"
+
+python3 "$DIR/test/fake-slot-api.py" --api-dir "$E2E_API_DIR" --control "$E2E_CTL" \
+    >"$TMP/e2e-api.log" 2>&1 &
+E2E_API_PID=$!
+EXTRA_PIDS+=("$E2E_API_PID")
+for _ in $(seq 1 80); do [ -S "$E2E_API_DIR/ocd.sock" ] && [ -S "$E2E_CTL" ] && break; sleep 0.05; done
+[ -S "$E2E_API_DIR/ocd.sock" ] || fail "fake slot API did not create its socket"
+podman build -q -t "$E2E_IMAGE" -f "$DIR/test/E2E.Containerfile" "$DIR" >/dev/null
+
+E2E_C="${PREFIX}-e2e"
+CONTAINERS+=("$E2E_C")
+E2E_LOG="$E2E_STATE/session/logs/launcher.log"
+T_START=$(date +%s%3N)
+podman run -d --name "$E2E_C" \
+    --userns=keep-id --user 0 --security-opt no-new-privileges \
+    --cap-add SYS_ADMIN --init --network=none \
+    -e OC_CONSOLE=7 -e OC_PORT=29589 -e OC_NAME="Sala de prueba" \
+    -e OC_SLOT_TAG=oc-console-7 -e OC_SLOT_GID=2017 -e WLR_RENDERER=pixman \
+    -e TZ=Etc/GMT+5 \
+    -v "$E2E_STATE:/var/lib/oc-slot" \
+    -v "$E2E_PROFILES:/run/oc-profiles" \
+    -v "$E2E_LIB/steamapps:/run/oc-library:ro" \
+    -v "$HOSTDEV:/run/oc-host-dev:ro" \
+    -v "$E2E_API_DIR:/run/oc-api:ro" \
+    "$E2E_IMAGE" >/dev/null
+for _ in $(seq 1 600); do
+    if [ -f "$E2E_LOG" ] && grep -q 'window: show fullscreen' "$E2E_LOG" 2>/dev/null \
+        && grep -q 'page: ready' "$E2E_LOG" 2>/dev/null; then break; fi
+    sleep 0.02
+done
+T_FIRST=$(date +%s%3N)
+FIRST_FRAME_MS=$((T_FIRST - T_START))
+wait_session "$E2E_C"
+sleep 0.5
+wait_log_count "$E2E_LOG" 'window: app_id=open-console-launcher' 1 60
+wait_log_count "$E2E_LOG" 'window: focused=true label=main' 1 60
+wait_state 'screen=profiles connection=ok profile=- game=-' 60
+assert_not_grep "$(cat "$E2E_LOG")" 'input:' "launcher received input before any pad event"
+assert_eq "$(session_run "$E2E_C" sh -c "wlr-randr --output HEADLESS-1 | grep -o '1920x1080' | head -n1" | tr -d '\r\n')" "1920x1080" "session output is not 1920x1080"
+assert_grep "$(cat "$E2E_LOG")" 'TZ=Some\("Etc/GMT\+5"\)' "launcher did not receive the container TZ"
+assert_eq "$(session_run "$E2E_C" sh -c 'date +%z' | tr -d '\r\n')" "-0500" "slot did not use the passed local timezone"
+pass "T6d launcher appeared by itself with keyboard focus and no input (container start -> first frame ${FIRST_FRAME_MS} ms, page ready); slot TZ passed through (Etc/GMT+5 -> -0500)"
+
+# Pad device exists (no events yet), profiles list comes from the fake API.
+pad_reset "$E2E_C" /dev/input/event90
+wait_state 'screen=profiles connection=ok profile=- game=- pad=true' 60
+shot_pair profiles
+pass "T6d profiles screen rendered at 1920x1080 and 1280x720 from the API profile list"
+
+# Pick profile a with a slow pick: the page must not offer cancel while a
+# profile opens; back/accept do nothing until the profile finishes.
+api_set pick_delay 3
+pad_key "$E2E_C" /dev/input/event90 304
+wait_state 'screen=opening_profile connection=ok' 60
+pad_key "$E2E_C" /dev/input/event90 305
+sleep 0.4
+wait_state 'screen=opening_profile connection=ok' 5
+assert_not_grep "$(cat "$E2E_LOG")" 'page: action CancelOpening' "page offered cancel while profile opens"
+wait_state 'screen=games connection=ok profile=a game=-' 120
+api_set pick_delay 0
+
+# Real profile namespace for the synthetic game window and isolation checks.
+run_ok "$E2E_C" oc-profile pick a
+parse_status "$E2E_C"
+assert_eq "$S_PROFILE" "a" "real profile a not active"
+assert_eq "$S_RUNNING" "true" "real profile a not running"
+LPID=$(launcher_pid "$E2E_C")
+[ -n "$LPID" ] || fail "launcher pid not found in session namespace"
+prof_check=$(podman exec -u0 "$E2E_C" sh -c '
+    nsenter --mount=/run/oc-ctl/profile.mnt --pid=/run/oc-ctl/profile.pidns -- \
+        setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all \
+        --bounding-set=-all --no-new-privs -- sh -c "
+            echo api=\$(ls -A /run/oc-api 2>/dev/null | tr \"\n\" \" \")
+            if test -e /proc/$1; then echo visible=yes; else echo visible=no; fi
+            found=no
+            for p in /proc/[0-9]*; do
+                cmd=\$(tr \"\\0\" \" \" < \"\$p/cmdline\" 2>/dev/null || true)
+                case \"\$cmd\" in /usr/local/bin/open-console-launcher*) found=yes ;; esac
+            done
+            echo cmdline=\$found
+            if test -e /var/lib/oc-slot/session/logs/launcher.log; then echo home=yes; else echo home=no; fi
+        " sh "$1"' sh "$LPID")
+assert_grep "$prof_check" '^api=$' "profile sees /run/oc-api"
+assert_grep "$prof_check" '^visible=no$' "launcher pid visible in profile PID namespace"
+assert_grep "$prof_check" '^cmdline=no$' "launcher process visible to profile"
+assert_grep "$prof_check" '^home=no$' "launcher/session HOME visible to profile"
+pass "T6d launcher isolation: session uid 1000 sees /run/oc-api; profile PID/mount namespaces hide launcher pid, /run/oc-api and session HOME (profiles share X11/Wayland/network by accepted design)"
+
+# Games list, details and image protocol (200s and a 404 for a missing image).
+wait_log_count "$E2E_LOG" 'image: ok url=oc-image://.*cover' 1 80
+wait_log_count "$E2E_LOG" 'image: 404 url=oc-image://.*/cover reason=not_found' 1 40
+REQS=$(api_ctl "$E2E_CTL" '{"cmd":"requests"}')
+assert_grep "$REQS" '"path": "/games"' "launcher did not fetch /games"
+wait_state 'screen=games connection=ok profile=a game=- pad=true' 20
+shot_pair games
+pass "T6d games screen and image scheme (oc-image 200 + missing image 404, never a path) at both sizes"
+
+# Launch and cancel while the game is opening.
+api_set running_delay 20
+pad_key "$E2E_C" /dev/input/event90 304
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 60
+shot_pair opening
+pad_key "$E2E_C" /dev/input/event90 305
+wait_log_count "$E2E_LOG" 'page: action CancelOpening' 1 40
+wait_state 'screen=games connection=ok profile=a game=-' 120
+REQS=$(api_ctl "$E2E_CTL" '{"cmd":"requests"}')
+assert_grep "$REQS" '"path": "/session/close-game"' "cancel_opening did not ask to close the opening game"
+api_set running_delay 1
+api_set close_delay 1
+pass "T6d opening screen at both sizes; cancelling an opening game uses cancel_opening/close-game and returns to games"
+
+# Launch a game; its window comes to the front; the launcher ignores input
+# while the game is in front; SELECT+START raises the menu.
+pad_key "$E2E_C" /dev/input/event90 304
+wait_state 'screen=playing connection=ok profile=a game=running' 100
+spawn_testwin "$E2E_C" a "Sendero de Faroles" steam_app_100 game-main
+wait_focus false 50
+assert_grep "$(cat "$E2E_PROFILES/a/home/game-main.log")" 'event=shown title=Sendero de Faroles app_id=steam_app_100' "game window did not show"
+IN_BEFORE=$(grep -c 'input:' "$E2E_LOG" || true)
+ACT_BEFORE=$(grep -c 'page: action' "$E2E_LOG" || true)
+STATE_BEFORE=$(last_state)
+pad_key "$E2E_C" /dev/input/event90 304
+pad_hat "$E2E_C" /dev/input/event90 16 1
+sleep 0.5
+assert_eq "$(grep -c 'input:' "$E2E_LOG" || true)" "$IN_BEFORE" "pad input reached the launcher while a game was in front"
+assert_eq "$(grep -c 'page: action' "$E2E_LOG" || true)" "$ACT_BEFORE" "launcher took an action while a game was in front"
+assert_eq "$(last_state)" "$STATE_BEFORE" "launcher state changed from pad input over a game"
+assert_grep "$(last_focus)" 'focused=false label=main' "game did not keep focus"
+measure=$(session_run "$E2E_C" python3 -c 'import os,time
+def procs():
+    out=[]
+    for p in os.listdir("/proc"):
+        if not p.isdigit(): continue
+        try:
+            cmd=open(f"/proc/{p}/cmdline","rb").read().decode("utf-8","replace")
+            if "open-console-launcher" not in cmd and "WebKit" not in cmd: continue
+            st=open(f"/proc/{p}/stat").read().rsplit(")",1)[1].split()
+            rss=int(open(f"/proc/{p}/statm").read().split()[1])*os.sysconf("SC_PAGE_SIZE")
+            out.append((p,rss,int(st[11])+int(st[12])))
+        except OSError: pass
+    return out
+a=procs(); t0=time.time(); time.sleep(4); b=procs(); t1=time.time()
+rss=sum(x[1] for x in b); ticks=sum(x[2] for x in b)-sum(x[2] for x in a)
+hz=os.sysconf("SC_CLK_TCK")
+print(f"launcher_memory_rss_kb={rss//1024} launcher_cpu_percent={100.0*ticks/(hz*(t1-t0)):.2f}")')
+assert_grep "$measure" 'launcher_memory_rss_kb=[0-9]+' "missing launcher memory measurement"
+MEM_KB=$(printf '%s\n' "$measure" | sed -n 's/.*launcher_memory_rss_kb=\([0-9]*\).*/\1/p')
+CPU_PCT=$(printf '%s\n' "$measure" | sed -n 's/.*launcher_cpu_percent=\([0-9.]*\).*/\1/p')
+python3 - "$CPU_PCT" <<'PYX' || fail "launcher CPU while a game is in front is not close to zero ($CPU_PCT%)"
+import sys
+assert float(sys.argv[1]) < 5.0, sys.argv[1]
+PYX
+pass "T6d game window came to front; no pad input reached launcher over game; memory ${MEM_KB} kB RSS, CPU ${CPU_PCT}% while game front"
+
+pad_chord "$E2E_C" /dev/input/event90
+wait_state 'screen=menu connection=ok profile=a game=running' 60
+wait_focus true 40
+shot_pair menu
+# Pad menu input reaches the page (which ignores it) while the logic toggles.
+IN_BEFORE=$(grep -c 'input: menu' "$E2E_LOG" || true)
+ACT_BEFORE=$(grep -c 'page: action' "$E2E_LOG" || true)
+pad_chord "$E2E_C" /dev/input/event90
+wait_log_count "$E2E_LOG" 'input: menu' $((IN_BEFORE + 1)) 40
+wait_state 'screen=playing connection=ok profile=a game=running' 40
+wait_focus false 40
+assert_eq "$(grep -c 'page: action' "$E2E_LOG" || true)" "$ACT_BEFORE" "page acted on the pad menu input"
+pad_chord "$E2E_C" /dev/input/event90
+wait_state 'screen=menu connection=ok profile=a game=running' 40
+wait_focus true 40
+pass "T6d SELECT+START raises the menu over the game and toggles back; pad menu input is ignored by the page and handled by logic; menu screen captured at both sizes"
+
+# Close the game from the menu confirmation; launcher returns to games.
+pad_hat "$E2E_C" /dev/input/event90 17 1
+pad_key "$E2E_C" /dev/input/event90 304
+sleep 0.3
+pad_hat "$E2E_C" /dev/input/event90 16 1
+pad_key "$E2E_C" /dev/input/event90 304
+wait_log_count "$E2E_LOG" 'page: action CloseGame' 1 40
+wait_state 'screen=games connection=ok profile=a game=-' 120
+wait_focus true 40
+kill_testwin "$E2E_C" TERM
+sleep 0.4
+assert_grep "$(cat "$E2E_PROFILES/a/home/game-main.log")" 'event=closing' "test game did not close on menu close"
+pass "T6d closing the game from the menu returns to games over leftover windows"
+
+# Game ends normally; game crashes; both return focus to the launcher.
+pad_hat "$E2E_C" /dev/input/event90 16 1
+pad_key "$E2E_C" /dev/input/event90 304
+wait_state 'screen=playing connection=ok profile=a game=running' 100
+spawn_testwin "$E2E_C" a "Islas de Papel" steam_app_200 game-end
+wait_focus false 50
+kill_testwin "$E2E_C" TERM
+sleep 0.4
+assert_grep "$(cat "$E2E_PROFILES/a/home/game-end.log")" 'event=closing' "normal game end did not close window"
+api_ctl "$E2E_CTL" '{"cmd":"end_game","reason":"exited"}' >/dev/null
+wait_state 'screen=games connection=ok profile=a game=-' 80
+wait_focus true 40
+pass "T6d normal game end returns launcher to the front and games screen"
+
+pad_hat "$E2E_C" /dev/input/event90 16 1
+pad_key "$E2E_C" /dev/input/event90 304
+wait_state 'screen=playing connection=ok profile=a game=running' 100
+spawn_testwin "$E2E_C" a "Carrera Nocturna" steam_app_300 game-crash
+wait_focus false 50
+kill_testwin "$E2E_C" KILL
+api_ctl "$E2E_CTL" '{"cmd":"end_game","reason":"exited"}' >/dev/null
+wait_state 'screen=games connection=ok profile=a game=-' 80
+wait_focus true 40
+pass "T6d crashed game returns launcher to the front and games screen"
+
+# Leave profile from games, then kill the launcher at each step: supervisor
+# restarts it with the right screen while the session and game continue.
+pad_key "$E2E_C" /dev/input/event90 305
+wait_state 'screen=profiles connection=ok profile=- game=-' 80
+wait_focus true 30
+SESS_PID=$(run_ok "$E2E_C" cat /run/oc-ctl/session.pid; printf '%s' "$LAST_OUT")
+
+# Kill at profiles.
+OLD=$(launcher_pid "$E2E_C")
+RDY=$(grep -c 'page: ready' "$E2E_LOG")
+SHOW=$(grep -c 'window: show fullscreen' "$E2E_LOG")
+pad_reset "$E2E_C" /dev/input/event90
+session_run "$E2E_C" sh -c "kill -9 $OLD"
+wait_launcher_new "$OLD" "$RDY"
+wait_state 'screen=profiles connection=ok profile=- game=- pad=true' 80
+wait_focus true 40
+wait_log_count "$E2E_LOG" 'window: show fullscreen' $((SHOW + 1)) 40
+assert_eq "$(run_ok "$E2E_C" cat /run/oc-ctl/session.pid; printf '%s' "$LAST_OUT")" "$SESS_PID" "session pid changed after launcher kill at profiles"
+pass "T6d launcher killed at profiles restarts focused on profiles (session pid stable)"
+
+# Kill while a profile opens (slow pick keeps going after the old client dies).
+api_set pick_delay 3
+pad_key "$E2E_C" /dev/input/event90 304
+wait_state 'screen=opening_profile connection=ok' 60
+OLD=$(launcher_pid "$E2E_C")
+RDY=$(grep -c 'page: ready' "$E2E_LOG")
+pad_reset "$E2E_C" /dev/input/event90
+session_run "$E2E_C" sh -c "kill -9 $OLD"
+wait_launcher_new "$OLD" "$RDY"
+wait_state 'screen=games connection=ok profile=a game=-' 120
+api_set pick_delay 0
+pass "T6d launcher killed while a profile opens recovers to games when the pick completes"
+
+# Kill at games.
+OLD=$(launcher_pid "$E2E_C")
+RDY=$(grep -c 'page: ready' "$E2E_LOG")
+SHOW=$(grep -c 'window: show fullscreen' "$E2E_LOG")
+pad_reset "$E2E_C" /dev/input/event90
+session_run "$E2E_C" sh -c "kill -9 $OLD"
+wait_launcher_new "$OLD" "$RDY"
+wait_state 'screen=games connection=ok profile=a game=- pad=true' 100
+wait_focus true 40
+wait_log_count "$E2E_LOG" 'window: show fullscreen' $((SHOW + 1)) 40
+pass "T6d launcher killed at games restarts focused on games"
+
+# Kill while the game is opening (no game window yet).
+api_set running_delay 15
+pad_key "$E2E_C" /dev/input/event90 304
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 60
+OLD=$(launcher_pid "$E2E_C")
+RDY=$(grep -c 'page: ready' "$E2E_LOG")
+SHOW=$(grep -c 'window: show fullscreen' "$E2E_LOG")
+pad_reset "$E2E_C" /dev/input/event90
+session_run "$E2E_C" sh -c "kill -9 $OLD"
+wait_launcher_new "$OLD" "$RDY"
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 80
+wait_focus true 40
+wait_log_count "$E2E_LOG" 'window: show fullscreen' $((SHOW + 1)) 40
+pass "T6d launcher killed while a game opens restarts on opening_game"
+
+# Game running with its window in front: kill launcher -> restart hidden,
+# game unaffected.
+api_ctl "$E2E_CTL" '{"cmd":"game_state","state":"running"}' >/dev/null
+wait_state 'screen=playing connection=ok profile=a game=running' 80
+spawn_testwin "$E2E_C" a "Sendero de Faroles" steam_app_100 game-main2
+wait_focus false 50
+GAME_BEFORE=$(cat "$E2E_PROFILES/a/home/game-main2.log")
+OLD=$(launcher_pid "$E2E_C")
+RDY=$(grep -c 'page: ready' "$E2E_LOG")
+SHOW=$(grep -c 'window: show fullscreen' "$E2E_LOG")
+HID_BEFORE=$(grep -c 'window: created hidden' "$E2E_LOG")
+pad_reset "$E2E_C" /dev/input/event90
+session_run "$E2E_C" sh -c "kill -9 $OLD"
+wait_launcher_new "$OLD" "$RDY"
+sleep 0.4
+wait_state 'screen=playing connection=ok profile=a game=running' 60
+wait_log_count "$E2E_LOG" 'window: created hidden' $((HID_BEFORE + 1)) 40
+assert_eq "$(grep -c 'window: show fullscreen' "$E2E_LOG")" "$SHOW" "launcher mapped itself on restart over a running game window"
+assert_eq "$(cat "$E2E_PROFILES/a/home/game-main2.log")" "$GAME_BEFORE" "game window log changed after launcher restart"
+assert_eq "$(run_ok "$E2E_C" cat /run/oc-ctl/session.pid; printf '%s' "$LAST_OUT")" "$SESS_PID" "session pid changed after launcher kill with game running"
+pass "T6d launcher killed with a game in front restarts hidden; game and session continue"
+
+# Bring the menu with the new launcher, kill it in menu, restart hidden and
+# verify the chord still works over the surviving game.
+pad_chord "$E2E_C" /dev/input/event90
+wait_state 'screen=menu connection=ok profile=a game=running' 60
+wait_focus true 40
+OLD=$(launcher_pid "$E2E_C")
+RDY=$(grep -c 'page: ready' "$E2E_LOG")
+SHOW=$(grep -c 'window: show fullscreen' "$E2E_LOG")
+pad_reset "$E2E_C" /dev/input/event90
+session_run "$E2E_C" sh -c "kill -9 $OLD"
+wait_launcher_new "$OLD" "$RDY"
+sleep 0.4
+wait_state 'screen=playing connection=ok profile=a game=running' 60
+assert_eq "$(grep -c 'window: show fullscreen' "$E2E_LOG")" "$SHOW" "launcher mapped itself on menu restart over the game"
+pad_chord "$E2E_C" /dev/input/event90
+wait_state 'screen=menu connection=ok profile=a game=running' 60
+wait_focus true 40
+pass "T6d launcher killed in menu restarts hidden over the game; chord raises menu again"
+
+# Change profile over a running game: close_game is sent before releasing.
+api_ctl "$E2E_CTL" '{"cmd":"requests","clear":true}' >/dev/null
+pad_hat "$E2E_C" /dev/input/event90 17 1
+pad_hat "$E2E_C" /dev/input/event90 17 1
+pad_key "$E2E_C" /dev/input/event90 304
+sleep 0.3
+pad_hat "$E2E_C" /dev/input/event90 16 1
+pad_key "$E2E_C" /dev/input/event90 304
+wait_log_count "$E2E_LOG" 'page: action LeaveProfile' 1 40
+wait_state 'screen=closing_game connection=ok profile=a game=closing' 60
+kill_testwin "$E2E_C" KILL
+wait_state 'screen=profiles connection=ok profile=- game=-' 120
+wait_focus true 40
+REQS=$(api_ctl "$E2E_CTL" '{"cmd":"requests"}')
+ORDER=$(printf '%s' "$REQS" | python3 -c 'import json,sys; r=json.loads(sys.stdin.read())["requests"]; paths=[x["path"] for x in r]; print(paths.index("/session/close-game") if "/session/close-game" in paths else -1, paths.index("/session/profile") if "/session/profile" in paths else -1)')
+read -r CI DI <<<"$ORDER"
+[ "$CI" -ge 0 ] && [ "$DI" -ge 0 ] && [ "$CI" -lt "$DI" ] || fail "changing profile over a running game did not close the game before releasing: $ORDER ($REQS)"
+pass "T6d changing profile over a running game closes the game first, then releases the profile"
+
+# Pick another profile and restart the API (ocd restart): the launcher
+# reconnects and rebuilds the games screen from the fresh snapshot.
+pad_hat "$E2E_C" /dev/input/event90 16 1
+pad_key "$E2E_C" /dev/input/event90 304
+wait_state 'screen=games connection=ok profile=b game=-' 80
+run_ok "$E2E_C" oc-profile pick b
+assert_eq "$(run_ok "$E2E_C" cat /run/oc-ctl/session.pid; printf '%s' "$LAST_OUT")" "$SESS_PID" "session pid changed when changing profile"
+REC_BEFORE=$(grep -c 'connection=reconnecting' "$E2E_LOG" || true)
+api_ctl "$E2E_CTL" '{"cmd":"restart"}' >/dev/null
+wait_log_count "$E2E_LOG" 'connection=reconnecting' $((REC_BEFORE + 1)) 60
+wait_state 'screen=games connection=ok profile=b game=-' 120
+pass "T6d changing profile and restarting ocd (slot socket recreated) reconnects to the right screen"
+
+# Error screen: API refuses the pick; page shows mapped text; dismiss returns.
+pad_key "$E2E_C" /dev/input/event90 305
+wait_state 'screen=profiles connection=ok profile=- game=-' 80
+api_ctl "$E2E_CTL" '{"cmd":"set","key":"fail_profile","value":{"id":"a","code":"profile_in_use"}}' >/dev/null
+for _ in 1 2 3 4 5; do pad_hat "$E2E_C" /dev/input/event90 16 -1; done
+pad_key "$E2E_C" /dev/input/event90 304
+wait_state 'screen=error connection=ok' 80
+shot_pair error
+pad_key "$E2E_C" /dev/input/event90 305
+wait_state 'screen=profiles connection=ok profile=- game=-' 80
+api_set fail_profile null
+pass "T6d API pick failure shows the error screen at both sizes and dismiss returns to profiles"
+
+# SIGTERM: launcher exits cleanly and releases the pad; supervisor restarts it.
+OLD=$(launcher_pid "$E2E_C")
+RDY=$(grep -c 'page: ready' "$E2E_LOG")
+pad_reset "$E2E_C" /dev/input/event90
+session_run "$E2E_C" sh -c "kill -TERM $OLD"
+for _ in $(seq 1 60); do grep -q 'shutdown: complete (pad released)' "$E2E_LOG" && break; sleep 0.1; done
+assert_grep "$(cat "$E2E_LOG")" 'shutdown: complete \(pad released\)' "SIGTERM did not shut the launcher down cleanly"
+wait_launcher_new "$OLD" "$RDY"
+wait_state 'screen=profiles connection=ok profile=- game=- pad=true' 80
+pass "T6d launcher exits cleanly on SIGTERM, releases the pad, and the supervisor restarts it"
+
+# Requested container stop with the real session+launcher exits 0 promptly.
+timeout 30 podman stop -t 10 "$E2E_C" >/dev/null || fail "requested stop of launcher container failed or timed out"
+assert_eq "$(podman inspect -f '{{.State.ExitCode}}' "$E2E_C")" "0" "launcher container stop must exit 0"
+pass "T6d stop of the real session with the launcher exits 0 (first frame ${FIRST_FRAME_MS} ms, ${MEM_KB} kB RSS, ${CPU_PCT}% CPU while game front)"
+
 
 printf '[test] all checks passed\n'

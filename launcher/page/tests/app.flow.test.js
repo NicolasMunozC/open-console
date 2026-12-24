@@ -244,10 +244,12 @@ describe('launcher page flow', () => {
       }),
     );
     expect(text(h.target)).toContain('Preparando el perfil de Alex');
-    expect(text(h.target)).toContain('Cancelar');
+    expect(text(h.target)).toContain('Puede tardar un poco la primera vez');
+    expect(text(h.target)).not.toMatch(/minuto/i);
+    expect(h.target.querySelector('[data-opening-cancel]')).toBeNull();
     await h.input('accept');
-    expect(bridge.actions).toEqual([{ action: 'cancel_opening' }]);
-    bridge.clearActions();
+    await h.input('back');
+    expect(bridge.actions).toEqual([]);
 
     await h.push(
       gamesState({
@@ -256,6 +258,7 @@ describe('launcher page flow', () => {
       }),
     );
     expect(text(h.target)).toContain('Abriendo LEGO Worlds');
+    expect(text(h.target)).not.toMatch(/minuto/i);
     await h.input('back');
     expect(bridge.actions).toEqual([{ action: 'cancel_opening' }]);
     bridge.clearActions();
@@ -321,6 +324,28 @@ describe('launcher page flow', () => {
       }),
     );
     expect(text(h.target)).toContain('Volver a los juegos');
+  });
+
+  it('ignores the pad menu input (the logic owns playing/menu) and confirms leaving a running game', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(
+      gamesState({
+        screen: 'menu',
+        game: { key: 'steam:1', name: 'LEGO Worlds', state: 'running' },
+      }),
+    );
+    await h.input('menu');
+    expect(bridge.actions).toEqual([]);
+    expect(h.target.querySelector('[data-screen]')?.getAttribute('data-screen')).toBe('menu');
+    await h.input('down');
+    await h.input('down');
+    await h.input('accept');
+    const panel = h.target.querySelector('[data-dialog-panel="confirmSwitch"]');
+    expect(panel).toBeTruthy();
+    await h.input('right');
+    await h.input('accept');
+    expect(bridge.actions).toEqual([{ action: 'leave_profile' }]);
   });
 
   it('uses English strings from locale and falls back to English for unknown locales', async () => {

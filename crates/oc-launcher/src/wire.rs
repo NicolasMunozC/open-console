@@ -180,6 +180,21 @@ pub fn parse_image_url(url: &str) -> Option<(String, String, ImageKind)> {
     Some((source, id, kind))
 }
 
+/// Canonicalize an image request received by the Tauri host (`oc-image:` or
+/// the Linux custom-protocol form `http://oc-image.localhost/`). Anything that
+/// is not a valid opaque image URL returns `None` (the host answers 404); a
+/// filesystem path or another scheme never becomes a path.
+pub fn normalize_image_request(uri: &str) -> Option<String> {
+    let canonical = if uri.starts_with("oc-image://") {
+        uri.to_string()
+    } else {
+        let rest = uri.strip_prefix("http://oc-image.localhost/")?;
+        format!("oc-image://{rest}")
+    };
+    parse_image_url(&canonical)?;
+    Some(canonical)
+}
+
 fn percent_encode_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for b in segment.as_bytes() {

@@ -56,7 +56,9 @@ let image = images.load("oc-image://...").await?; // LoadedImage { bytes: Arc<[u
   `If-None-Match`/ETag, runs at most 4 requests at once and never changes
   flow state when it waits or fails.
 - **Window commands**: T6d creates its window unmapped with app_id
-  `open-console-launcher` and maps/shows it when `ShowLauncher` arrives.
+  `open-console-launcher` and maps/shows it when `ShowLauncher` arrives;
+  `window_shown()` is a replay-safe watch of that request (so a subscriber
+  starting just after `spawn` cannot miss it).
   `Activate(id)` is handled by the Wayland client for any toplevel, including
   the launcher's own, once its handle appears. T6d still needs the held
   virtual keyboard device from spike 07 for GTK/WebKit focus in headless

@@ -53,12 +53,7 @@
     {/if}
   </footer>
 {:else if screen === 'opening_profile'}
-  <footer class="hints" aria-label={strings.hints.region} data-hints>
-    <span class="hint">
-      <span class="glyph b" aria-hidden="true">B</span>
-      <span>{strings.hints.cancel}</span>
-    </span>
-  </footer>
+  <footer class="hints" aria-label={strings.hints.region} data-hints></footer>
 {:else if screen === 'opening_game'}
   <footer class="hints" aria-label={strings.hints.region} data-hints>
     <span class="hint">

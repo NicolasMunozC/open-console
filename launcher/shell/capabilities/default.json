@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Launcher page: only listen to launcher events; it has no filesystem, shell, dialog or window commands.",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}
