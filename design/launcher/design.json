@@ -1,6 +1,6 @@
 {
   "title": "Open Console launcher (T6)",
-  "brief": "TV gamepad launcher inside a console slot: profile picker (in-use profiles locked, S7) then the PC's Steam game grid (S4) and launch, 1920x1080 seen from 3 metres. Cover art is sample inline art; the product uses the PC's local Steam artwork when present.",
+  "brief": "TV gamepad launcher inside a console slot: profile picker (in-use profiles locked, S7) and games from mixed sources (Steam, other stores, emulated retro, added by hand), 1920x1080 seen from 3 metres. Drawn sample art; the product uses the PC's local artwork (cover, wide hero, logo) when present, with derived/generated art for poorer metadata.",
   "feature": "odd/tasks/phase-1-remote-session.md",
   "artboards": [
     {
@@ -21,6 +21,13 @@
       "file": "03-mosaico.html",
       "title": "Mosaico",
       "tradeoff": "All 12 games visible at once in a 4x3 mosaic with a large caption; fastest browsing with no paging, but smaller tiles and titles than the other directions",
+      "width": 1920,
+      "height": 1080
+    },
+    {
+      "file": "04-calma.html",
+      "title": "Calma",
+      "tradeoff": "Round profiles in one calm row and games in one horizontal cover row over the focused game's wide art (cover-only and name-only games get derived/generated art); closest to real consoles and very calm at 3 m, but only about 6 covers show at once and the row scrolls",
       "width": 1920,
       "height": 1080
     }
