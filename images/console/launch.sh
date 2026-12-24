@@ -277,6 +277,14 @@ mkdir -p "$LOGDIR" "$HOME/.local/share/open-console/pressure-vessel" \
 export PRESSURE_VESSEL_VARIABLE_DIR="$HOME/.local/share/open-console/pressure-vessel"
 [ -S "$RUNTIME/bus" ] || die "profile D-Bus socket is missing"
 
+# Test-only marker: the image suite uses it to hold the launch before the
+# source process exists (slow launch without real CPU throttling).
+if [ -f "$HOME/.oc-test-launch-delay" ] && [ ! -L "$HOME/.oc-test-launch-delay" ]; then
+    launch_delay=$(timeout 1 cat -- "$HOME/.oc-test-launch-delay" 2>/dev/null || true)
+    case "$launch_delay" in ''|*[!0-9.]*|*.*.*) launch_delay=0 ;; esac
+    [ "$launch_delay" = 0 ] || sleep "$launch_delay"
+fi
+
 # Non-Steam source: its adapter lives next to the launch code and starts the
 # game command through the source-neutral default (launch process tree) rule.
 if [ "$source" != "steam" ]; then

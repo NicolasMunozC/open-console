@@ -695,6 +695,9 @@ async fn admin_launch(
         return Err(ApiError::bad_request("game id must not be empty"));
     }
     let id = request.id.clone();
+    if let Some(err) = ctx.daemon.orchestrator.closing_game_error(console) {
+        return Err(ApiError::from(err));
+    }
     run_orchestrator(
         &ctx.daemon,
         console,
@@ -899,6 +902,9 @@ async fn slot_launch(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>,
         return Err(ApiError::bad_request("game id must not be empty"));
     }
     let id = request.id.clone();
+    if let Some(err) = ctx.daemon.orchestrator.closing_game_error(console) {
+        return Err(slot_orchestrator_error(&ctx.daemon, console, err));
+    }
     run_orchestrator(
         &ctx.daemon,
         console,

@@ -495,10 +495,12 @@ phase-0 account of profile A) and then the game starts; when the image sees
 the game processes the state becomes `running`, and it disappears when the
 game ends. `session launch` succeeding means the request was handed to Steam
 (or queued for a cold Steam), not that the game already rendered; give it a
-minute. `opening` never turns into a failure just by waiting. Launching a
-different game while one is `opening`, `running` or `closing` is refused with
-`409 game_running` naming the open game (the same game keeps today's
-behaviour).
+minute. `opening` never turns into a failure just by waiting; it fails only when
+the source or launch is known to have ended before the game ran. Launching a
+different game while one is `opening`, `running` or `closing`, or any launch
+while a running game is `closing`, is refused with `409 game_running` naming the
+open game (the same game while `opening` or `running` keeps today's behaviour;
+after a cancelled opening it is a new opening).
 
 Close only the game (Steam stays signed in and running, as do the profile and
 console):
@@ -509,12 +511,15 @@ ocd session close-game 1
 
 Expected: `closed steam:332310 in console 1`, and the game ends while Steam
 remains open in the stream; the session `game` field disappears. The helper
-asks the game to end, waits up to 10 s and only then forces it. Called while
-the game is still `opening`, it cancels as far as Steam allows and reports
-truthfully: `close requested for ...: the launch request was cancelled as far
-as the source allows; the game may still start and will be closed if it does`.
-Calling it again while `closing` is idempotent; with no game it fails clearly
-with `no game`. Games started from Steam's own window (not through Open
+asks each game process to end once, waits up to 10 s and only then forces it.
+Called while the game is still `opening`, it cancels as far as Steam allows:
+the opening ends at once for the player (the session `game` disappears) and
+the command reports truthfully `close requested for ...: the launch request was
+cancelled as far as the source allows; the game may still start and will be
+closed if it does`; if Steam starts it late the image closes it unseen. Calling
+it again after the game ended fails clearly with `no game` (a close just after
+the end is `409 no_game`); while a close is in flight another operation is
+`409 console_busy`. Games started from Steam's own window (not through Open
 Console) are out of scope and are not tracked or closed by this command.
 
 Check:

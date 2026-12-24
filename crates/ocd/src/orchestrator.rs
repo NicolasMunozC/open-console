@@ -498,6 +498,23 @@ impl Orchestrator {
         self.lock_state().games.get(&console).cloned()
     }
 
+    /// A launch while a running game is closing is refused with game_running
+    /// even while the close operation still holds the console gate.
+    pub fn closing_game_error(&self, console: u32) -> Option<OrchestratorError> {
+        let game = self.game_for(console)?;
+        if game.state != GameState::Closing {
+            return None;
+        }
+        let mut labelled = game;
+        if labelled.name.is_none() {
+            labelled.name = self.lookup_game_name(&labelled.source, &labelled.id);
+        }
+        Some(OrchestratorError::GameRunning {
+            console,
+            game: labelled.label(),
+        })
+    }
+
     fn set_game(&self, console: u32, game: GameRecord) {
         let changed = {
             let mut state = self.lock_state();
@@ -669,6 +686,21 @@ impl Orchestrator {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    fn lookup_game_name(&self, source: &str, id: &str) -> Option<String> {
+        if source != "steam" {
+            return None;
+        }
+        let appid: u32 = id.parse().ok()?;
+        let path = self.config_snapshot().steamapps_path().ok()?;
+        let listing = oc_steam::scan(&path).ok()?;
+        listing
+            .games
+            .into_iter()
+            .find(|game| game.appid == appid)
+            .map(|game| crate::text::plain_text(&game.name, 200))
+            .filter(|name| !name.is_empty())
     }
 
     /// Validate and atomically apply a new configuration. Removing or
@@ -1399,21 +1431,28 @@ impl Orchestrator {
         let source_name = source.name().to_string();
         let existing = self.game_for(console);
         if let Some(game) = &existing {
-            if game.source != source_name || game.id != id {
+            let same_open =
+                game.state != GameState::Closing && game.source == source_name && game.id == id;
+            if !same_open {
+                let mut labelled = game.clone();
+                if labelled.name.is_none() {
+                    labelled.name = self.lookup_game_name(&game.source, &game.id);
+                }
                 return Err(OrchestratorError::GameRunning {
                     console,
-                    game: game.label(),
+                    game: labelled.label(),
                 });
             }
         }
         let started_new = existing.is_none();
         if started_new {
+            let name = self.lookup_game_name(&source_name, id);
             self.set_game(
                 console,
                 GameRecord {
                     source: source_name.clone(),
                     id: id.to_string(),
-                    name: None,
+                    name,
                     state: GameState::Opening,
                 },
             );
@@ -1549,15 +1588,12 @@ impl Orchestrator {
             DEFAULT_CLOSE_GAME_TIMEOUT_SECS,
         ) {
             Ok(stdout) => {
-                let (mut outcome, mut message) = parse_outcome(&stdout, was_opening);
+                let (outcome, message) = parse_outcome(&stdout, was_opening);
                 let still_present = self
                     .game_for(console)
                     .is_some_and(|game| game.source == current.source && game.id == current.id);
-                if still_present && (outcome == "closed" || outcome == "cancelled") {
+                if still_present {
                     self.clear_game(console, GameEndReason::Closed, None);
-                } else if !still_present && outcome == "cancel_requested" {
-                    outcome = "closed".to_string();
-                    message = "the game was closed".to_string();
                 }
                 Ok(GameCloseReport {
                     source: current.source,
@@ -1567,6 +1603,28 @@ impl Orchestrator {
                 })
             }
             Err(err) => {
+                let no_game_helper = matches!(
+                    &err,
+                    RuntimeError::Helper {
+                        error: crate::runtime::HelperError::UsageOrState { message },
+                        ..
+                    } if message.to_ascii_lowercase().contains("no game")
+                );
+                let remaining = self.game_for(console);
+                if no_game_helper || remaining.is_none() {
+                    if let Some(game) = remaining {
+                        let (reason, message) = match game.state {
+                            GameState::Opening => (
+                                GameEndReason::Failed,
+                                Some("the source ended before the game started".to_string()),
+                            ),
+                            GameState::Closing => (GameEndReason::Closed, None),
+                            GameState::Running => (GameEndReason::Exited, None),
+                        };
+                        self.clear_game(console, reason, message);
+                    }
+                    return Err(OrchestratorError::NoGame { console });
+                }
                 let still_closing = self.lock_state().games.get(&console).is_some_and(|game| {
                     game.source == current.source
                         && game.id == current.id
