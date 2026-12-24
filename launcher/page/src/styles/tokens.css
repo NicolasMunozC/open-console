@@ -1,0 +1,454 @@
+/* Design tokens: colours, sizes, type scale and motion in one place. */
+:root {
+  /* palette */
+  --bg: #0d1412;
+  --surface: #131d19;
+  --surface-2: #1b2823;
+  --surface-3: #24352d;
+  --edge: #2e4339;
+  --edge-soft: #35483e;
+  --text: #f7f2e7;
+  --muted: #b9c7bc;
+  --quiet: #9fb0a4;
+  --accent: #f4b860;
+  --accent-ink: #23180a;
+  --accent-sub: rgba(35, 24, 10, 0.78);
+  --focus: #ffe9c2;
+  --danger: #ffb3a3;
+  --danger-surface: #4d211c;
+  --danger-text: #ffd9d1;
+  --danger-edge: #6d3028;
+  --cover-bg: #141d19;
+  --avatar-bg: #1a2622;
+  --avatar-ink: #f7f2e7;
+  --lock-badge-bg: #15201c;
+  --profile-name: #cfd9cf;
+  --profile-name-focused: #fff8ea;
+  --profile-name-locked: #9fb0a4;
+  --desc: #e3dccd;
+  --brand-ink: rgba(247, 242, 231, 0.5);
+  --cue-off: rgba(247, 242, 231, 0.26);
+  --hero-veil: rgba(9, 14, 12, 0.8);
+  --atmos-glow-1: rgba(244, 184, 96, 0.17);
+  --atmos-glow-2: rgba(86, 150, 128, 0.22);
+  --atmos-glow-3: rgba(40, 70, 60, 0.5);
+  --atmos-layer-1: 13rem 7.6rem at 16% 6%;
+  --atmos-layer-2: 12rem 8.2rem at 84% 94%;
+  --atmos-layer-3: 10rem 6.8rem at 52% 54%;
+  --ls-tight-1: -0.006rem;
+  --ls-tight-2: -0.004rem;
+  --ls-tight-3: -0.005rem;
+  --ls-tight-profile: -0.01rem;
+  --ls-clock: 0.01rem;
+  --ls-glyph: 0.005rem;
+  --g-up-min: 0.16rem;
+  --foot-right-reserve: 8.5rem;
+  --foot-gap: 0.04rem;
+  --pad-note-pad: 0.02rem 0.12rem;
+  --title-max-h: 1rem;
+  --logo-max-w: 3.8rem;
+  --src-max-w: 6rem;
+  --glyph-pill-pad: 0 0.12rem;
+  --lock-offset: -0.04rem;
+  --top-profile-gap: 0.12rem;
+  --top-main-gap: 0.2rem;
+  --notice-pad: 0.02rem 0.14rem;
+  --cue-chev-w: 0.2rem;
+  --avatar-ring-size: 0.12rem;
+  --hero-fade-0: rgba(13, 20, 18, 0.92);
+  --hero-fade-1: rgba(13, 20, 18, 0.62);
+  --hero-fade-2: rgba(13, 20, 18, 0);
+  --hero-fade-3: rgba(13, 20, 18, 0.5);
+  --glyph-a-bg: #74cf62;
+  --glyph-a-ink: #0d1f14;
+  --glyph-b-bg: #f07f6b;
+  --glyph-b-ink: #2a0a06;
+  --glyph-key-bg: #d7dde3;
+  --glyph-key-ink: #16181a;
+  --cover-shadow-color: rgba(8, 12, 10, 0.9);
+
+  /* generated art palettes (tile and backdrop made from the name) */
+  --pal0-g1: #1f3b34;
+  --pal0-g2: #2f5a4a;
+  --pal0-ac: #f0c26a;
+  --pal0-ink: #f6efdf;
+  --pal1-g1: #2c2a4a;
+  --pal1-g2: #494078;
+  --pal1-ac: #f2a36b;
+  --pal1-ink: #f6efdf;
+  --pal2-g1: #3a2a22;
+  --pal2-g2: #6a4630;
+  --pal2-ac: #f4b860;
+  --pal2-ink: #fbf1dc;
+  --pal3-g1: #163246;
+  --pal3-g2: #2c5674;
+  --pal3-ac: #ffd166;
+  --pal3-ink: #eef7f8;
+  --pal4-g1: #3d2436;
+  --pal4-g2: #6b3550;
+  --pal4-ac: #f0b8de;
+  --pal4-ink: #fbe9f6;
+  --pal5-g1: #243b2e;
+  --pal5-g2: #3e5f45;
+  --pal5-ac: #e8e3c9;
+  --pal5-ink: #f7f2e7;
+
+  /* stable avatar colours derived from the profile id */
+  --av-0: #2f4a3a;
+  --av-1: #2a3350;
+  --av-2: #20362e;
+  --av-3: #4a2f45;
+  --av-4: #213c44;
+  --av-5: #1f3a4a;
+  --av-6: #3a4a55;
+  --av-7: #4b3a2a;
+
+  /* geometry and spacing */
+  --mx: 0.96rem;
+  --my: 0.42rem;
+  --screen-pad-bottom: 0.16rem;
+  --safe-bottom: 0.62rem;
+  --top-h: 0.52rem;
+  --top-gap: 0.12rem;
+  --top-right-gap: 0.28rem;
+  --brand-bottom: 0.2rem;
+  --hints-bottom: 0.2rem;
+  --hints-h: 0.42rem;
+  --hints-gap: 0.34rem;
+  --hint-gap: 0.1rem;
+  --glyph-size: 0.38rem;
+  --glyph-wide: 0.58rem;
+  --glyph-radius: 0.1rem;
+  --glyph-key-radius: 0.09rem;
+  --pill-radius: 9.99rem;
+  --mini-size: 0.5rem;
+  --notice-gap: 0.06rem;
+
+  /* profiles */
+  --profile-w: 2rem;
+  --profile-focused-w: 2.76rem;
+  --profile-gap: 0.26rem;
+  --av-wrap-h: 2.5rem;
+  --avatar-size: 1.5rem;
+  --avatar-focused: 2.08rem;
+  --avatar-ring-gap: 0.08rem;
+  --avatar-ring: 0.19rem;
+  --lock-badge: 0.46rem;
+  --lock-icon: 0.24rem;
+  --pname-mt: 0.1rem;
+  --pstate-mt: 0.04rem;
+  --pstate-gap: 0.06rem;
+  --prow-pad-y: 0.08rem;
+  --pnotice-h: 0.86rem;
+  --pnotice-pad: 0.1rem 0.22rem;
+  --pnotice-max-w: 15rem;
+  --pnotice-radius: 0.16rem;
+  --profiles-top-pad: 0.92rem;
+  --profiles-bottom-pad: 0.58rem;
+  --welcome-gap: 0.22rem;
+  --greet-mb: 0.04rem;
+
+  /* games */
+  --games-top-pad: 0.96rem;
+  --game-w: 1.3rem;
+  --game-focused-w: 1.8rem;
+  --game-h: 1.95rem;
+  --game-focused-h: 2.7rem;
+  --game-gap: 0.26rem;
+  --game-pad: 0.15rem;
+  --row-pad-x: 0.16rem;
+  --cover-radius: 0.12rem;
+  --cover-ring-gap: 0.06rem;
+  --cover-ring: 0.07rem;
+  --cover-shadow-size: 0.06rem;
+  --info-mt: 0.1rem;
+  --info-max-w: 10.4rem;
+  --title-h: 0.56rem;
+  --title-lh: 1.04;
+  --desc-max-w: 10rem;
+  --desc-mt: 0.03rem;
+  --desc-min-h: 0.72rem;
+  --desc-lh: 1.33;
+  --meta-mt: 0.04rem;
+  --meta-min-h: 0.32rem;
+  --meta-gap: 0.12rem;
+  --source-pad: 0.01rem 0.12rem;
+  --source-radius: 0.12rem;
+  --source-border: 0.03rem;
+  --hero-h: 58vh;
+  --derived-cover-w: 2.9rem;
+  --derived-cover-h: 4.35rem;
+  --derived-cover-right: 10%;
+  --derived-cover-top: 0.6rem;
+  --derived-cover-radius: 0.16rem;
+
+  /* centered screens and panels */
+  --center-pad: 0.88rem var(--mx) 0.82rem;
+  --center-gap: 0.14rem;
+  --center-h1-max-w: 15rem;
+  --center-p-max-w: 11.2rem;
+  --center-p-lh: 1.4;
+  --bar-w: 5.2rem;
+  --bar-h: 0.11rem;
+  --bar-fill: 40%;
+  --btn-pad: 0.12rem 0.32rem;
+  --btn-border: 0.03rem;
+  --btn-row-gap: 0.18rem;
+  --btn-row-mt: 0.04rem;
+  --launch-cover-w: 1.36rem;
+  --launch-cover-h: 2.04rem;
+  --mark-size: 0.72rem;
+  --mark-border: 0.03rem;
+  --over-pad: 0.8rem var(--mx);
+  --panel-w: 7.8rem;
+  --confirm-w: 8.2rem;
+  --panel-radius: 0.24rem;
+  --panel-border: 0.03rem;
+  --panel-pad: 0.28rem 0.32rem 0.32rem;
+  --confirm-pad: 0.34rem 0.38rem 0.36rem;
+  --panel-h2-mt: 0.06rem;
+  --mstack-mt: 0.2rem;
+  --mstack-gap: 0.12rem;
+  --mitem-pad: 0.13rem 0.22rem;
+  --mitem-radius: 0.18rem;
+  --mitem-gap: 0.02rem;
+  --crow-mt: 0.2rem;
+  --crow-gap: 0.18rem;
+  --confirm-p-mt: 0.1rem;
+  --elapsed-gap: 0.06rem;
+
+  /* focus rings */
+  --focus-ring: 0.06rem;
+  --focus-offset: 0.04rem;
+  --profile-ring: 0.08rem;
+  --profile-ring-offset: 0.19rem;
+  --qr-focus-ring: 0.03rem;
+  --qr-focus-radius: 0.06rem;
+  --qr-focus-pad: 0.03rem 0.08rem;
+
+  /* type scale */
+  --font: system-ui, 'Segoe UI', Roboto, 'Noto Sans', 'DejaVu Sans', sans-serif;
+  --fs-body: 0.28rem;
+  --fs-top: 0.28rem;
+  --fs-tag: 0.25rem;
+  --fs-mini: 0.24rem;
+  --fs-profile: 0.42rem;
+  --fs-state: 0.24rem;
+  --fs-notice: 0.26rem;
+  --fs-welcome: 0.36rem;
+  --fs-h1: 0.68rem;
+  --fs-center-h1: 0.52rem;
+  --fs-desc: 0.27rem;
+  --fs-title: 0.46rem;
+  --fs-meta: 0.26rem;
+  --fs-source: 0.24rem;
+  --fs-hint: 0.27rem;
+  --fs-glyph: 0.24rem;
+  --fs-kicker: 0.24rem;
+  --fs-clock: 0.3rem;
+  --fs-brand: 0.24rem;
+  --fs-elapsed: 0.24rem;
+  --fs-btn: 0.3rem;
+  --fs-panel-h2: 0.42rem;
+  --fs-menu-label: 0.34rem;
+  --fs-menu-sub: 0.24rem;
+  --fs-confirm-body: 0.27rem;
+  --fs-mark: 0.4rem;
+  --fs-gen-cover: 0.92rem;
+  --fs-gen-hero: 3.4rem;
+  --fs-avatar: 0.7rem;
+  --fs-detail: 0.24rem;
+  --lh-body: 1.3;
+  --ls-tag: 0.03rem;
+  --ls-brand: 0.04rem;
+  --ls-source: 0.012rem;
+
+  /* motion */
+  --motion-fast: 140ms;
+  --motion-med: 280ms;
+  --ease-standard: cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  font-size: min(calc(100vw / 19.2), calc(100vh / 10.8));
+  height: 100%;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+body {
+  color: var(--text);
+  font-family: var(--font);
+  font-size: var(--fs-body);
+  -webkit-font-smoothing: antialiased;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+button {
+  font-family: inherit;
+  color: inherit;
+  cursor: pointer;
+  border: 0;
+  background: none;
+  padding: 0;
+}
+
+button:focus {
+  outline: none;
+}
+
+h1,
+h2,
+p {
+  margin: 0;
+}
+
+.screen {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  padding: var(--my) var(--mx) var(--screen-pad-bottom);
+  overflow: hidden;
+}
+
+/* generated palettes and avatar colours */
+.palette-0 { --g1: var(--pal0-g1); --g2: var(--pal0-g2); --ac: var(--pal0-ac); --ink: var(--pal0-ink); }
+.palette-1 { --g1: var(--pal1-g1); --g2: var(--pal1-g2); --ac: var(--pal1-ac); --ink: var(--pal1-ink); }
+.palette-2 { --g1: var(--pal2-g1); --g2: var(--pal2-g2); --ac: var(--pal2-ac); --ink: var(--pal2-ink); }
+.palette-3 { --g1: var(--pal3-g1); --g2: var(--pal3-g2); --ac: var(--pal3-ac); --ink: var(--pal3-ink); }
+.palette-4 { --g1: var(--pal4-g1); --g2: var(--pal4-g2); --ac: var(--pal4-ac); --ink: var(--pal4-ink); }
+.palette-5 { --g1: var(--pal5-g1); --g2: var(--pal5-g2); --ac: var(--pal5-ac); --ink: var(--pal5-ink); }
+.avatar-color-0 { --av: var(--av-0); }
+.avatar-color-1 { --av: var(--av-1); }
+.avatar-color-2 { --av: var(--av-2); }
+.avatar-color-3 { --av: var(--av-3); }
+.avatar-color-4 { --av: var(--av-4); }
+.avatar-color-5 { --av: var(--av-5); }
+.avatar-color-6 { --av: var(--av-6); }
+.avatar-color-7 { --av: var(--av-7); }
+
+/* generated tile for a game without a cover image */
+.gen-cover {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: linear-gradient(155deg, var(--g1) 0%, var(--g2) 100%);
+}
+.gen-cover .gen-band {
+  position: absolute;
+  right: -0.16rem;
+  top: -20%;
+  width: 0.4rem;
+  height: 140%;
+  background: var(--ac);
+  opacity: 0.34;
+  transform: rotate(22deg);
+}
+.gen-cover .gen-letter {
+  position: absolute;
+  left: 0.12rem;
+  bottom: 0.12rem;
+  font-size: var(--fs-gen-cover);
+  font-weight: 800;
+  line-height: 0.8;
+  color: var(--ink);
+  letter-spacing: -0.04rem;
+}
+
+/* generated backdrop for a game without wide art */
+.gen-hero {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: linear-gradient(120deg, var(--g1), var(--g2));
+}
+.gen-hero::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(9rem 4.8rem at 24% 38%, rgba(255, 255, 255, 0.12), transparent 68%),
+    linear-gradient(115deg, transparent 50%, rgba(0, 0, 0, 0.28) 100%);
+}
+.gen-hero::after {
+  content: '';
+  position: absolute;
+  top: -10%;
+  bottom: -10%;
+  left: 58%;
+  width: 1rem;
+  background: var(--ac);
+  opacity: 0.3;
+  transform: skewX(-14deg);
+}
+.gen-hero .gen-letter {
+  position: absolute;
+  right: 9%;
+  top: -0.5rem;
+  font-size: var(--fs-gen-hero);
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.18rem;
+  color: var(--ink);
+  opacity: 0.18;
+}
+
+/* derived backdrop when there is a cover but no wide image */
+.hero-derived {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: linear-gradient(115deg, var(--g1) 0%, var(--g2) 55%, var(--ac) 100%);
+}
+.hero-derived .glow {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(9rem 5.2rem at 74% 38%, rgba(255, 255, 255, 0.16), transparent 66%),
+    radial-gradient(7.6rem 4.6rem at 16% 72%, rgba(255, 255, 255, 0.08), transparent 68%);
+}
+.hero-derived .hero-cover-large {
+  position: absolute;
+  right: var(--derived-cover-right);
+  top: var(--derived-cover-top);
+  width: var(--derived-cover-w);
+  height: var(--derived-cover-h);
+  border-radius: var(--derived-cover-radius);
+  overflow: hidden;
+  background: var(--bg);
+}
+.hero-derived .hero-cover-large img,
+.hero-derived .hero-cover-large .gen-cover {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

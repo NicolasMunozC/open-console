@@ -1,0 +1,99 @@
+import { describe, it, expect } from 'vitest';
+import es from '../src/i18n/es.js';
+import en from '../src/i18n/en.js';
+import {
+  getStrings,
+  resolveLocale,
+  format,
+  formatError,
+  ERROR_CODES,
+  errorKeyFor,
+} from '../src/i18n/index.js';
+
+function flatten(obj, prefix = '') {
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const key = prefix ? `${prefix}.${k}` : k;
+    if (v && typeof v === 'object') Object.assign(out, flatten(v, key));
+    else out[key] = v;
+  }
+  return out;
+}
+
+describe('i18n', () => {
+  it('has the same keys in Spanish and English, all non-empty strings', () => {
+    const a = flatten(es);
+    const b = flatten(en);
+    expect(Object.keys(a).sort()).toEqual(Object.keys(b).sort());
+    for (const [k, v] of Object.entries(a)) {
+      expect(typeof v, k).toBe('string');
+      expect(v.trim().length, k).toBeGreaterThan(0);
+    }
+    for (const [k, v] of Object.entries(b)) {
+      expect(typeof v, k).toBe('string');
+      expect(v.trim().length, k).toBeGreaterThan(0);
+    }
+  });
+
+  it('resolves locale with English fallback', () => {
+    expect(resolveLocale('es')).toBe('es');
+    expect(resolveLocale('es-MX')).toBe('es');
+    expect(resolveLocale('ES_ar')).toBe('es');
+    expect(resolveLocale('en')).toBe('en');
+    expect(resolveLocale('en-GB')).toBe('en');
+    expect(resolveLocale('fr-FR')).toBe('en');
+    expect(resolveLocale('')).toBe('en');
+    expect(resolveLocale(undefined)).toBe('en');
+  });
+
+  it('returns Spanish, English and English fallback strings', () => {
+    expect(getStrings('es').profiles.title).toMatch(/Quién juega/);
+    expect(getStrings('en').profiles.title).toMatch(/Who/i);
+    expect(getStrings('de').profiles.title).toBe(en.profiles.title);
+    expect(getStrings('es-MX').profiles.title).toBe(es.profiles.title);
+  });
+
+  it('formats placeholders and leaves unknown placeholders untouched', () => {
+    expect(format('Hola {name}', { name: 'Ana' })).toBe('Hola Ana');
+    expect(format('Hola {name}', {})).toBe('Hola {name}');
+    expect(format('a {x} b {y}', { x: 1, y: 'z' })).toBe('a 1 b z');
+  });
+
+  it('maps every known error code to clear text, never the raw code', () => {
+    expect(ERROR_CODES.length).toBeGreaterThan(10);
+    expect(ERROR_CODES).toContain('profile_in_use');
+    expect(ERROR_CODES).toContain('profile_home_missing');
+    expect(ERROR_CODES).toContain('library_unavailable');
+    expect(ERROR_CODES).toContain('game_not_found');
+    for (const code of ERROR_CODES) {
+      expect(errorKeyFor(code), code).toBeTruthy();
+      for (const lang of ['es', 'en']) {
+        const s = getStrings(lang);
+        const msg = formatError(s, code);
+        expect(msg.title.length, code).toBeGreaterThan(3);
+        expect(msg.body.length, code).toBeGreaterThan(10);
+        for (const part of [msg.title, msg.body]) {
+          expect(part).not.toContain(code);
+        }
+      }
+    }
+  });
+
+  it('gives a general message for unknown error codes and never echoes them', () => {
+    for (const lang of ['es', 'en']) {
+      const s = getStrings(lang);
+      const msg = formatError(s, 'totally_unknown_code_123');
+      expect(msg.title).toBe(s.errors.generic.title);
+      expect(msg.body).toBe(s.errors.generic.body);
+      expect(msg.title + msg.body).not.toContain('totally_unknown_code_123');
+    }
+  });
+
+  it('neutral Spanish avoids voseo', () => {
+    const flat = flatten(es);
+    for (const value of Object.values(flat)) {
+      expect(value).not.toMatch(/\bvos\b/i);
+      expect(value).not.toMatch(/\belegí\b|\bintentá\b|\bvolvé\b|\btenés\b|\bpodés\b/i);
+    }
+  });
+});
