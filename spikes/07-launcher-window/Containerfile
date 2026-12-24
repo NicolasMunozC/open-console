@@ -1,0 +1,45 @@
+# Spike 07 (throwaway): product slot image plus the launcher/window probe.
+# The final stage is based on localhost/open-console:dev and only replaces
+# the console session entrypoint with the headless labwc + WebKitGTK test
+# session; the profile helper, namespaces and product layout stay.
+FROM localhost/open-console:dev AS builder
+USER root
+RUN pacman -Sy --noconfirm --needed gcc pkgconf webkit2gtk-4.1 gtk3 wayland-protocols \
+    && pacman -Scc --noconfirm
+COPY wlr-foreign-toplevel-management-unstable-v1.xml virtual-keyboard-unstable-v1.xml launcher.c testwin.c vkbd-hold.c procwatch.py test-wrapper.sh /src/
+RUN mkdir -p /out \
+    && wayland-scanner client-header /src/wlr-foreign-toplevel-management-unstable-v1.xml \
+        /src/wlr-foreign-toplevel-management-client-protocol.h \
+    && wayland-scanner private-code /src/wlr-foreign-toplevel-management-unstable-v1.xml \
+        /src/wlr-foreign-toplevel-protocol.c \
+    && gcc -O2 -Wall -Wextra -o /out/open-console-launcher \
+        /src/launcher.c /src/wlr-foreign-toplevel-protocol.c \
+        $(pkg-config --cflags --libs gtk+-3.0 webkit2gtk-4.1 wayland-client) -pthread \
+    && gcc -O2 -Wall -Wextra -o /out/oc-testwin \
+        /src/testwin.c $(pkg-config --cflags --libs gtk+-3.0) \
+    && wayland-scanner client-header /src/virtual-keyboard-unstable-v1.xml \
+        /src/virtual-keyboard-unstable-v1-client-protocol.h \
+    && wayland-scanner private-code /src/virtual-keyboard-unstable-v1.xml \
+        /src/virtual-keyboard-private.c \
+    && gcc -O2 -Wall -Wextra -o /out/oc-vkbd-hold \
+        /src/vkbd-hold.c /src/virtual-keyboard-private.c \
+        $(pkg-config --cflags --libs wayland-client)
+
+FROM localhost/open-console:dev
+USER root
+RUN pacman -Sy --noconfirm --needed webkit2gtk-4.1 && pacman -Scc --noconfirm
+COPY --from=builder /out/open-console-launcher /usr/local/bin/open-console-launcher
+COPY --from=builder /out/oc-testwin /usr/local/bin/oc-testwin
+COPY --from=builder /out/oc-vkbd-hold /usr/local/bin/oc-vkbd-hold
+COPY spike-session.sh /usr/local/bin/oc-slot-session
+COPY procwatch.py /usr/local/bin/oc-procwatch
+COPY test-wrapper.sh /usr/local/bin/oc-test-wrapper
+COPY check.py /usr/local/bin/oc-spike-check
+RUN chmod 0755 /usr/local/bin/open-console-launcher /usr/local/bin/oc-testwin /usr/local/bin/oc-vkbd-hold \
+        /usr/local/bin/oc-procwatch /usr/local/bin/oc-test-wrapper \
+        /usr/local/bin/oc-slot-session /usr/local/bin/oc-spike-check \
+    && ! ldd /usr/local/bin/open-console-launcher | grep 'not found' \
+    && ! ldd /usr/local/bin/oc-testwin | grep 'not found' \
+    && ! ldd /usr/local/bin/oc-vkbd-hold | grep 'not found'
+WORKDIR /
+ENTRYPOINT ["/usr/local/bin/oc-slot-root"]
