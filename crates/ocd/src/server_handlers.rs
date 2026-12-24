@@ -10,9 +10,12 @@ use crate::daemon::{
     background_command_timeout, console_name, read_timeout, DaemonState, EventScope,
     EventSubscription, RequestPriority, MAX_BODY_BYTES,
 };
+use crate::details::{details_language, details_online};
 use crate::error::OcdError;
+use crate::images::resolve_image;
 use crate::orchestrator::{GameSource, Orchestrator, OrchestratorError, RecheckOutcome};
 use crate::profile::validate_profile_for_config;
+use crate::providers::{GameProvider, GameSummary, ImageKind};
 use crate::registry::RegistryError;
 use crate::store::{with_config_lock, write_config_atomic};
 use axum::body::{Body, Bytes};
@@ -164,6 +167,8 @@ pub fn build_admin_router(daemon: Arc<DaemonState>) -> Router {
         )
         .route("/consoles/{n}/launch", post(admin_launch))
         .route("/games", get(games))
+        .route("/games/{source}/{id}", get(game_detail))
+        .route("/games/{source}/{id}/images/{image}", get(game_image))
         .route("/config/reload", post(reload_config))
         .route("/config/profiles", post(config_add_profile))
         .route("/config/consoles", post(config_add_console))
@@ -185,6 +190,8 @@ pub fn build_slot_router(daemon: Arc<DaemonState>, console: u32) -> Router {
         .route("/session/profile", post(slot_pick).delete(slot_release))
         .route("/session", get(slot_session))
         .route("/games", get(games))
+        .route("/games/{source}/{id}", get(game_detail))
+        .route("/games/{source}/{id}/images/{image}", get(game_image))
         .route("/session/launch", post(slot_launch))
         .route("/events", get(ws_events))
         .fallback(fallback)
@@ -672,28 +679,240 @@ async fn slot_launch(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>,
 
 async fn games(State(ctx): State<Ctx>) -> Result<Response, ApiError> {
     ensure_ready(&ctx)?;
-    let slot = matches!(ctx.scope, EventScope::Slot(_));
     let body = ctx
         .daemon
         .games_cache
         .get(ctx.daemon.orchestrator.clone())
         .await
-        .map_err(|message| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "library_unavailable",
-                if slot {
-                    "Steam library is not available".to_string()
-                } else {
-                    message
-                },
-            )
-        })?;
+        .map_err(|message| library_error(&ctx, message))?;
     let mut response = Response::new(Body::from(body));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
+    Ok(response)
+}
+
+fn library_error(ctx: &Ctx, message: String) -> ApiError {
+    let slot = matches!(ctx.scope, EventScope::Slot(_));
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "library_unavailable",
+        if slot {
+            "game library is not available".to_string()
+        } else {
+            message
+        },
+    )
+}
+
+fn game_not_found(source: &str, id: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "game_not_found",
+        format!("game '{source}:{id}' not found"),
+    )
+}
+
+fn image_not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "image_not_found", "image not found")
+}
+
+fn parse_game_provider(
+    ctx: &Ctx,
+    source: &str,
+    id: &str,
+) -> Result<(std::sync::Arc<dyn GameProvider>, String), ApiError> {
+    let provider = ctx.daemon.registry.provider(source).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_game_source",
+            format!("unknown game source '{source}'"),
+        )
+    })?;
+    let canonical = provider
+        .normalize_id(id)
+        .map_err(|message| ApiError::new(StatusCode::BAD_REQUEST, "invalid_game_id", message))?;
+    Ok((provider, canonical))
+}
+
+async fn find_listed_game(
+    ctx: &Ctx,
+    provider: &std::sync::Arc<dyn GameProvider>,
+    source: &str,
+    id: &str,
+) -> Result<GameSummary, ApiError> {
+    let listing = ctx
+        .daemon
+        .games_cache
+        .get_listing(ctx.daemon.orchestrator.clone())
+        .await
+        .map_err(|message| library_error(ctx, message))?;
+    listing
+        .games
+        .iter()
+        .find(|game| game.source == source && game.id == id)
+        .cloned()
+        .ok_or_else(|| game_not_found(provider.source(), id))
+}
+
+async fn game_detail(
+    State(ctx): State<Ctx>,
+    AxumPath((source, id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    let (provider, canonical_id) = parse_game_provider(&ctx, &source, &id)?;
+    let canonical_source = provider.source().to_string();
+    let summary = find_listed_game(&ctx, &provider, &canonical_source, &canonical_id).await?;
+    let config = ctx.daemon.orchestrator.config_snapshot();
+    let data_dir = ctx.daemon.orchestrator.data_dir();
+    let language = details_language(&config);
+    let online = details_online(&config);
+    let details = ctx.daemon.details.clone();
+    let provider_task = provider.clone();
+    let source_task = canonical_source.clone();
+    let id_task = canonical_id.clone();
+    let language_task = language.clone();
+    let (detail, needs_fetch) = tokio::task::spawn_blocking(move || {
+        let mut images = serde_json::Map::new();
+        for kind in [ImageKind::Cover, ImageKind::Wide, ImageKind::Logo] {
+            if resolve_image(
+                provider_task.as_ref(),
+                &config,
+                &data_dir,
+                &source_task,
+                &id_task,
+                kind,
+            )
+            .is_some()
+            {
+                images.insert(
+                    kind.as_str().to_string(),
+                    Value::String(format!(
+                        "/games/{source_task}/{id_task}/images/{}",
+                        kind.as_str()
+                    )),
+                );
+            }
+        }
+        let lookup = details.lookup(&source_task, &id_task, &language_task);
+        let needs_fetch = lookup.needs_fetch();
+        let mut object = serde_json::Map::new();
+        object.insert("source".to_string(), Value::String(summary.source));
+        object.insert("id".to_string(), Value::String(summary.id));
+        object.insert("name".to_string(), Value::String(summary.name));
+        object.insert(
+            "fully_installed".to_string(),
+            Value::Bool(summary.fully_installed),
+        );
+        if let Some(text) = lookup.text() {
+            if let Some(description) = text.description.filter(|value| !value.is_empty()) {
+                object.insert("description".to_string(), Value::String(description));
+            }
+            if !text.genres.is_empty() {
+                object.insert(
+                    "genres".to_string(),
+                    Value::Array(
+                        text.genres
+                            .into_iter()
+                            .filter(|value| !value.is_empty())
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                );
+            }
+            if let Some(developer) = text.developer.filter(|value| !value.is_empty()) {
+                object.insert("developer".to_string(), Value::String(developer));
+            }
+        }
+        object.insert("images".to_string(), Value::Object(images));
+        (Value::Object(object), needs_fetch)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "game detail task failed",
+        )
+    })?;
+    if needs_fetch && online {
+        ctx.daemon
+            .details
+            .request_fetch(&ctx.daemon, &canonical_source, &canonical_id, &language);
+    }
+    Ok(Json(detail))
+}
+
+fn etag_matches(header_value: &str, etag: &str) -> bool {
+    header_value.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*" || candidate == etag || candidate.strip_prefix("W/") == Some(etag)
+    })
+}
+
+async fn game_image(
+    State(ctx): State<Ctx>,
+    AxumPath((source, id, image)): AxumPath<(String, String, String)>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    ensure_ready(&ctx)?;
+    let (provider, canonical_id) = parse_game_provider(&ctx, &source, &id)?;
+    let canonical_source = provider.source().to_string();
+    let _ = find_listed_game(&ctx, &provider, &canonical_source, &canonical_id).await?;
+    let kind = ImageKind::parse(&image).ok_or_else(image_not_found)?;
+    let config = ctx.daemon.orchestrator.config_snapshot();
+    let data_dir = ctx.daemon.orchestrator.data_dir();
+    let provider_task = provider.clone();
+    let source_task = canonical_source;
+    let id_task = canonical_id;
+    let resolved = tokio::task::spawn_blocking(move || {
+        resolve_image(
+            provider_task.as_ref(),
+            &config,
+            &data_dir,
+            &source_task,
+            &id_task,
+            kind,
+        )
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "image task failed",
+        )
+    })?;
+    let image = resolved.ok_or_else(image_not_found)?;
+    let etag = HeaderValue::from_str(&image.etag).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "invalid image validator",
+        )
+    })?;
+    if let Some(value) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+    {
+        if etag_matches(value, &image.etag) {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            response.headers_mut().insert(header::ETAG, etag);
+            return Ok(response);
+        }
+    }
+    let mut response = Response::new(Body::from(image.bytes));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(image.content_type),
+    );
+    response.headers_mut().insert(header::ETAG, etag);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     Ok(response)
 }
 

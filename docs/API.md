@@ -53,7 +53,7 @@ Every error response has the same shape:
 | HTTP | Codes |
 | --- | --- |
 | 400 | `bad_request`, `invalid_json`, `invalid_config`, `invalid_console_index`, `invalid_game_source`, `invalid_game_id` |
-| 404 | `not_found`, `console_not_found`, `profile_not_found`, `saves_not_found` |
+| 404 | `not_found`, `console_not_found`, `profile_not_found`, `saves_not_found`, `game_not_found`, `image_not_found` |
 | 405 | `method_not_allowed` |
 | 408 | `request_timeout` |
 | 409 | `console_busy`, `console_has_session`, `console_not_active`, `console_not_running`, `console_already_running`, `console_not_unknown`, `console_pending`, `profile_in_use`, `profile_may_be_in_use`, `profile_home_missing`, `profile_not_mounted`, `library_in_use`, `launch_requires_active`, `contract_mismatch`, `update_not_available`, `stale_operation`, `rebuild_already_done`, `config_in_use`, `port_busy`, `path_overlap`, `container_conflict`, `invalid_saves_path`, `saves_already_present`, `game_running_on_pc`, `legacy_profile_layer`, `helper_usage_or_state`, `helper_profile_not_mounted` |
@@ -193,7 +193,33 @@ Request: `{"profile":"a"}` (`{"id":"a"}` is accepted as an alias). Reserves the 
 
 ### `GET /games`
 
-`200 {"games":[<game>, ...]}` from the read-only PC Steam library. `503 library_unavailable` if it cannot be read. Scans are shared: at most one library scan runs at a time for all waiters (admin and slot), and the serialized JSON response is cached next to the scan result and invalidated by cheap metadata stamps of the library directories and `libraryfolders.vdf`, revalidated at most every 2 s, with a maximum cache age of 30 s so an in-place manifest edit is eventually seen even when the directory does not change. Cached requests reuse the immutable body bytes without re-cloning values or re-serializing. Waiting is async (never occupies the blocking pool); a disconnected client drops its wait while the shared scan still populates the cache for others.
+`200 {"games":[<game>, ...]}` from the configured providers (Steam currently). `503 library_unavailable` if no provider can be read; on the admin socket the message is the scan error, while the slot socket gets a safe source-neutral message without host paths. When several providers exist, games from working providers are still listed and an error is returned only if every provider fails. Scans are shared: at most one library scan runs at a time for all waiters (admin and slot), and the serialized JSON response is cached next to the scan result and invalidated by cheap metadata stamps of the library directories and `libraryfolders.vdf`, revalidated at most every 2 s, with a maximum cache age of 30 s so an in-place manifest edit is eventually seen even when the directory does not change. Cached requests reuse the immutable body bytes without re-cloning values or re-serializing. Waiting is async (never occupies the blocking pool); a disconnected client drops its wait while the shared scan still populates the cache for others.
+
+### `GET /games/{source}/{id}`
+
+Returns one game from the current library listing with its optional details. `source` must name a known source (`400 invalid_game_source` otherwise) and `id` must satisfy that source's id rules (`400 invalid_game_id` otherwise; ids are validated before touching the disk). A valid source/id that is not in the current library listing is `404 game_not_found`, on admin and slot sockets alike.
+
+```json
+// 200 (all detail fields are optional and absent when missing)
+{"source":"steam","id":"332310","name":"LEGO Worlds","fully_installed":true,
+ "description":"Construye y explora mundos de ladrillos...",
+ "genres":["Adventure","Casual"],"developer":"TT Games",
+ "images":{
+   "cover":"/games/steam/332310/images/cover",
+   "wide":"/games/steam/332310/images/wide",
+   "logo":"/games/steam/332310/images/logo"
+ }}
+```
+
+- `images` is always present and contains only the available kinds (`cover`, `wide`, `logo`). Each URL is relative and works on the same socket that returned it. A game with nothing but a name is a normal answer with `"images":{}` and no text fields.
+- Image resolution order per kind: the user's own image at `<data dir>/games/<source>/<id>/{cover,wide,logo}.{jpg,png,webp}` (read-only here; the desktop app will write it later), then the source provider's image, then absent. The first usable regular file wins.
+- The Steam provider reads the configured Steam root's `appcache/librarycache/<appid>/` read-only: `library_600x900.jpg` = cover, `library_hero.jpg` = wide, `logo.png` = logo; the same files inside hash-named subdirectories of `<appid>/` are also accepted (direct files preferred). `header.jpg` is not used as a cover because its 460x215 landscape aspect does not fit the portrait cover slot.
+- Image file security: source/id are validated first; components are opened with `openat`/`O_NOFOLLOW` so neither intermediate directories nor the final file can escape the allowed roots through symlinks; only regular files up to 10 MB are read; the media type is decided from file content (JPEG, PNG, WebP), never the extension. Invalid, oversized, wrong-type or symlinked candidates are treated as absent and the next candidate in order is tried. No host path appears in any answer or error.
+- Text details are optional and fetched only by the daemon in the background, never delaying this answer; see `[details]` in `docs/CONFIG.md`. When new details arrive, all connected event clients receive a `game_details` event naming `source` and `id`. Details are stored at `<data dir>/details/<source>/<id>.json` with `language` and `fetched_at` date. Text is treated as untrusted: HTML tags/scripts/styles are stripped, character entities are decoded once, control whitespace is normalized, and lengths are bounded (description 2000 chars, up to 16 genres of 64 chars, developer 256 chars). Offline, disabled (`online = false`) or failed fetches simply leave the text fields absent; images and the rest of the API keep working.
+
+### `GET /games/{source}/{id}/images/{cover|wide|logo}`
+
+Returns the resolved image bytes with the detected `Content-Type` (`image/jpeg`, `image/png` or `image/webp`), an `ETag` computed from the bytes and `Cache-Control: no-cache`. If `If-None-Match` matches the ETag the answer is `304` with the ETag and no body. The URL is fixed per kind; the ETag changes whenever the selected image bytes change. Missing, invalid, oversized, wrong-type or symlinked candidates yield `404 image_not_found`. Only games in the current library listing are served (even on a slot socket).
 
 ### `POST /consoles/{n}/launch`
 
@@ -289,6 +315,10 @@ Request: `{"profile":"a"}` (`{"id":"a"}` alias). Reserves the profile for this c
 
 `200 {"games":[<game>, ...]}`; safe messages on errors. Uses the same shared, cached single-flight scan and cached serialized body as the admin `/games` endpoint.
 
+### `GET /games/{source}/{id}` and `GET /games/{source}/{id}/images/{kind}`
+
+Same source-neutral detail and image endpoints as the admin API, limited to games in the current library listing. Ids are validated before any disk access and messages are slot-safe (no host paths). Images resolve user first, then the source provider.
+
 ### `POST /session/launch`
 
 Request: `{"source":"steam","id":"332310"}`.
@@ -324,4 +354,10 @@ Then changes are sent in order with no gap between the snapshot and subsequent e
 - Slot snapshots: `{"ready":true,"console_name":"TV comedor","profiles":[...],"session":{...}}` with slot profile entries only (no homes, paths or other console details).
 - State events are published when a reservation is taken (starting/stopping) and when it ends, whatever the outcome; a client that subscribes mid-pick gets the correction if it fails.
 - A library warning describes a changed app or an unreadable library while a console has it mounted; slot sockets receive warnings only for their own console and never a host path.
+- A `game_details` event is additive and sent to all connected clients when new details are stored for a game:
+
+```json
+{"type":"game_details","seq":15,"source":"steam","id":"332310"}
+```
+
 - `seq` is monotonic per daemon. A client that cannot keep up has its bounded queue filled and is dropped; other clients and requests are unaffected.

@@ -297,6 +297,10 @@ impl Orchestrator {
             .clone()
     }
 
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.runtime().config().data_dir.clone()
+    }
+
     fn runtime(&self) -> Arc<PodmanRuntime> {
         self.runtime
             .read()

@@ -11,17 +11,163 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 
 /// The on-disk configuration. Unknown fields are rejected on load so a typo
 /// never silently drops a setting.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Config {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<Profile>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub consoles: Vec<Console>,
-    #[serde(skip_serializing_if = "LibraryConfig::is_empty")]
     pub library: LibraryConfig,
-    #[serde(skip_serializing_if = "DiscoveryConfig::is_default")]
     pub discovery: DiscoveryConfig,
+}
+
+#[derive(Serialize)]
+struct ConfigOnDisk<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    profiles: &'a Vec<Profile>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    consoles: &'a Vec<Console>,
+    #[serde(skip_serializing_if = "LibraryConfig::is_empty")]
+    library: &'a LibraryConfig,
+    #[serde(skip_serializing_if = "DetailsConfig::is_default")]
+    details: &'a DetailsConfig,
+    #[serde(skip_serializing_if = "DiscoveryConfig::is_default")]
+    discovery: &'a DiscoveryConfig,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct ConfigOnDiskOwned {
+    profiles: Vec<Profile>,
+    consoles: Vec<Console>,
+    library: LibraryConfig,
+    details: DetailsConfig,
+    discovery: DiscoveryConfig,
+}
+
+impl Serialize for Config {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ConfigOnDisk {
+            profiles: &self.profiles,
+            consoles: &self.consoles,
+            library: &self.library,
+            details: &self.discovery.details,
+            discovery: &self.discovery,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = ConfigOnDiskOwned::deserialize(deserializer)?;
+        Ok(Config {
+            profiles: raw.profiles,
+            consoles: raw.consoles,
+            library: raw.library,
+            discovery: DiscoveryConfig {
+                enabled: raw.discovery.enabled,
+                details: raw.details,
+            },
+        })
+    }
+}
+
+/// Optional `[details]` section: online store text for game details.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DetailsConfig {
+    /// Fetch descriptions/genres/developer from the provider's online store.
+    pub online: bool,
+    /// Preferred language code or provider language name; omitted means the
+    /// system locale, else English.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+impl Default for DetailsConfig {
+    fn default() -> Self {
+        Self {
+            online: true,
+            language: None,
+        }
+    }
+}
+
+impl DetailsConfig {
+    pub fn is_default(&self) -> bool {
+        self.online && self.language.is_none()
+    }
+
+    pub fn effective_language(&self) -> String {
+        self.language
+            .as_deref()
+            .and_then(|raw| normalize_language(raw).ok())
+            .unwrap_or_else(default_language_from_locale)
+    }
+}
+
+pub fn normalize_language(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let normalized = trimmed.to_ascii_lowercase().replace('_', "-");
+    let valid = normalized.len() >= 2
+        && normalized.len() <= 24
+        && normalized
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic())
+        && normalized
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        && !normalized.ends_with('-')
+        && !normalized.contains("--");
+    if !valid {
+        return Err(format!(
+            "details language '{raw}' must be 2-24 ASCII letters, digits or '-' starting with a letter"
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Default language from the system locale environment, else English.
+pub fn default_language_from_locale() -> String {
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let Ok(value) = std::env::var(name) else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty()
+            || value.eq_ignore_ascii_case("c")
+            || value.eq_ignore_ascii_case("posix")
+            || value.starts_with("C.")
+        {
+            continue;
+        }
+        let base = value
+            .split(['.', '@'])
+            .next()
+            .unwrap_or(value)
+            .to_ascii_lowercase()
+            .replace('_', "-");
+        if base.starts_with("pt-br") {
+            return "pt-br".to_string();
+        }
+        if base.starts_with("zh-tw") || base.starts_with("zh-hk") || base.starts_with("zh-hant") {
+            return "zh-tw".to_string();
+        }
+        if base.starts_with("zh") {
+            return "zh-cn".to_string();
+        }
+        if base.starts_with("es-419") || base.starts_with("es-mx") {
+            return "es-419".to_string();
+        }
+        let language = base.split('-').next().unwrap_or("");
+        if language.len() >= 2
+            && language.len() <= 3
+            && language.chars().all(|ch| ch.is_ascii_alphabetic())
+        {
+            return language.to_string();
+        }
+    }
+    "en".to_string()
 }
 
 /// Optional `[discovery]` section. LAN discovery (Avahi/mDNS) is on by default;
@@ -30,11 +176,16 @@ pub struct Config {
 #[serde(deny_unknown_fields, default)]
 pub struct DiscoveryConfig {
     pub enabled: bool,
+    #[serde(skip)]
+    pub(crate) details: DetailsConfig,
 }
 
 impl Default for DiscoveryConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            details: DetailsConfig::default(),
+        }
     }
 }
 
@@ -240,7 +391,14 @@ pub struct Console {
 }
 
 impl Config {
+    pub fn details_config(&self) -> &DetailsConfig {
+        &self.discovery.details
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(language) = &self.discovery.details.language {
+            normalize_language(language)?;
+        }
         if let Some(path) = &self.library.steamapps {
             if path.as_os_str().is_empty() {
                 return Err("library steamapps must not be empty".to_string());

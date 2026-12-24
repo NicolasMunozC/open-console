@@ -3,11 +3,13 @@
 
 use crate::api::ApiError;
 use crate::config::{config_path_from_env, load_config, runtime_dir_from_env, Config};
+use crate::details::DetailsService;
 use crate::discovery::Discovery;
 use crate::error::OcdError;
 use crate::games::GamesCache;
 use crate::library::LibraryWarning;
 use crate::orchestrator::Orchestrator;
+use crate::providers::{default_registry, ProviderRegistry};
 use crate::registry::{ProfileState, RegistrySnapshot, SessionState};
 use crate::runtime::{PodmanRuntime, RuntimeConfig};
 use crate::server_handlers::{build_admin_router, build_slot_router};
@@ -155,6 +157,8 @@ pub struct DaemonState {
     last_warnings: Mutex<Option<String>>,
     console_ops: Mutex<HashMap<u32, ConsoleGate>>,
     pub games_cache: Arc<GamesCache>,
+    pub registry: Arc<ProviderRegistry>,
+    pub details: Arc<DetailsService>,
     pub discovery: Arc<Discovery>,
     slot_request_limits: Vec<Arc<Semaphore>>,
     library_check_inflight: AtomicBool,
@@ -201,6 +205,8 @@ impl DaemonState {
         recheck_interval: Duration,
         shutdown: watch::Receiver<bool>,
     ) -> Arc<Self> {
+        let registry = default_registry();
+        let details = DetailsService::new(registry.clone(), orchestrator.data_dir());
         Arc::new(Self {
             orchestrator,
             runtime_dir,
@@ -218,7 +224,9 @@ impl DaemonState {
             reload_lock: tokio::sync::Mutex::new(()),
             last_warnings: Mutex::new(None),
             console_ops: Mutex::new(HashMap::new()),
-            games_cache: GamesCache::new(),
+            games_cache: GamesCache::new(registry.clone()),
+            registry,
+            details,
             discovery: Arc::new(Discovery::new()),
             slot_request_limits: (0..=crate::console::MAX_CONSOLE_INDEX)
                 .map(|_| Arc::new(Semaphore::new(MAX_CONCURRENT_SLOT_REQUESTS)))
@@ -465,6 +473,29 @@ impl DaemonState {
                 inner.subscribers.remove(id);
             }
             failed.clear();
+        }
+    }
+
+    pub fn publish_game_details(&self, source: &str, id: &str) {
+        let mut inner = self.event_lock();
+        inner.next_seq += 1;
+        let seq = inner.next_seq;
+        let payload = json!({
+            "type": "game_details",
+            "seq": seq,
+            "source": source,
+            "id": id,
+        })
+        .to_string();
+        let mut failed = Vec::new();
+        for (&id, sub) in &inner.subscribers {
+            if sub.tx.try_send(payload.clone()).is_err() {
+                let _ = sub.cancel.send(true);
+                failed.push(id);
+            }
+        }
+        for id in failed {
+            inner.subscribers.remove(&id);
         }
     }
 

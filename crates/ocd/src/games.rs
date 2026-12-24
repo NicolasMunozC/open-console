@@ -3,10 +3,12 @@
 //! At most one library scan runs at a time; all requests await the same
 //! in-flight result asynchronously (never in the blocking pool) and a
 //! disconnected waiter simply drops its watch receiver. The result is cached
-//! and invalidated by cheap metadata stamps of the library directories and
-//! `libraryfolders.vdf`, checked at most once per cache TTL.
+//! and invalidated by cheap metadata stamps of the providers' watched paths,
+//! checked at most once per cache TTL.
 
+use crate::config::Config;
 use crate::orchestrator::Orchestrator;
+use crate::providers::{GameSummary, ProviderRegistry};
 use crate::test_overrides;
 use axum::body::Bytes;
 use serde_json::{json, Value};
@@ -18,7 +20,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-type ScanOutcome = Arc<Result<Bytes, String>>;
+#[derive(Debug, Clone)]
+struct ScanOutput {
+    body: Bytes,
+    games: Arc<Vec<GameSummary>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedListing {
+    pub body: Bytes,
+    pub games: Arc<Vec<GameSummary>>,
+}
+
+type ScanOutcome = Arc<Result<ScanOutput, String>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {
@@ -32,14 +46,13 @@ struct FileStamp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LibrarySignature {
-    configured: PathBuf,
     stamps: BTreeMap<PathBuf, Option<FileStamp>>,
 }
 
 struct CacheEntry {
-    path: PathBuf,
+    config_key: Vec<String>,
     signature: LibrarySignature,
-    body: Bytes,
+    output: ScanOutput,
     created_at: Instant,
 }
 
@@ -50,6 +63,7 @@ struct Inner {
 }
 
 pub struct GamesCache {
+    registry: Arc<ProviderRegistry>,
     inner: tokio::sync::Mutex<Inner>,
 }
 
@@ -81,69 +95,29 @@ fn stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
-fn library_directories(configured: &Path) -> Vec<PathBuf> {
-    let nested = configured.join("steamapps");
-    let (top, is_root) = if nested.is_dir() {
-        (nested, true)
-    } else {
-        (configured.to_path_buf(), false)
-    };
-    let mut libs = vec![top.clone()];
-    if is_root {
-        let vdf = top.join("libraryfolders.vdf");
-        if let Ok(text) = fs::read_to_string(&vdf) {
-            if let Ok(doc) = oc_steam::parse_vdf(&text) {
-                if let Some(folders) = doc.get_block("libraryfolders") {
-                    for (_, value) in folders.entries() {
-                        let oc_steam::Value::Block(block) = value else {
-                            continue;
-                        };
-                        let Some(path) = block.get_str("path") else {
-                            continue;
-                        };
-                        let root = PathBuf::from(path);
-                        if root.is_absolute() {
-                            libs.push(root.join("steamapps"));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    libs.sort();
-    libs.dedup();
-    libs
-}
-
-fn library_signature(configured: &Path) -> LibrarySignature {
+fn library_signature(registry: &ProviderRegistry, config: &Config) -> LibrarySignature {
     let mut stamps = BTreeMap::new();
-    stamps.insert(configured.to_path_buf(), stamp(configured));
-    for library in library_directories(configured) {
-        stamps.insert(library.clone(), stamp(&library));
-        let vdf = library.join("libraryfolders.vdf");
-        stamps.insert(vdf.clone(), stamp(&vdf));
+    for path in registry.watch_paths(config) {
+        let value = stamp(&path);
+        stamps.insert(path, value);
     }
-    LibrarySignature {
-        configured: configured.to_path_buf(),
-        stamps,
-    }
+    LibrarySignature { stamps }
 }
 
-fn scan_games(path: &Path) -> Result<Bytes, String> {
+fn scan_games(registry: &ProviderRegistry, config: &Config) -> Result<ScanOutput, String> {
     #[cfg(debug_assertions)]
     if let Some(delay) = test_overrides::var("OCD_TEST_LIBRARY_SCAN_DELAY_MS")
         .and_then(|value| value.parse::<u64>().ok())
     {
         std::thread::sleep(Duration::from_millis(delay));
     }
-    let listing = oc_steam::scan(path).map_err(|err| err.to_string())?;
-    let games: Vec<Value> = listing
-        .games
-        .into_iter()
+    let games = registry.list_all(config)?;
+    let games_json: Vec<Value> = games
+        .iter()
         .map(|game| {
             json!({
-                "source": "steam",
-                "id": game.appid.to_string(),
+                "source": game.source,
+                "id": game.id,
                 "name": game.name,
                 "fully_installed": game.fully_installed,
             })
@@ -152,13 +126,17 @@ fn scan_games(path: &Path) -> Result<Bytes, String> {
     // Serialize the response once per scan and share the immutable bytes;
     // every cached request returns the body without cloning Values or
     // re-running serde_json.
-    let body = serde_json::to_vec(&json!({"games": games})).map_err(|err| err.to_string())?;
-    Ok(Bytes::from(body))
+    let body = serde_json::to_vec(&json!({"games": games_json})).map_err(|err| err.to_string())?;
+    Ok(ScanOutput {
+        body: Bytes::from(body),
+        games: Arc::new(games),
+    })
 }
 
 impl GamesCache {
-    pub fn new() -> Arc<Self> {
+    pub fn new(registry: Arc<ProviderRegistry>) -> Arc<Self> {
         Arc::new(Self {
+            registry,
             inner: tokio::sync::Mutex::new(Inner {
                 cached: None,
                 last_validated: None,
@@ -168,28 +146,38 @@ impl GamesCache {
     }
 
     /// Return the cached games list or join/start the single in-flight scan.
-    pub async fn get(self: &Arc<Self>, orchestrator: Arc<Orchestrator>) -> Result<Bytes, String> {
-        let path = orchestrator
-            .config_snapshot()
-            .steamapps_path()
-            .map_err(|err| err.to_string())?;
+    pub async fn get_listing(
+        self: &Arc<Self>,
+        orchestrator: Arc<Orchestrator>,
+    ) -> Result<CachedListing, String> {
+        let config = orchestrator.config_snapshot();
+        let config_key = self.registry.config_key(&config);
         let ttl = cache_ttl();
         let now = Instant::now();
         let waiter: watch::Receiver<Option<ScanOutcome>>;
         {
             let mut inner = self.inner.lock().await;
             if let Some(entry) = &inner.cached {
-                if entry.path == path && now.duration_since(entry.created_at) < cache_max_age() {
+                if entry.config_key == config_key
+                    && now.duration_since(entry.created_at) < cache_max_age()
+                {
                     if inner
                         .last_validated
                         .is_none_or(|validated| now.duration_since(validated) < ttl)
                     {
-                        return Ok(entry.body.clone());
+                        return Ok(CachedListing {
+                            body: entry.output.body.clone(),
+                            games: entry.output.games.clone(),
+                        });
                     }
-                    if library_signature(&path) == entry.signature {
-                        let body = entry.body.clone();
+                    let signature = library_signature(&self.registry, &config);
+                    if signature == entry.signature {
+                        let listing = CachedListing {
+                            body: entry.output.body.clone(),
+                            games: entry.output.games.clone(),
+                        };
                         inner.last_validated = Some(now);
-                        return Ok(body);
+                        return Ok(listing);
                     }
                 }
                 inner.cached = None;
@@ -198,25 +186,27 @@ impl GamesCache {
             if let Some(existing) = &inner.inflight {
                 waiter = existing.clone();
             } else {
-                let signature = library_signature(&path);
+                let signature = library_signature(&self.registry, &config);
                 let (tx, rx) = watch::channel(None);
                 inner.inflight = Some(rx.clone());
                 waiter = rx;
                 let cache = self.clone();
-                let scan_path = path.clone();
-                let cache_path = path.clone();
+                let registry = self.registry.clone();
+                let scan_config = config.clone();
+                let cache_config = config.clone();
                 tokio::spawn(async move {
-                    let outcome = tokio::task::spawn_blocking(move || scan_games(&scan_path))
-                        .await
-                        .unwrap_or_else(|_| Err("games scan task failed".to_string()));
+                    let outcome =
+                        tokio::task::spawn_blocking(move || scan_games(&registry, &scan_config))
+                            .await
+                            .unwrap_or_else(|_| Err("games scan task failed".to_string()));
                     let outcome = Arc::new(outcome);
                     {
                         let mut inner = cache.inner.lock().await;
-                        if let Ok(games) = &*outcome {
+                        if let Ok(output) = &*outcome {
                             inner.cached = Some(CacheEntry {
-                                path: cache_path,
+                                config_key: cache.registry.config_key(&cache_config),
                                 signature,
-                                body: games.clone(),
+                                output: output.clone(),
                                 created_at: Instant::now(),
                             });
                             inner.last_validated = Some(Instant::now());
@@ -231,7 +221,10 @@ impl GamesCache {
         loop {
             if let Some(outcome) = rx.borrow().clone() {
                 return match &*outcome {
-                    Ok(body) => Ok(body.clone()),
+                    Ok(output) => Ok(CachedListing {
+                        body: output.body.clone(),
+                        games: output.games.clone(),
+                    }),
                     Err(message) => Err(message.clone()),
                 };
             }
@@ -239,5 +232,9 @@ impl GamesCache {
                 return Err("games scan task failed".to_string());
             }
         }
+    }
+
+    pub async fn get(self: &Arc<Self>, orchestrator: Arc<Orchestrator>) -> Result<Bytes, String> {
+        Ok(self.get_listing(orchestrator).await?.body)
     }
 }
