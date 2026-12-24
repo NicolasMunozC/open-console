@@ -8,7 +8,7 @@ use crate::image::ImageLoader;
 use crate::pad::{GrabError, OpenError, PadBackend, PadHub, PadHubEvent, ReadError};
 use crate::state::*;
 use crate::wayland::{spawn_wayland, WaylandHandle};
-use crate::windows::{WindowCommand, WindowEvent, WindowIntent, WindowPolicy};
+use crate::windows::{FrontPhase, WindowCommand, WindowEvent, WindowIntent, WindowPolicy};
 use crate::wire::{ApiFailure, ServerEvent, WireGameDetail, DEFAULT_SOCKET_PATH};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 pub const DEFAULT_LOCALE: &str = "es";
 pub const DEFAULT_INPUT_DIR: &str = "/dev/input";
+pub const DEFAULT_INPUT_OWNER_FILE: &str = "/run/oc-session/run/input-owner";
 pub const DEFAULT_IMAGE_MAX_ENTRIES: usize = 48;
 pub const DEFAULT_IMAGE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
@@ -58,6 +59,7 @@ pub struct LauncherConfig {
     pub timeouts: ClientTimeouts,
     pub image_max_entries: usize,
     pub image_max_bytes: usize,
+    pub owner_file: Option<PathBuf>,
 }
 
 impl Default for LauncherConfig {
@@ -70,6 +72,7 @@ impl Default for LauncherConfig {
             timeouts: ClientTimeouts::default(),
             image_max_entries: DEFAULT_IMAGE_MAX_ENTRIES,
             image_max_bytes: DEFAULT_IMAGE_MAX_BYTES,
+            owner_file: Some(PathBuf::from(DEFAULT_INPUT_OWNER_FILE)),
         }
     }
 }
@@ -89,6 +92,7 @@ impl LauncherConfig {
             timeouts: ClientTimeouts::default(),
             image_max_entries: DEFAULT_IMAGE_MAX_ENTRIES,
             image_max_bytes: DEFAULT_IMAGE_MAX_BYTES,
+            owner_file: None,
         }
     }
 }
@@ -163,14 +167,12 @@ impl Launcher {
         let (details_tx, details_rx) = mpsc::unbounded_channel();
 
         let window_enabled = config.window.enabled;
-        let pad_front = Arc::new(AtomicBool::new(!window_enabled));
-        let pad_game_open = Arc::new(AtomicBool::new(false));
+        let pad_front = Arc::new(AtomicBool::new(true));
         let pad_stop = Arc::new(AtomicBool::new(false));
 
         let pad_thread = spawn_pad_thread(
             hub,
             pad_front.clone(),
-            pad_game_open.clone(),
             pad_stop.clone(),
             internal_tx.clone(),
         );
@@ -213,12 +215,13 @@ impl Launcher {
             details_tx,
             wayland,
             pad_front,
-            pad_game_open,
             pad_stop: pad_stop.clone(),
             show_tx,
             pad_thread: Some(pad_thread),
             prefetched: HashSet::new(),
             tasks: JoinSet::new(),
+            owner_file: config.owner_file,
+            last_owner: None,
         };
         let actor_task = tokio::spawn(actor.run(action_rx, internal_rx, stop_rx));
 
@@ -303,12 +306,13 @@ struct Actor {
     details_tx: mpsc::UnboundedSender<DetailMsg>,
     wayland: Option<WaylandHandle>,
     pad_front: Arc<AtomicBool>,
-    pad_game_open: Arc<AtomicBool>,
     pad_stop: Arc<AtomicBool>,
     show_tx: watch::Sender<bool>,
     pad_thread: Option<std::thread::JoinHandle<()>>,
     prefetched: HashSet<String>,
     tasks: JoinSet<()>,
+    owner_file: Option<PathBuf>,
+    last_owner: Option<&'static str>,
 }
 
 impl Actor {
@@ -332,7 +336,6 @@ impl Actor {
     async fn cleanup(&mut self) {
         self.pad_stop.store(true, Ordering::SeqCst);
         self.pad_front.store(false, Ordering::SeqCst);
-        self.pad_game_open.store(false, Ordering::SeqCst);
         self.tasks.abort_all();
         if let Some(join) = self.pad_thread.take() {
             let _ = tokio::task::spawn_blocking(move || {
@@ -359,7 +362,7 @@ impl Actor {
 
     fn effective_front(&self) -> bool {
         if self.window_enabled {
-            self.policy.view().launcher_in_front
+            self.policy.launcher_should_be_front()
         } else {
             true
         }
@@ -373,6 +376,7 @@ impl Actor {
         }
         let effects = self.flow.handle(event);
         self.process_effects(effects);
+        self.sync_window_session();
         self.publish();
     }
 
@@ -439,6 +443,33 @@ impl Actor {
         }
         self.apply_window_commands(commands);
         self.update_pad_flags();
+        self.write_owner();
+    }
+
+    fn sync_window_session(&mut self) {
+        if !self.window_enabled {
+            return;
+        }
+        let state = self.flow.state();
+        if state.screen == Screen::Loading {
+            return;
+        }
+        let phase = match state.screen {
+            Screen::OpeningGame => FrontPhase::Opening,
+            Screen::Playing | Screen::Menu => FrontPhase::Running,
+            Screen::ClosingGame => FrontPhase::Closing,
+            _ => FrontPhase::None,
+        };
+        let attention = state
+            .game
+            .as_ref()
+            .map(|game| game.attention)
+            .unwrap_or(false);
+        let menu_open = state.screen == Screen::Menu;
+        let commands = self.policy.set_session(phase, attention, menu_open);
+        self.apply_window_commands(commands);
+        self.update_pad_flags();
+        self.write_owner();
     }
 
     fn apply_window_commands(&mut self, commands: Vec<WindowCommand>) {
@@ -471,8 +502,23 @@ impl Actor {
     fn update_pad_flags(&self) {
         self.pad_front
             .store(self.effective_front(), Ordering::SeqCst);
-        self.pad_game_open
-            .store(self.flow.has_open_game(), Ordering::SeqCst);
+    }
+
+    fn write_owner(&mut self) {
+        let Some(path) = &self.owner_file else {
+            return;
+        };
+        let value = if self.effective_front() {
+            "launcher"
+        } else {
+            "game"
+        };
+        if self.last_owner == Some(value) {
+            return;
+        }
+        if std::fs::write(path, format!("{value}\n")).is_ok() {
+            self.last_owner = Some(value);
+        }
     }
 
     fn publish(&mut self) {
@@ -487,6 +533,7 @@ impl Actor {
             self.state = Some(new_state.clone());
         }
         self.update_pad_flags();
+        self.write_owner();
         self.prefetch_images(&new_state);
     }
 
@@ -664,7 +711,6 @@ async fn run_details_scheduler(
 fn spawn_pad_thread<B: PadBackend + Send + 'static>(
     mut hub: PadHub<B>,
     front: Arc<AtomicBool>,
-    game_open: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<ActorMsg>,
 ) -> std::thread::JoinHandle<()> {
@@ -674,7 +720,6 @@ fn spawn_pad_thread<B: PadBackend + Send + 'static>(
             let start = Instant::now();
             while !stop.load(Ordering::SeqCst) {
                 hub.set_front(front.load(Ordering::SeqCst));
-                hub.set_game_open(game_open.load(Ordering::SeqCst));
                 let now_ms = start.elapsed().as_millis() as u64;
                 for event in hub.poll(now_ms) {
                     let msg = match event {

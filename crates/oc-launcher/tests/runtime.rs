@@ -328,7 +328,7 @@ fn raw_event(ty: u16, code: u16, value: i32) -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pad_input_arrives_during_slow_http_and_grab_follows_game_open() {
+async fn pad_input_arrives_during_slow_http_and_grab_follows_front() {
     let temp = TempDir::new();
     let server = FakeServer::start(temp.path()).await;
     server.add_profile("a", "Perfil A", "free");
@@ -369,10 +369,10 @@ async fn pad_input_arrives_during_slow_http_and_grab_follows_game_open() {
     assert_eq!(ev, InputEvent::Accept);
     assert!(start.elapsed() < Duration::from_millis(300));
     wait_for(&launcher, 1000, |s| s.pad.connected).await;
-    // no game open yet -> never grabbed
-    assert!(pad.0.lock().unwrap().grabbed.is_empty());
+    // front with no game open: the pad belongs to the launcher
+    assert!(pad.0.lock().unwrap().grabbed.contains(&pad_path));
 
-    // let games finish loading, launch, game opens -> grab while launcher front with game open
+    // let games finish loading, launch, game opens -> grab while launcher front
     server.clear_raw_override("/games");
     wait_for(&launcher, 1500, |s| s.games.len() == 1).await;
     assert!(launcher.action(Action::Launch {
@@ -398,15 +398,12 @@ async fn pad_input_arrives_during_slow_http_and_grab_follows_game_open() {
     }
     wait_for(&launcher, 1000, |s| s.screen == Screen::Menu).await;
     assert!(pad.0.lock().unwrap().grabbed.contains(&pad_path));
-    // game ends -> grab released
+    // game ends -> launcher still front, pad still grabbed until shutdown
     server.end_game("steam", "1", "exited");
     wait_for(&launcher, 1000, |s| s.screen == Screen::Games).await;
-    let deadline = Instant::now() + Duration::from_millis(800);
-    while !pad.0.lock().unwrap().grabbed.is_empty() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(pad.0.lock().unwrap().grabbed.is_empty());
+    assert!(pad.0.lock().unwrap().grabbed.contains(&pad_path));
     launcher.shutdown().await;
+    assert!(pad.0.lock().unwrap().grabbed.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -7,8 +7,11 @@ information block stays inside the safe margin.
 
 The page is deliberately self-contained: it has **no network, file or socket
 access**. While a profile opens the page offers no cancel button and ignores
-accept/back; `opening_game` still cancels with `cancel_opening()`. The opening
-texts do not promise a time.
+accept/back; `opening_game` offers «Volver a los juegos» (`cancel_opening()`)
+and «Ver qué está pasando» (`show_source()`) and shows that the game needs an
+answer when `game.attention` is true. The opening texts do not promise a time
+and never mention Steam; the missing-pad notice only asks to connect a
+controller (the product has no keyboard handling).
  It receives whole state snapshots and input events, draws them, and
 sends small actions back through one module (`src/bridge.js`). All logic — the
 slot socket, pad reading, windows and screen ownership — lives in the Rust
@@ -62,7 +65,7 @@ Sent whole at start and on every change:
   games: [{ key, source, name, installed,
             description?, genres?, developer?,
             images: { cover?, wide?, logo? } }],
-  game?: { key, name, state: "opening" | "running" | "closing" },
+  game?: { key, name, state: "opening" | "running" | "closing", attention?: true },
   error?: { code, retry },
   pad: { connected }
 }
@@ -79,6 +82,8 @@ Sent whole at start and on every change:
   console name are rendered strictly as text, never as HTML.
 - `where` is shown as `En uso en <where>` (or `In use on <where>`). Profiles
   with `in_use` or `unavailable` cannot be picked; the page explains why.
+- `game.attention: true` shows the page text that the game needs an answer in
+  the opening screen (never mentions any source; no time promise).
 - `locale`: anything starting with `es` selects Spanish; everything else uses
   English. Missing pieces fall back to English. Texts live in
   `src/i18n/es.js` and `src/i18n/en.js`.
@@ -101,7 +106,7 @@ the visible controls, with:
 | `profiles` | left/right move (wrap), prev/next move by 3, accept picks a free profile (`pick_profile(id)`); locked profiles show a notice and send nothing |
 | `games` | left/right move (clamp), prev/next move by 4, accept launches (`launch(key)`), back sends `leave_profile()` with no confirmation |
 | `opening_profile` | no action (the logic cannot cancel a pick in flight; the page offers no cancel) |
-| `opening_game` | accept/back send `cancel_opening()` |
+| `opening_game` | left/right/up/down move focus between «Volver a los juegos» and «Ver qué está pasando»; accept sends `cancel_opening()` or `show_source()` for the focused button; back always sends `cancel_opening()` |
 | `playing` | no page action (the game is in front) |
 | `menu` | up/down cycle the three items, accept chooses, back sends `resume_game()`; «Cerrar juego» opens a page confirmation → `close_game()`; «Cambiar perfil» opens a page confirmation → `leave_profile()` |
 | `closing_game`, `closing_profile`, `loading` | ignored |
@@ -121,7 +126,7 @@ menu to the game without closing it.
 ### Actions (page → logic)
 
 `pick_profile(id)`, `leave_profile()`, `launch(key)`, `cancel_opening()`,
-`resume_game()`, `close_game()`, `retry()`, `dismiss_error()`. An action that
+`show_source()`, `resume_game()`, `close_game()`, `retry()`, `dismiss_error()`. An action that
 does not fit the current screen is not sent.
 
 ### Page-owned state

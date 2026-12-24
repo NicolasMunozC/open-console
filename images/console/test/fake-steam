@@ -212,10 +212,53 @@ start_game_process() { # appid
 
 deliver_url() { # url
     local appid=${1##*/}
+    local step waitfile answered
     console_log "ExecuteSteamURL: \"steam://rungameid/$appid\""
     console_log "GameAction [AppID $appid, ActionID 1] : LaunchApp changed task to CheckShaderDepotManifest with \"\""
     write_report
+    for step in DownloadingDepots ProcessingInstallScript SynchronizingCloud; do
+        console_log "GameAction [AppID $appid, ActionID 1] : LaunchApp changed task to $step with \"\""
+    done
+    if [ -f "$HOME/.oc-test-auto-steps" ]; then
+        for step in ShowInterstitials CreatingProcess; do
+            console_log "GameAction [AppID $appid, ActionID 1] : LaunchApp waiting for user response to $step \"\""
+            sleep 0.2
+            console_log "GameAction [AppID $appid, ActionID 1] : LaunchApp continues with user response \"OK\""
+        done
+    fi
+    if [ -f "$HOME/.oc-test-slow-step" ]; then
+        step=$(timeout 1 cat -- "$HOME/.oc-test-slow-step" 2>/dev/null || true)
+        case "$step" in ''|*[!0-9.]*|*.*.*) step=0.5 ;; esac
+        console_log "GameAction [AppID $appid, ActionID 1] : LaunchApp changed task to ProcessingShaderCache with \"\""
+        sleep "$step"
+    fi
+    if [ -f "$HOME/.oc-test-wait-step" ]; then
+        step=$(timeout 1 cat -- "$HOME/.oc-test-wait-step" 2>/dev/null || true)
+        case "$step" in ''|*[!A-Za-z0-9]* ) step=ShowEula ;; esac
+        console_log "GameAction [AppID $appid, ActionID 1] : LaunchApp waiting for user response to $step \"\""
+        answered=0
+        for _ in $(seq 1 600); do
+            if [ -f "$HOME/.oc-test/wait-answered" ]; then
+                answered=1
+                break
+            fi
+            sleep 0.05
+        done
+        if [ "$answered" = 1 ]; then
+            console_log "GameAction [AppID $appid, ActionID 1] : LaunchApp continues with user response \"Accept\""
+        fi
+    fi
+    console_log "GameAction [AppID $appid, ActionID 1] : LaunchApp changed task to Completed with \"\""
     start_game_process "$appid"
+}
+
+spawn_window() {
+    local title="Steam" appid="Steam"
+    if [ -f "$HOME/.oc-test-window" ] && [ -x /usr/local/bin/oc-testwin ]; then
+        setsid /usr/local/bin/oc-testwin --title "$title" --app-id "$appid" \
+            --log "$HOME/source-window.log" >>"$HOME/.oc-test/window.log" 2>&1 </dev/null &
+        printf '%s\n' "$!" > "$HOME/.oc-test/window.pid"
+    fi
 }
 sleep_pid=""
 fake_cleanup() {
@@ -231,6 +274,19 @@ done
 for arg in "$@"; do
     case "$arg" in
         -gamepadui)
+            if [ -f "$HOME/.oc-test-update" ] && [ "${OC_FAKE_UPDATED:-0}" != "1" ]; then
+                console_log "Update state: installing client update"
+                : > "$HOME/.oc-test/update-started"
+                udelay=$(timeout 1 cat -- "$HOME/.oc-test-update" 2>/dev/null || true)
+                case "$udelay" in ''|*[!0-9.]*|*.*.*) udelay=0.3 ;; esac
+                sleep "$udelay"
+                console_log "Update state: restarting Steam"
+                OC_FAKE_UPDATED=1 setsid "$0" -gamepadui $cmd_url \
+                    >>"$HOME/.oc-test/daemon-new.log" 2>&1 </dev/null &
+                : > "$HOME/.oc-test/update-restarted"
+                sleep 0.1
+                exit 0
+            fi
             env_log
             printf '%s\n' "$$" > "$HOME/.oc-test/daemon.pid"
             rm -f -- "$HOME/.oc-test/ready"
@@ -260,6 +316,7 @@ for arg in "$@"; do
             : > "$HOME/.oc-test/ready"
             console_log "Client version: 1794536281"
             console_log "Console Log Start"
+            spawn_window
             console_log "ExecCommandLine: \"'/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'\""
             if [ -n "$cmd_url" ]; then
                 if [ -f "$HOME/.oc-test-cold-lost-url" ]; then
@@ -328,7 +385,7 @@ for arg in "$@"; do
                 printf 'dropped-no-confirm %s\n' "$arg" >> "$LOG"
                 exit 0
             fi
-            deliver_url "$arg"
+            ( deliver_url "$arg" ) >/dev/null 2>&1 </dev/null &
             exit 0
             ;;
     esac

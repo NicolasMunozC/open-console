@@ -247,11 +247,13 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
                 id: "a".to_string(),
                 name: "Profile A".to_string(),
                 home: home_a.clone(),
+                prepare: None,
             },
             Profile {
                 id: "b".to_string(),
                 name: "Profile B".to_string(),
                 home: home_b.clone(),
+                prepare: None,
             },
         ],
         consoles: vec![console],
@@ -259,6 +261,7 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
             steamapps: Some(library.clone()),
         },
         discovery: Default::default(),
+        prepare: Default::default(),
     };
     let runtime_config = RuntimeConfig {
         podman: PathBuf::from("podman"),
@@ -796,11 +799,13 @@ fn real_podman_import_saves_then_pick_sees_imported_save_and_isolates_profiles()
                 id: "a".to_string(),
                 name: "Profile A".to_string(),
                 home: home_a.clone(),
+                prepare: None,
             },
             Profile {
                 id: "b".to_string(),
                 name: "Profile B".to_string(),
                 home: home_b.clone(),
+                prepare: None,
             },
         ],
         consoles: vec![console],
@@ -808,6 +813,7 @@ fn real_podman_import_saves_then_pick_sees_imported_save_and_isolates_profiles()
             steamapps: Some(library.clone()),
         },
         discovery: Default::default(),
+        prepare: Default::default(),
     };
     let runtime_config = RuntimeConfig {
         podman: PathBuf::from("podman"),

@@ -17,6 +17,7 @@ pub struct Config {
     pub consoles: Vec<Console>,
     pub library: LibraryConfig,
     pub discovery: DiscoveryConfig,
+    pub prepare: PrepareConfig,
 }
 
 #[derive(Serialize)]
@@ -31,6 +32,8 @@ struct ConfigOnDisk<'a> {
     details: &'a DetailsConfig,
     #[serde(skip_serializing_if = "DiscoveryConfig::is_default")]
     discovery: &'a DiscoveryConfig,
+    #[serde(skip_serializing_if = "PrepareConfig::is_default")]
+    prepare: &'a PrepareConfig,
 }
 
 #[derive(Deserialize, Default)]
@@ -41,6 +44,7 @@ struct ConfigOnDiskOwned {
     library: LibraryConfig,
     details: DetailsConfig,
     discovery: DiscoveryConfig,
+    prepare: PrepareConfig,
 }
 
 impl Serialize for Config {
@@ -51,6 +55,7 @@ impl Serialize for Config {
             library: &self.library,
             details: &self.discovery.details,
             discovery: &self.discovery,
+            prepare: &self.prepare,
         }
         .serialize(serializer)
     }
@@ -67,6 +72,7 @@ impl<'de> Deserialize<'de> for Config {
                 enabled: raw.discovery.enabled,
                 details: raw.details,
             },
+            prepare: raw.prepare,
         })
     }
 }
@@ -190,6 +196,26 @@ impl Default for DiscoveryConfig {
 }
 
 impl DiscoveryConfig {
+    pub fn is_default(&self) -> bool {
+        self.enabled
+    }
+}
+
+/// Optional `[prepare]` section: start the profile's sources in the background
+/// after a profile is picked so opening a game is fast. Default on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PrepareConfig {
+    pub enabled: bool,
+}
+
+impl Default for PrepareConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl PrepareConfig {
     pub fn is_default(&self) -> bool {
         self.enabled
     }
@@ -380,6 +406,10 @@ pub struct Profile {
     pub id: String,
     pub name: String,
     pub home: PathBuf,
+    /// Per-profile override of `[prepare] enabled`; omitted uses the global
+    /// setting (on by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

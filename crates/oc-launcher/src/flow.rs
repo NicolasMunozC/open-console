@@ -951,7 +951,9 @@ impl Flow {
                 self.screen = Screen::Playing;
                 emit.push(Effect::Window(WindowIntent::ResumeGame));
             }
-            _ => {}
+            _ => {
+                emit.push(Effect::Window(WindowIntent::LauncherFront));
+            }
         }
     }
 
@@ -965,6 +967,7 @@ impl Flow {
             }
             Action::Launch { .. } => self.screen == Screen::Games,
             Action::CancelOpening => self.screen == Screen::OpeningGame,
+            Action::ShowSource => self.screen == Screen::OpeningGame,
             Action::ResumeGame => self.screen == Screen::Menu,
             Action::CloseGame => self.screen == Screen::Menu,
             Action::Retry => {
@@ -978,6 +981,9 @@ impl Flow {
         }
 
         match &action {
+            Action::ShowSource => {
+                emit.push(Effect::Window(WindowIntent::ShowSource));
+            }
             Action::ResumeGame => {
                 self.screen = Screen::Playing;
                 emit.push(Effect::Window(WindowIntent::ResumeGame));
@@ -1367,6 +1373,11 @@ impl Flow {
                     key: r.key,
                     name: clean_text(&r.name, MAX_NAME_BYTES),
                     state,
+                    attention: self
+                        .session_game
+                        .as_ref()
+                        .map(|g| g.attention)
+                        .unwrap_or(false),
                 }
             })
         } else {

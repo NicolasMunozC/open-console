@@ -46,7 +46,7 @@ export default {
     reconnecting: 'Connection to the console lost. Retrying…',
   },
   pad: {
-    disconnected: 'No controller connected: use the keyboard or connect one.',
+    disconnected: 'No controller connected: connect a controller to play.',
   },
   profiles: {
     title: 'Who is playing?',
@@ -78,8 +78,10 @@ export default {
     title: 'Opening {name}…',
     titleGeneric: 'Opening the game…',
     body: 'The game is starting; it may take a little while the first time. It will open by itself.',
+    attention: 'The game needs an answer to continue.',
     elapsed: '{seconds} s elapsed',
     back: 'Back to games',
+    viewSource: 'See what’s happening',
   },
   playing: {
     kicker: 'On screen',

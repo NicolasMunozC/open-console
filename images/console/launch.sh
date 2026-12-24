@@ -8,12 +8,19 @@ set -u
 name=${OC_PROFILE:-}
 source=${1:-}
 game=${2:-}
+prepare_mode=0
+if [ "${1:-}" = "--prepare" ]; then
+    prepare_mode=1
+    source=${2:-}
+    game=""
+fi
 HOME="${HOME:-/home/player}"
 RUNTIME="${XDG_RUNTIME_DIR:-/tmp/xdg-player}"
 LOGDIR="$HOME/.local/state/open-console"
 STEAMDIR="$HOME/.local/share/Steam"
 PIDFILE="$RUNTIME/steam.pid"
 PENDING_FILE="$RUNTIME/steam.pending"
+BOOT_FILE="$RUNTIME/steam.boot"
 STEAM_PIPE="$HOME/.steam/steam.pipe"
 CONSOLE_LOG="$STEAMDIR/logs/console_log.txt"
 REQUEST_TIMEOUT=5
@@ -34,6 +41,73 @@ alive_identity() { # pid starttime
     st=$(awk '/^State:/{print $2; exit}' "/proc/$1/status" 2>/dev/null) || return 1
     [ -n "$st" ] && [ "$st" != Z ] || return 1
     [ "$(starttime "$1")" = "$2" ]
+}
+
+find_steam_process() { # prints "pid starttime" of a live -gamepadui process
+    local p pid st has arg
+    for p in /proc/[0-9]*; do
+        pid=${p#/proc/}
+        [ "$pid" = "$$" ] && continue
+        has=0
+        while IFS= read -r -d '' arg; do
+            if [ "$arg" = "-gamepadui" ]; then has=1; break; fi
+        done < "$p/cmdline" 2>/dev/null || true
+        [ "$has" = 1 ] || continue
+        st=$(starttime "$pid")
+        [ -n "$st" ] || continue
+        alive_identity "$pid" "$st" || continue
+        printf '%s %s\n' "$pid" "$st"
+        return 0
+    done
+    return 1
+}
+
+load_steam_pid() { # sets steam_pid/steam_start, refreshing through an update restart
+    steam_pid=""
+    steam_start=""
+    local line
+    if [ -f "$PIDFILE" ] && [ ! -L "$PIDFILE" ]; then
+        IFS=' ' read -r steam_pid steam_start < <(timeout 1 cat -- "$PIDFILE" 2>/dev/null) || true
+        if ! [[ "${steam_pid:-}" =~ ^[0-9]+$ && "${steam_start:-}" =~ ^[0-9]+$ ]] \
+            || ! alive_identity "$steam_pid" "$steam_start"; then
+            steam_pid=""
+            steam_start=""
+        fi
+    fi
+    if [ -z "$steam_pid" ]; then
+        if line=$(find_steam_process); then
+            read -r steam_pid steam_start <<< "$line"
+            printf '%s %s\n' "$steam_pid" "$steam_start" > "$PIDFILE" 2>/dev/null || true
+        fi
+    fi
+    [ -n "$steam_pid" ]
+}
+
+read_boot_state() { # sets BOOT_ID and BOOT_OFF
+    BOOT_ID="-"
+    BOOT_OFF=0
+    local lid off
+    [ -f "$BOOT_FILE" ] && [ ! -L "$BOOT_FILE" ] || return 1
+    IFS=' ' read -r lid off < <(timeout 1 cat -- "$BOOT_FILE" 2>/dev/null) || return 1
+    [[ "${off:-}" =~ ^[0-9]+$ ]] || return 1
+    if [ "${lid:-}" != "-" ] && ! [[ "${lid:-}" =~ ^[0-9]+:[0-9]+$ ]]; then
+        return 1
+    fi
+    BOOT_ID=${lid:--}
+    BOOT_OFF=$off
+    return 0
+}
+
+scan_boot_up() { # true once ExecCommandLine -gamepadui appeared since the boot state
+    read_boot_state || return 1
+    local id size off=$BOOT_OFF
+    log_meta "$CONSOLE_LOG" || return 1
+    id=$LOG_META_ID
+    size=$LOG_META_SIZE
+    if [ "$BOOT_ID" != "-" ] && [ "$id" != "$BOOT_ID" ]; then off=0; fi
+    if [ "$size" -lt "$off" ]; then off=0; fi
+    [ "$size" -gt "$off" ] || return 1
+    region_match "$CONSOLE_LOG" "$off" 'ExecCommandLine:.*-gamepadui'
 }
 
 safe_log() { # path: replace symlink/FIFO/non-regular log so redirection cannot block
@@ -220,8 +294,8 @@ run_request_process() { # appid
     return 0
 }
 
-watch_mode() { # appid pid start logfile offset identity
-    local appid=${1:-} pid=${2:-} pstart=${3:-} logf=${4:-} off=${5:-0} id=${6:-}
+watch_mode() { # appid pid start logfile offset identity [cold|prepared]
+    local appid=${1:-} pid=${2:-} pstart=${3:-} logf=${4:-} off=${5:-0} id=${6:-} mode=${7:-cold}
     [ -n "$appid" ] && [ -n "$pid" ] && [ -n "$pstart" ] || exit 2
     CONSOLE_LOG=$logf
     SCAN_OFF=$off
@@ -229,13 +303,33 @@ watch_mode() { # appid pid start logfile offset identity
     case "$SCAN_OFF" in ''|*[!0-9]*) SCAN_OFF=0 ;; esac
     SCAN_BASE=$SCAN_OFF
     trap 'rm -f -- "$PENDING_FILE" 2>/dev/null || true' EXIT
-    local deadline=$(( $(date +%s) + WATCH_TIMEOUT )) resent=0 up_seen=0 rc now
+    local deadline=$(( $(date +%s) + WATCH_TIMEOUT )) resent=0 up_seen=0 rc now line
     while [ "$(date +%s)" -le "$deadline" ]; do
-        if ! alive_identity "$pid" "$pstart"; then exit 0; fi
+        if ! alive_identity "$pid" "$pstart"; then
+            if [ "$mode" = "prepared" ]; then
+                if line=$(find_steam_process); then
+                    read -r pid pstart <<< "$line"
+                    printf '%s %s\n' "$pid" "$pstart" > "$PIDFILE" 2>/dev/null || true
+                else
+                    exit 0
+                fi
+            else
+                exit 0
+            fi
+        fi
         scan_log "$appid"
         rc=$?
         if [ "$rc" = 0 ]; then exit 0; fi
-        if [ "$rc" = 2 ] && [ "$resent" = 0 ]; then
+        if [ "$mode" = "prepared" ]; then
+            # Prepared Steam had no URL on its command line: send it once as
+            # soon as the source is up, and never resend.
+            if [ "$rc" = 2 ] && [ "$resent" = 0 ]; then
+                resent=1
+                safe_log "$LOGDIR/steam.log"
+                timeout --kill-after=1 5 steam "steam://rungameid/$appid" \
+                    >>"$LOGDIR/steam.log" 2>&1 </dev/null || true
+            fi
+        elif [ "$rc" = 2 ] && [ "$resent" = 0 ]; then
             now=$(date +%s)
             [ "$up_seen" = 0 ] && up_seen=$now
             if [ $((now - up_seen)) -ge "$UP_RESEND_GRACE" ]; then
@@ -251,10 +345,61 @@ watch_mode() { # appid pid start logfile offset identity
     exit 1
 }
 
+prepare_steam() {
+    if load_steam_pid; then
+        printf 'Steam is already preparing\n'
+        return 0
+    fi
+    rm -f -- "$PIDFILE" "$PENDING_FILE" "$STEAM_PIPE" 2>/dev/null || true
+    command -v steam >/dev/null 2>&1 || die "steam binary not found"
+    seed_libraryfolders || die "cannot seed libraryfolders.vdf"
+    safe_log "$LOGDIR/steam.log"
+    record_log_state
+    safe_log "$BOOT_FILE"
+    printf '%s %s\n' "${SCAN_ID:--}" "$SCAN_OFF" > "$BOOT_FILE" \
+        || die "cannot record Steam boot state"
+    setsid steam -gamepadui >>"$LOGDIR/steam.log" 2>&1 </dev/null &
+    local launched=$! pid="" start="" found=""
+    for _ in $(seq 1 50); do
+        start=$(starttime "$launched")
+        if [ -n "$start" ] && alive_identity "$launched" "$start"; then
+            found="$launched $start"
+            break
+        fi
+        if found=$(find_steam_process); then break; fi
+        sleep 0.05
+    done
+    [ -n "$found" ] || die "Steam did not start"
+    read -r pid start <<< "$found"
+    printf '%s %s\n' "$pid" "$start" > "$PIDFILE" \
+        || die "cannot write Steam pidfile"
+    local ok=0
+    for _ in $(seq 1 5); do
+        if alive_identity "$pid" "$start"; then
+            ok=1
+            sleep 0.1
+            continue
+        fi
+        if found=$(find_steam_process); then
+            read -r pid start <<< "$found"
+            printf '%s %s\n' "$pid" "$start" > "$PIDFILE" 2>/dev/null || true
+            ok=1
+            sleep 0.1
+            continue
+        fi
+        ok=0
+        break
+    done
+    [ "$ok" = 1 ] || die "Steam exited before it could prepare"
+    printf 'Steam is preparing\n'
+}
+
 adapter=""
 case "$source" in
     steam)
-        [[ "$game" =~ ^[0-9]+$ ]] || die "invalid Steam appid '$game'"
+        if [ "$prepare_mode" != 1 ]; then
+            [[ "$game" =~ ^[0-9]+$ ]] || die "invalid Steam appid '$game'"
+        fi
         ;;
     --watch)
         shift
@@ -268,7 +413,9 @@ case "$source" in
         if [ -z "$adapter" ] || [ ! -x "$adapter" ]; then
             die "unknown launch source '$source' (supported: steam)"
         fi
-        [[ "$game" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "invalid game id '$game'"
+        if [ "$prepare_mode" != 1 ]; then
+            [[ "$game" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "invalid game id '$game'"
+        fi
         ;;
 esac
 
@@ -285,6 +432,15 @@ if [ -f "$HOME/.oc-test-launch-delay" ] && [ ! -L "$HOME/.oc-test-launch-delay" 
     [ "$launch_delay" = 0 ] || sleep "$launch_delay"
 fi
 
+if [ "$prepare_mode" = 1 ]; then
+    if [ "$source" != "steam" ]; then
+        printf 'source %s has no prepare step\n' "$source"
+        exit 0
+    fi
+    prepare_steam
+    exit 0
+fi
+
 # Non-Steam source: its adapter lives next to the launch code and starts the
 # game command through the source-neutral default (launch process tree) rule.
 if [ "$source" != "steam" ]; then
@@ -295,21 +451,23 @@ if [ "$source" != "steam" ]; then
     exit 0
 fi
 
-# Read the daemon pidfile only if it is a regular non-symlink file, with a
-# timeout so a planted FIFO can never hang launch.
+# Read the daemon pidfile (or find the live -gamepadui process after an
+# update restart), with a timeout so a planted FIFO can never hang launch.
 steam_pid=""
 steam_start=""
-if [ -f "$PIDFILE" ] && [ ! -L "$PIDFILE" ]; then
-    IFS=' ' read -r steam_pid steam_start < <(timeout 1 cat -- "$PIDFILE" 2>/dev/null) || true
-    if ! [[ "${steam_pid:-}" =~ ^[0-9]+$ && "${steam_start:-}" =~ ^[0-9]+$ ]] \
-        || ! alive_identity "$steam_pid" "$steam_start"; then
-        steam_pid=""
-        steam_start=""
+if ! load_steam_pid; then
+    # A prepared Steam may be in the brief gap of an update restart: give a
+    # refresh loop a moment before deciding it died and starting it again.
+    if [ -f "$BOOT_FILE" ] && [ ! -L "$BOOT_FILE" ]; then
+        for _ in $(seq 1 20); do
+            load_steam_pid && break
+            sleep 0.1
+        done
     fi
 fi
 
 if [ -z "$steam_pid" ]; then
-    rm -f -- "$PIDFILE" 2>/dev/null || true
+    rm -f -- "$PIDFILE" "$BOOT_FILE" 2>/dev/null || true
     rm -f -- "$STEAM_PIPE" 2>/dev/null || true
     command -v steam >/dev/null 2>&1 || die "steam binary not found"
     seed_libraryfolders || die "cannot seed libraryfolders.vdf"
@@ -339,7 +497,7 @@ if [ -z "$steam_pid" ]; then
     fi
     safe_log "$LOGDIR/steam-watch.log"
     setsid "$SELF" --watch "$game" "$steam_pid" "$steam_start" \
-        "$CONSOLE_LOG" "$SCAN_OFF" "$SCAN_ID" \
+        "$CONSOLE_LOG" "$SCAN_OFF" "$SCAN_ID" cold \
         </dev/null >>"$LOGDIR/steam-watch.log" 2>&1 &
     watcher_pid=$!
     watcher_start=""
@@ -350,8 +508,8 @@ if [ -z "$steam_pid" ]; then
     done
     if [ -n "$watcher_start" ]; then
         safe_log "$PENDING_FILE"
-        printf '%s %s %s %s %s %s %s\n' "$game" "$steam_pid" "$steam_start" \
-            "$watcher_pid" "$watcher_start" "${SCAN_ID:--}" "$SCAN_OFF" > "$PENDING_FILE" \
+        printf '%s %s %s %s %s %s %s %s\n' "$game" "$steam_pid" "$steam_start" \
+            "$watcher_pid" "$watcher_start" "${SCAN_ID:--}" "$SCAN_OFF" cold > "$PENDING_FILE" \
             || die "cannot record pending launch state"
     fi
     printf 'Steam is starting, launch queued\n'
@@ -365,15 +523,14 @@ fi
 # failing on a Steam that has not logged anything yet.
 pending_game=""
 if [ -f "$PENDING_FILE" ] && [ ! -L "$PENDING_FILE" ]; then
-    p_game="" p_pid="" p_start="" p_wpid="" p_wstart="" p_lid="" p_off=""
-    IFS=' ' read -r p_game p_pid p_start p_wpid p_wstart p_lid p_off \
+    p_game="" p_pid="" p_start="" p_wpid="" p_wstart="" p_lid="" p_off="" p_mode=""
+    IFS=' ' read -r p_game p_pid p_start p_wpid p_wstart p_lid p_off p_mode \
         < <(timeout 1 cat -- "$PENDING_FILE" 2>/dev/null) || true
     if [[ "${p_game:-}" =~ ^[0-9]+$ && "${p_pid:-}" =~ ^[0-9]+$ \
         && "${p_start:-}" =~ ^[0-9]+$ && "${p_wpid:-}" =~ ^[0-9]+$ \
         && "${p_wstart:-}" =~ ^[0-9]+$ && "${p_off:-}" =~ ^[0-9]+$ ]] \
         && { [ "${p_lid:-}" = "-" ] || [[ "${p_lid:-}" =~ ^[0-9]+:[0-9]+$ ]]; }; then
-        if [ "$p_pid" = "$steam_pid" ] && [ "$p_start" = "$steam_start" ] \
-            && alive_identity "$p_pid" "$p_start" && alive_identity "$p_wpid" "$p_wstart"; then
+        if alive_identity "$p_wpid" "$p_wstart"; then
             SCAN_ID=$p_lid
             [ "$SCAN_ID" = "-" ] && SCAN_ID=""
             SCAN_OFF=$p_off
@@ -393,6 +550,31 @@ if [ -n "$pending_game" ]; then
         exit 0
     fi
     die "Steam is still starting for a pending launch (appid $pending_game); launch of $game not queued yet"
+fi
+
+# Alive Steam from prepare: if it has not logged ExecCommandLine since its
+# boot yet, the game is queued for the source to be ready and delivered once.
+if [ -f "$BOOT_FILE" ] && [ ! -L "$BOOT_FILE" ] && ! scan_boot_up; then
+    read_boot_state || { BOOT_ID="-"; BOOT_OFF=0; }
+    safe_log "$LOGDIR/steam-watch.log"
+    setsid "$SELF" --watch "$game" "$steam_pid" "$steam_start" \
+        "$CONSOLE_LOG" "$BOOT_OFF" "$BOOT_ID" prepared \
+        </dev/null >>"$LOGDIR/steam-watch.log" 2>&1 &
+    watcher_pid=$!
+    watcher_start=""
+    for _ in $(seq 1 50); do
+        watcher_start=$(starttime "$watcher_pid")
+        [ -n "$watcher_start" ] && break
+        sleep 0.05
+    done
+    if [ -n "$watcher_start" ]; then
+        safe_log "$PENDING_FILE"
+        printf '%s %s %s %s %s %s %s %s\n' "$game" "$steam_pid" "$steam_start" \
+            "$watcher_pid" "$watcher_start" "${BOOT_ID:--}" "$BOOT_OFF" prepared > "$PENDING_FILE" \
+            || die "cannot record pending launch state"
+    fi
+    printf 'Steam is starting, launch queued\n'
+    exit 0
 fi
 
 # Warm Steam: send the URL, confirm a new ExecuteSteamURL/GameAction line,

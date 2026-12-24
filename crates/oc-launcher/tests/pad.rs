@@ -411,30 +411,23 @@ fn partial_reads_are_buffered_until_a_full_record_arrives() {
 }
 
 #[test]
-fn grab_only_while_launcher_front_with_game_open_and_released() {
+fn grab_only_while_launcher_is_in_front_and_released() {
     let (mut hub, fake) = hub_with_pad();
     let _ = hub.poll(0);
     assert!(fake.grabbed().is_empty());
-    // launcher front, no game -> no grab
+    // launcher front (even with no game open): the pad belongs to the launcher
     hub.set_front(true);
-    assert!(fake.grabbed().is_empty());
-    hub.set_game_open(true);
     assert_eq!(fake.grabbed(), HashSet::from([PathBuf::from(PAD)]));
-    // return to game -> released
+    // launcher behind (a source or game is in front): released
     hub.set_front(false);
-    assert!(fake.grabbed().is_empty());
-    // game open but launcher behind -> no grab
-    hub.set_front(false);
-    hub.set_game_open(true);
     assert!(fake.grabbed().is_empty());
     hub.set_front(true);
     assert_eq!(fake.grabbed(), HashSet::from([PathBuf::from(PAD)]));
-    // game gone -> released
-    hub.set_game_open(false);
-    assert!(fake.grabbed().is_empty());
     // grab failure does not pretend to be grabbed; retried later
     fake.set_grab_fail(true);
-    hub.set_game_open(true);
+    hub.set_front(false);
+    assert!(fake.grabbed().is_empty());
+    hub.set_front(true);
     assert!(fake.grabbed().is_empty());
     fake.set_grab_fail(false);
     fake.push_bytes(PAD, key(BTN_B, 0));
@@ -448,40 +441,38 @@ fn grab_only_while_launcher_front_with_game_open_and_released() {
 }
 
 #[test]
-fn randomized_grab_invariant_never_grabs_without_front_and_game() {
+fn randomized_grab_invariant_never_grabs_without_front() {
     let (mut hub, fake) = hub_with_pad();
     let _ = hub.poll(0);
     let mut seed = 0x1234_5678u64;
     let mut front = false;
-    let mut game_open = false;
     for step in 0..200 {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        match seed % 4 {
+        match seed % 3 {
             0 => {
                 front = !front;
                 hub.set_front(front);
             }
             1 => {
-                game_open = !game_open;
-                hub.set_game_open(game_open);
-            }
-            2 => {
-                let _ = hub.poll(step as u64 * 30);
+                fake.push_bytes(PAD, key(BTN_A, 1));
+                let _ = hub.poll(step * SCAN_INTERVAL_MS);
+                fake.push_bytes(PAD, key(BTN_A, 0));
+                let _ = hub.poll(step * SCAN_INTERVAL_MS);
             }
             _ => {
-                let code = if seed & 8 == 0 { BTN_A } else { BTN_LB };
-                let value = if seed & 16 == 0 { 1 } else { 0 };
-                fake.push_bytes(PAD, key(code, value));
-                let _ = hub.poll(step as u64 * 30);
+                let _ = hub.poll(step * 1000);
             }
         }
-        let grabbed = fake.grabbed();
-        if front && game_open {
-            assert_eq!(grabbed, HashSet::from([PathBuf::from(PAD)]));
+        if front {
+            assert_eq!(
+                fake.grabbed(),
+                HashSet::from([PathBuf::from(PAD)]),
+                "step {step}"
+            );
         } else {
-            assert!(grabbed.is_empty(), "grab without front+game at step {step}");
+            assert!(fake.grabbed().is_empty(), "step {step}");
         }
     }
 }
@@ -513,7 +504,6 @@ fn real_backend_accepts_a_fake_regular_event_file_as_test_pad() {
     assert!(connected_events(&quiet).is_empty());
     assert!(hub.is_connected());
     // Grab on a fake file succeeds without exercising evdev ioctls.
-    hub.set_game_open(true);
     hub.poll(90);
     drop(hub);
     let _ = std::fs::remove_dir_all(&dir);

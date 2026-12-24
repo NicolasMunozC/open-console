@@ -176,6 +176,7 @@ fn state_json_matches_l74_fields_and_omits_absent_optionals() {
                 id: "1".into(),
                 name: Some("Game One".into()),
                 state: WireGamePhase::Running,
+                attention: false,
             });
             s
         },
@@ -510,4 +511,57 @@ fn debug_binary_prints_json_states_and_handles_actions_and_images() {
         "debug binary must print games state: {states:?}"
     );
     drop(server);
+}
+
+#[test]
+fn t6f_show_source_action_and_game_attention_are_additive() {
+    let action: Action = serde_json::from_str(r#"{"action":"show_source"}"#)
+        .expect("show_source action must deserialize");
+    assert_eq!(
+        serde_json::to_value(&action).unwrap(),
+        serde_json::json!({"action": "show_source"})
+    );
+    let null = Value::Null;
+    let parsed = oc_launcher::state::parse_page_action("show_source", Some(&null))
+        .expect("show_source must parse from the page");
+    assert_eq!(
+        serde_json::to_value(&parsed).unwrap(),
+        serde_json::json!({"action": "show_source"})
+    );
+    assert_eq!(
+        oc_launcher::state::parse_page_action("show_source", None)
+            .map(|a| serde_json::to_value(a).unwrap()),
+        Some(serde_json::json!({"action": "show_source"}))
+    );
+
+    use oc_launcher::flow::{Flow, FlowEvent};
+    use oc_launcher::state::ConnectionState;
+    use oc_launcher::wire::parse_frame;
+
+    let with_attention = r#"{"type":"snapshot","seq":1,"snapshot":{"ready":true,"console_name":"Sala","profiles":[],"session":{"state":"active","profile":"a","game":{"source":"steam","id":"100","name":"Juego","state":"opening","attention":true}}}}"#;
+    let event = parse_frame(with_attention).expect("attention snapshot must parse");
+    let oc_launcher::wire::ServerEvent::Snapshot(snapshot) = event else {
+        panic!("expected snapshot");
+    };
+    let mut flow = Flow::new("es");
+    flow.handle(FlowEvent::Connection(ConnectionState::Ok));
+    flow.handle(FlowEvent::Snapshot {
+        snapshot,
+        fresh: true,
+    });
+    let state = serde_json::to_value(flow.state()).unwrap();
+    assert_eq!(state["screen"], "opening_game");
+    assert_eq!(state["game"]["attention"], true);
+
+    let without_attention = r#"{"type":"snapshot","seq":2,"snapshot":{"ready":true,"console_name":"Sala","profiles":[],"session":{"state":"active","profile":"a","game":{"source":"steam","id":"100","name":"Juego","state":"opening"}}}}"#;
+    let event = parse_frame(without_attention).expect("plain snapshot must parse");
+    let oc_launcher::wire::ServerEvent::Snapshot(snapshot) = event else {
+        panic!("expected snapshot");
+    };
+    flow.handle(FlowEvent::Snapshot {
+        snapshot,
+        fresh: true,
+    });
+    let state = serde_json::to_value(flow.state()).unwrap();
+    assert!(state["game"].get("attention").is_none());
 }

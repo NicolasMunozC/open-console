@@ -474,7 +474,6 @@ pub struct PadHub<B: PadBackend> {
     next_device_id: u64,
     mapper: PadMapper,
     front: bool,
-    game_open: bool,
     connected: bool,
     last_scan_ms: Option<u64>,
 }
@@ -493,7 +492,6 @@ impl<B: PadBackend> PadHub<B> {
             next_device_id: 1,
             mapper: PadMapper::new(),
             front: false,
-            game_open: false,
             connected: false,
             last_scan_ms: None,
         }
@@ -505,17 +503,12 @@ impl<B: PadBackend> PadHub<B> {
         self.update_grabs();
     }
 
-    pub fn set_game_open(&mut self, game_open: bool) {
-        self.game_open = game_open;
-        self.update_grabs();
-    }
-
     pub fn is_connected(&self) -> bool {
         !self.devices.is_empty()
     }
 
     fn update_grabs(&mut self) {
-        let desired = self.front && self.game_open;
+        let desired = self.front;
         let paths: Vec<PathBuf> = self.devices.keys().cloned().collect();
         for path in paths {
             let (wanted, grabbed) = match self.devices.get(&path) {

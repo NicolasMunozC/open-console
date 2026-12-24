@@ -95,10 +95,23 @@ describe('i18n', () => {
       for (const text of [s.openingProfile.body, s.openingGame.body]) {
         expect(text).not.toMatch(/minuto|minute/i);
       }
+      expect(s.openingGame.attention).toMatch(
+        lang === 'es' ? /necesita una respuesta/i : /needs an answer/i,
+      );
+      expect(s.openingGame.attention).not.toMatch(/steam|minuto|minute/i);
+      expect(s.openingGame.viewSource).not.toMatch(/steam|minuto|minute/i);
       expect(s.openingProfile.elapsed.length).toBeGreaterThan(3);
     }
     expect(es.openingProfile.body).toContain('Puede tardar un poco');
     expect(en.openingProfile.body).toMatch(/may take a little while/i);
+  });
+
+  it('the missing-pad notice only offers connecting a controller', () => {
+    expect(es.pad.disconnected).toMatch(/conecta un mando/i);
+    expect(en.pad.disconnected).toMatch(/connect (a|one)/i);
+    for (const lang of ['es', 'en']) {
+      expect(getStrings(lang).pad.disconnected).not.toMatch(/teclado|keyboard/i);
+    }
   });
 
   it('neutral Spanish avoids voseo', () => {

@@ -87,11 +87,13 @@ fn fixture(env: &TestEnv) -> (RuntimeConfig, FakePodman, Console, Vec<Profile>) 
             id: "b".to_string(),
             name: "B".to_string(),
             home: home_b,
+            prepare: None,
         },
         Profile {
             id: "a".to_string(),
             name: "A".to_string(),
             home: home_a,
+            prepare: None,
         },
     ];
     (config, fake, console, profiles)
@@ -178,6 +180,8 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         "no-new-privileges".into(),
         "--cap-add".into(),
         "SYS_ADMIN".into(),
+        "--cap-add".into(),
+        "SYS_PTRACE".into(),
         "--device".into(),
         "nvidia.com/gpu=all".into(),
         "--device".into(),

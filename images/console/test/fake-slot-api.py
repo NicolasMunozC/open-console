@@ -585,6 +585,18 @@ def control_command(msg):
             game["state"] = want
         emit_snapshot()
         return {"ok": True, "state": want}
+    if cmd == "attention":
+        value = bool(msg.get("value"))
+        with lock:
+            game = state["session"].get("game")
+            if not game:
+                return {"ok": False, "error": "no game"}
+            if value:
+                game["attention"] = True
+            else:
+                game.pop("attention", None)
+        emit_snapshot()
+        return {"ok": True, "attention": value}
     if cmd == "end_game":
         reason = msg.get("reason", "exited")
         with lock:

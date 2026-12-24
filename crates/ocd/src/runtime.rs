@@ -400,6 +400,8 @@ pub struct HelperGame {
     pub source: String,
     pub id: String,
     pub state: String,
+    #[serde(default)]
+    pub attention: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1406,6 +1408,20 @@ impl PodmanRuntime {
         Ok(())
     }
 
+    pub fn exec_prepare(
+        &self,
+        console: u32,
+        expected_instance: &str,
+        source: &str,
+    ) -> Result<(), RuntimeError> {
+        self.exec_profile(
+            console,
+            expected_instance,
+            &["prepare".to_string(), source.to_string()],
+        )?;
+        Ok(())
+    }
+
     pub fn exec_launch(
         &self,
         console: u32,
@@ -1675,6 +1691,8 @@ impl PodmanRuntime {
             "no-new-privileges".into(),
             "--cap-add".into(),
             "SYS_ADMIN".into(),
+            "--cap-add".into(),
+            "SYS_PTRACE".into(),
         ];
         if let Some(gpu) = &self.config.gpu_device {
             args.push("--device".into());

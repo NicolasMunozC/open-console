@@ -111,6 +111,8 @@ pub struct GameStatus {
     pub key: String,
     pub name: String,
     pub state: GamePhase,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attention: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +191,7 @@ pub enum Action {
     LeaveProfile,
     Launch { key: String },
     CancelOpening,
+    ShowSource,
     ResumeGame,
     CloseGame,
     Retry,
@@ -250,6 +253,7 @@ pub fn parse_page_action(action: &str, arg: Option<&Value>) -> Option<Action> {
         }),
         "leave_profile" => Some(Action::LeaveProfile),
         "cancel_opening" => Some(Action::CancelOpening),
+        "show_source" => Some(Action::ShowSource),
         "resume_game" => Some(Action::ResumeGame),
         "close_game" => Some(Action::CloseGame),
         "retry" => Some(Action::Retry),

@@ -3809,3 +3809,201 @@ fn t6b2_control_characters_in_names_and_forged_or_flooded_reports_are_safe() {
     assert_eq!(f.session_state(2)["game"]["state"], "opening");
     assert_eq!(f.session_state(2)["game"]["id"], "100");
 }
+
+#[test]
+fn t6f_pick_triggers_background_prepare_without_delaying_or_failing_choice() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    // Prepare takes a while in the background; the pick answer and /games
+    // must not wait for it.
+    fs::write(f.fake.control.join("oc-profile.prepare.sleep"), "3").unwrap();
+    let start = Instant::now();
+    f.pick(1, "a");
+    assert!(
+        start.elapsed() < Duration::from_millis(1200),
+        "pick waited for prepare: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(f.session_state(1)["state"], "active");
+    assert_eq!(f.slot(1, "GET", "/games", None).status, 200);
+
+    // The daemon asked the image to prepare the Steam source in the
+    // background, even though the profile session itself never waited.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut saw_prepare = false;
+    while Instant::now() < deadline {
+        saw_prepare = f.fake.invocations().iter().any(|call| {
+            call.windows(3)
+                .any(|w| w == ["oc-profile", "prepare", "steam"])
+        });
+        if saw_prepare {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_prepare, "background prepare was not invoked");
+
+    // A failed prepare never fails the choice or drops the active profile,
+    // and a later launch is still allowed.
+    f.fake.clear("oc-profile.prepare.sleep");
+    fs::write(f.fake.control.join("oc-profile.prepare.rc"), "4").unwrap();
+    fs::write(
+        f.fake.control.join("oc-profile.prepare.stderr"),
+        "[oc-profile] prepare failed\n",
+    )
+    .unwrap();
+    let released = f.slot(1, "DELETE", "/session/profile", None);
+    assert_eq!(released.status, 200, "{}", released.body);
+    let repicked = f.slot(1, "POST", "/session/profile", Some(r#"{"profile":"a"}"#));
+    assert_eq!(repicked.status, 200, "{}", repicked.body);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(f.session_state(1)["state"], "active");
+    let launched = f.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"steam","id":"100"}"#),
+    );
+    assert_eq!(launched.status, 200, "{}", launched.body);
+}
+
+#[test]
+fn t6f_game_attention_is_additive_in_snapshot_events_and_reports() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    f.fake.set("ps.out", "1\n");
+    f.pick(1, "a");
+    let launched = f.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"steam","id":"100"}"#),
+    );
+    assert_eq!(launched.status, 200, "{}", launched.body);
+    let mut ws = WsClient::connect(&f.world.slot_socket(1), "/events");
+    let first = ws.read_json().unwrap();
+    assert_eq!(first["type"], "snapshot");
+    assert!(first["snapshot"]["session"]["game"]
+        .get("attention")
+        .is_none());
+
+    let report = f.slot(
+        1,
+        "POST",
+        "/session/game-state",
+        Some(r#"{"state":"opening","source":"steam","id":"100","attention":true}"#),
+    );
+    assert_eq!(report.status, 200, "{}", report.body);
+    assert_eq!(report.json()["changed"], true);
+    assert_eq!(f.session_state(1)["game"]["attention"], true);
+    let event = read_matching_event(&mut ws, |event| {
+        event["type"] == "game" && event["attention"] == true
+    });
+    assert_eq!(event["source"], "steam");
+    assert_eq!(event["id"], "100");
+    assert_eq!(
+        f.slot(1, "GET", "/session", None).json()["session"]["game"]["attention"],
+        true
+    );
+
+    // Attention cleared by an unchanged opening report (absent means false).
+    let cleared = f.slot(
+        1,
+        "POST",
+        "/session/game-state",
+        Some(r#"{"state":"opening","source":"steam","id":"100"}"#),
+    );
+    assert_eq!(cleared.status, 200, "{}", cleared.body);
+    assert_eq!(cleared.json()["changed"], true);
+    assert!(f.session_state(1)["game"].get("attention").is_none());
+    let event = read_matching_event(&mut ws, |event| {
+        event["type"] == "game" && event.get("attention").is_none()
+    });
+    assert_eq!(event["source"], "steam");
+
+    // Attention survives an ocd restart through the helper status.
+    let report = f.slot(
+        1,
+        "POST",
+        "/session/game-state",
+        Some(r#"{"state":"opening","source":"steam","id":"100","attention":true}"#),
+    );
+    assert_eq!(report.status, 200, "{}", report.body);
+    let status = json!({
+        "profile": "a", "running": true, "session_ready": true, "busy": false,
+        "game": {"source": "steam", "id": "100", "state": "opening", "attention": true}
+    })
+    .to_string();
+    f.fake.status_file("open-console-1", &status);
+    f.terminate_gracefully();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    assert_eq!(f.session_state(1)["game"]["attention"], true);
+}
+
+#[test]
+fn t6f_prepare_respects_global_and_per_profile_switch() {
+    let mut f = TestDaemon::new();
+    let config = f
+        .config_text()
+        .replace("[library]", "[prepare]\nenabled = false\n\n[library]");
+    f.write_config(&config);
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    f.pick(1, "a");
+    thread::sleep(Duration::from_millis(150));
+    assert!(
+        !f.fake.invocations().iter().any(|call| {
+            call.windows(3)
+                .any(|w| w == ["oc-profile", "prepare", "steam"])
+        }),
+        "global prepare=false still prepared"
+    );
+
+    // Global on, profile a off: a does not prepare, b does.
+    let config = f
+        .config_text()
+        .replace("[prepare]\nenabled = false\n\n", "")
+        .replace("id = \"a\"\n", "id = \"a\"\nprepare = false\n");
+    f.write_config(&config);
+    let reload = f.admin("POST", "/config/reload", None);
+    assert_eq!(reload.status, 200, "{}", reload.body);
+    let released = f.slot(1, "DELETE", "/session/profile", None);
+    assert_eq!(released.status, 200, "{}", released.body);
+    let picked = f.slot(1, "POST", "/session/profile", Some(r#"{"profile":"a"}"#));
+    assert_eq!(picked.status, 200, "{}", picked.body);
+    thread::sleep(Duration::from_millis(150));
+    assert!(
+        !f.fake.invocations().iter().any(|call| {
+            call.windows(3)
+                .any(|w| w == ["oc-profile", "prepare", "steam"])
+        }),
+        "profile prepare=false still prepared"
+    );
+    let released = f.slot(1, "DELETE", "/session/profile", None);
+    assert_eq!(released.status, 200, "{}", released.body);
+    let picked = f.slot(1, "POST", "/session/profile", Some(r#"{"profile":"b"}"#));
+    assert_eq!(picked.status, 200, "{}", picked.body);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw = false;
+    while Instant::now() < deadline {
+        saw = f.fake.invocations().iter().any(|call| {
+            call.windows(3)
+                .any(|w| w == ["oc-profile", "prepare", "steam"])
+        });
+        if saw {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw, "profile without override was not prepared");
+}
