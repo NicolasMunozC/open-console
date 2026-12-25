@@ -190,6 +190,7 @@ start_game_process() { # appid
     local cmd="$HOME/.oc-test-game-cmd"
     local pidfile="$HOME/.oc-test/game-$appid.pid"
     mkdir -p "$HOME/.oc-test"
+    printf '%s\n' "$appid" >> "$HOME/.oc-test/game-starts.log"
     if [ -f "$pidfile" ]; then
         local old=""
         read -r old < "$pidfile" 2>/dev/null || old=""

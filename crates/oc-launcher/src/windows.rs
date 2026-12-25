@@ -77,6 +77,7 @@ pub struct WindowPolicy {
     active: Option<u64>,
     game_order: Vec<u64>,
     appeared: Vec<u64>,
+    pre_launch: HashSet<u64>,
     pending_own: bool,
     started: bool,
     phase: FrontPhase,
@@ -104,6 +105,7 @@ impl WindowPolicy {
             active: None,
             game_order: Vec::new(),
             appeared: Vec::new(),
+            pre_launch: HashSet::new(),
             pending_own: false,
             started: false,
             phase: FrontPhase::None,
@@ -278,6 +280,10 @@ impl WindowPolicy {
                     self.appeared.push(id);
                     if self.phase == FrontPhase::Running && self.started {
                         self.post_running.insert(id);
+                        // A window that appears after the game is running
+                        // takes the front even if the player had explicitly
+                        // brought the launcher back while it was opening.
+                        self.force_launcher = false;
                     }
                 }
                 self.toplevels.insert(id, app_id.clone());
@@ -376,6 +382,7 @@ impl WindowPolicy {
                 self.show_source_manual = false;
                 self.force_launcher = false;
                 self.post_running.clear();
+                self.pre_launch.clear();
                 commands.extend(self.show_and_activate());
                 self.front = FrontTarget::Launcher;
             }
@@ -383,18 +390,12 @@ impl WindowPolicy {
                 self.hidden_start = false;
                 self.menu_open = false;
                 self.force_launcher = false;
-                let mut target = self.desired_target();
-                if self.phase == FrontPhase::None {
-                    if let Some(id) = self
-                        .game_order
-                        .iter()
-                        .rev()
-                        .copied()
-                        .find(|id| self.non_launcher(*id))
-                    {
-                        target = FrontTarget::Window(id);
-                    }
-                }
+                // Resuming always shows the newest window that is not the
+                // launcher's, if any, even if it appeared before "running".
+                let target = match self.source_window() {
+                    Some(id) => FrontTarget::Window(id),
+                    None => FrontTarget::Launcher,
+                };
                 if let FrontTarget::Window(id) = target {
                     commands.push(WindowCommand::Activate(id));
                 }
@@ -451,21 +452,40 @@ impl WindowPolicy {
             self.attention = attention;
         }
         if phase != self.phase {
-            match (self.phase, phase) {
+            let previous = self.phase;
+            let keep_launcher_front = previous == FrontPhase::Opening
+                && phase == FrontPhase::Running
+                && self.force_launcher;
+            if phase == FrontPhase::Opening && previous != FrontPhase::Opening {
+                // Baseline for "appeared since this launch was requested":
+                // windows already open before the launch are not shown by
+                // themselves when the game becomes running.
+                self.pre_launch = self.open_non_launcher().into_iter().collect();
+            }
+            match (previous, phase) {
                 (FrontPhase::Opening, FrontPhase::Running) => {
-                    self.post_running.clear();
+                    let baseline = std::mem::take(&mut self.pre_launch);
+                    self.post_running = self
+                        .open_non_launcher()
+                        .into_iter()
+                        .filter(|id| !baseline.contains(id))
+                        .collect();
                 }
                 (_, FrontPhase::Running) => {
+                    self.pre_launch.clear();
                     self.post_running = self.open_non_launcher().into_iter().collect();
                 }
                 _ => {
                     self.post_running.clear();
+                    if phase != FrontPhase::Opening {
+                        self.pre_launch.clear();
+                    }
                 }
             }
             if phase != FrontPhase::Opening {
                 self.show_source_manual = false;
             }
-            self.force_launcher = false;
+            self.force_launcher = keep_launcher_front;
             self.phase = phase;
         }
         if menu_open != self.menu_open {

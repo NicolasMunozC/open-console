@@ -1157,12 +1157,26 @@ static void att_child_loop(const char *appid) {
             if (first) {
                 offset = st.st_size;
                 first = false;
+            } else {
+                offset = 0;
+                line_len = 0;
             }
         }
         struct stat st;
         if (fstat(fd, &st) != 0) {
             close(fd);
             fd = -1;
+            continue;
+        }
+        /* Follow rotation: the log path must still be this same regular
+         * file. Never follow a symlink or block on a FIFO; start the new
+         * inode from its beginning. */
+        struct stat pst;
+        if (lstat(path, &pst) != 0 || !S_ISREG(pst.st_mode) ||
+            pst.st_dev != st.st_dev || pst.st_ino != st.st_ino) {
+            close(fd);
+            fd = -1;
+            msleep(20);
             continue;
         }
         if (st.st_size < offset) {
@@ -1208,7 +1222,6 @@ static void att_child_loop(const char *appid) {
             if (errno != EAGAIN && errno != EINTR) {
                 close(fd);
                 fd = -1;
-                first = true;
                 msleep(50);
             }
         }

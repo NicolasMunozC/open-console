@@ -83,23 +83,35 @@ load_steam_pid() { # sets steam_pid/steam_start, refreshing through an update re
     [ -n "$steam_pid" ]
 }
 
-read_boot_state() { # sets BOOT_ID and BOOT_OFF
+read_boot_state() { # sets BOOT_ID, BOOT_OFF and BOOT_SEEN
     BOOT_ID="-"
     BOOT_OFF=0
-    local lid off
+    BOOT_SEEN=0
+    local lid off seen
     [ -f "$BOOT_FILE" ] && [ ! -L "$BOOT_FILE" ] || return 1
-    IFS=' ' read -r lid off < <(timeout 1 cat -- "$BOOT_FILE" 2>/dev/null) || return 1
+    IFS=' ' read -r lid off seen < <(timeout 1 cat -- "$BOOT_FILE" 2>/dev/null) || return 1
     [[ "${off:-}" =~ ^[0-9]+$ ]] || return 1
     if [ "${lid:-}" != "-" ] && ! [[ "${lid:-}" =~ ^[0-9]+:[0-9]+$ ]]; then
         return 1
     fi
+    case "${seen:-0}" in 1) BOOT_SEEN=1 ;; *) BOOT_SEEN=0 ;; esac
     BOOT_ID=${lid:--}
     BOOT_OFF=$off
     return 0
 }
 
+mark_boot_seen() { # persist that ExecCommandLine was seen for this Steam process
+    read_boot_state || return 1
+    [ "$BOOT_SEEN" = 1 ] && return 0
+    safe_log "$BOOT_FILE"
+    printf '%s %s 1\n' "$BOOT_ID" "$BOOT_OFF" > "$BOOT_FILE"
+}
+
 scan_boot_up() { # true once ExecCommandLine -gamepadui appeared since the boot state
     read_boot_state || return 1
+    # Once seen, the fact must not depend on the log any more (rotation or
+    # truncation) for the life of this Steam process.
+    [ "$BOOT_SEEN" = 1 ] && return 0
     local id size off=$BOOT_OFF
     log_meta "$CONSOLE_LOG" || return 1
     id=$LOG_META_ID
@@ -107,7 +119,11 @@ scan_boot_up() { # true once ExecCommandLine -gamepadui appeared since the boot 
     if [ "$BOOT_ID" != "-" ] && [ "$id" != "$BOOT_ID" ]; then off=0; fi
     if [ "$size" -lt "$off" ]; then off=0; fi
     [ "$size" -gt "$off" ] || return 1
-    region_match "$CONSOLE_LOG" "$off" 'ExecCommandLine:.*-gamepadui'
+    if region_match "$CONSOLE_LOG" "$off" 'ExecCommandLine:.*-gamepadui'; then
+        mark_boot_seen || true
+        return 0
+    fi
+    return 1
 }
 
 safe_log() { # path: replace symlink/FIFO/non-regular log so redirection cannot block
@@ -294,6 +310,13 @@ run_request_process() { # appid
     return 0
 }
 
+pending_matches() { # appid: the pending record still exists for this game
+    [ -f "$PENDING_FILE" ] && [ ! -L "$PENDING_FILE" ] || return 1
+    local pg rest
+    IFS=' ' read -r pg rest < <(timeout 1 cat -- "$PENDING_FILE" 2>/dev/null) || return 1
+    [ "$pg" = "$1" ]
+}
+
 watch_mode() { # appid pid start logfile offset identity [cold|prepared]
     local appid=${1:-} pid=${2:-} pstart=${3:-} logf=${4:-} off=${5:-0} id=${6:-} mode=${7:-cold}
     [ -n "$appid" ] && [ -n "$pid" ] && [ -n "$pstart" ] || exit 2
@@ -303,7 +326,8 @@ watch_mode() { # appid pid start logfile offset identity [cold|prepared]
     case "$SCAN_OFF" in ''|*[!0-9]*) SCAN_OFF=0 ;; esac
     SCAN_BASE=$SCAN_OFF
     trap 'rm -f -- "$PENDING_FILE" 2>/dev/null || true' EXIT
-    local deadline=$(( $(date +%s) + WATCH_TIMEOUT )) resent=0 up_seen=0 rc now line
+    trap 'exit 0' TERM INT
+    local deadline=$(( $(date +%s) + WATCH_TIMEOUT )) resent=0 sent=0 up_seen=0 rc now line
     while [ "$(date +%s)" -le "$deadline" ]; do
         if ! alive_identity "$pid" "$pstart"; then
             if [ "$mode" = "prepared" ]; then
@@ -320,23 +344,28 @@ watch_mode() { # appid pid start logfile offset identity [cold|prepared]
         scan_log "$appid"
         rc=$?
         if [ "$rc" = 0 ]; then exit 0; fi
-        if [ "$mode" = "prepared" ]; then
-            # Prepared Steam had no URL on its command line: send it once as
-            # soon as the source is up, and never resend.
-            if [ "$rc" = 2 ] && [ "$resent" = 0 ]; then
-                resent=1
-                safe_log "$LOGDIR/steam.log"
-                timeout --kill-after=1 5 steam "steam://rungameid/$appid" \
-                    >>"$LOGDIR/steam.log" 2>&1 </dev/null || true
-            fi
-        elif [ "$rc" = 2 ] && [ "$resent" = 0 ]; then
+        if [ "$rc" = 2 ]; then
+            [ -f "$BOOT_FILE" ] && mark_boot_seen >/dev/null 2>&1 || true
             now=$(date +%s)
             [ "$up_seen" = 0 ] && up_seen=$now
-            if [ $((now - up_seen)) -ge "$UP_RESEND_GRACE" ]; then
-                resent=1
-                safe_log "$LOGDIR/steam.log"
-                timeout --kill-after=1 5 steam "steam://rungameid/$appid" \
-                    >>"$LOGDIR/steam.log" 2>&1 </dev/null || true
+            if [ "$mode" = "prepared" ] && [ "$sent" = 0 ]; then
+                # Prepared Steam had no URL on its command line: send it as
+                # soon as the source is up, only while this launch is pending.
+                if pending_matches "$appid"; then
+                    sent=1
+                    safe_log "$LOGDIR/steam.log"
+                    timeout --kill-after=1 5 steam "steam://rungameid/$appid" \
+                        >>"$LOGDIR/steam.log" 2>&1 </dev/null || true
+                fi
+            elif [ "$resent" = 0 ] && [ $((now - up_seen)) -ge "$UP_RESEND_GRACE" ]; then
+                # Like the cold path, resend once after the grace if no
+                # confirmation arrived; never after a cancel removed pending.
+                if pending_matches "$appid"; then
+                    resent=1
+                    safe_log "$LOGDIR/steam.log"
+                    timeout --kill-after=1 5 steam "steam://rungameid/$appid" \
+                        >>"$LOGDIR/steam.log" 2>&1 </dev/null || true
+                fi
                 continue
             fi
         fi
@@ -356,7 +385,7 @@ prepare_steam() {
     safe_log "$LOGDIR/steam.log"
     record_log_state
     safe_log "$BOOT_FILE"
-    printf '%s %s\n' "${SCAN_ID:--}" "$SCAN_OFF" > "$BOOT_FILE" \
+    printf '%s %s 0\n' "${SCAN_ID:--}" "$SCAN_OFF" > "$BOOT_FILE" \
         || die "cannot record Steam boot state"
     setsid steam -gamepadui >>"$LOGDIR/steam.log" 2>&1 </dev/null &
     local launched=$! pid="" start="" found=""

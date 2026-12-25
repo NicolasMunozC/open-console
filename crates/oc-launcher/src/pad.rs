@@ -12,6 +12,12 @@ use std::path::{Path, PathBuf};
 
 pub const SCAN_INTERVAL_MS: u64 = 100;
 pub const STICK_DEADZONE: i32 = 12_000;
+/// A stick counts as resting within 8000 of its reported centre (below the
+/// navigation dead zone), scaled to the device's reported axis range.
+pub const STICK_REST: i32 = 8_000;
+/// At most this long after the launcher gains or loses the front the grab is
+/// handed over even if a button, stick or trigger is still held.
+pub const HANDOVER_TIMEOUT_MS: u64 = 1_000;
 pub const REPEAT_DELAY_MS: u64 = 400;
 pub const REPEAT_INTERVAL_MS: u64 = 120;
 
@@ -27,6 +33,13 @@ pub const BTN_TL: u16 = 0x136; // LB / prev
 pub const BTN_TR: u16 = 0x137; // RB / next
 pub const BTN_SELECT: u16 = 0x13a;
 pub const BTN_START: u16 = 0x13b;
+
+const ABS_Z: u16 = 0x02;
+const ABS_RX: u16 = 0x03;
+const ABS_RY: u16 = 0x04;
+const ABS_RZ: u16 = 0x05;
+const ABS_GAS: u16 = 0x09;
+const ABS_BRAKE: u16 = 0x0a;
 
 const RAW_EVENT_SIZE: usize = 24;
 const RAW_TYPE_OFFSET: usize = 16;
@@ -56,12 +69,30 @@ pub enum GrabError {
 
 /// Small device boundary so the hub can be tested with fakes: no test opens
 /// real `/dev/input` nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AxisState {
+    pub min: i32,
+    pub max: i32,
+    pub value: i32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceState {
+    pub keys: Vec<u16>,
+    pub axes: Vec<(u16, AxisState)>,
+}
+
 pub trait PadBackend {
     fn scan(&mut self) -> Vec<PathBuf>;
     fn open(&mut self, path: &Path) -> Result<(), OpenError>;
     fn read(&mut self, path: &Path) -> Result<Vec<u8>, ReadError>;
     fn set_grab(&mut self, path: &Path, grab: bool) -> Result<(), GrabError>;
     fn close(&mut self, path: &Path);
+    /// Current kernel state (pressed keys and axis values/ranges) read with
+    /// EVIOCGKEY/EVIOCGABS. Backends without ioctl access may return None.
+    fn read_state(&mut self, _path: &Path) -> Option<DeviceState> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,11 +149,35 @@ impl Direction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AxisRange {
+    min: i32,
+    max: i32,
+}
+
+fn default_axis_range(code: u16) -> AxisRange {
+    match code {
+        ABS_HAT0X | ABS_HAT0Y => AxisRange { min: -1, max: 1 },
+        ABS_Z | ABS_RZ | ABS_GAS | ABS_BRAKE => AxisRange { min: 0, max: 255 },
+        _ => AxisRange {
+            min: -32768,
+            max: 32767,
+        },
+    }
+}
+
+fn is_stick(code: u16) -> bool {
+    matches!(code, ABS_X | ABS_Y | ABS_RX | ABS_RY)
+}
+
+fn is_trigger(code: u16) -> bool {
+    matches!(code, ABS_Z | ABS_RZ | ABS_GAS | ABS_BRAKE)
+}
+
 #[derive(Debug, Default)]
 struct DevicePolicy {
     keys: HashSet<u16>,
     held_keys: HashSet<u16>,
-    held_axes: HashSet<u16>,
     suppressed_keys: HashSet<u16>,
     select: bool,
     start: bool,
@@ -130,6 +185,8 @@ struct DevicePolicy {
     hat_y: i32,
     abs_x: i32,
     abs_y: i32,
+    axis_ranges: HashMap<u16, AxisRange>,
+    axis_values: HashMap<u16, i32>,
     active_dir: Option<Direction>,
     suppressed_dir: bool,
     dir_next_repeat: u64,
@@ -140,11 +197,54 @@ struct DevicePolicy {
 }
 
 impl DevicePolicy {
-    /// All buttons and axes are released/neutral. Used before taking or
-    /// releasing the evdev grab so a key held across the handoff never looks
-    /// stuck to the game (the kernel does not synthesize releases).
+    fn axis_range(&self, code: u16) -> AxisRange {
+        self.axis_ranges
+            .get(&code)
+            .copied()
+            .unwrap_or_else(|| default_axis_range(code))
+    }
+
+    fn axis_center(range: AxisRange) -> i64 {
+        (range.min as i64 + range.max as i64) / 2
+    }
+
+    fn scaled_threshold(&self, base: i32, code: u16) -> i64 {
+        let range = self.axis_range(code);
+        let center = Self::axis_center(range);
+        let maxabs = (range.min as i64 - center)
+            .abs()
+            .max((range.max as i64 - center).abs())
+            .max(1);
+        (((base as i64 * maxabs) + 16384) / 32768).max(1)
+    }
+
+    fn axis_is_rest(&self, code: u16, value: i32) -> bool {
+        match code {
+            ABS_HAT0X | ABS_HAT0Y => value == 0,
+            code if is_stick(code) => {
+                let center = Self::axis_center(self.axis_range(code));
+                (value as i64 - center).abs() <= self.scaled_threshold(STICK_REST, code)
+            }
+            code if is_trigger(code) => {
+                let range = self.axis_range(code);
+                let span = (range.max as i64 - range.min as i64).max(1);
+                let off = value as i64 - range.min as i64;
+                off <= span / 10
+            }
+            _ => value == 0,
+        }
+    }
+
+    /// All buttons are up, hats zero, sticks resting within 8000 (scaled) and
+    /// triggers within 10 % of their range. Used before taking or releasing
+    /// the evdev grab so a resting drift never locks the pad for ever; the
+    /// caller still hands over after a bounded wait whatever is held.
     fn is_neutral(&self) -> bool {
-        self.held_keys.is_empty() && self.held_axes.is_empty()
+        self.held_keys.is_empty()
+            && self
+                .axis_values
+                .iter()
+                .all(|(code, value)| self.axis_is_rest(*code, *value))
     }
 
     fn hat_dir(&self) -> Option<Direction> {
@@ -161,21 +261,23 @@ impl DevicePolicy {
         }
     }
 
+    fn axis_dir(&self, code: u16, value: i32) -> i64 {
+        let range = self.axis_range(code);
+        let center = Self::axis_center(range);
+        let diff = value as i64 - center;
+        let deadzone = self.scaled_threshold(STICK_DEADZONE, code);
+        if diff > deadzone {
+            1
+        } else if diff < -deadzone {
+            -1
+        } else {
+            0
+        }
+    }
+
     fn stick_dir(&self) -> Option<Direction> {
-        let dx = if self.abs_x > STICK_DEADZONE {
-            1
-        } else if self.abs_x < -STICK_DEADZONE {
-            -1
-        } else {
-            0
-        };
-        let dy = if self.abs_y > STICK_DEADZONE {
-            1
-        } else if self.abs_y < -STICK_DEADZONE {
-            -1
-        } else {
-            0
-        };
+        let dx = self.axis_dir(ABS_X, self.abs_x);
+        let dy = self.axis_dir(ABS_Y, self.abs_y);
         match (dx, dy) {
             (0, 0) => None,
             (1, 0) => Some(Direction::Right),
@@ -202,6 +304,49 @@ impl DevicePolicy {
     fn desired_dir(&self) -> Option<Direction> {
         self.hat_dir().or_else(|| self.stick_dir())
     }
+
+    /// Replace the tracked state with the kernel's current state read on open
+    /// or after a grab change. Nothing is emitted: a button held across the
+    /// handoff is suppressed in front until it is released and pressed again.
+    fn apply_state(&mut self, state: DeviceState, front: bool) {
+        self.held_keys.clear();
+        self.keys.clear();
+        self.suppressed_keys.clear();
+        self.axis_ranges.clear();
+        self.axis_values.clear();
+        for (code, ax) in state.axes {
+            self.axis_ranges.insert(
+                code,
+                AxisRange {
+                    min: ax.min,
+                    max: ax.max,
+                },
+            );
+            self.axis_values.insert(code, ax.value);
+        }
+        for code in state.keys {
+            self.held_keys.insert(code);
+            if is_mapped_key(code) {
+                self.keys.insert(code);
+                if front {
+                    self.suppressed_keys.insert(code);
+                }
+            }
+        }
+        self.select = self.keys.contains(&BTN_SELECT);
+        self.start = self.keys.contains(&BTN_START);
+        self.hat_x = *self.axis_values.get(&ABS_HAT0X).unwrap_or(&0);
+        self.hat_y = *self.axis_values.get(&ABS_HAT0Y).unwrap_or(&0);
+        self.abs_x = *self.axis_values.get(&ABS_X).unwrap_or(&0);
+        self.abs_y = *self.axis_values.get(&ABS_Y).unwrap_or(&0);
+        self.active_dir = self.desired_dir();
+        self.suppressed_dir = front && self.active_dir.is_some();
+        self.dir_next_repeat = 0;
+        self.prev_held = false;
+        self.prev_next_repeat = 0;
+        self.next_held = false;
+        self.next_next_repeat = 0;
+    }
 }
 
 pub struct PadMapper {
@@ -219,13 +364,23 @@ impl PadMapper {
         }
     }
 
-    fn add_device(&mut self, id: u64) {
-        self.devices.entry(id).or_default();
+    fn add_device(&mut self, id: u64, state: Option<DeviceState>) {
+        let mut device = DevicePolicy::default();
+        if let Some(state) = state {
+            device.apply_state(state, self.front);
+        }
+        self.devices.insert(id, device);
     }
 
     fn remove_device(&mut self, id: u64) {
         self.devices.remove(&id);
         self.update_chord_armed(None);
+    }
+
+    fn sync_device(&mut self, id: u64, state: DeviceState, front: bool) {
+        if let Some(device) = self.devices.get_mut(&id) {
+            device.apply_state(state, front);
+        }
     }
 
     fn set_front(&mut self, front: bool) {
@@ -269,10 +424,13 @@ impl PadMapper {
                 self.handle_key(device_id, raw.code, raw.value, now, out);
             }
             EV_ABS => {
-                if raw.value == 0 {
-                    device.held_axes.remove(&raw.code);
-                } else {
-                    device.held_axes.insert(raw.code);
+                device.axis_values.insert(raw.code, raw.value);
+                match raw.code {
+                    ABS_HAT0X => device.hat_x = raw.value,
+                    ABS_HAT0Y => device.hat_y = raw.value,
+                    ABS_X => device.abs_x = raw.value,
+                    ABS_Y => device.abs_y = raw.value,
+                    _ => {}
                 }
                 self.handle_abs(device_id, raw.code, raw.value, now, out);
             }
@@ -427,16 +585,10 @@ impl PadMapper {
         now: u64,
         out: &mut Vec<InputEvent>,
     ) {
+        let _ = (code, value);
         let Some(device) = self.devices.get_mut(&device_id) else {
             return;
         };
-        match code {
-            ABS_HAT0X => device.hat_x = value,
-            ABS_HAT0Y => device.hat_y = value,
-            ABS_X => device.abs_x = value,
-            ABS_Y => device.abs_y = value,
-            _ => return,
-        }
         let desired = device.desired_dir();
         if desired == device.active_dir {
             return;
@@ -496,6 +648,8 @@ struct HubDevice {
     id: u64,
     buffer: Vec<u8>,
     grabbed: bool,
+    grab_waiting: bool,
+    grab_wait_since: Option<u64>,
 }
 
 pub struct PadHub<B: PadBackend> {
@@ -506,6 +660,7 @@ pub struct PadHub<B: PadBackend> {
     front: bool,
     connected: bool,
     last_scan_ms: Option<u64>,
+    last_now: u64,
 }
 
 impl PadHub<RealBackend> {
@@ -524,51 +679,86 @@ impl<B: PadBackend> PadHub<B> {
             front: false,
             connected: false,
             last_scan_ms: None,
+            last_now: 0,
         }
     }
 
     pub fn set_front(&mut self, front: bool) {
         self.front = front;
         self.mapper.set_front(front);
-        self.update_grabs();
+        self.update_grabs(Some(self.last_now));
     }
 
     pub fn is_connected(&self) -> bool {
         !self.devices.is_empty()
     }
 
-    fn update_grabs(&mut self) {
+    fn update_grabs(&mut self, now: Option<u64>) {
         let front = self.front;
         let paths: Vec<PathBuf> = self.devices.keys().cloned().collect();
         for path in paths {
-            let (wanted, grabbed) = match self.devices.get(&path) {
-                Some(d) => {
-                    let neutral = self.mapper.device_neutral(d.id);
-                    let wanted = if front {
-                        // Take the grab only once no button is held from before
-                        // the launcher came to the front; once grabbed, keep it
-                        // while the launcher owns the front.
-                        d.grabbed || neutral
-                    } else {
-                        // Give way only after every button/axis is released:
-                        // a key held during the grab was never seen by the
-                        // game, so the handoff leaves both sides neutral.
-                        d.grabbed && !neutral
-                    };
-                    (wanted, d.grabbed)
-                }
+            let (id, grabbed, neutral, waiting, since) = match self.devices.get(&path) {
+                Some(d) => (
+                    d.id,
+                    d.grabbed,
+                    self.mapper.device_neutral(d.id),
+                    d.grab_waiting,
+                    d.grab_wait_since,
+                ),
                 None => continue,
             };
-            if grabbed == wanted {
-                continue;
-            }
-            match self.backend.set_grab(&path, wanted) {
-                Ok(()) => {
+            let desired = front;
+            if grabbed == desired {
+                if waiting || since.is_some() {
                     if let Some(d) = self.devices.get_mut(&path) {
-                        d.grabbed = wanted;
+                        d.grab_waiting = false;
+                        d.grab_wait_since = None;
                     }
                 }
-                Err(GrabError::Io) => {}
+                continue;
+            }
+            let mut new_waiting = waiting;
+            let mut new_since = since;
+            let mut attempt = neutral;
+            if !neutral {
+                if !waiting || new_since.is_none() {
+                    new_waiting = true;
+                    new_since = Some(now.unwrap_or(self.last_now));
+                }
+                if let (Some(n), Some(t)) = (now, new_since) {
+                    if n.saturating_sub(t) >= HANDOVER_TIMEOUT_MS {
+                        attempt = true;
+                    }
+                }
+            } else {
+                new_waiting = false;
+                new_since = None;
+            }
+            if attempt {
+                match self.backend.set_grab(&path, desired) {
+                    Ok(()) => {
+                        if let Some(d) = self.devices.get_mut(&path) {
+                            d.grabbed = desired;
+                            d.grab_waiting = false;
+                            d.grab_wait_since = None;
+                        }
+                        // Re-read the kernel state after every grab change so a
+                        // button held across the hand-off is known and
+                        // suppressed in front until released and pressed again.
+                        if let Some(state) = self.backend.read_state(&path) {
+                            self.mapper.sync_device(id, state, front);
+                        }
+                    }
+                    Err(GrabError::Io) => {
+                        if let Some(d) = self.devices.get_mut(&path) {
+                            d.grab_waiting = new_waiting;
+                            d.grab_wait_since = new_since;
+                        }
+                    }
+                }
+            } else if let Some(d) = self.devices.get_mut(&path) {
+                d.grab_waiting = new_waiting;
+                d.grab_wait_since = new_since;
             }
         }
     }
@@ -592,6 +782,7 @@ impl<B: PadBackend> PadHub<B> {
     }
 
     pub fn poll(&mut self, now_ms: u64) -> Vec<PadHubEvent> {
+        self.last_now = now_ms;
         let mut events = Vec::new();
         let mut inputs = Vec::new();
 
@@ -605,29 +796,29 @@ impl<B: PadBackend> PadHub<B> {
                 if self.backend.open(&path).is_ok() {
                     let id = self.next_device_id;
                     self.next_device_id += 1;
-                    self.mapper.add_device(id);
+                    let state = self.backend.read_state(&path);
+                    self.mapper.add_device(id, state);
                     self.devices.insert(
                         path,
                         HubDevice {
                             id,
                             buffer: Vec::new(),
                             grabbed: false,
+                            grab_waiting: false,
+                            grab_wait_since: None,
                         },
                     );
                 }
             }
         }
 
-        // Newly scanned pads are neutral, so a pad appearing while the
-        // launcher is in front is grabbed before any of its events are read.
-        self.update_grabs();
+        // A pad appearing while the launcher is in front is grabbed before
+        // any of its events are read; a held button delays that grab up to
+        // the bounded hand-over timeout.
+        self.update_grabs(Some(now_ms));
         let paths: Vec<PathBuf> = self.devices.keys().cloned().collect();
         for path in paths {
-            let Some((id, allow_input)) = self
-                .devices
-                .get(&path)
-                .map(|d| (d.id, !self.front || d.grabbed))
-            else {
+            let Some(id) = self.devices.get(&path).map(|d| d.id) else {
                 continue;
             };
             let mut gone = false;
@@ -643,11 +834,7 @@ impl<B: PadBackend> PadHub<B> {
                             let raw_bytes: Vec<u8> =
                                 device.buffer.drain(..RAW_EVENT_SIZE).collect();
                             if let Some(raw) = decode_raw(&raw_bytes) {
-                                let mut dev_inputs = Vec::new();
-                                self.mapper.handle_raw(id, raw, now_ms, &mut dev_inputs);
-                                if allow_input {
-                                    inputs.extend(dev_inputs);
-                                }
+                                self.mapper.handle_raw(id, raw, now_ms, &mut inputs);
                             }
                         }
                     }
@@ -674,7 +861,7 @@ impl<B: PadBackend> PadHub<B> {
             self.connected = connected;
             events.push(PadHubEvent::Connected(connected));
         }
-        self.update_grabs();
+        self.update_grabs(Some(now_ms));
         events
     }
 }
@@ -717,6 +904,30 @@ fn eviocgrab() -> u64 {
 
 fn eviocgbit(ev: u16, len: usize) -> u64 {
     ioc(IOC_READ, b'E', 0x20 + ev as u8, len)
+}
+
+fn eviocgkey(len: usize) -> u64 {
+    ioc(IOC_READ, b'E', 0x18, len)
+}
+
+fn eviocgabs(axis: u16) -> u64 {
+    ioc(
+        IOC_READ,
+        b'E',
+        0x40 + axis as u8,
+        std::mem::size_of::<InputAbsInfo>(),
+    )
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct InputAbsInfo {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
 }
 
 struct RealDevice {
@@ -878,5 +1089,62 @@ impl PadBackend for RealBackend {
 
     fn close(&mut self, path: &Path) {
         self.devices.remove(path);
+    }
+
+    fn read_state(&mut self, path: &Path) -> Option<DeviceState> {
+        let device = self.devices.get(path)?;
+        if device.fake {
+            return None;
+        }
+        let mut keys = Vec::new();
+        let mut keybits = [0u8; 128];
+        let key_req = eviocgkey(keybits.len());
+        let key_rc = unsafe { libc::ioctl(device.fd, key_req as _, keybits.as_mut_ptr()) };
+        if key_rc >= 0 {
+            for code in 0..1024u16 {
+                let idx = (code / 8) as usize;
+                let bit = code % 8;
+                if keybits[idx] & (1 << bit) != 0 {
+                    keys.push(code);
+                }
+            }
+        }
+        let mut axes = Vec::new();
+        let mut absbits = [0u8; 8];
+        let bits_req = eviocgbit(EV_ABS, absbits.len());
+        let bits_rc = unsafe { libc::ioctl(device.fd, bits_req as _, absbits.as_mut_ptr()) };
+        let mut supported = Vec::new();
+        if bits_rc >= 0 {
+            for code in 0..64u16 {
+                let idx = (code / 8) as usize;
+                let bit = code % 8;
+                if absbits[idx] & (1 << bit) != 0 {
+                    supported.push(code);
+                }
+            }
+        } else {
+            for code in [
+                ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_GAS, ABS_BRAKE, ABS_HAT0X,
+                ABS_HAT0Y,
+            ] {
+                supported.push(code);
+            }
+        }
+        for code in supported {
+            let mut info = InputAbsInfo::default();
+            let req = eviocgabs(code);
+            let rc = unsafe { libc::ioctl(device.fd, req as _, &mut info) };
+            if rc >= 0 {
+                axes.push((
+                    code,
+                    AxisState {
+                        min: info.minimum,
+                        max: info.maximum,
+                        value: info.value,
+                    },
+                ));
+            }
+        }
+        Some(DeviceState { keys, axes })
     }
 }

@@ -2140,6 +2140,7 @@ pass "T6b2 Steam dying while running leaves the game running until it ends and s
 run_ok "$C3" oc-profile stop --timeout 10
 run_ok "$C3" oc-profile pick a
 rm -f "$HOME_A/.oc-test/late-started"
+: > "$HOME_A/.oc-test/game-starts.log"
 write_game_cmd <<'GCMD'
 #!/bin/bash
 echo started >> "$HOME/.oc-test/late-started"
@@ -2158,7 +2159,7 @@ assert_grep "$LAST_ERR" 'no game' "second close after cancelled opening was not 
 late_seen=0
 late_closed=0
 for _ in $(seq 1 100); do
-    if [ -f "$HOME_A/.oc-test/late-started" ]; then late_seen=1; break; fi
+    if grep -qx '600' "$HOME_A/.oc-test/game-starts.log" 2>/dev/null; then late_seen=1; break; fi
     sleep 0.1
 done
 if [ "$late_seen" = 1 ]; then
@@ -2395,6 +2396,7 @@ wait_game_absent "$C4" 60
 run_ok "$C4" oc-profile stop --timeout 10
 run_ok "$C4" oc-profile pick a
 rm -f "$HOME_A/.oc-test/j3-late-started"
+: > "$HOME_A/.oc-test/game-starts.log"
 write_game_cmd <<'GCMD'
 #!/bin/bash
 echo started >> "$HOME/.oc-test/j3-late-started"
@@ -2412,7 +2414,7 @@ late_closed=0
 for _ in $(seq 1 100); do
     game_state_of "$C4"
     assert_eq "$GAME_STATE" "-" "J3 late start of cancelled opening was shown as game"
-    if [ -f "$HOME_A/.oc-test/j3-late-started" ]; then late_seen=1; break; fi
+    if grep -qx '601' "$HOME_A/.oc-test/game-starts.log" 2>/dev/null; then late_seen=1; break; fi
     sleep 0.1
 done
 if [ "$late_seen" = 1 ]; then
@@ -2936,6 +2938,91 @@ assert_not_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -gamepadui' "non-Steam
 run_ok "$C4" oc-profile stop --timeout 5
 pass "T6f non-Steam source without a prepare step works as before"
 
+# K3: a prepared Steam that drops the URL gets it resent once, like the cold
+# path, without opening the game twice or resending after a cancel.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/fake-steam.log"
+rm -rf "$HOME_A/.local/share/Steam/logs"
+rm -f "$HOME_A"/.oc-test-boot-delay "$HOME_A"/.oc-test-warm-drop-once \
+    "$HOME_A"/.oc-test/warm-dropped "$HOME_A"/.oc-test-cold-lost-url
+printf '3\n' > "$HOME_A/.oc-test-boot-delay"
+run_ok "$C4" oc-profile prepare steam
+touch "$HOME_A/.oc-test-warm-drop-once"
+rm -f "$HOME_A/.oc-test/warm-dropped"
+run_ok "$C4" oc-profile launch steam 840
+assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "K3 prepared launch was not queued"
+rm -f "$HOME_A/.oc-test-boot-delay"
+wait_game_state "$C4" steam 840 running 180
+assert_eq "$(grep -c '^invoke steam://rungameid/840$' "$HOME_A/fake-steam.log")" "2" "K3 prepared lost URL did not resend exactly once"
+assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/840' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "K3 prepared resend delivered the game wrong number of times"
+assert_eq "$(grep -c '^invoke -gamepadui' "$HOME_A/fake-steam.log")" "1" "K3 prepared launch restarted Steam"
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+rm -f "$HOME_A/.oc-test-warm-drop-once" "$HOME_A/.oc-test/warm-dropped"
+
+# K3b: never resend after a cancel.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+: > "$HOME_A/fake-steam.log"
+rm -rf "$HOME_A/.local/share/Steam/logs"
+rm -f "$HOME_A"/.oc-test-boot-delay "$HOME_A"/.oc-test-warm-drop-once \
+    "$HOME_A"/.oc-test/warm-dropped
+printf '3\n' > "$HOME_A/.oc-test-boot-delay"
+run_ok "$C4" oc-profile prepare steam
+touch "$HOME_A/.oc-test-warm-drop-once"
+rm -f "$HOME_A/.oc-test/warm-dropped"
+run_ok "$C4" oc-profile launch steam 841
+assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "K3b prepared launch was not queued"
+rm -f "$HOME_A/.oc-test-boot-delay"
+wait_log_grep "$HOME_A/fake-steam.log" 'dropped-once steam://rungameid/841' "K3b prepared first URL was not dropped"
+run_ok "$C4" oc-profile close-game --timeout 1
+assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "K3b cancel outcome"
+rm -f "$HOME_A/.oc-test-warm-drop-once" "$HOME_A/.oc-test/warm-dropped"
+sleep 12
+assert_eq "$(grep -c '^invoke steam://rungameid/841$' "$HOME_A/fake-steam.log")" "1" "K3b prepared watcher resent after cancel"
+assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/841' "$HOME_A/.local/share/Steam/logs/console_log.txt" 2>/dev/null || true)" "0" "K3b cancelled prepared launch opened the game"
+run_ok "$C4" oc-profile stop --timeout 5
+pass "T6f K3: prepared Steam drops URL, resends once like cold, never opens twice or after cancel"
+
+# K4: once the boot has been seen it does not depend on the log any more.
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/fake-steam.log"
+rm -rf "$HOME_A/.local/share/Steam/logs"
+rm -f "$HOME_A"/.oc-test-boot-delay
+run_ok "$C4" oc-profile prepare steam
+for _ in $(seq 1 100); do
+    grep -q 'ExecCommandLine:.*-gamepadui' "$HOME_A/.local/share/Steam/logs/console_log.txt" 2>/dev/null && break
+    sleep 0.05
+done
+grep -q 'ExecCommandLine:.*-gamepadui' "$HOME_A/.local/share/Steam/logs/console_log.txt" \
+    || fail "K4 prepared Steam never logged its boot"
+run_ok "$C4" oc-profile launch steam 842
+wait_game_state "$C4" steam 842 running 60
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+mv "$HOME_A/.local/share/Steam/logs/console_log.txt" "$HOME_A/.local/share/Steam/logs/console_log.previous.txt"
+rm -f "$HOME_A/.local/share/Steam/logs/console_log.txt"
+t0=$(date +%s)
+run_ok "$C4" oc-profile launch steam 843
+wait_game_state "$C4" steam 843 running 120
+t1=$(date +%s)
+[ $((t1 - t0)) -le 12 ] || fail "K4 launch after log rotation stayed queued for ${t0}-${t1}s"
+assert_eq "$(grep -c '^invoke steam://rungameid/843$' "$HOME_A/fake-steam.log")" "1" "K4 rotated log launch did not send one URL"
+assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/843' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "K4 rotated log launch delivered wrong count"
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+run_ok "$C4" oc-profile stop --timeout 10
+pass "T6f K4: boot-seen fact survives console_log rotation"
+
 # Waiting step raises attention (reported to ocd) and answer clears it.
 run_ok "$C4" oc-profile pick a
 : > "$GAME_API4_LOG"
@@ -2974,6 +3061,59 @@ run_ok "$C4" oc-profile close-game --timeout 2
 wait_game_absent "$C4" 60
 rm -f "$HOME_A/.oc-test-auto-steps" "$HOME_A/.oc-test-slow-step"
 pass "T6f Steam time-only and automatic waiting steps never raise attention"
+
+# K5: attention watcher follows rotation and truncation of console_log.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+rm -f "$HOME_A"/.oc-test-wait-step "$HOME_A"/.oc-test-wait-answered "$HOME_A"/.oc-test-boot-delay
+echo ShowEula > "$HOME_A/.oc-test-wait-step"
+rm -rf "$HOME_A/.local/share/Steam/logs"
+mkdir -p "$HOME_A/.local/share/Steam/logs"
+printf 'old log line before rotation\n' > "$HOME_A/.local/share/Steam/logs/console_log.txt"
+: > "$HOME_A/fake-steam.log"
+printf '2\n' > "$HOME_A/.oc-test-boot-delay"
+run_ok "$C4" oc-profile launch steam 844
+wait_game_state "$C4" steam 844 opening 60
+sleep 0.3
+mv "$HOME_A/.local/share/Steam/logs/console_log.txt" "$HOME_A/.local/share/Steam/logs/console_log.previous.txt"
+printf 'new log\n' > "$HOME_A/.local/share/Steam/logs/console_log.txt"
+wait_attention "$C4" yes 140
+touch "$HOME_A/.oc-test-wait-answered"
+rm -f "$HOME_A/.oc-test-boot-delay"
+wait_game_state "$C4" steam 844 running 120
+wait_attention "$C4" no 40
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+pass "T6f K5: attention watcher follows console_log rotation during open"
+
+# K5b: truncation is followed too.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+rm -f "$HOME_A"/.oc-test-wait-step "$HOME_A"/.oc-test-wait-answered "$HOME_A"/.oc-test-boot-delay
+echo ShowEula > "$HOME_A/.oc-test-wait-step"
+rm -rf "$HOME_A/.local/share/Steam/logs"
+mkdir -p "$HOME_A/.local/share/Steam/logs"
+printf 'old log line that will be truncated away\n' > "$HOME_A/.local/share/Steam/logs/console_log.txt"
+: > "$HOME_A/fake-steam.log"
+printf '2\n' > "$HOME_A/.oc-test-boot-delay"
+run_ok "$C4" oc-profile launch steam 845
+wait_game_state "$C4" steam 845 opening 60
+sleep 0.3
+: > "$HOME_A/.local/share/Steam/logs/console_log.txt"
+wait_attention "$C4" yes 140
+touch "$HOME_A/.oc-test-wait-answered"
+rm -f "$HOME_A/.oc-test-boot-delay"
+wait_game_state "$C4" steam 845 running 120
+wait_attention "$C4" no 40
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+rm -f "$HOME_A/.oc-test-wait-step" "$HOME_A/.oc-test-wait-answered"
+run_ok "$C4" oc-profile stop --timeout 5
+pass "T6f K5: attention watcher follows console_log truncation during open"
 
 # F1: the guard of a cancelled opening expires (test hook shortens 5 min).
 run_ok "$C4" oc-profile stop --timeout 10
