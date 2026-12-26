@@ -466,7 +466,10 @@ password, the PIN or certificates.
    name>"` names the device in Sunshine (default: the name Moonlight sent);
    `--request <id>` picks one request when more than one is waiting. With two
    or more waiting and no `--request`, the command refuses and lists them;
-   never guess. No waiting request says to ask Moonlight for a PIN first.
+   never guess. No waiting request says to ask Moonlight for a PIN first. Only
+   one pairing or unpairing runs at a time per console: a second command says
+   `console 1 already has a pairing or unpairing in progress` and exits `1` at
+   once (wait for the first, or use another console).
 4. Expected: `paired device '<name>' with console 1`. Success is confirmed
    only when Sunshine records the new device. A wrong or expired PIN says so
    (ask Moonlight for a new PIN); a pairing that takes longer than about 30 s

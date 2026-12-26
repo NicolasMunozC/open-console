@@ -19,6 +19,7 @@ const STATE_UNIQUEID: &str = "state-uniqueid-t10-secret";
 const REQUEST_ONE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REQUEST_TWO: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const NEW_UUID: &str = "11111111-2222-3333-4444-555555555555";
+const SECOND_NEW_UUID: &str = "22222222-2222-3333-4444-555555555555";
 const OLD_UUID: &str = "aaaaaaaa-1111-2222-3333-444444444444";
 const TABLET_UUID: &str = "bbbbbbbb-1111-2222-3333-444444444444";
 
@@ -135,6 +136,12 @@ struct Certs {
     client_b_cert: PathBuf,
 }
 
+struct SecondSunshine {
+    control: PathBuf,
+    state_path: PathBuf,
+    child: Child,
+}
+
 struct Fixture {
     world: TestEnv,
     fake: FakePodman,
@@ -143,8 +150,50 @@ struct Fixture {
     control: PathBuf,
     data_dir: PathBuf,
     state_path: PathBuf,
+    password_path: PathBuf,
+    port: u16,
+    second: Option<SecondSunshine>,
     certs: Certs,
     stderr_path: PathBuf,
+    panic_marker: PathBuf,
+}
+
+fn fixture_script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake-sunshine.py")
+}
+
+fn spawn_fake_sunshine(
+    world: &TestEnv,
+    control: &Path,
+    state_path: &Path,
+    password_path: &Path,
+    certs: &Certs,
+    port: u16,
+) -> Child {
+    let sunshine_stderr = fs::File::create(control.join("sunshine-stderr.log")).unwrap();
+    world
+        .command("/usr/bin/python3")
+        .arg(fixture_script())
+        .arg("--control")
+        .arg(control)
+        .arg("--state")
+        .arg(state_path)
+        .arg("--password")
+        .arg(password_path)
+        .arg("--cert")
+        .arg(&certs.server_cert)
+        .arg("--secret")
+        .arg(&certs.server_secret)
+        .arg("--port")
+        .arg(port.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(sunshine_stderr))
+        .spawn()
+        .expect("spawn fake sunshine")
 }
 
 impl Fixture {
@@ -200,31 +249,8 @@ impl Fixture {
         let control = world.temp.path().join("sunshine-control");
         fs::create_dir_all(&control).unwrap();
         fs::write(control.join("pending.json"), "[]").unwrap();
-        let fixture_script = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join("fake-sunshine.py");
-        let sunshine_stderr = fs::File::create(control.join("sunshine-stderr.log")).unwrap();
-        let sunshine = world
-            .command("/usr/bin/python3")
-            .arg(&fixture_script)
-            .arg("--control")
-            .arg(&control)
-            .arg("--state")
-            .arg(&state_path)
-            .arg("--password")
-            .arg(&password_path)
-            .arg("--cert")
-            .arg(&certs.server_cert)
-            .arg("--secret")
-            .arg(&certs.server_secret)
-            .arg("--port")
-            .arg("0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(sunshine_stderr))
-            .spawn()
-            .expect("spawn fake sunshine");
+        let sunshine =
+            spawn_fake_sunshine(&world, &control, &state_path, &password_path, &certs, 0);
         wait_until("fake sunshine port", || control.join("port").exists());
         let port: u16 = fs::read_to_string(control.join("port"))
             .unwrap()
@@ -250,6 +276,7 @@ impl Fixture {
         .unwrap();
 
         let stderr_path = world.temp.path().join("daemon-stderr.log");
+        let panic_marker = world.temp.path().join("pairing-panic-marker");
         let stderr_file = fs::File::create(&stderr_path).unwrap();
         let mut cmd = world.ocd_command(&["serve"]);
         cmd.stdin(Stdio::null())
@@ -269,7 +296,8 @@ impl Fixture {
             .env("OCD_RECHECK_INTERVAL_MS", "600000")
             .env("OCD_REBUILD_BACKOFF_MS", "20")
             .env("OCD_EVENTS_BACKOFF_MS", "20")
-            .env("OCD_PAIRING_CONFIRM_TIMEOUT_MS", "1000");
+            .env("OCD_PAIRING_CONFIRM_TIMEOUT_MS", "1000")
+            .env("OCD_TEST_PAIRING_PANIC_MARKER", &panic_marker);
         for (key, value) in extra_env {
             cmd.env(key, value);
         }
@@ -293,8 +321,12 @@ impl Fixture {
             control,
             data_dir,
             state_path,
+            password_path,
+            port,
+            second: None,
             certs,
             stderr_path,
+            panic_marker,
         };
         wait_until("admin socket", || fixture.world.admin_socket().exists());
         fixture.wait_ready();
@@ -331,8 +363,108 @@ impl Fixture {
     }
 
     fn start_console(&self) {
-        let response = self.admin("POST", "/consoles/1/start", None);
-        assert_eq!(response.status, 200, "start: {}", response.body);
+        self.start_console_index(1);
+    }
+
+    fn start_console_index(&self, console: u32) {
+        let response = self.admin("POST", &format!("/consoles/{console}/start"), None);
+        assert_eq!(
+            response.status, 200,
+            "start console {console}: {}",
+            response.body
+        );
+    }
+
+    fn enable_second_console(&mut self) {
+        assert!(self.second.is_none(), "second console already enabled");
+        let session_dir = self.data_dir.join("consoles/2/session");
+        let sunshine_config_dir = session_dir.join(".config/sunshine");
+        fs::create_dir_all(&sunshine_config_dir).unwrap();
+        let password_path = session_dir.join("sunshine-web-password");
+        fs::write(&password_path, PASSWORD).unwrap();
+        fs::set_permissions(&password_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let state_path = sunshine_config_dir.join("sunshine_state.json");
+        fs::write(
+            &state_path,
+            json!({"root":{"uniqueid":STATE_UNIQUEID,"named_devices":[]}}).to_string(),
+        )
+        .unwrap();
+        let control = self.world.temp.path().join("sunshine-control-2");
+        fs::create_dir_all(&control).unwrap();
+        fs::write(control.join("pending.json"), "[]").unwrap();
+        let child = spawn_fake_sunshine(
+            &self.world,
+            &control,
+            &state_path,
+            &password_path,
+            &self.certs,
+            0,
+        );
+        wait_until("fake sunshine 2 port", || control.join("port").exists());
+        let port: u16 = fs::read_to_string(control.join("port"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(port > 20 && port < 65514, "unexpected fake port {port}");
+        let base = port - 1;
+        let config = fs::read_to_string(self.world.config_path()).unwrap();
+        let insert = format!("[[consoles]]\nindex = 2\nname = \"Sala\"\nport = {base}\n");
+        let updated = config.replacen("[library]", &format!("{insert}[library]"), 1);
+        assert_ne!(updated, config, "config has no [library] section");
+        fs::write(self.world.config_path(), updated).unwrap();
+        let response = self.admin("POST", "/config/reload", None);
+        assert_eq!(response.status, 200, "reload: {}", response.body);
+        self.start_console_index(2);
+        self.second = Some(SecondSunshine {
+            control,
+            state_path,
+            child,
+        });
+    }
+
+    fn second(&self) -> &SecondSunshine {
+        self.second.as_ref().expect("second console not enabled")
+    }
+
+    fn pending2(&self, entries: Vec<Value>) {
+        fs::write(
+            self.second().control.join("pending.json"),
+            serde_json::to_string(&entries).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn state_devices2(&self) -> Vec<Value> {
+        let value: Value =
+            serde_json::from_str(&fs::read_to_string(&self.second().state_path).unwrap()).unwrap();
+        value["root"]["named_devices"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn restart_sunshine(&mut self) {
+        assert!(self.sunshine.is_none(), "sunshine is still running");
+        let _ = fs::remove_file(self.control.join("port"));
+        let child = spawn_fake_sunshine(
+            &self.world,
+            &self.control,
+            &self.state_path,
+            &self.password_path,
+            &self.certs,
+            self.port,
+        );
+        self.sunshine = Some(child);
+        wait_until("fake sunshine port after restart", || {
+            self.control.join("port").exists()
+        });
+        let port: u16 = fs::read_to_string(self.control.join("port"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(port, self.port);
     }
 
     fn pending(&self, entries: Vec<Value>) {
@@ -443,6 +575,10 @@ impl Drop for Fixture {
             let _ = child.wait();
         }
         self.kill_sunshine();
+        if let Some(mut second) = self.second.take() {
+            let _ = second.child.kill();
+            let _ = second.child.wait();
+        }
     }
 }
 
@@ -1202,6 +1338,443 @@ fn pairing_does_not_block_other_daemon_work_and_console_stop_is_clean() {
     assert_eq!(paired.status, 502, "{}", paired.body);
     assert_eq!(paired.error_code(), "sunshine_unavailable");
 
+    let status = fixture.admin("GET", "/status", None);
+    assert_eq!(status.status, 200);
+    assert_eq!(status.json()["ready"], true);
+}
+
+#[test]
+fn pairing_and_unpairing_are_exclusive_per_console_and_other_consoles_work() {
+    let mut fixture = Fixture::new(&[("OCD_PAIRING_TIMEOUT_MS", "5000")]);
+    fixture.start_console();
+    fixture.enable_second_console();
+    fixture.pending(vec![json!({
+        "id": REQUEST_ONE,
+        "name": "deck",
+        "address": "192.168.1.50",
+        "expected_pin": "1234",
+        "delay_ms": 1000,
+        "new_uuid": NEW_UUID,
+        "client_cert_file": fixture.certs.client_a_cert,
+    })]);
+    let socket = fixture.world.admin_socket();
+    let c1_pair = std::thread::spawn(move || {
+        admin_request(
+            &socket,
+            "POST",
+            "/consoles/1/pairing/pin",
+            Some(r#"{"pin":"1234"}"#),
+            Duration::from_secs(10),
+        )
+    });
+    fixture.wait_pin_started();
+
+    // A second pairing on console 1 is refused immediately, never queued.
+    let started = Instant::now();
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "busy pair waited {:?}",
+        started.elapsed()
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.error_code(), "pairing_busy");
+    assert_eq!(
+        response.error_message(),
+        "console 1 already has a pairing or unpairing in progress"
+    );
+
+    // Unpairing (one or all) on the same console is refused just as fast.
+    for path in [
+        format!("/consoles/1/devices/{OLD_UUID}"),
+        "/consoles/1/devices".to_string(),
+    ] {
+        let started = Instant::now();
+        let response = fixture.admin("DELETE", &path, None);
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "busy unpair {path} waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(response.status, 409, "{path}: {}", response.body);
+        assert_eq!(response.error_code(), "pairing_busy");
+        assert_eq!(
+            response.error_message(),
+            "console 1 already has a pairing or unpairing in progress"
+        );
+    }
+
+    let started = Instant::now();
+    let out = fixture.world.ocd(&["console", "pair", "1", "1234"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr(&out),
+        "ocd: console 1 already has a pairing or unpairing in progress\n"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        fixture.pinned_requests().len(),
+        1,
+        "refused pairing must not post to Sunshine"
+    );
+
+    // Read routes still work while the console pairing slot is held.
+    let response = fixture.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+
+    // Another console is unaffected: it pairs and confirms its own record.
+    fixture.pending2(vec![json!({
+        "id": REQUEST_TWO,
+        "name": "tablet",
+        "address": "192.168.1.51",
+        "expected_pin": "5678",
+        "new_uuid": SECOND_NEW_UUID,
+        "client_cert_file": fixture.certs.client_b_cert,
+    })]);
+    let started = Instant::now();
+    let response = fixture.admin("POST", "/consoles/2/pairing/pin", Some(r#"{"pin":"5678"}"#));
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["paired"]["uuid"], SECOND_NEW_UUID);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let state2 = fixture.state_devices2();
+    assert_eq!(state2.len(), 1);
+    assert_eq!(state2[0]["uuid"], SECOND_NEW_UUID);
+
+    // The first pairing finishes normally and releases console 1's slot.
+    let first = c1_pair.join().expect("first pair thread");
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.json()["paired"]["uuid"], NEW_UUID);
+    let state1 = fixture.state_devices();
+    assert_eq!(state1.len(), 1);
+    assert_eq!(state1[0]["uuid"], NEW_UUID);
+    let response = fixture.admin("DELETE", &format!("/consoles/1/devices/{NEW_UUID}"), None);
+    assert_eq!(response.status, 200, "{}", response.body);
+
+    // Unpairing also holds the slot for console 1 only.
+    let cert_a = fixture.client_cert_pem(&fixture.certs.client_a_cert);
+    fixture.set_state_devices(vec![
+        json!({"name":"phone","cert":cert_a,"uuid":OLD_UUID,"enabled":"true"}),
+    ]);
+    fs::write(fixture.control.join("unpair_delay_ms"), "800").unwrap();
+    fixture.clear_control("unpair.started");
+    let socket = fixture.world.admin_socket();
+    let unpair_handle = std::thread::spawn(move || {
+        admin_request(
+            &socket,
+            "DELETE",
+            &format!("/consoles/1/devices/{OLD_UUID}"),
+            None,
+            Duration::from_secs(10),
+        )
+    });
+    wait_until("unpair started", || {
+        fixture.control.join("unpair.started").exists()
+    });
+    fixture.pending(vec![json!({
+        "id": REQUEST_TWO,
+        "name": "phone2",
+        "address": "192.168.1.52",
+        "expected_pin": "1234",
+        "new_uuid": SECOND_NEW_UUID,
+        "client_cert_file": fixture.certs.client_a_cert,
+    })]);
+    let started = Instant::now();
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert!(started.elapsed() < Duration::from_millis(300));
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.error_code(), "pairing_busy");
+    assert_eq!(
+        fixture.pinned_requests().len(),
+        1,
+        "refused pairing during unpair must not post"
+    );
+    let response = fixture.admin("DELETE", "/consoles/1/devices", None);
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.error_code(), "pairing_busy");
+    // Console 2 still works while console 1 unpairs.
+    let response = fixture.admin("DELETE", "/consoles/2/devices", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(fixture.state_devices2().is_empty());
+
+    let joined = unpair_handle.join().expect("unpair thread");
+    assert_eq!(joined.status, 200, "{}", joined.body);
+    fixture.clear_control("unpair_delay_ms");
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["paired"]["uuid"], SECOND_NEW_UUID);
+}
+
+#[test]
+fn pairing_two_devices_in_turn_confirms_each_and_releases_after_errors() {
+    let fixture = Fixture::new(&[]);
+    fixture.start_console();
+
+    // Wrong PIN error releases the slot.
+    fixture.pending(vec![json!({
+        "id": REQUEST_ONE,
+        "name": "deck",
+        "address": "192.168.1.50",
+        "expected_pin": "4321",
+        "new_uuid": NEW_UUID,
+        "client_cert_file": fixture.certs.client_a_cert,
+    })]);
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.error_code(), "pin_rejected");
+    assert!(fixture.state_devices().is_empty());
+
+    // Unpair not-found error also releases the slot.
+    let response = fixture.admin("DELETE", &format!("/consoles/1/devices/{OLD_UUID}"), None);
+    assert_eq!(response.status, 404, "{}", response.body);
+    assert_eq!(response.error_code(), "device_not_found");
+
+    // First device.
+    fixture.pending(vec![json!({
+        "id": REQUEST_ONE,
+        "name": "phone",
+        "address": "192.168.1.50",
+        "expected_pin": "1234",
+        "new_uuid": NEW_UUID,
+        "client_cert_file": fixture.certs.client_a_cert,
+    })]);
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["paired"]["uuid"], NEW_UUID);
+    assert_eq!(body["paired"]["name"], "phone");
+    assert_eq!(body["previously_paired"], false);
+    assert_eq!(body["replaced"], json!([]));
+
+    // Second device in turn gets and confirms its own record, not the first.
+    fixture.pending(vec![json!({
+        "id": REQUEST_TWO,
+        "name": "tablet",
+        "address": "192.168.1.51",
+        "expected_pin": "5678",
+        "new_uuid": SECOND_NEW_UUID,
+        "client_cert_file": fixture.certs.client_b_cert,
+    })]);
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"5678"}"#));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["paired"]["uuid"], SECOND_NEW_UUID);
+    assert_eq!(body["paired"]["name"], "tablet");
+    assert_eq!(body["previously_paired"], false);
+
+    let state = fixture.state_devices();
+    assert_eq!(state.len(), 2, "state: {state:?}");
+    let uuids: Vec<&str> = state
+        .iter()
+        .filter_map(|device| device["uuid"].as_str())
+        .collect();
+    assert!(uuids.contains(&NEW_UUID), "{uuids:?}");
+    assert!(uuids.contains(&SECOND_NEW_UUID), "{uuids:?}");
+    let cert_a = fixture.client_cert_pem(&fixture.certs.client_a_cert);
+    let cert_b = fixture.client_cert_pem(&fixture.certs.client_b_cert);
+    assert_eq!(state[0]["cert"].as_str().unwrap(), cert_a);
+    assert_eq!(state[1]["cert"].as_str().unwrap(), cert_b);
+
+    let response = fixture.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(response.status, 200);
+    let devices = response.json()["devices"].as_array().cloned().unwrap();
+    assert_eq!(devices.len(), 2);
+    assert!(devices.iter().any(|device| {
+        device["uuid"] == NEW_UUID && device["name"] == "phone" && device["enabled"] == true
+    }));
+    assert!(devices.iter().any(|device| {
+        device["uuid"] == SECOND_NEW_UUID && device["name"] == "tablet" && device["enabled"] == true
+    }));
+
+    // Success also released the slot: unpair all works afterwards.
+    let response = fixture.admin("DELETE", "/consoles/1/devices", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(fixture.state_devices().is_empty());
+}
+
+#[test]
+fn pairing_slot_is_released_after_timeout() {
+    let fixture = Fixture::new(&[("OCD_PAIRING_TIMEOUT_MS", "200")]);
+    fixture.start_console();
+    fixture.pending(vec![json!({
+        "id": REQUEST_ONE,
+        "name": "deck",
+        "address": "192.168.1.50",
+        "expected_pin": "1234",
+        "hang": true,
+        "new_uuid": NEW_UUID,
+        "client_cert_file": fixture.certs.client_a_cert,
+    })]);
+    let started = Instant::now();
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert_eq!(response.status, 504, "{}", response.body);
+    assert_eq!(response.error_code(), "pairing_timeout");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "timeout took {:?}",
+        started.elapsed()
+    );
+    assert!(fixture.state_devices().is_empty());
+
+    fixture.pending(vec![json!({
+        "id": REQUEST_TWO,
+        "name": "tablet",
+        "address": "192.168.1.51",
+        "expected_pin": "5678",
+        "new_uuid": SECOND_NEW_UUID,
+        "client_cert_file": fixture.certs.client_b_cert,
+    })]);
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"5678"}"#));
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["paired"]["uuid"], SECOND_NEW_UUID);
+    let state = fixture.state_devices();
+    assert_eq!(state.len(), 1);
+    assert_eq!(state[0]["uuid"], SECOND_NEW_UUID);
+}
+
+#[test]
+fn pairing_slot_stays_held_after_client_disconnect_and_releases_when_done() {
+    let fixture = Fixture::new(&[("OCD_PAIRING_TIMEOUT_MS", "5000")]);
+    fixture.start_console();
+    fixture.pending(vec![json!({
+        "id": REQUEST_ONE,
+        "name": "deck",
+        "address": "192.168.1.50",
+        "expected_pin": "1234",
+        "delay_ms": 700,
+        "new_uuid": NEW_UUID,
+        "client_cert_file": fixture.certs.client_a_cert,
+    })]);
+    let mut stream = UnixStream::connect(fixture.world.admin_socket()).unwrap();
+    let body = r#"{"pin":"1234"}"#;
+    let request = format!(
+        "POST /consoles/1/pairing/pin HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    fixture.wait_pin_started();
+    drop(stream);
+
+    // After the client is gone the operation still runs and holds the slot.
+    let started = Instant::now();
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "busy pair after disconnect waited {:?}",
+        started.elapsed()
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.error_code(), "pairing_busy");
+
+    // The disconnected operation completed and stored its device.
+    wait_until("record from disconnected pair", || {
+        let state = fixture.state_devices();
+        state.len() == 1 && state[0]["uuid"] == NEW_UUID
+    });
+
+    // Once it ends, the slot is released for the next device.
+    fixture.pending(vec![json!({
+        "id": REQUEST_TWO,
+        "name": "tablet",
+        "address": "192.168.1.51",
+        "expected_pin": "5678",
+        "new_uuid": SECOND_NEW_UUID,
+        "client_cert_file": fixture.certs.client_b_cert,
+    })]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let response = loop {
+        let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"5678"}"#));
+        if response.status == 409
+            && response.error_code() == "pairing_busy"
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+        break response;
+    };
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["paired"]["uuid"], SECOND_NEW_UUID);
+}
+
+#[test]
+fn pairing_slot_is_released_after_console_stop_during_pairing() {
+    let mut fixture = Fixture::new(&[("OCD_PAIRING_TIMEOUT_MS", "5000")]);
+    fixture.start_console();
+    fixture.pending(vec![json!({
+        "id": REQUEST_ONE,
+        "name": "deck",
+        "address": "192.168.1.50",
+        "expected_pin": "1234",
+        "delay_ms": 600,
+        "new_uuid": NEW_UUID,
+        "client_cert_file": fixture.certs.client_a_cert,
+    })]);
+    let socket = fixture.world.admin_socket();
+    let pair_handle = std::thread::spawn(move || {
+        admin_request(
+            &socket,
+            "POST",
+            "/consoles/1/pairing/pin",
+            Some(r#"{"pin":"1234"}"#),
+            Duration::from_secs(10),
+        )
+    });
+    fixture.wait_pin_started();
+    let stop = fixture.admin("POST", "/consoles/1/stop", None);
+    assert_eq!(stop.status, 200, "{}", stop.body);
+    fixture.kill_sunshine();
+    let first = pair_handle.join().expect("pair thread");
+    assert_eq!(first.status, 502, "{}", first.body);
+    assert_eq!(first.error_code(), "sunshine_unavailable");
+
+    fixture.restart_sunshine();
+    fixture.start_console();
+    fixture.pending(vec![json!({
+        "id": REQUEST_TWO,
+        "name": "tablet",
+        "address": "192.168.1.51",
+        "expected_pin": "5678",
+        "new_uuid": SECOND_NEW_UUID,
+        "client_cert_file": fixture.certs.client_b_cert,
+    })]);
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"5678"}"#));
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["paired"]["uuid"], SECOND_NEW_UUID);
+}
+
+#[test]
+fn pairing_slot_is_released_after_a_panic() {
+    let fixture = Fixture::new(&[]);
+    fixture.start_console();
+    fixture.pending(vec![json!({
+        "id": REQUEST_ONE,
+        "name": "deck",
+        "address": "192.168.1.50",
+        "expected_pin": "1234",
+        "new_uuid": NEW_UUID,
+        "client_cert_file": fixture.certs.client_a_cert,
+    })]);
+    fs::write(&fixture.panic_marker, "1").unwrap();
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert_eq!(response.status, 500, "{}", response.body);
+    assert_eq!(response.error_code(), "internal_error");
+    assert!(!fixture.panic_marker.exists());
+    assert!(fixture.state_devices().is_empty());
+
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["paired"]["uuid"], NEW_UUID);
+
+    // The same release guarantee holds for unpairing.
+    fs::write(&fixture.panic_marker, "1").unwrap();
+    let response = fixture.admin("DELETE", &format!("/consoles/1/devices/{NEW_UUID}"), None);
+    assert_eq!(response.status, 500, "{}", response.body);
+    assert_eq!(response.error_code(), "internal_error");
+    assert!(!fixture.panic_marker.exists());
+    let response = fixture.admin("DELETE", &format!("/consoles/1/devices/{NEW_UUID}"), None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(fixture.state_devices().is_empty());
     let status = fixture.admin("GET", "/status", None);
     assert_eq!(status.status, 200);
     assert_eq!(status.json()["ready"], true);

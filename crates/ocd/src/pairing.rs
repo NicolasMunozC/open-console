@@ -8,6 +8,7 @@ use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
@@ -110,6 +111,62 @@ pub enum PairingError {
         console: u32,
         device: String,
     },
+    Busy {
+        console: u32,
+    },
+}
+
+#[derive(Default)]
+pub struct PairingGate {
+    busy: Mutex<BTreeSet<u32>>,
+}
+
+pub struct PairingSlot {
+    gate: Arc<PairingGate>,
+    console: u32,
+}
+
+impl PairingGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn try_acquire(self: &Arc<Self>, console: u32) -> Option<PairingSlot> {
+        let mut busy = self
+            .busy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if busy.insert(console) {
+            Some(PairingSlot {
+                gate: Arc::clone(self),
+                console,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for PairingSlot {
+    fn drop(&mut self) {
+        let mut busy = self
+            .gate
+            .busy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        busy.remove(&self.console);
+    }
+}
+
+pub fn maybe_panic_for_test() {
+    #[cfg(debug_assertions)]
+    {
+        if let Some(marker) = crate::test_overrides::path("OCD_TEST_PAIRING_PANIC_MARKER") {
+            if std::fs::remove_file(&marker).is_ok() {
+                panic!("test pairing panic");
+            }
+        }
+    }
 }
 
 impl fmt::Display for PairingError {
@@ -193,6 +250,10 @@ impl fmt::Display for PairingError {
             Self::DeviceNotFound { console, device } => {
                 write!(f, "console {console} has no paired device '{device}'")
             }
+            Self::Busy { console } => write!(
+                f,
+                "console {console} already has a pairing or unpairing in progress"
+            ),
         }
     }
 }

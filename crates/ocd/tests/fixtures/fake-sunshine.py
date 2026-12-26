@@ -361,6 +361,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_unpair(self, body):
         target_uuid = str(body.get("uuid", ""))
+        try:
+            with open(control_path("unpair.started"), "w", encoding="utf-8") as handle:
+                handle.write(target_uuid)
+        except OSError:
+            pass
+        delay_ms = 0
+        try:
+            with open(control_path("unpair_delay_ms"), "r", encoding="utf-8") as handle:
+                delay_ms = int(handle.read().strip() or "0")
+        except (OSError, ValueError):
+            delay_ms = 0
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000.0)
         with LOCK:
             if os.path.exists(control_path("unpair_fail")):
                 self.send_json(200, {"status": False})

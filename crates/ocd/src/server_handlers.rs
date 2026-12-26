@@ -17,7 +17,7 @@ use crate::orchestrator::{
     valid_game_id_token, valid_game_source_token, GameReport, GameSource, Orchestrator,
     OrchestratorError, RecheckOutcome, ReportedEndReason, ReportedGame,
 };
-use crate::pairing::{self, PairingError};
+use crate::pairing::{self, PairingError, PairingGate, PairingSlot};
 use crate::profile::validate_profile_for_config;
 use crate::providers::{GameProvider, GameSummary, ImageKind};
 use crate::registry::RegistryError;
@@ -130,6 +130,7 @@ fn invalid_path() -> ApiError {
 pub struct Ctx {
     pub daemon: Arc<DaemonState>,
     pub scope: EventScope,
+    pairing: Arc<PairingGate>,
 }
 
 fn ensure_ready(ctx: &Ctx) -> Result<(), ApiError> {
@@ -241,6 +242,7 @@ pub fn build_admin_router(daemon: Arc<DaemonState>) -> Router {
     let ctx = Ctx {
         daemon,
         scope: EventScope::Admin,
+        pairing: Arc::new(PairingGate::new()),
     };
     Router::new()
         .route("/status", get(status))
@@ -288,6 +290,7 @@ pub fn build_slot_router(daemon: Arc<DaemonState>, console: u32) -> Router {
     let ctx = Ctx {
         daemon,
         scope: EventScope::Slot(console),
+        pairing: Arc::new(PairingGate::new()),
     };
     Router::new()
         .route("/profiles", get(slot_profiles))
@@ -1454,21 +1457,38 @@ fn pairing_target(ctx: &Ctx, raw: &str) -> Result<(u32, u16), ApiError> {
     Ok((console, entry.port))
 }
 
-async fn spawn_pairing<T, F>(data_dir: std::path::PathBuf, operation: F) -> Result<T, ApiError>
+async fn spawn_pairing<T, F>(
+    data_dir: std::path::PathBuf,
+    slot: Option<PairingSlot>,
+    operation: F,
+) -> Result<T, ApiError>
 where
     T: Send + 'static,
     F: FnOnce(&Path) -> Result<T, PairingError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(move || operation(&data_dir))
-        .await
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "pairing task failed",
-            )
-        })?
-        .map_err(ApiError::from)
+    tokio::task::spawn_blocking(move || {
+        let held_slot = slot.is_some();
+        let _slot = slot;
+        if held_slot {
+            pairing::maybe_panic_for_test();
+        }
+        operation(&data_dir)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "pairing task failed",
+        )
+    })?
+    .map_err(ApiError::from)
+}
+
+fn acquire_pairing_slot(ctx: &Ctx, console: u32) -> Result<PairingSlot, ApiError> {
+    ctx.pairing
+        .try_acquire(console)
+        .ok_or_else(|| ApiError::from(PairingError::Busy { console }))
 }
 
 fn paired_device_json(device: &pairing::PairedDevice) -> Value {
@@ -1486,7 +1506,7 @@ async fn admin_pairing_requests(
     ensure_ready(&ctx)?;
     let (console, port) = pairing_target(&ctx, &n)?;
     let data_dir = ctx.daemon.orchestrator.data_dir();
-    let requests = spawn_pairing(data_dir, move |data_dir| {
+    let requests = spawn_pairing(data_dir, None, move |data_dir| {
         pairing::list_requests(data_dir, console, port)
     })
     .await?;
@@ -1542,11 +1562,12 @@ async fn admin_pairing_pin(
         }
     }
     let (console, port) = pairing_target(&ctx, &n)?;
+    let slot = acquire_pairing_slot(&ctx, console)?;
     let data_dir = ctx.daemon.orchestrator.data_dir();
     let pin = request.pin;
     let name = request.name;
     let request_id = request.request;
-    let outcome = spawn_pairing(data_dir, move |data_dir| {
+    let outcome = spawn_pairing(data_dir, Some(slot), move |data_dir| {
         pairing::pair_device(
             data_dir,
             console,
@@ -1575,7 +1596,7 @@ async fn admin_pairing_devices(
     ensure_ready(&ctx)?;
     let (console, port) = pairing_target(&ctx, &n)?;
     let data_dir = ctx.daemon.orchestrator.data_dir();
-    let devices = spawn_pairing(data_dir, move |data_dir| {
+    let devices = spawn_pairing(data_dir, None, move |data_dir| {
         pairing::list_devices(data_dir, console, port)
     })
     .await?;
@@ -1598,9 +1619,10 @@ async fn admin_pairing_unpair(
         ));
     }
     let (console, port) = pairing_target(&ctx, &n)?;
+    let slot = acquire_pairing_slot(&ctx, console)?;
     let data_dir = ctx.daemon.orchestrator.data_dir();
     let device_for_task = device.clone();
-    spawn_pairing(data_dir, move |data_dir| {
+    spawn_pairing(data_dir, Some(slot), move |data_dir| {
         pairing::unpair_device(data_dir, console, port, &device_for_task)
     })
     .await?;
@@ -1617,8 +1639,9 @@ async fn admin_pairing_unpair_all(
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
     let (console, port) = pairing_target(&ctx, &n)?;
+    let slot = acquire_pairing_slot(&ctx, console)?;
     let data_dir = ctx.daemon.orchestrator.data_dir();
-    spawn_pairing(data_dir, move |data_dir| {
+    spawn_pairing(data_dir, Some(slot), move |data_dir| {
         pairing::unpair_all(data_dir, console, port)
     })
     .await?;
