@@ -396,7 +396,7 @@ sudo ufw status numbered | grep -E '4928[0-9]|4929[0-9]|4930[0-9]|49310'
 Delete each matching line by its number with `sudo ufw delete NUMBER`. The
 product no longer uses those ports; leaving them open is unnecessary exposure.
 
-## e. Start the console, open the Sunshine web UI, pair Moonlight
+## e. Start the console and pair Moonlight
 
 ```sh
 ocd console start 1
@@ -432,25 +432,10 @@ If it fails, the message names the cause:
 - `uhid device missing: '/dev/uhid'` → the host kernel has no `uhid` module;
   report it.
 
-Read the console's generated Sunshine web UI password (username is `slot`; the
-password is a random 48-hex string, stored `0600`, never printed in logs, never
-share it). To keep it off the screen, copy it to the clipboard with `wl-copy <`
-and paste it into the browser password field:
-
-```sh
-wl-copy < ~/.local/share/open-console/consoles/1/session/sunshine-web-password
-```
-
-If `XDG_DATA_HOME` is set to a non-default path, replace `~/.local/share` with
-its value. If `wl-copy` is not available, replace `wl-copy <` with `cat` in the
-same command (the password then appears on screen).
-
-Open the web UI in a browser on the PC at **`https://127.0.0.1:28990/`**
-(not `https://localhost:28990/`: `localhost` resolves to IPv6 and the console's
-network forwards IPv4 only). Accept the self-signed certificate warning and log
-in as `slot` with that password.
-
-Pair Moonlight (phone or other client on the same LAN):
+Pair Moonlight (phone or other client on the same LAN) through `ocd`; no
+browser or Sunshine password is needed. The command talks to the console's own
+Sunshine as `slot` with its generated password file, and never prints the
+password, the PIN or certificates.
 
 1. Moonlight should list **`Open Console 1`** automatically on the LAN: `ocd`
    on the PC publishes it through the host's Avahi over D-Bus, and nothing
@@ -459,26 +444,80 @@ Pair Moonlight (phone or other client on the same LAN):
    daemon is running and that the firewall allows mDNS (`5353/udp`) from the
    LAN; then use the fallback: add the PC manually as `<PC LAN IP>:28989` (the
    base port; not 28990).
-2. Moonlight shows a 4-digit PIN.
-3. On the PC, open **`https://127.0.0.1:28990/pin`** and enter the PIN. Open
-   the PIN page *before* asking Moonlight for the PIN; if Moonlight closes on
-   tap (known Android quirk), force-stop Moonlight, delete the PC entry, restart
-   the stream and try again. If you delete the PC entry or pair again, run
-   **Unpair All** first (see the note below).
-4. Moonlight now lists the host (`Open Console 1`) with the app
+2. In Moonlight, add/select the host: it shows a 4-digit PIN. The request is
+   now waiting in Sunshine. Check it on the PC:
+
+   ```sh
+   ocd console pair 1 --list
+   ```
+
+   Each line is `id`, the client's name and address. If it says nothing is
+   waiting, Moonlight must show the PIN first (or the request expired: ask
+   Moonlight again). If Moonlight closes on tap (known Android quirk),
+   force-stop Moonlight and try again; the CLI heals an old record for the same
+   device automatically when you pair again.
+3. Submit the PIN shown by Moonlight:
+
+   ```sh
+   ocd console pair 1 1234
+   ```
+
+   Replace `1234` with the 4 digits from Moonlight. Options: `--name "<device
+   name>"` names the device in Sunshine (default: the name Moonlight sent);
+   `--request <id>` picks one request when more than one is waiting. With two
+   or more waiting and no `--request`, the command refuses and lists them;
+   never guess. No waiting request says to ask Moonlight for a PIN first.
+4. Expected: `paired device '<name>' with console 1`. Success is confirmed
+   only when Sunshine records the new device. A wrong or expired PIN says so
+   (ask Moonlight for a new PIN); a pairing that takes longer than about 30 s
+   says it timed out. If the device had been paired before, the command says
+   `the device had been paired before; removed 1 old record` and removes only
+   that earlier record with the same certificate through Sunshine's API; other
+   devices are untouched. (`Sunshine 2026.914.233613` otherwise refuses a
+   certificate stored in two records, which appears on the phone as `pairing
+   failed, the client is not authorized. Certificate verification failed.` and
+   in the Sunshine log as `Client certificate identity is not enabled`;
+   upstream issue #5696, fixed by PR #5737 after this version.)
+5. Moonlight now lists the host (`Open Console 1`) with the app
    `Open Console`.
 
-**Pairing troubleshooting.** If the web page says paired but the phone shows
-`pairing failed, the client is not authorized. Certificate verification
-failed.`, Sunshine (pinned 2026.914.233613) is refusing a client certificate
-stored in two device records (its log says `Client certificate identity is not
-enabled`; upstream SunshineStream/Sunshine issue #5696, fixed by PR #5737 after
-this version). Moonlight keeps its certificate when the PC is deleted, so
-re-pairing leaves the old device record behind. Fix without restarting the
-console: open **`https://127.0.0.1:28990/troubleshooting`**, click **Unpair
-All** («Desemparejar todo» in the Spanish UI), then pair once more from the
-PIN page above. It unpairs every device of this console only; profiles, games
-and saves are untouched.
+Manage paired devices any time (console 1 must be running):
+
+```sh
+ocd console devices 1                  # uuid, device name, enabled/disabled
+ocd console unpair 1 <device id>       # forget one device
+ocd console unpair 1 --all             # forget every device of this console
+```
+
+Unpairing affects only this console's Sunshine devices; profiles, games and
+saves are untouched. `ocd console pair`/`devices`/`unpair` exit `0` on success,
+`1` with a clear `ocd: ...` message on failure (console not running, Sunshine
+not answering, wrong/expired PIN, timeout, invalid input), and `2` for a
+malformed command line.
+
+**Fallback: the Sunshine web page.** Use this only if the CLI cannot be used.
+Read the console's generated web UI password (username `slot`; random 48-hex
+string, stored `0600`, never printed in logs, never share it). To keep it off
+the screen, copy it to the clipboard with `wl-copy <` and paste it into the
+browser password field:
+
+```sh
+wl-copy < ~/.local/share/open-console/consoles/1/session/sunshine-web-password
+```
+
+If `XDG_DATA_HOME` is set to a non-default path, replace `~/.local/share` with
+its value. If `wl-copy` is not available, replace `wl-copy <` with `cat` in the
+same command (the password then appears on screen). Open the web UI in a
+browser on the PC at **`https://127.0.0.1:28990/`** (not
+`https://localhost:28990/`: `localhost` resolves to IPv6 and the console's
+network forwards IPv4 only). Accept the self-signed certificate warning and log
+in as `slot` with that password. Pair from the PIN page
+**`https://127.0.0.1:28990/pin`** after Moonlight shows the PIN. If the web
+page says paired but the phone shows the certificate error above (duplicate
+record), run `ocd console unpair 1 --all` (or open
+**`https://127.0.0.1:28990/troubleshooting`** and click **Unpair All**,
+«Desemparejar todo»), then pair once more; `ocd console pair 1 <pin>` handles
+this automatically.
 
 Connect to the app. Expected: the Open Console launcher in the stream, full
 screen on the profile picker (the session launcher is T6d; profiles come from
@@ -607,8 +646,10 @@ Opening a game from the launcher (T6e phone checklist, real pad and real Steam):
 1. **Moonlight finds the console by itself (L62).** With console 1 running,
    open Moonlight *without* deleting any saved PC entry: **Open Console 1**
    (or the console's name) must appear on the LAN by itself; open its
-   `Open Console` app. If the entry was deleted or pairing is repeated, run
-   **Unpair All** first (pairing troubleshooting in step e). If it does not
+   `Open Console` app. If the entry was deleted or pairing is repeated, the
+   `ocd console pair` command from step e removes the older duplicate record
+   automatically; if you used the web page fallback, run
+   `ocd console unpair 1 --all` first. If it does not
    appear, report it and fall back to adding `<PC LAN IP>:28989`.
 2. **Profile picker.** The stream shows the launcher full screen on
    «¿Quién juega?» with the profiles (round avatars, PC local time). A profile
@@ -734,8 +775,9 @@ Send back, in your own words (results, not files):
    status` (or the manual ufw rules if you used the fallback) and whether an
    old 49289 rule was found and removed (no screenshots with your IP).
 5. Step e: `ocd console start 1` result; did Moonlight list the console by
-   itself without deleting the old PC entry (L62)? web UI login worked?
-   pairing worked? stream video worked (and its quality/latency impression)?
+   itself without deleting the old PC entry (L62)? did `ocd console pair`
+   pair (and say it replaced an old record)? stream video worked (and its
+   quality/latency impression)?
 6. Step f (T6e checklist): which profile(s) and game(s); the two opening times
    (each after picking the same profile and launching the same game at once,
    without touching the pad and then touching it as soon as «Abriendo …»

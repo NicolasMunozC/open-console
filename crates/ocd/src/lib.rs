@@ -14,6 +14,7 @@ mod games;
 mod images;
 mod library;
 mod orchestrator;
+mod pairing;
 mod profile;
 mod providers;
 mod registry;

@@ -40,6 +40,7 @@ Contract for phase 1 (`ocd serve`, T5e2). The daemon speaks HTTP/1.1 with JSON o
 - Per-client event queue: `16` events; a slow client that fills it is dropped without blocking other clients or requests.
 - WebSocket messages and frames: at most `1024` bytes each. A client that sends more is closed; clients sending partial frames stay bounded by the 1024-byte frame limit, so total memory is bounded even with 64 clients sending partial frames.
 - The numeric limits above, the slow recheck interval (`OCD_RECHECK_INTERVAL_MS`, where a short value also shortens the initial `Unknown` retry), the background recheck command timeout (`OCD_BACKGROUND_TIMEOUT_MS`), the response write timeout (`OCD_WRITE_TIMEOUT_MS`), the total response deadline (`OCD_RESPONSE_DEADLINE_MS`), the games cache TTL/max age (`OCD_GAMES_CACHE_TTL_MS`, `OCD_GAMES_CACHE_MAX_AGE_MS`) and the events restart backoff (`OCD_EVENTS_BACKOFF_MS`) can be lowered through test overrides only in debug builds (see `docs/CONFIG.md`); release binaries ignore those overrides.
+- Pairing waits up to 30 s for `POST /api/pin` to resolve the handshake. Pairing routes run in the blocking pool without taking the console operation gate, so a pairing in progress never blocks other routes, consoles or console stop; stopping the console during pairing makes Sunshine go away and the pairing ends with `502 sunshine_unavailable`. Other Sunshine calls and duplicate cleanup use a 5 s timeout and device confirmation polls for up to 2 s; tests lower these through debug-only `OCD_PAIRING_TIMEOUT_MS`, `OCD_PAIRING_REQUEST_TIMEOUT_MS` and `OCD_PAIRING_CONFIRM_TIMEOUT_MS` overrides.
 
 ## Error shape
 
@@ -53,19 +54,19 @@ Every error response has the same shape:
 
 | HTTP | Codes |
 | --- | --- |
-| 400 | `bad_request`, `invalid_json`, `invalid_config`, `invalid_console_index`, `invalid_game_source`, `invalid_game_id` |
-| 404 | `not_found`, `console_not_found`, `profile_not_found`, `saves_not_found`, `game_not_found`, `image_not_found` |
+| 400 | `bad_request`, `invalid_json`, `invalid_config`, `invalid_console_index`, `invalid_game_source`, `invalid_game_id`, `invalid_pin`, `invalid_client_name`, `invalid_pairing_request`, `invalid_device_id` |
+| 404 | `not_found`, `console_not_found`, `profile_not_found`, `saves_not_found`, `game_not_found`, `image_not_found`, `pairing_request_not_found`, `device_not_found` |
 | 405 | `method_not_allowed` |
 | 408 | `request_timeout` |
-| 409 | `console_busy`, `console_has_session`, `console_not_active`, `console_not_running`, `console_already_running`, `console_not_unknown`, `console_pending`, `profile_in_use`, `profile_may_be_in_use`, `profile_home_missing`, `profile_not_mounted`, `library_in_use`, `launch_requires_active`, `game_running`, `no_game`, `game_mismatch`, `contract_mismatch`, `update_not_available`, `stale_operation`, `rebuild_already_done`, `config_in_use`, `port_busy`, `path_overlap`, `container_conflict`, `invalid_saves_path`, `saves_already_present`, `game_running_on_pc`, `legacy_profile_layer`, `helper_usage_or_state`, `helper_profile_not_mounted` |
+| 409 | `console_busy`, `console_has_session`, `console_not_active`, `console_not_running`, `console_already_running`, `console_not_unknown`, `console_pending`, `profile_in_use`, `profile_may_be_in_use`, `profile_home_missing`, `profile_not_mounted`, `library_in_use`, `launch_requires_active`, `game_running`, `no_game`, `game_mismatch`, `contract_mismatch`, `update_not_available`, `stale_operation`, `rebuild_already_done`, `config_in_use`, `port_busy`, `path_overlap`, `container_conflict`, `invalid_saves_path`, `saves_already_present`, `game_running_on_pc`, `legacy_profile_layer`, `helper_usage_or_state`, `helper_profile_not_mounted`, `no_pairing_request`, `multiple_pairing_requests`, `pin_rejected` |
 | 413 | `body_too_large` |
 | 507 | `insufficient_space` |
 | 500 | `internal_error`, `config_write_failed`, `helper_setup_failed`, `helper_stray_state`, `helper_unexpected_exit`, `invalid_port_block`, `port_probe_failed`, `invalid_mount_path`, `subgid_invalid`, `io_error`, `user_lookup_failed`, `container_not_removed`, `stop_unconfirmed` |
-| 502 | `podman_failed`, `podman_unexpected_output`, `invalid_helper_status`, `console_not_ready` |
-| 503 | `daemon_not_ready`, `podman_unavailable`, `library_unavailable`, `host_setup_missing`, `host_group_missing`, `image_missing`, `container_start_pending`, `socket_error` |
-| 504 | `runtime_timeout` |
+| 502 | `podman_failed`, `podman_unexpected_output`, `invalid_helper_status`, `console_not_ready`, `sunshine_unavailable`, `sunshine_auth_failed`, `sunshine_unexpected_response`, `sunshine_bad_response`, `pairing_not_confirmed`, `pairing_duplicate_cleanup_failed`, `sunshine_state_unavailable` |
+| 503 | `daemon_not_ready`, `podman_unavailable`, `library_unavailable`, `host_setup_missing`, `host_group_missing`, `image_missing`, `container_start_pending`, `socket_error`, `sunshine_credentials_unavailable` |
+| 504 | `runtime_timeout`, `pairing_timeout` |
 
-Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `OrchestratorError`, `RegistryError` or `RuntimeError` fails to compile until it has a code and status.
+Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `OrchestratorError`, `RegistryError`, `PairingError` or `RuntimeError` fails to compile until it has a code and status.
 
 ## Common objects
 
@@ -257,6 +258,72 @@ Admin equivalent of the slot `POST /session/close-game`. Ends only the launched 
 - `closed`: the running game's process(es) ended after the request. `cancel_requested`: the opening was cancelled as far as the source allows and ended at once for the player; if the source starts it late, the watcher guard closes it unseen. These are the only outcomes.
 - While a close operation is in flight, another operation on the console (including a second close) is `409 console_busy` until it ends. A `closing` state restored after a daemon restart is completed by the helper: the next close call returns its truthful outcome, or `409 no_game` once the game has ended.
 - Profile release (`DELETE /consoles/{n}/profile`), profile pick/switch and console stop keep working in every game state (`opening`, `running`, `closing`) and clear the game (end reason `closed`). The end event is published once when the game leaves the session.
+
+### Pairing Moonlight devices
+
+Admin only; these routes do not exist on slot sockets (`404 not_found`). The daemon talks to the running console's Sunshine at `https://127.0.0.1:<base+1>` (Sunshine's web UI port, published on loopback only) with HTTP Basic user `slot` and that console's generated password file (`<data dir>/consoles/<n>/session/sunshine-web-password`, `0600`). TLS certificate verification is disabled because each console's Sunshine certificate is self-signed and generated inside the container and is never exported; the loopback-only port plus the per-console password authenticate that console, and the daemon never addresses another host. The password, PIN, certificates and Sunshine state never appear in logs, errors, events, API answers, process arguments or Debug output. Sunshine state is read only in memory to detect duplicate certificates and is never rewritten while Sunshine runs.
+
+Sunshine endpoints used (pinned 2026.914.233613): `GET /api/pin` (`pairings`: `id`, `name`, `address`), `POST /api/pin` (`pin`, `name`, `pairing_id`; answers only when the handshake resolves, allow about 30 s), `GET /api/clients/list` (`named_certs`: `name`, `uuid`, `enabled`), `POST /api/clients/unpair` (`uuid`) and `POST /api/clients/unpair-all`. Requests send `Content-Type: application/json` and no `Origin`/`Referer`, which this Sunshine's CSRF rule allows for non-browser clients. The CLI (`ocd console pair`, `ocd console devices`, `ocd console unpair`) uses these routes; successful commands exit `0`, daemon/operation errors exit `1` with one `ocd: <message>` line on stderr, and command-line usage errors exit `2`.
+
+#### `GET /consoles/{n}/pairing/requests`
+
+Lists the Moonlight clients waiting for a PIN on console `n`:
+
+```json
+// 200
+{"console":1,"requests":[{"id":"<32 hex>","name":"deck","address":"192.168.1.50"}]}
+```
+
+`requests` is empty when no client has asked yet or the request expired. Refusals: `404 console_not_found`, `409 console_not_running`, `503 sunshine_credentials_unavailable` (console's password file missing/unreadable), `502 sunshine_unavailable` (connection refused, TLS failure or timeout), `502 sunshine_auth_failed` (401 from Sunshine), `502 sunshine_unexpected_response` / `sunshine_bad_response`.
+
+#### `POST /consoles/{n}/pairing/pin`
+
+Admin only. Submits a PIN for one waiting request:
+
+```json
+// Request (name and request optional; pairing_id is an alias for request)
+{"pin":"1234","name":"phone","request":"<32 hex>"}
+// 200
+{"console":1,"paired":{"name":"phone","uuid":"...","enabled":true},
+ "previously_paired":true,"replaced":[{"name":"phone","uuid":"..."}]}
+```
+
+- Input validation: `pin` must be 4 numeric digits (`400 invalid_pin`, never echoed); `name`, when present, must be 1..128 bytes (`400 invalid_client_name`); `request`, when present, must be 32 hexadecimal characters (`400 invalid_pairing_request`). Without `name`, the waiting request's name is used (or `Moonlight` when empty).
+- No waiting request: `409 no_pairing_request` with a message that Moonlight must show the PIN first; nothing is posted. More than one waiting and no `request`: `409 multiple_pairing_requests`, message lists every waiting request and never guesses. With `request`, an id no longer waiting is `404 pairing_request_not_found` (expired or cancelled; ask Moonlight for a new PIN).
+- Waits for Sunshine's answer for up to 30 s. `{"status":false}` (wrong PIN, expired/cancelled request or failed handshake) is `409 pin_rejected`; no answer before the timeout is `504 pairing_timeout`; no waiting request is `409 no_pairing_request`.
+- Success is confirmed by a **new** device record in Sunshine's paired-device list, never by the answer alone: if `POST /api/pin` answers true but no new device appears, `502 pairing_not_confirmed`. If the device was paired before, the same certificate may now sit in two records, which this Sunshine refuses ("Client certificate identity is not enabled"). The daemon reads only the certificate field (whitespace-normalized) of the new record and older records from that console's own `sunshine_state.json` in memory, then unpairs every older record with the same certificate by `uuid` through `POST /api/clients/unpair`. Other devices are untouched, `previously_paired` is true and `replaced` lists the removed records. The file is never rewritten while Sunshine runs. If an older record cannot be removed or is still listed after cleanup, `502 pairing_duplicate_cleanup_failed`; if the state file cannot be read to check duplicates, `502 sunshine_state_unavailable`.
+- Hidden failures map as for `GET /pairing/requests` (`sunshine_unavailable`, `sunshine_auth_failed`, `sunshine_unexpected_response`, `sunshine_bad_response`) plus `503 sunshine_credentials_unavailable`. A pairing never holds the console operation gate: other routes and consoles keep working, and stopping the console during it is clean and ends in `sunshine_unavailable`.
+
+#### `GET /consoles/{n}/devices`
+
+Lists devices paired to console `n`'s Sunshine:
+
+```json
+// 200
+{"console":1,"devices":[{"name":"phone","uuid":"...","enabled":true}]}
+```
+
+Certificates are never returned (Sunshine's list does not expose them either). Same console/Sunshine errors as above; `name`/`address`/`uuid` are bounded printable text.
+
+#### `DELETE /consoles/{n}/devices/{uuid}`
+
+Unpairs one device by `uuid` (`400 invalid_device_id` if it is not 1..64 ASCII letters, digits, `-` or `_`):
+
+```json
+// 200
+{"console":1,"uuid":"...","removed":true}
+// 404 when not paired
+{"error":{"code":"device_not_found","message":"console 1 has no paired device '...'"}}
+```
+
+#### `DELETE /consoles/{n}/devices`
+
+Unpairs every device of console `n` (what the Sunshine web UI calls Unpair All; profiles, games and saves are untouched):
+
+```json
+// 200
+{"console":1,"unpaired":true}
+```
 
 ### `POST /config/reload`
 

@@ -17,6 +17,7 @@ use crate::orchestrator::{
     valid_game_id_token, valid_game_source_token, GameReport, GameSource, Orchestrator,
     OrchestratorError, RecheckOutcome, ReportedEndReason, ReportedGame,
 };
+use crate::pairing::{self, PairingError};
 use crate::profile::validate_profile_for_config;
 use crate::providers::{GameProvider, GameSummary, ImageKind};
 use crate::registry::RegistryError;
@@ -256,6 +257,19 @@ pub fn build_admin_router(daemon: Arc<DaemonState>) -> Router {
         )
         .route("/consoles/{n}/launch", post(admin_launch))
         .route("/consoles/{n}/close-game", post(admin_close_game))
+        .route(
+            "/consoles/{n}/pairing/requests",
+            get(admin_pairing_requests),
+        )
+        .route("/consoles/{n}/pairing/pin", post(admin_pairing_pin))
+        .route(
+            "/consoles/{n}/devices",
+            get(admin_pairing_devices).delete(admin_pairing_unpair_all),
+        )
+        .route(
+            "/consoles/{n}/devices/{device}",
+            delete(admin_pairing_unpair),
+        )
         .route("/games", get(games))
         .route("/games/{source}/{id}", get(game_detail))
         .route("/games/{source}/{id}/images/{image}", get(game_image))
@@ -1421,6 +1435,194 @@ async fn reload_config(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> 
     })
     .await?;
     Ok(Json(value))
+}
+
+fn pairing_target(ctx: &Ctx, raw: &str) -> Result<(u32, u16), ApiError> {
+    let console = parse_console(raw)?;
+    let config = ctx.daemon.orchestrator.config_snapshot();
+    let Some(entry) = config.consoles.iter().find(|entry| entry.index == console) else {
+        return Err(ApiError::from(PairingError::UnknownConsole { console }));
+    };
+    if !ctx
+        .daemon
+        .orchestrator
+        .running_consoles()
+        .contains(&console)
+    {
+        return Err(ApiError::from(PairingError::ConsoleNotRunning { console }));
+    }
+    Ok((console, entry.port))
+}
+
+async fn spawn_pairing<T, F>(data_dir: std::path::PathBuf, operation: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Path) -> Result<T, PairingError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || operation(&data_dir))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "pairing task failed",
+            )
+        })?
+        .map_err(ApiError::from)
+}
+
+fn paired_device_json(device: &pairing::PairedDevice) -> Value {
+    json!({
+        "name": device.name,
+        "uuid": device.uuid,
+        "enabled": device.enabled,
+    })
+}
+
+async fn admin_pairing_requests(
+    State(ctx): State<Ctx>,
+    AxumPath(n): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    let (console, port) = pairing_target(&ctx, &n)?;
+    let data_dir = ctx.daemon.orchestrator.data_dir();
+    let requests = spawn_pairing(data_dir, move |data_dir| {
+        pairing::list_requests(data_dir, console, port)
+    })
+    .await?;
+    Ok(Json(json!({
+        "console": console,
+        "requests": requests.iter().map(|request| json!({
+            "id": request.id,
+            "name": request.name,
+            "address": request.address,
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct PairingPinRequest {
+    pin: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, alias = "pairing_id")]
+    request: Option<String>,
+}
+
+async fn admin_pairing_pin(
+    State(ctx): State<Ctx>,
+    AxumPath(n): AxumPath<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    let request: PairingPinRequest = parse_json(&body)?;
+    if !pairing::valid_pin(&request.pin) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_pin",
+            "PIN must contain exactly 4 numeric digits",
+        ));
+    }
+    if let Some(name) = &request.name {
+        if !pairing::valid_client_name(name) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_client_name",
+                "client name must contain between 1 and 128 bytes",
+            ));
+        }
+    }
+    if let Some(id) = &request.request {
+        if !pairing::valid_pairing_id(id) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_pairing_request",
+                "pairing request id must contain exactly 32 hexadecimal characters",
+            ));
+        }
+    }
+    let (console, port) = pairing_target(&ctx, &n)?;
+    let data_dir = ctx.daemon.orchestrator.data_dir();
+    let pin = request.pin;
+    let name = request.name;
+    let request_id = request.request;
+    let outcome = spawn_pairing(data_dir, move |data_dir| {
+        pairing::pair_device(
+            data_dir,
+            console,
+            port,
+            &pin,
+            name.as_deref(),
+            request_id.as_deref(),
+        )
+    })
+    .await?;
+    Ok(Json(json!({
+        "console": console,
+        "paired": paired_device_json(&outcome.device),
+        "previously_paired": !outcome.replaced.is_empty(),
+        "replaced": outcome.replaced.iter().map(|device| json!({
+            "name": device.name,
+            "uuid": device.uuid,
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+async fn admin_pairing_devices(
+    State(ctx): State<Ctx>,
+    AxumPath(n): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    let (console, port) = pairing_target(&ctx, &n)?;
+    let data_dir = ctx.daemon.orchestrator.data_dir();
+    let devices = spawn_pairing(data_dir, move |data_dir| {
+        pairing::list_devices(data_dir, console, port)
+    })
+    .await?;
+    Ok(Json(json!({
+        "console": console,
+        "devices": devices.iter().map(paired_device_json).collect::<Vec<_>>(),
+    })))
+}
+
+async fn admin_pairing_unpair(
+    State(ctx): State<Ctx>,
+    AxumPath((n, device)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    if !pairing::valid_device_id(&device) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_device_id",
+            "device id must contain 1 to 64 ASCII letters, digits, '-' or '_'",
+        ));
+    }
+    let (console, port) = pairing_target(&ctx, &n)?;
+    let data_dir = ctx.daemon.orchestrator.data_dir();
+    let device_for_task = device.clone();
+    spawn_pairing(data_dir, move |data_dir| {
+        pairing::unpair_device(data_dir, console, port, &device_for_task)
+    })
+    .await?;
+    Ok(Json(json!({
+        "console": console,
+        "uuid": device,
+        "removed": true,
+    })))
+}
+
+async fn admin_pairing_unpair_all(
+    State(ctx): State<Ctx>,
+    AxumPath(n): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    let (console, port) = pairing_target(&ctx, &n)?;
+    let data_dir = ctx.daemon.orchestrator.data_dir();
+    spawn_pairing(data_dir, move |data_dir| {
+        pairing::unpair_all(data_dir, console, port)
+    })
+    .await?;
+    Ok(Json(json!({"console": console, "unpaired": true})))
 }
 
 async fn ws_events(

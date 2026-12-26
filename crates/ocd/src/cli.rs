@@ -34,6 +34,15 @@ commands:\n\
 \x20 console start <n>\n\
 \x20 console stop <n>\n\
 \x20 console recheck <n>\n\
+\x20 console pair <n> <pin> [--name <name>] [--request <id>]\n\
+\x20             approve a waiting Moonlight pairing request\n\
+\x20 console pair <n> --list\n\
+\x20             list Moonlight pairing requests waiting for a PIN\n\
+\x20 console devices <n>\n\
+\x20             list devices paired to a console\n\
+\x20 console unpair <n> <device id>\n\
+\x20 console unpair <n> --all\n\
+\x20             unpair one device or all devices from a console\n\
 \x20 session pick <n> <profile>\n\
 \x20 session release <n>\n\
 \x20 session launch <n> <source> <id>\n\
@@ -310,6 +319,9 @@ fn run_console(args: &[String]) -> Result<(), OcdError> {
         Some("start") => console_lifecycle(&args[1..], "start"),
         Some("stop") => console_lifecycle(&args[1..], "stop"),
         Some("recheck") => console_lifecycle(&args[1..], "recheck"),
+        Some("pair") => console_pair(&args[1..]),
+        Some("devices") => console_devices(&args[1..]),
+        Some("unpair") => console_unpair(&args[1..]),
         None => Err(OcdError::usage("missing console subcommand")),
         Some(other) => Err(OcdError::usage(format!(
             "unknown console subcommand '{other}'"
@@ -356,6 +368,198 @@ fn console_lifecycle(args: &[String], action: &str) -> Result<(), OcdError> {
         }
         _ => {}
     }
+    Ok(())
+}
+
+fn console_pair(args: &[String]) -> Result<(), OcdError> {
+    let mut name: Option<String> = None;
+    let mut request: Option<String> = None;
+    let mut list = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "--name" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| OcdError::usage("option '--name' requires a value"))?;
+                if name.replace(value.clone()).is_some() {
+                    return Err(OcdError::usage("option '--name' given twice"));
+                }
+                i += 2;
+            }
+            "--request" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| OcdError::usage("option '--request' requires a value"))?;
+                if request.replace(value.clone()).is_some() {
+                    return Err(OcdError::usage("option '--request' given twice"));
+                }
+                i += 2;
+            }
+            "--list" => {
+                if list {
+                    return Err(OcdError::usage("option '--list' given twice"));
+                }
+                list = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(OcdError::usage(format!("unknown option '{other}'")));
+            }
+            _ => {
+                positional.push(arg.clone());
+                i += 1;
+            }
+        }
+    }
+    if list {
+        if positional.len() != 1 || name.is_some() || request.is_some() {
+            return Err(OcdError::usage("usage: ocd console pair <n> --list"));
+        }
+        let index = parse_console_number(&positional, "pair")?;
+        let value = admin_call("GET", &format!("/consoles/{index}/pairing/requests"), None)?;
+        let requests = value
+            .get("requests")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if requests.is_empty() {
+            println!(
+                "no pairing requests waiting for console {index}; ask Moonlight for a PIN first"
+            );
+            return Ok(());
+        }
+        for request in requests {
+            let id = request.get("id").and_then(Value::as_str).unwrap_or("");
+            let name = request.get("name").and_then(Value::as_str).unwrap_or("");
+            let address = request.get("address").and_then(Value::as_str).unwrap_or("");
+            println!("{id}\t{name}\t{address}");
+        }
+        return Ok(());
+    }
+    if positional.len() != 2 {
+        return Err(OcdError::usage(
+            "usage: ocd console pair <n> <pin> [--name <name>] [--request <id>]",
+        ));
+    }
+    let index = parse_console_number(&positional[..1], "pair")?;
+    let pin = &positional[1];
+    if !crate::pairing::valid_pin(pin) {
+        return Err(OcdError::usage("PIN must contain exactly 4 numeric digits"));
+    }
+    if let Some(name) = &name {
+        if !crate::pairing::valid_client_name(name) {
+            return Err(OcdError::usage(
+                "client name must contain between 1 and 128 bytes",
+            ));
+        }
+    }
+    if let Some(request) = &request {
+        if !crate::pairing::valid_pairing_id(request) {
+            return Err(OcdError::usage(
+                "pairing request id must contain exactly 32 hexadecimal characters",
+            ));
+        }
+    }
+    let mut body = json!({"pin": pin});
+    if let Some(name) = name {
+        body["name"] = json!(name);
+    }
+    if let Some(request) = request {
+        body["request"] = json!(request);
+    }
+    let value = admin_call(
+        "POST",
+        &format!("/consoles/{index}/pairing/pin"),
+        Some(&body.to_string()),
+    )?;
+    let paired = value.get("paired").cloned().unwrap_or(Value::Null);
+    let name = paired.get("name").and_then(Value::as_str).unwrap_or("");
+    println!("paired device '{name}' with console {index}");
+    let replaced = value
+        .get("replaced")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    if replaced == 1 {
+        println!("the device had been paired before; removed 1 old record");
+    } else if replaced > 1 {
+        println!("the device had been paired before; removed {replaced} old records");
+    }
+    Ok(())
+}
+
+fn console_devices(args: &[String]) -> Result<(), OcdError> {
+    let index = parse_console_number(args, "devices")?;
+    let value = admin_call("GET", &format!("/consoles/{index}/devices"), None)?;
+    let devices = value
+        .get("devices")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if devices.is_empty() {
+        println!("no paired devices on console {index}");
+        return Ok(());
+    }
+    for device in devices {
+        let uuid = device.get("uuid").and_then(Value::as_str).unwrap_or("");
+        let name = device.get("name").and_then(Value::as_str).unwrap_or("");
+        let enabled = device
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        println!(
+            "{uuid}\t{name}\t{}",
+            if enabled { "enabled" } else { "disabled" }
+        );
+    }
+    Ok(())
+}
+
+fn console_unpair(args: &[String]) -> Result<(), OcdError> {
+    let mut all = false;
+    let mut positional: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--all" => {
+                if all {
+                    return Err(OcdError::usage("option '--all' given twice"));
+                }
+                all = true;
+            }
+            other if other.starts_with("--") => {
+                return Err(OcdError::usage(format!("unknown option '{other}'")));
+            }
+            _ => positional.push(arg.clone()),
+        }
+    }
+    if all {
+        if positional.len() != 1 {
+            return Err(OcdError::usage("usage: ocd console unpair <n> --all"));
+        }
+        let index = parse_console_number(&positional, "unpair")?;
+        admin_call("DELETE", &format!("/consoles/{index}/devices"), None)?;
+        println!("unpaired all devices from console {index}");
+        return Ok(());
+    }
+    if positional.len() != 2 {
+        return Err(OcdError::usage("usage: ocd console unpair <n> <device id>"));
+    }
+    let index = parse_console_number(&positional[..1], "unpair")?;
+    let device = &positional[1];
+    if !crate::pairing::valid_device_id(device) {
+        return Err(OcdError::usage(
+            "device id must contain 1 to 64 ASCII letters, digits, '-' or '_'",
+        ));
+    }
+    admin_call(
+        "DELETE",
+        &format!("/consoles/{index}/devices/{device}"),
+        None,
+    )?;
+    println!("unpaired device '{device}' from console {index}");
     Ok(())
 }
 
