@@ -129,6 +129,15 @@ fn generate_cert(world: &TestEnv, dir: &Path, name: &str, cn: &str) -> PathBuf {
     cert
 }
 
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 struct Certs {
     server_cert: PathBuf,
     server_secret: PathBuf,
@@ -151,6 +160,7 @@ struct Fixture {
     data_dir: PathBuf,
     state_path: PathBuf,
     password_path: PathBuf,
+    cacert_path: PathBuf,
     port: u16,
     second: Option<SecondSunshine>,
     certs: Certs,
@@ -245,6 +255,11 @@ impl Fixture {
             json!({"root":{"uniqueid":STATE_UNIQUEID,"named_devices":[]}}).to_string(),
         )
         .unwrap();
+        let credentials_dir = sunshine_config_dir.join("credentials");
+        fs::create_dir_all(&credentials_dir).unwrap();
+        let cacert_path = credentials_dir.join("cacert.pem");
+        fs::copy(&certs.server_cert, &cacert_path).unwrap();
+        fs::set_permissions(&cacert_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         let control = world.temp.path().join("sunshine-control");
         fs::create_dir_all(&control).unwrap();
@@ -322,6 +337,7 @@ impl Fixture {
             data_dir,
             state_path,
             password_path,
+            cacert_path,
             port,
             second: None,
             certs,
@@ -389,24 +405,41 @@ impl Fixture {
             json!({"root":{"uniqueid":STATE_UNIQUEID,"named_devices":[]}}).to_string(),
         )
         .unwrap();
+        let credentials_dir = sunshine_config_dir.join("credentials");
+        fs::create_dir_all(&credentials_dir).unwrap();
+        let cacert_path = credentials_dir.join("cacert.pem");
+        fs::copy(&self.certs.server_cert, &cacert_path).unwrap();
+        fs::set_permissions(&cacert_path, fs::Permissions::from_mode(0o600)).unwrap();
         let control = self.world.temp.path().join("sunshine-control-2");
         fs::create_dir_all(&control).unwrap();
         fs::write(control.join("pending.json"), "[]").unwrap();
-        let child = spawn_fake_sunshine(
-            &self.world,
-            &control,
-            &state_path,
-            &password_path,
-            &self.certs,
-            0,
-        );
-        wait_until("fake sunshine 2 port", || control.join("port").exists());
-        let port: u16 = fs::read_to_string(control.join("port"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert!(port > 20 && port < 65514, "unexpected fake port {port}");
+        let (child, port) = loop {
+            let _ = fs::remove_file(control.join("port"));
+            let child = spawn_fake_sunshine(
+                &self.world,
+                &control,
+                &state_path,
+                &password_path,
+                &self.certs,
+                0,
+            );
+            wait_until("fake sunshine 2 port", || control.join("port").exists());
+            let port: u16 = fs::read_to_string(control.join("port"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let overlaps = port <= 20
+                || port >= 65514
+                || (port.saturating_add(26) >= self.port && port.saturating_sub(26) <= self.port);
+            if overlaps {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
+            }
+            break (child, port);
+        };
         let base = port - 1;
         let config = fs::read_to_string(self.world.config_path()).unwrap();
         let insert = format!("[[consoles]]\nindex = 2\nname = \"Sala\"\nport = {base}\n");
@@ -1778,4 +1811,277 @@ fn pairing_slot_is_released_after_a_panic() {
     let status = fixture.admin("GET", "/status", None);
     assert_eq!(status.status, 200);
     assert_eq!(status.json()["ready"], true);
+}
+
+fn connections(listener: &std::net::TcpListener) -> usize {
+    listener.set_nonblocking(true).unwrap();
+    std::iter::from_fn(|| listener.accept().ok()).count()
+}
+
+#[test]
+fn environment_proxy_is_never_used() {
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", proxy.local_addr().unwrap());
+    let f = Fixture::new(&[
+        ("HTTPS_PROXY", url.as_str()),
+        ("OCD_PAIRING_REQUEST_TIMEOUT_MS", "500"),
+    ]);
+    f.start_console();
+    let response = f.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(connections(&proxy), 0, "proxy was contacted");
+    assert_eq!(response.status, 200, "{}", response.body);
+}
+
+#[test]
+fn exited_console_is_not_running_and_its_port_is_never_contacted() {
+    let mut f = Fixture::new(&[("OCD_PAIRING_REQUEST_TIMEOUT_MS", "500")]);
+    f.start_console();
+    f.fake.set_container_status("open-console-1", "exited");
+    f.admin("POST", "/consoles/1/recheck", None);
+    f.kill_sunshine();
+    let other = std::net::TcpListener::bind(("127.0.0.1", f.port)).unwrap();
+    let response = f.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(connections(&other), 0, "port holder was contacted");
+    assert_eq!(
+        response.error_code(),
+        "console_not_running",
+        "{}",
+        response.body
+    );
+}
+
+#[test]
+fn password_fifo_is_refused_without_blocking() {
+    let f = Fixture::new(&[]);
+    f.start_console();
+    fs::remove_file(&f.password_path).unwrap();
+    let path = std::ffi::CString::new(f.password_path.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let response = f.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(
+        response.error_code(),
+        "sunshine_credentials_unavailable",
+        "{}",
+        response.body
+    );
+}
+
+#[test]
+fn malformed_pin_body_never_echoes_the_value() {
+    let f = Fixture::new(&[]);
+    f.start_console();
+    for body in [r#"{"pin":7391}"#, r#""7391""#, "7391"] {
+        let response = f.admin("POST", "/consoles/1/pairing/pin", Some(body));
+        assert_eq!(response.status, 400);
+        assert!(!response.body.contains("7391"), "{}", response.body);
+    }
+}
+
+#[test]
+fn pairing_pins_the_console_certificate_and_keeps_credentials_away_from_impostors() {
+    let mut f = Fixture::new(&[("OCD_PAIRING_REQUEST_TIMEOUT_MS", "500")]);
+    f.start_console();
+    // Missing certificate: stable error, no connection at all.
+    fs::remove_file(&f.cacert_path).unwrap();
+    f.kill_sunshine();
+    let port = f.port;
+    let other = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let response = f.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(
+        response.error_code(),
+        "sunshine_certificate_unavailable",
+        "{}",
+        response.body
+    );
+    assert_eq!(
+        connections(&other),
+        0,
+        "port holder was contacted without a pinned certificate"
+    );
+    drop(other);
+
+    // Certificate present but the port is held by a listener with another
+    // certificate: handshake must fail before any HTTP request/credential.
+    let certs_dir = f.world.temp.path().join("certs");
+    let wrong_cert = generate_cert(&f.world, &certs_dir, "impostor", "127.0.0.1");
+    let wrong_secret = certs_dir.join("impostor-secret");
+    let wrong_certs = Certs {
+        server_cert: wrong_cert,
+        server_secret: wrong_secret,
+        client_a_cert: f.certs.client_a_cert.clone(),
+        client_b_cert: f.certs.client_b_cert.clone(),
+    };
+    let fake_script = fixture_script();
+    let stderr = fs::File::create(f.control.join("impostor-stderr.log")).unwrap();
+    let _impostor = ChildGuard(
+        f.world
+            .command("/usr/bin/python3")
+            .arg(&fake_script)
+            .arg("--control")
+            .arg(&f.control)
+            .arg("--state")
+            .arg(&f.state_path)
+            .arg("--password")
+            .arg(&f.password_path)
+            .arg("--cert")
+            .arg(&wrong_certs.server_cert)
+            .arg("--secret")
+            .arg(&wrong_certs.server_secret)
+            .arg("--port")
+            .arg(port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .expect("spawn impostor sunshine"),
+    );
+    let _ = fs::remove_file(f.control.join("requests.log"));
+    let cacert = fs::read(&f.certs.server_cert).unwrap();
+    fs::write(&f.cacert_path, cacert).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    let response = f.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert_eq!(
+        response.error_code(),
+        "sunshine_certificate_mismatch",
+        "{}",
+        response.body
+    );
+    let requests = f.requests();
+    assert!(requests.is_empty(), "impostor got requests: {requests:?}");
+    f.assert_no_secrets("certificate mismatch answer", &response.body);
+}
+
+#[test]
+fn pairing_refuses_symlinked_session_files_and_fifo_like_components() {
+    let f = Fixture::new(&[]);
+    f.start_console();
+    let real_cert = fs::read(&f.cacert_path).unwrap();
+    let credentials_dir = f.cacert_path.parent().unwrap().to_path_buf();
+    // Directory component symlink: credentials -> outside directory.
+    let outside_dir = f.world.temp.path().join("outside-credentials");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(outside_dir.join("cacert.pem"), &real_cert).unwrap();
+    fs::remove_dir_all(&credentials_dir).unwrap();
+    std::os::unix::fs::symlink(&outside_dir, &credentials_dir).unwrap();
+    let response = f.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(
+        response.error_code(),
+        "sunshine_certificate_unavailable",
+        "{}",
+        response.body
+    );
+    assert!(
+        f.requests().is_empty(),
+        "symlinked certificate path still contacted Sunshine"
+    );
+
+    // Restore the real certificate path, then test a symlinked password file.
+    fs::remove_file(&credentials_dir).unwrap();
+    fs::create_dir_all(&credentials_dir).unwrap();
+    fs::write(&f.cacert_path, &real_cert).unwrap();
+    fs::remove_file(&f.password_path).unwrap();
+    let outside_pw = f.world.temp.path().join("outside-pw");
+    fs::write(&outside_pw, PASSWORD).unwrap();
+    std::os::unix::fs::symlink(&outside_pw, &f.password_path).unwrap();
+    let response = f.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(
+        response.error_code(),
+        "sunshine_credentials_unavailable",
+        "{}",
+        response.body
+    );
+    assert!(
+        f.requests().is_empty(),
+        "symlinked password path still contacted Sunshine"
+    );
+
+    // FIFO password in a mutating pairing: non-blocking error and slot release.
+    fs::remove_file(&f.password_path).unwrap();
+    let path = std::ffi::CString::new(f.password_path.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    f.pending(vec![json!({
+        "id": REQUEST_ONE,
+        "name": "deck",
+        "address": "192.168.1.50",
+        "expected_pin": "1234",
+        "new_uuid": NEW_UUID,
+        "client_cert_file": f.certs.client_a_cert,
+    })]);
+    let started = Instant::now();
+    let response = f.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "FIFO pairing blocked {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        response.error_code(),
+        "sunshine_credentials_unavailable",
+        "{}",
+        response.body
+    );
+    fs::remove_file(&f.password_path).unwrap();
+    fs::write(&f.password_path, PASSWORD).unwrap();
+    fs::set_permissions(&f.password_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let response = f.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["paired"]["uuid"], NEW_UUID);
+}
+
+#[test]
+fn pairing_checks_console_identity_before_every_step() {
+    let f = Fixture::new(&[("OCD_PAIRING_TIMEOUT_MS", "5000")]);
+    f.start_console();
+    f.pending(vec![json!({
+        "id": REQUEST_ONE,
+        "name": "deck",
+        "address": "192.168.1.50",
+        "expected_pin": "1234",
+        "delay_ms": 500,
+        "new_uuid": NEW_UUID,
+        "client_cert_file": f.certs.client_a_cert,
+    })]);
+    let socket = f.world.admin_socket();
+    let pair_handle = std::thread::spawn(move || {
+        admin_request(
+            &socket,
+            "POST",
+            "/consoles/1/pairing/pin",
+            Some(r#"{"pin":"1234"}"#),
+            Duration::from_secs(10),
+        )
+    });
+    f.wait_pin_started();
+    // Replace the console (stop then start, same instance label and port)
+    // while the PIN POST is in flight. The next step must not contact the port.
+    let stop = f.admin("POST", "/consoles/1/stop", None);
+    assert_eq!(stop.status, 200, "{}", stop.body);
+    f.start_console();
+    let response = pair_handle.join().expect("pair thread");
+    assert_eq!(
+        response.error_code(),
+        "console_not_running",
+        "{}",
+        response.body
+    );
+    let requests = f.requests();
+    let paths: Vec<String> = requests
+        .iter()
+        .map(|entry| {
+            format!(
+                "{} {}",
+                entry["method"].as_str().unwrap_or(""),
+                entry["path"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    assert_eq!(
+        paths
+            .iter()
+            .filter(|entry| entry.as_str() == "GET /api/clients/list")
+            .count(),
+        1,
+        "a step after replacement contacted the port: {paths:?}"
+    );
 }

@@ -14,8 +14,8 @@ use crate::details::{details_language, details_online};
 use crate::error::OcdError;
 use crate::images::{resolve_image, ResolvedImage};
 use crate::orchestrator::{
-    valid_game_id_token, valid_game_source_token, GameReport, GameSource, Orchestrator,
-    OrchestratorError, RecheckOutcome, ReportedEndReason, ReportedGame,
+    valid_game_id_token, valid_game_source_token, GameReport, GameSource, LiveConsole,
+    Orchestrator, OrchestratorError, RecheckOutcome, ReportedEndReason, ReportedGame,
 };
 use crate::pairing::{self, PairingError, PairingGate, PairingSlot};
 use crate::profile::validate_profile_for_config;
@@ -462,6 +462,11 @@ fn parse_json<T: for<'de> Deserialize<'de>>(bytes: &Bytes) -> Result<T, ApiError
             format!("invalid JSON body: {err}"),
         )
     })
+}
+
+fn parse_pairing_json<T: for<'de> Deserialize<'de>>(bytes: &Bytes) -> Result<T, ApiError> {
+    serde_json::from_slice(bytes)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_json", "invalid JSON body"))
 }
 
 #[derive(Deserialize)]
@@ -1440,21 +1445,15 @@ async fn reload_config(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> 
     Ok(Json(value))
 }
 
-fn pairing_target(ctx: &Ctx, raw: &str) -> Result<(u32, u16), ApiError> {
+fn pairing_target(ctx: &Ctx, raw: &str) -> Result<LiveConsole, ApiError> {
     let console = parse_console(raw)?;
-    let config = ctx.daemon.orchestrator.config_snapshot();
-    let Some(entry) = config.consoles.iter().find(|entry| entry.index == console) else {
-        return Err(ApiError::from(PairingError::UnknownConsole { console }));
-    };
-    if !ctx
-        .daemon
-        .orchestrator
-        .running_consoles()
-        .contains(&console)
-    {
-        return Err(ApiError::from(PairingError::ConsoleNotRunning { console }));
+    match ctx.daemon.orchestrator.live_console(console) {
+        Ok(target) => Ok(target),
+        Err(OrchestratorError::UnknownConsole { .. }) => {
+            Err(ApiError::from(PairingError::UnknownConsole { console }))
+        }
+        Err(_) => Err(ApiError::from(PairingError::ConsoleNotRunning { console })),
     }
-    Ok((console, entry.port))
 }
 
 async fn spawn_pairing<T, F>(
@@ -1504,10 +1503,14 @@ async fn admin_pairing_requests(
     AxumPath(n): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
-    let (console, port) = pairing_target(&ctx, &n)?;
-    let data_dir = ctx.daemon.orchestrator.data_dir();
+    let target = pairing_target(&ctx, &n)?;
+    let console = target.console;
+    let port = target.port;
+    let orchestrator = ctx.daemon.orchestrator.clone();
+    let data_dir = orchestrator.data_dir();
     let requests = spawn_pairing(data_dir, None, move |data_dir| {
-        pairing::list_requests(data_dir, console, port)
+        let check = || orchestrator.live_console_matches(&target);
+        pairing::list_requests(data_dir, console, port, &check)
     })
     .await?;
     Ok(Json(json!({
@@ -1535,7 +1538,7 @@ async fn admin_pairing_pin(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
-    let request: PairingPinRequest = parse_json(&body)?;
+    let request: PairingPinRequest = parse_pairing_json(&body)?;
     if !pairing::valid_pin(&request.pin) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -1561,13 +1564,17 @@ async fn admin_pairing_pin(
             ));
         }
     }
-    let (console, port) = pairing_target(&ctx, &n)?;
+    let target = pairing_target(&ctx, &n)?;
+    let console = target.console;
+    let port = target.port;
     let slot = acquire_pairing_slot(&ctx, console)?;
-    let data_dir = ctx.daemon.orchestrator.data_dir();
+    let orchestrator = ctx.daemon.orchestrator.clone();
+    let data_dir = orchestrator.data_dir();
     let pin = request.pin;
     let name = request.name;
     let request_id = request.request;
     let outcome = spawn_pairing(data_dir, Some(slot), move |data_dir| {
+        let check = || orchestrator.live_console_matches(&target);
         pairing::pair_device(
             data_dir,
             console,
@@ -1575,6 +1582,7 @@ async fn admin_pairing_pin(
             &pin,
             name.as_deref(),
             request_id.as_deref(),
+            &check,
         )
     })
     .await?;
@@ -1594,10 +1602,14 @@ async fn admin_pairing_devices(
     AxumPath(n): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
-    let (console, port) = pairing_target(&ctx, &n)?;
-    let data_dir = ctx.daemon.orchestrator.data_dir();
+    let target = pairing_target(&ctx, &n)?;
+    let console = target.console;
+    let port = target.port;
+    let orchestrator = ctx.daemon.orchestrator.clone();
+    let data_dir = orchestrator.data_dir();
     let devices = spawn_pairing(data_dir, None, move |data_dir| {
-        pairing::list_devices(data_dir, console, port)
+        let check = || orchestrator.live_console_matches(&target);
+        pairing::list_devices(data_dir, console, port, &check)
     })
     .await?;
     Ok(Json(json!({
@@ -1618,12 +1630,16 @@ async fn admin_pairing_unpair(
             "device id must contain 1 to 64 ASCII letters, digits, '-' or '_'",
         ));
     }
-    let (console, port) = pairing_target(&ctx, &n)?;
+    let target = pairing_target(&ctx, &n)?;
+    let console = target.console;
+    let port = target.port;
     let slot = acquire_pairing_slot(&ctx, console)?;
-    let data_dir = ctx.daemon.orchestrator.data_dir();
+    let orchestrator = ctx.daemon.orchestrator.clone();
+    let data_dir = orchestrator.data_dir();
     let device_for_task = device.clone();
     spawn_pairing(data_dir, Some(slot), move |data_dir| {
-        pairing::unpair_device(data_dir, console, port, &device_for_task)
+        let check = || orchestrator.live_console_matches(&target);
+        pairing::unpair_device(data_dir, console, port, &device_for_task, &check)
     })
     .await?;
     Ok(Json(json!({
@@ -1638,11 +1654,15 @@ async fn admin_pairing_unpair_all(
     AxumPath(n): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
-    let (console, port) = pairing_target(&ctx, &n)?;
+    let target = pairing_target(&ctx, &n)?;
+    let console = target.console;
+    let port = target.port;
     let slot = acquire_pairing_slot(&ctx, console)?;
-    let data_dir = ctx.daemon.orchestrator.data_dir();
+    let orchestrator = ctx.daemon.orchestrator.clone();
+    let data_dir = orchestrator.data_dir();
     spawn_pairing(data_dir, Some(slot), move |data_dir| {
-        pairing::unpair_all(data_dir, console, port)
+        let check = || orchestrator.live_console_matches(&target);
+        pairing::unpair_all(data_dir, console, port, &check)
     })
     .await?;
     Ok(Json(json!({"console": console, "unpaired": true})))

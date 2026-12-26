@@ -352,6 +352,15 @@ struct RunningConsole {
     sunshine_ready: bool,
     pending: bool,
     conflict: Option<String>,
+    epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveConsole {
+    pub console: u32,
+    pub port: u16,
+    pub instance: String,
+    pub epoch: u64,
 }
 
 pub struct ImportReservation {
@@ -369,6 +378,7 @@ impl Default for RunningConsole {
             sunshine_ready: false,
             pending: false,
             conflict: None,
+            epoch: 0,
         }
     }
 }
@@ -381,6 +391,7 @@ struct State {
     snapshots: BTreeMap<u32, Option<LibrarySnapshot>>,
     games: BTreeMap<u32, GameRecord>,
     rebuilt: bool,
+    next_epoch: u64,
 }
 
 enum StatusClass {
@@ -966,6 +977,65 @@ impl Orchestrator {
         self.lock_state().running.keys().copied().collect()
     }
 
+    /// A console that is truly running and ready to be driven by pairing:
+    /// not pending, unknown, stopped or conflicted.
+    pub fn live_console(&self, console: u32) -> Result<LiveConsole, OrchestratorError> {
+        let config = self.config_snapshot();
+        let Some(entry) = config.consoles.iter().find(|entry| entry.index == console) else {
+            return Err(OrchestratorError::UnknownConsole { console });
+        };
+        let state = self.lock_state();
+        let Some(running) = state.running.get(&console) else {
+            return Err(OrchestratorError::ConsoleNotRunning { console });
+        };
+        if running.lifecycle != ContainerLifecycle::Running
+            || running.pending
+            || running.conflict.is_some()
+            || !running.sunshine_ready
+            || running.instance.is_empty()
+        {
+            return Err(OrchestratorError::ConsoleNotRunning { console });
+        }
+        Ok(LiveConsole {
+            console,
+            port: entry.port,
+            instance: running.instance.clone(),
+            epoch: running.epoch,
+        })
+    }
+
+    /// True while the same console container/session is still live and is
+    /// still the one recorded when pairing started.
+    pub fn live_console_matches(&self, target: &LiveConsole) -> bool {
+        let config = self.config_snapshot();
+        let Some(entry) = config
+            .consoles
+            .iter()
+            .find(|entry| entry.index == target.console)
+        else {
+            return false;
+        };
+        if entry.port != target.port {
+            return false;
+        }
+        let state = self.lock_state();
+        state.running.get(&target.console).is_some_and(|running| {
+            running.lifecycle == ContainerLifecycle::Running
+                && !running.pending
+                && running.conflict.is_none()
+                && running.sunshine_ready
+                && running.instance == target.instance
+                && running.epoch == target.epoch
+        })
+    }
+
+    fn insert_running_entry(&self, console: u32, mut entry: RunningConsole) {
+        let mut state = self.lock_state();
+        state.next_epoch = state.next_epoch.wrapping_add(1);
+        entry.epoch = state.next_epoch;
+        state.running.insert(console, entry);
+    }
+
     /// Running consoles whose Sunshine session is up, for LAN announcement.
     pub fn announceable_consoles(&self) -> Vec<(u32, String, u16)> {
         let config = self.config_snapshot();
@@ -1061,7 +1131,7 @@ impl Orchestrator {
         }
         match self.runtime().start(&console_config, &config.profiles) {
             Ok(started) => {
-                self.lock_state().running.insert(
+                self.insert_running_entry(
                     console,
                     RunningConsole {
                         instance: started.instance,
@@ -1071,6 +1141,7 @@ impl Orchestrator {
                         sunshine_ready: true,
                         pending: false,
                         conflict: None,
+                        epoch: 0,
                     },
                 );
                 Ok(())
@@ -1082,7 +1153,7 @@ impl Orchestrator {
                         mounted_profiles,
                         ..
                     } => {
-                        self.lock_state().running.insert(
+                        self.insert_running_entry(
                             console,
                             RunningConsole {
                                 instance: instance.clone(),
@@ -1092,6 +1163,7 @@ impl Orchestrator {
                                 sunshine_ready: false,
                                 pending: false,
                                 conflict: None,
+                                epoch: 0,
                             },
                         );
                     }
@@ -1100,7 +1172,7 @@ impl Orchestrator {
                         mounted_profiles,
                         ..
                     } => {
-                        self.lock_state().running.insert(
+                        self.insert_running_entry(
                             console,
                             RunningConsole {
                                 instance: instance.clone(),
@@ -1110,6 +1182,7 @@ impl Orchestrator {
                                 sunshine_ready: false,
                                 pending: true,
                                 conflict: None,
+                                epoch: 0,
                             },
                         );
                     }
@@ -1971,6 +2044,7 @@ impl Orchestrator {
                                 sunshine_ready: false,
                                 pending: false,
                                 conflict: Some(detail),
+                                epoch: 0,
                             },
                         );
                         unreadable.push(console);
@@ -1984,6 +2058,7 @@ impl Orchestrator {
                         sunshine_ready: false,
                         pending: false,
                         conflict: None,
+                        epoch: 0,
                     };
                     running.insert(console, entry);
                     match info.lifecycle {
@@ -2080,6 +2155,12 @@ impl Orchestrator {
         let running_for_capture: Vec<u32> = running.keys().copied().collect();
         {
             let mut state = self.lock_state();
+            let mut next_epoch = state.next_epoch;
+            for entry in running.values_mut() {
+                next_epoch = next_epoch.wrapping_add(1);
+                entry.epoch = next_epoch;
+            }
+            state.next_epoch = next_epoch;
             state.running = running;
             state.snapshots.clear();
             state.games = games;
@@ -2202,13 +2283,25 @@ impl Orchestrator {
                 },
             ));
         };
-        let previous_ready = self
-            .lock_state()
-            .running
-            .get(&console)
-            .is_some_and(|entry| {
-                entry.lifecycle == ContainerLifecycle::Running && entry.sunshine_ready
-            });
+        let mut state = self.lock_state();
+        let previous = state.running.get(&console).cloned();
+        let previous_ready = previous.as_ref().is_some_and(|entry| {
+            entry.lifecycle == ContainerLifecycle::Running && entry.sunshine_ready
+        });
+        let preserve_epoch = previous.as_ref().is_some_and(|entry| {
+            entry.epoch != 0
+                && entry.instance == instance
+                && entry.lifecycle == ContainerLifecycle::Running
+                && info.lifecycle == ContainerLifecycle::Running
+                && entry.conflict.is_none()
+                && !entry.pending
+        });
+        let epoch = if preserve_epoch {
+            previous.expect("previous entry").epoch
+        } else {
+            state.next_epoch = state.next_epoch.wrapping_add(1);
+            state.next_epoch
+        };
         let entry = RunningConsole {
             instance,
             mounted_profiles: info
@@ -2221,8 +2314,9 @@ impl Orchestrator {
             sunshine_ready: info.lifecycle == ContainerLifecycle::Running && previous_ready,
             pending: false,
             conflict: None,
+            epoch,
         };
-        self.lock_state().running.insert(console, entry.clone());
+        state.running.insert(console, entry.clone());
         Ok(Some(entry))
     }
 

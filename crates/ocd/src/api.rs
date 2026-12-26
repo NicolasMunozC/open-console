@@ -89,6 +89,16 @@ impl From<PairingError> for ApiError {
                 "sunshine_credentials_unavailable",
                 message,
             ),
+            PairingError::CertificateUnavailable { .. } => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sunshine_certificate_unavailable",
+                message,
+            ),
+            PairingError::CertificateMismatch { .. } => ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "sunshine_certificate_mismatch",
+                message,
+            ),
             PairingError::SunshineUnavailable { .. } => {
                 ApiError::new(StatusCode::BAD_GATEWAY, "sunshine_unavailable", message)
             }

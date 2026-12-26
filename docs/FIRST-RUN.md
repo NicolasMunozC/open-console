@@ -480,7 +480,10 @@ password, the PIN or certificates.
    certificate stored in two records, which appears on the phone as `pairing
    failed, the client is not authorized. Certificate verification failed.` and
    in the Sunshine log as `Client certificate identity is not enabled`;
-   upstream issue #5696, fixed by PR #5737 after this version.)
+   upstream issue #5696, fixed by PR #5737 after this version.) Sunshine
+   normally answers the PIN within its `ping_timeout` (10 s by default); the
+   command waits up to about 30 s and reports a timeout only if Sunshine stops
+   answering.
 5. Moonlight now lists the host (`Open Console 1`) with the app
    `Open Console`.
 
@@ -493,10 +496,11 @@ ocd console unpair 1 --all             # forget every device of this console
 ```
 
 Unpairing affects only this console's Sunshine devices; profiles, games and
-saves are untouched. `ocd console pair`/`devices`/`unpair` exit `0` on success,
-`1` with a clear `ocd: ...` message on failure (console not running, Sunshine
-not answering, wrong/expired PIN, timeout, invalid input), and `2` for a
-malformed command line.
+saves are untouched. `ocd console pair`/`devices`/`unpair` exit `0` on success;
+`2` for a malformed command line or an invalid argument, including a PIN that
+is not 4 digits; and `1` with a clear `ocd: ...` message on a failure (console
+not running, Sunshine not answering, wrong/expired PIN from Sunshine, a
+timeout, or a missing/different Sunshine certificate).
 
 **Fallback: the Sunshine web page.** Use this only if the CLI cannot be used.
 Read the console's generated web UI password (username `slot`; random 48-hex

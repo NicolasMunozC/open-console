@@ -2,17 +2,31 @@
 //! Sunshine web API. Secrets (password, PIN, certificates and Sunshine state)
 //! never appear in errors, API answers or debug output.
 
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, Error as RustlsError, SignatureScheme,
+    StreamOwned,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::ffi::CString;
 use std::fmt;
-use std::fs::OpenOptions;
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_PASSWORD_BYTES: u64 = 256;
+const MAX_CERT_BYTES: u64 = 64 * 1024;
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CLIENT_NAME_BYTES: usize = 128;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -66,6 +80,12 @@ pub enum PairingError {
         console: u32,
     },
     CredentialsUnavailable {
+        console: u32,
+    },
+    CertificateUnavailable {
+        console: u32,
+    },
+    CertificateMismatch {
         console: u32,
     },
     SunshineUnavailable {
@@ -179,6 +199,14 @@ impl fmt::Display for PairingError {
             Self::CredentialsUnavailable { console } => write!(
                 f,
                 "console {console} Sunshine password is not available; is the console running?"
+            ),
+            Self::CertificateUnavailable { console } => write!(
+                f,
+                "console {console} Sunshine certificate is not available"
+            ),
+            Self::CertificateMismatch { console } => write!(
+                f,
+                "console {console} Sunshine presented a different certificate"
             ),
             Self::SunshineUnavailable { console } => {
                 write!(f, "console {console} Sunshine is not answering")
@@ -328,26 +356,138 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-fn read_password(path: &Path) -> Option<String> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+fn operation_timeout() -> Duration {
+    env_ms("OCD_PAIRING_OPERATION_TIMEOUT_MS", 60_000, 20)
+}
+
+#[derive(Clone, Copy)]
+struct Deadline {
+    at: Instant,
+}
+
+impl Deadline {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            at: Instant::now() + timeout,
+        }
     }
-    let file = options.open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_PASSWORD_BYTES {
+
+    fn remaining(&self) -> Option<Duration> {
+        let now = Instant::now();
+        if now >= self.at {
+            None
+        } else {
+            Some(self.at - now)
+        }
+    }
+
+    fn limit(&self, other: Instant) -> Instant {
+        if other < self.at {
+            other
+        } else {
+            self.at
+        }
+    }
+}
+
+fn open_dir_nofollow(parent: RawFd, name: &str) -> Option<OwnedFd> {
+    let name = CString::new(name).ok()?;
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
         return None;
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    if !fd_owned_by_me(owned.as_raw_fd()) {
+        return None;
+    }
+    Some(owned)
+}
+
+fn fd_owned_by_me(fd: RawFd) -> bool {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return false;
+    }
+    stat.st_uid == unsafe { libc::geteuid() }
+}
+
+fn open_session_dir(data_dir: &Path, console: u32) -> Option<OwnedFd> {
+    let path = CString::new(data_dir.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let root = unsafe { OwnedFd::from_raw_fd(fd) };
+    if !fd_owned_by_me(root.as_raw_fd()) {
+        return None;
+    }
+    let consoles = open_dir_nofollow(root.as_raw_fd(), "consoles")?;
+    let console_dir = open_dir_nofollow(consoles.as_raw_fd(), &console.to_string())?;
+    open_dir_nofollow(console_dir.as_raw_fd(), "session")
+}
+
+fn read_session_file(
+    data_dir: &Path,
+    console: u32,
+    parts: &[&str],
+    max_bytes: u64,
+) -> Result<Vec<u8>, ()> {
+    if parts.is_empty() {
+        return Err(());
+    }
+    let mut dir = open_session_dir(data_dir, console).ok_or(())?;
+    for part in &parts[..parts.len() - 1] {
+        dir = open_dir_nofollow(dir.as_raw_fd(), part).ok_or(())?;
+    }
+    let name = CString::new(*parts.last().ok_or(())?).map_err(|_| ())?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let file = File::from(owned);
+    let metadata = file.metadata().map_err(|_| ())?;
+    if !metadata.file_type().is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.len() > max_bytes
+    {
+        return Err(());
     }
     let mut bytes = Vec::new();
-    file.take(MAX_PASSWORD_BYTES + 1)
+    file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_PASSWORD_BYTES {
-        return None;
+        .map_err(|_| ())?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(());
     }
+    Ok(bytes)
+}
+
+fn read_password(data_dir: &Path, console: u32) -> Option<String> {
+    let bytes = read_session_file(
+        data_dir,
+        console,
+        &["sunshine-web-password"],
+        MAX_PASSWORD_BYTES,
+    )
+    .ok()?;
     let text = String::from_utf8(bytes).ok()?;
     let password = text.trim_matches(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n'));
     if password.is_empty() || password.contains('\0') {
@@ -356,31 +496,301 @@ fn read_password(path: &Path) -> Option<String> {
     Some(password.to_string())
 }
 
-struct SunshineClient {
-    console: u32,
-    port: u16,
-    password: String,
+fn read_certificate_der(data_dir: &Path, console: u32) -> Result<Vec<u8>, ()> {
+    let bytes = read_session_file(
+        data_dir,
+        console,
+        &[".config", "sunshine", "credentials", "cacert.pem"],
+        MAX_CERT_BYTES,
+    )?;
+    let mut certificates = Vec::new();
+    for item in ureq::tls::parse_pem(&bytes) {
+        match item.map_err(|_| ())? {
+            ureq::tls::PemItem::Certificate(certificate) => {
+                certificates.push(certificate.der().to_vec());
+            }
+            ureq::tls::PemItem::PrivateKey(_) => return Err(()),
+            _ => return Err(()),
+        }
+    }
+    if certificates.len() != 1 {
+        return Err(());
+    }
+    Ok(certificates.remove(0))
 }
 
-impl SunshineClient {
-    fn connect(data_dir: &Path, console: u32, port: u16) -> Result<Self, PairingError> {
-        let password_path = data_dir
-            .join("consoles")
-            .join(console.to_string())
-            .join("session")
-            .join("sunshine-web-password");
-        let password = read_password(&password_path)
-            .ok_or(PairingError::CredentialsUnavailable { console })?;
-        Ok(Self {
-            console,
-            port: port.saturating_add(1),
-            password,
-        })
+enum HttpError {
+    Timeout,
+    Unavailable,
+    BadResponse,
+    Mismatch,
+}
+
+impl fmt::Debug for PinnedCertVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PinnedCertVerifier")
+    }
+}
+
+struct PinnedCertVerifier {
+    expected_der: Vec<u8>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+    mismatch: Arc<AtomicBool>,
+}
+
+impl ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        if end_entity.as_ref() == self.expected_der.as_slice() {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            self.mismatch.store(true, Ordering::SeqCst);
+            Err(RustlsError::General("pinned certificate mismatch".into()))
+        }
     }
 
-    fn map_error(&self, error: ureq::Error, pairing: bool) -> PairingError {
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+struct DeadlineTcp {
+    inner: TcpStream,
+    deadline: Instant,
+    timed_out: Arc<AtomicBool>,
+}
+
+impl DeadlineTcp {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            self.timed_out.store(true, Ordering::SeqCst);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "deadline exceeded",
+            ));
+        }
+        let remaining = self.deadline - now;
+        Ok(if remaining < Duration::from_millis(1) {
+            Duration::from_millis(1)
+        } else {
+            remaining
+        })
+    }
+}
+
+impl Read for DeadlineTcp {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.remaining()?;
+        self.inner.set_read_timeout(Some(remaining))?;
+        match self.inner.read(buf) {
+            Ok(read) => Ok(read),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                self.timed_out.store(true, Ordering::SeqCst);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "read timeout",
+                ))
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Write for DeadlineTcp {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.remaining()?;
+        self.inner.set_write_timeout(Some(remaining))?;
+        match self.inner.write(buf) {
+            Ok(written) => Ok(written),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                self.timed_out.store(true, Ordering::SeqCst);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "write timeout",
+                ))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct PinnedTls {
+    stream: StreamOwned<ClientConnection, DeadlineTcp>,
+    timed_out: Arc<AtomicBool>,
+    mismatch: Arc<AtomicBool>,
+}
+
+impl PinnedTls {
+    fn classify_io(&self, error: &std::io::Error) -> HttpError {
+        if self.mismatch.load(Ordering::SeqCst) {
+            HttpError::Mismatch
+        } else if self.timed_out.load(Ordering::SeqCst)
+            || matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            )
+        {
+            HttpError::Timeout
+        } else {
+            HttpError::Unavailable
+        }
+    }
+}
+
+fn classify_io_parts(
+    timed_out: &Arc<AtomicBool>,
+    mismatch: &Arc<AtomicBool>,
+    error: &std::io::Error,
+) -> HttpError {
+    if mismatch.load(Ordering::SeqCst) {
+        HttpError::Mismatch
+    } else if timed_out.load(Ordering::SeqCst)
+        || matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        )
+    {
+        HttpError::Timeout
+    } else {
+        HttpError::Unavailable
+    }
+}
+
+struct ResponseBody<'a> {
+    leftover: Vec<u8>,
+    pos: usize,
+    stream: &'a mut StreamOwned<ClientConnection, DeadlineTcp>,
+    timed_out: &'a Arc<AtomicBool>,
+    mismatch: &'a Arc<AtomicBool>,
+}
+
+impl ResponseBody<'_> {
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
+        if self.pos < self.leftover.len() {
+            let count = (self.leftover.len() - self.pos).min(buf.len());
+            buf[..count].copy_from_slice(&self.leftover[self.pos..self.pos + count]);
+            self.pos += count;
+            return Ok(count);
+        }
+        match self.stream.read(buf) {
+            Ok(read) => Ok(read),
+            Err(error) => Err(classify_io_parts(self.timed_out, self.mismatch, &error)),
+        }
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), HttpError> {
+        let mut offset = 0;
+        while offset < buf.len() {
+            match self.read_some(&mut buf[offset..]) {
+                Ok(0) => return Err(HttpError::BadResponse),
+                Ok(read) => offset += read,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_line(&mut self, max: usize) -> Result<Vec<u8>, HttpError> {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match self.read_some(&mut byte) {
+                Ok(0) => return Err(HttpError::BadResponse),
+                Ok(_) => {
+                    line.push(byte[0]);
+                    if line.len() > max {
+                        return Err(HttpError::BadResponse);
+                    }
+                    if byte[0] == b'\n' {
+                        return Ok(line);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+struct SunshineClient<'a> {
+    data_dir: &'a Path,
+    console: u32,
+    port: u16,
+    check: &'a dyn Fn() -> bool,
+    deadline: Deadline,
+}
+
+impl<'a> SunshineClient<'a> {
+    fn new(
+        data_dir: &'a Path,
+        console: u32,
+        port: u16,
+        check: &'a dyn Fn() -> bool,
+        deadline: Deadline,
+    ) -> Self {
+        Self {
+            data_dir,
+            console,
+            port: port.saturating_add(1),
+            check,
+            deadline,
+        }
+    }
+
+    fn ensure_live(&self) -> Result<(), PairingError> {
+        if (self.check)() {
+            Ok(())
+        } else {
+            Err(PairingError::ConsoleNotRunning {
+                console: self.console,
+            })
+        }
+    }
+
+    fn map_http_error(&self, error: HttpError, pairing: bool) -> PairingError {
         match error {
-            ureq::Error::Timeout(_) => {
+            HttpError::Mismatch => PairingError::CertificateMismatch {
+                console: self.console,
+            },
+            HttpError::Timeout => {
                 if pairing {
                     PairingError::PairingTimeout {
                         console: self.console,
@@ -391,10 +801,262 @@ impl SunshineClient {
                     }
                 }
             }
-            _ => PairingError::SunshineUnavailable {
+            HttpError::Unavailable => PairingError::SunshineUnavailable {
+                console: self.console,
+            },
+            HttpError::BadResponse => PairingError::SunshineBadResponse {
                 console: self.console,
             },
         }
+    }
+
+    fn connect_tls(
+        &self,
+        expected_der: &[u8],
+        timeout: Duration,
+        pairing: bool,
+    ) -> Result<PinnedTls, PairingError> {
+        let request_deadline = Instant::now() + timeout;
+        let remaining = request_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(self.map_http_error(HttpError::Timeout, pairing));
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+        let stream = match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(stream) => stream,
+            Err(error) => {
+                let kind = error.kind();
+                if matches!(
+                    kind,
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) {
+                    return Err(self.map_http_error(HttpError::Timeout, pairing));
+                }
+                return Err(self.map_http_error(HttpError::Unavailable, pairing));
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let mismatch = Arc::new(AtomicBool::new(false));
+        let tcp = DeadlineTcp {
+            inner: stream,
+            deadline: request_deadline,
+            timed_out: Arc::clone(&timed_out),
+        };
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = PinnedCertVerifier {
+            expected_der: expected_der.to_vec(),
+            algorithms: provider.signature_verification_algorithms,
+            mismatch: Arc::clone(&mismatch),
+        };
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(rustls::ALL_VERSIONS)
+            .map_err(|_| self.map_http_error(HttpError::Unavailable, pairing))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        let server_name = ServerName::try_from("127.0.0.1")
+            .map_err(|_| self.map_http_error(HttpError::Unavailable, pairing))?
+            .to_owned();
+        let mut connection = ClientConnection::new(Arc::new(config), server_name)
+            .map_err(|_| self.map_http_error(HttpError::Unavailable, pairing))?;
+        let mut tcp = tcp;
+        while connection.is_handshaking() {
+            if connection.complete_io(&mut tcp).is_err() {
+                let error = if mismatch.load(Ordering::SeqCst) {
+                    HttpError::Mismatch
+                } else if timed_out.load(Ordering::SeqCst) {
+                    HttpError::Timeout
+                } else {
+                    HttpError::Unavailable
+                };
+                return Err(self.map_http_error(error, pairing));
+            }
+        }
+        if mismatch.load(Ordering::SeqCst) {
+            return Err(self.map_http_error(HttpError::Mismatch, pairing));
+        }
+        Ok(PinnedTls {
+            stream: StreamOwned::new(connection, tcp),
+            timed_out,
+            mismatch,
+        })
+    }
+
+    fn perform_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        timeout: Duration,
+        pairing: bool,
+    ) -> Result<(u16, Vec<u8>), PairingError> {
+        self.ensure_live()?;
+        let certificate = read_certificate_der(self.data_dir, self.console).map_err(|_| {
+            PairingError::CertificateUnavailable {
+                console: self.console,
+            }
+        })?;
+        let password = read_password(self.data_dir, self.console).ok_or(
+            PairingError::CredentialsUnavailable {
+                console: self.console,
+            },
+        )?;
+        self.ensure_live()?;
+        let remaining = self
+            .deadline
+            .remaining()
+            .ok_or_else(|| self.map_http_error(HttpError::Timeout, pairing))?;
+        let timeout = timeout.min(remaining);
+        if timeout.is_zero() {
+            return Err(self.map_http_error(HttpError::Timeout, pairing));
+        }
+        let mut tls = self.connect_tls(&certificate, timeout, pairing)?;
+        // Verify the console identity once more before any credential is sent.
+        self.ensure_live()?;
+        let payload = body.unwrap_or("");
+        let credentials = format!("slot:{}", password);
+        let authorization = format!("Basic {}", base64_encode(credentials.as_bytes()));
+        let content_type = if method == "POST" {
+            "Content-Type: application/json\r\n"
+        } else {
+            ""
+        };
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n{content_type}Content-Length: {}\r\nAuthorization: {authorization}\r\n\r\n{payload}",
+            self.port,
+            payload.len()
+        );
+        if let Err(error) = tls.stream.write_all(request.as_bytes()) {
+            return Err(self.map_http_error(tls.classify_io(&error), pairing));
+        }
+        if let Err(error) = tls.stream.flush() {
+            return Err(self.map_http_error(tls.classify_io(&error), pairing));
+        }
+        let timed_out = Arc::clone(&tls.timed_out);
+        let mismatch = Arc::clone(&tls.mismatch);
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+            if raw.len() > MAX_HEADER_BYTES {
+                return Err(self.map_http_error(HttpError::BadResponse, pairing));
+            }
+            match tls.stream.read(&mut chunk) {
+                Ok(0) => return Err(self.map_http_error(HttpError::Unavailable, pairing)),
+                Ok(read) => raw.extend_from_slice(&chunk[..read]),
+                Err(error) => {
+                    return Err(self
+                        .map_http_error(classify_io_parts(&timed_out, &mismatch, &error), pairing))
+                }
+            }
+        };
+        let head = std::str::from_utf8(&raw[..header_end - 4])
+            .map_err(|_| self.map_http_error(HttpError::BadResponse, pairing))?;
+        let mut lines = head.split("\r\n");
+        let status_line = lines
+            .next()
+            .ok_or_else(|| self.map_http_error(HttpError::BadResponse, pairing))?;
+        let mut parts = status_line.split_whitespace();
+        let version = parts.next().unwrap_or("");
+        if !version.starts_with("HTTP/") {
+            return Err(self.map_http_error(HttpError::BadResponse, pairing));
+        }
+        let status: u16 = parts
+            .next()
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| self.map_http_error(HttpError::BadResponse, pairing))?;
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            match name.trim().to_ascii_lowercase().as_str() {
+                "content-length" => {
+                    let length = value
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| self.map_http_error(HttpError::BadResponse, pairing))?;
+                    if length > MAX_RESPONSE_BYTES {
+                        return Err(self.map_http_error(HttpError::BadResponse, pairing));
+                    }
+                    content_length = Some(length as usize);
+                }
+                "transfer-encoding"
+                    if value
+                        .to_ascii_lowercase()
+                        .split(',')
+                        .any(|part| part.trim() == "chunked") =>
+                {
+                    chunked = true;
+                }
+                _ => {}
+            }
+        }
+        if !(200..300).contains(&status) {
+            return Ok((status, Vec::new()));
+        }
+        let mut source = ResponseBody {
+            leftover: raw[header_end..].to_vec(),
+            pos: 0,
+            stream: &mut tls.stream,
+            timed_out: &timed_out,
+            mismatch: &mismatch,
+        };
+        let mut body_bytes = Vec::new();
+        if chunked {
+            loop {
+                let line = source
+                    .read_line(MAX_HEADER_BYTES)
+                    .map_err(|error| self.map_http_error(error, pairing))?;
+                let line_text = std::str::from_utf8(&line)
+                    .map_err(|_| self.map_http_error(HttpError::BadResponse, pairing))?;
+                let size_text = line_text.trim().split(';').next().unwrap_or("").trim();
+                let size = usize::from_str_radix(size_text, 16)
+                    .map_err(|_| self.map_http_error(HttpError::BadResponse, pairing))?;
+                if size == 0 {
+                    break;
+                }
+                if body_bytes.len().saturating_add(size) > MAX_RESPONSE_BYTES as usize {
+                    return Err(self.map_http_error(HttpError::BadResponse, pairing));
+                }
+                let start = body_bytes.len();
+                body_bytes.resize(start + size, 0);
+                source
+                    .read_exact(&mut body_bytes[start..])
+                    .map_err(|error| self.map_http_error(error, pairing))?;
+                let mut crlf = [0u8; 2];
+                source
+                    .read_exact(&mut crlf)
+                    .map_err(|error| self.map_http_error(error, pairing))?;
+                if crlf != *b"\r\n" {
+                    return Err(self.map_http_error(HttpError::BadResponse, pairing));
+                }
+            }
+        } else if let Some(length) = content_length {
+            body_bytes.resize(length, 0);
+            source
+                .read_exact(&mut body_bytes)
+                .map_err(|error| self.map_http_error(error, pairing))?;
+        } else {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match source.read_some(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if body_bytes.len().saturating_add(read) > MAX_RESPONSE_BYTES as usize {
+                            return Err(self.map_http_error(HttpError::BadResponse, pairing));
+                        }
+                        body_bytes.extend_from_slice(&chunk[..read]);
+                    }
+                    Err(error) => return Err(self.map_http_error(error, pairing)),
+                }
+            }
+        }
+        Ok((status, body_bytes))
     }
 
     fn request_json(
@@ -405,47 +1067,7 @@ impl SunshineClient {
         timeout: Duration,
         pairing: bool,
     ) -> Result<Value, PairingError> {
-        let url = format!("https://127.0.0.1:{}{}", self.port, path);
-        let credentials = format!("slot:{}", self.password);
-        let authorization = format!("Basic {}", base64_encode(credentials.as_bytes()));
-        let tls = ureq::tls::TlsConfig::builder()
-            .disable_verification(true)
-            .build();
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .tls_config(tls)
-            .build()
-            .into();
-        let result = match method {
-            "GET" => agent
-                .get(&url)
-                .header("Authorization", &authorization)
-                .call(),
-            "POST" => {
-                let payload = body.unwrap_or("{}");
-                agent
-                    .post(&url)
-                    .header("Authorization", &authorization)
-                    .content_type("application/json")
-                    .send(payload)
-            }
-            "DELETE" => agent
-                .delete(&url)
-                .header("Authorization", &authorization)
-                .call(),
-            _ => {
-                return Err(PairingError::SunshineBadResponse {
-                    console: self.console,
-                })
-            }
-        };
-        let mut response = match result {
-            Ok(response) => response,
-            Err(error) => return Err(self.map_error(error, pairing)),
-        };
-        let status = response.status().as_u16();
+        let (status, bytes) = self.perform_request(method, path, body, timeout, pairing)?;
         if status == 401 {
             return Err(PairingError::SunshineAuthFailed {
                 console: self.console,
@@ -457,15 +1079,6 @@ impl SunshineClient {
                 status,
             });
         }
-        let bytes = match response
-            .body_mut()
-            .with_config()
-            .limit(MAX_RESPONSE_BYTES)
-            .read_to_vec()
-        {
-            Ok(bytes) => bytes,
-            Err(error) => return Err(self.map_error(error, pairing)),
-        };
         serde_json::from_slice(&bytes).map_err(|_| PairingError::SunshineBadResponse {
             console: self.console,
         })
@@ -606,26 +1219,13 @@ fn normalize_cert(cert: &str) -> String {
     cert.chars().filter(|ch| !ch.is_whitespace()).collect()
 }
 
-fn read_state_devices(path: &Path) -> Result<Vec<StateDevice>, ()> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(path).map_err(|_| ())?;
-    let metadata = file.metadata().map_err(|_| ())?;
-    if !metadata.is_file() || metadata.len() > MAX_STATE_BYTES {
-        return Err(());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_STATE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ())?;
-    if bytes.len() as u64 > MAX_STATE_BYTES {
-        return Err(());
-    }
+fn read_state_devices(data_dir: &Path, console: u32) -> Result<Vec<StateDevice>, ()> {
+    let bytes = read_session_file(
+        data_dir,
+        console,
+        &[".config", "sunshine", "sunshine_state.json"],
+        MAX_STATE_BYTES,
+    )?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
     let Some(devices) = value
         .get("root")
@@ -667,16 +1267,6 @@ fn read_state_devices(path: &Path) -> Result<Vec<StateDevice>, ()> {
     Ok(result)
 }
 
-fn state_path(data_dir: &Path, console: u32) -> std::path::PathBuf {
-    data_dir
-        .join("consoles")
-        .join(console.to_string())
-        .join("session")
-        .join(".config")
-        .join("sunshine")
-        .join("sunshine_state.json")
-}
-
 fn sleep_until_poll(deadline: Instant) -> bool {
     let now = Instant::now();
     if now >= deadline {
@@ -691,8 +1281,10 @@ pub fn list_requests(
     data_dir: &Path,
     console: u32,
     port: u16,
+    check: &dyn Fn() -> bool,
 ) -> Result<Vec<PairingRequest>, PairingError> {
-    let client = SunshineClient::connect(data_dir, console, port)?;
+    let deadline = Deadline::new(operation_timeout());
+    let client = SunshineClient::new(data_dir, console, port, check, deadline);
     client.pending_requests()
 }
 
@@ -700,8 +1292,10 @@ pub fn list_devices(
     data_dir: &Path,
     console: u32,
     port: u16,
+    check: &dyn Fn() -> bool,
 ) -> Result<Vec<PairedDevice>, PairingError> {
-    let client = SunshineClient::connect(data_dir, console, port)?;
+    let deadline = Deadline::new(operation_timeout());
+    let client = SunshineClient::new(data_dir, console, port, check, deadline);
     client.devices()
 }
 
@@ -710,8 +1304,10 @@ pub fn unpair_device(
     console: u32,
     port: u16,
     device: &str,
+    check: &dyn Fn() -> bool,
 ) -> Result<(), PairingError> {
-    let client = SunshineClient::connect(data_dir, console, port)?;
+    let deadline = Deadline::new(operation_timeout());
+    let client = SunshineClient::new(data_dir, console, port, check, deadline);
     let before = client.devices()?;
     if !before.iter().any(|entry| entry.uuid == device) {
         return Err(PairingError::DeviceNotFound {
@@ -723,8 +1319,14 @@ pub fn unpair_device(
     Ok(())
 }
 
-pub fn unpair_all(data_dir: &Path, console: u32, port: u16) -> Result<(), PairingError> {
-    let client = SunshineClient::connect(data_dir, console, port)?;
+pub fn unpair_all(
+    data_dir: &Path,
+    console: u32,
+    port: u16,
+    check: &dyn Fn() -> bool,
+) -> Result<(), PairingError> {
+    let deadline = Deadline::new(operation_timeout());
+    let client = SunshineClient::new(data_dir, console, port, check, deadline);
     client.unpair_all()
 }
 
@@ -735,8 +1337,11 @@ pub fn pair_device(
     pin: &str,
     requested_name: Option<&str>,
     requested_id: Option<&str>,
+    check: &dyn Fn() -> bool,
 ) -> Result<PairOutcome, PairingError> {
-    let client = SunshineClient::connect(data_dir, console, port)?;
+    let deadline = Deadline::new(operation_timeout());
+    let client = SunshineClient::new(data_dir, console, port, check, deadline);
+    client.ensure_live()?;
     let before = client.devices()?;
     let pending = client.pending_requests()?;
     if pending.is_empty() {
@@ -770,13 +1375,15 @@ pub fn pair_device(
         return Err(PairingError::SunshineBadResponse { console });
     }
 
+    client.ensure_live()?;
     if !client.submit_pin(&target.id, pin, &device_name)? {
         return Err(PairingError::PinRejected { console });
     }
 
     let before_uuids: BTreeSet<&str> = before.iter().map(|device| device.uuid.as_str()).collect();
-    let confirm_deadline = Instant::now() + confirm_timeout();
+    let confirm_deadline = deadline.limit(Instant::now() + confirm_timeout());
     let new_device = loop {
+        client.ensure_live()?;
         let after = client.devices()?;
         if let Some(device) = after
             .iter()
@@ -790,10 +1397,10 @@ pub fn pair_device(
         }
     };
 
-    let state_file = state_path(data_dir, console);
-    let state_deadline = Instant::now() + confirm_timeout();
+    let state_deadline = deadline.limit(Instant::now() + confirm_timeout());
     let state_devices = loop {
-        if let Ok(devices) = read_state_devices(&state_file) {
+        client.ensure_live()?;
+        if let Ok(devices) = read_state_devices(data_dir, console) {
             if let Some(current) = devices.iter().find(|entry| entry.uuid == new_device.uuid) {
                 if !normalize_cert(&current.cert).is_empty() {
                     break devices;
@@ -822,22 +1429,25 @@ pub fn pair_device(
 
     if !old_records.is_empty() {
         for old in &old_records {
+            client.ensure_live()?;
             let payload = json!({"uuid": old.uuid}).to_string();
-            let removed = client
-                .request_json(
-                    "POST",
-                    "/api/clients/unpair",
-                    Some(&payload),
-                    request_timeout(),
-                    false,
-                )
-                .ok()
-                .and_then(|value| value.get("status").map(json_truthy))
-                .unwrap_or(false);
+            let response = client.request_json(
+                "POST",
+                "/api/clients/unpair",
+                Some(&payload),
+                request_timeout(),
+                false,
+            );
+            let removed = match response {
+                Ok(value) => value.get("status").map(json_truthy).unwrap_or(false),
+                Err(error @ PairingError::ConsoleNotRunning { .. }) => return Err(error),
+                Err(_) => false,
+            };
             if !removed {
                 return Err(PairingError::DuplicateCleanupFailed { console });
             }
         }
+        client.ensure_live()?;
         let after_cleanup = client
             .devices()
             .map_err(|_| PairingError::DuplicateCleanupFailed { console })?;
