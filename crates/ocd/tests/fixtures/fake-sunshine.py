@@ -160,6 +160,25 @@ class Handler(BaseHTTPRequestHandler):
         self.log_with_body("GET", path, None)
         if not self.require_auth():
             return
+        if path == "/api/clients/list" and os.path.exists(
+            control_path("conflicting_content_length")
+        ):
+            body = b'{"named_certs":[],"status":true}'
+            raw = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: %d\r\n"
+                b"Content-Length: %d\r\n"
+                b"Connection: close\r\n\r\n"
+                % (len(body), len(body) + 5)
+            ) + body
+            self.close_connection = True
+            try:
+                self.wfile.write(raw)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+                pass
+            return
         if path == "/api/pin":
             if os.path.exists(control_path("hang_get")):
                 time.sleep(30)

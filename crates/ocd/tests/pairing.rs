@@ -129,6 +129,97 @@ fn generate_cert(world: &TestEnv, dir: &Path, name: &str, cn: &str) -> PathBuf {
     cert
 }
 
+fn openssl_output(world: &TestEnv, args: &[&str]) -> Output {
+    world
+        .command("openssl")
+        .args(args)
+        .output()
+        .expect("run openssl")
+}
+
+fn generate_sunshine_shaped_cert(
+    world: &TestEnv,
+    dir: &Path,
+    name: &str,
+    expired: bool,
+) -> (PathBuf, PathBuf) {
+    let cert = dir.join(format!("{name}-cert"));
+    let secret = dir.join(format!("{name}-secret"));
+    let config = dir.join(format!("{name}-req.cnf"));
+    fs::write(
+        &config,
+        "[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = no_ext\n[dn]\nCN = Sunshine\n[no_ext]\n",
+    )
+    .unwrap();
+    // Sunshine v2026.914.233613 gen_creds: RSA 2048, X.509 v3, no extensions,
+    // 159-bit positive serial, SHA-256 self-signature, CN = Sunshine.
+    let serial = format!("0x5a{}", "5a".repeat(19));
+    let mut args: Vec<&str> = vec![
+        "req",
+        "-x509",
+        "-sha256",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        secret.to_str().unwrap(),
+        "-out",
+        cert.to_str().unwrap(),
+        "-config",
+        config.to_str().unwrap(),
+        "-extensions",
+        "no_ext",
+        "-set_serial",
+        &serial,
+    ];
+    if expired {
+        args.extend([
+            "-not_before",
+            "20200101000000Z",
+            "-not_after",
+            "20200102000000Z",
+        ]);
+    } else {
+        args.extend(["-days", "7300"]);
+    }
+    run_openssl(world, &args);
+    (cert, secret)
+}
+
+fn assert_sunshine_cert_shape(world: &TestEnv, cert: &Path) {
+    let text = String::from_utf8_lossy(
+        &openssl_output(
+            world,
+            &["x509", "-noout", "-text", "-in", cert.to_str().unwrap()],
+        )
+        .stdout,
+    )
+    .into_owned();
+    assert!(text.contains("Version: 3 (0x2)"), "not X.509 v3:\n{text}");
+    assert!(
+        !text.contains("X509v3"),
+        "unexpected X.509 extensions:\n{text}"
+    );
+    assert!(
+        text.contains("Public Key Algorithm: rsaEncryption"),
+        "not RSA:\n{text}"
+    );
+    assert!(
+        text.contains("Public-Key: (2048 bit)"),
+        "not RSA 2048:\n{text}"
+    );
+    let serial_output = openssl_output(
+        world,
+        &["x509", "-noout", "-serial", "-in", cert.to_str().unwrap()],
+    );
+    let serial = String::from_utf8_lossy(&serial_output.stdout);
+    let expected = format!(
+        "serial={}\n",
+        format!("5a{}", "5a".repeat(19)).to_uppercase()
+    );
+    assert_eq!(serial, expected, "unexpected serial");
+}
+
 struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
@@ -556,6 +647,37 @@ impl Fixture {
 
     fn client_cert_pem(&self, which: &Path) -> String {
         fs::read_to_string(which).unwrap()
+    }
+
+    fn install_custom_sunshine_cert(&mut self, cert: &Path, secret: &Path) {
+        self.kill_sunshine();
+        fs::copy(cert, &self.cacert_path).unwrap();
+        fs::set_permissions(&self.cacert_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = fs::remove_file(self.control.join("port"));
+        let custom = Certs {
+            server_cert: cert.to_path_buf(),
+            server_secret: secret.to_path_buf(),
+            client_a_cert: self.certs.client_a_cert.clone(),
+            client_b_cert: self.certs.client_b_cert.clone(),
+        };
+        let child = spawn_fake_sunshine(
+            &self.world,
+            &self.control,
+            &self.state_path,
+            &self.password_path,
+            &custom,
+            self.port,
+        );
+        self.sunshine = Some(child);
+        wait_until("custom sunshine port", || {
+            self.control.join("port").exists()
+        });
+        let port: u16 = fs::read_to_string(self.control.join("port"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(port, self.port);
     }
 
     fn kill_sunshine(&mut self) {
@@ -1368,8 +1490,8 @@ fn pairing_does_not_block_other_daemon_work_and_console_stop_is_clean() {
     );
     fixture.kill_sunshine();
     let paired = pair_handle.join().expect("pair thread");
-    assert_eq!(paired.status, 502, "{}", paired.body);
-    assert_eq!(paired.error_code(), "sunshine_unavailable");
+    assert_eq!(paired.status, 409, "{}", paired.body);
+    assert_eq!(paired.error_code(), "console_not_running");
 
     let status = fixture.admin("GET", "/status", None);
     assert_eq!(status.status, 200);
@@ -1758,8 +1880,8 @@ fn pairing_slot_is_released_after_console_stop_during_pairing() {
     assert_eq!(stop.status, 200, "{}", stop.body);
     fixture.kill_sunshine();
     let first = pair_handle.join().expect("pair thread");
-    assert_eq!(first.status, 502, "{}", first.body);
-    assert_eq!(first.error_code(), "sunshine_unavailable");
+    assert_eq!(first.status, 409, "{}", first.body);
+    assert_eq!(first.error_code(), "console_not_running");
 
     fixture.restart_sunshine();
     fixture.start_console();
@@ -2084,4 +2206,90 @@ fn pairing_checks_console_identity_before_every_step() {
         1,
         "a step after replacement contacted the port: {paths:?}"
     );
+}
+
+#[test]
+fn pairing_and_listing_work_with_a_sunshine_shaped_certificate() {
+    let mut f = Fixture::new(&[]);
+    f.start_console();
+    let dir = f.world.temp.path().join("sunshine-shaped-cert");
+    fs::create_dir_all(&dir).unwrap();
+    let (cert, secret) = generate_sunshine_shaped_cert(&f.world, &dir, "sunshine", false);
+    assert_sunshine_cert_shape(&f.world, &cert);
+    f.install_custom_sunshine_cert(&cert, &secret);
+
+    let response = f.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["devices"], json!([]));
+
+    f.pending(vec![json!({
+        "id": REQUEST_ONE,
+        "name": "deck",
+        "address": "192.168.1.50",
+        "expected_pin": "1234",
+        "new_uuid": NEW_UUID,
+        "client_cert_file": f.certs.client_a_cert,
+    })]);
+    let response = f.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["paired"]["uuid"], NEW_UUID);
+}
+
+#[test]
+fn pairing_and_listing_work_with_an_expired_pinned_certificate() {
+    let mut f = Fixture::new(&[]);
+    f.start_console();
+    let dir = f.world.temp.path().join("sunshine-expired-cert");
+    fs::create_dir_all(&dir).unwrap();
+    let (cert, secret) = generate_sunshine_shaped_cert(&f.world, &dir, "expired", true);
+    let check = openssl_output(
+        &f.world,
+        &[
+            "x509",
+            "-checkend",
+            "0",
+            "-noout",
+            "-in",
+            cert.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !check.status.success(),
+        "generated certificate is not expired"
+    );
+    f.install_custom_sunshine_cert(&cert, &secret);
+
+    let response = f.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["devices"], json!([]));
+
+    f.pending(vec![json!({
+        "id": REQUEST_TWO,
+        "name": "tablet",
+        "address": "192.168.1.51",
+        "expected_pin": "5678",
+        "new_uuid": NEW_UUID,
+        "client_cert_file": f.certs.client_b_cert,
+    })]);
+    let response = f.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"5678"}"#));
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["paired"]["uuid"], NEW_UUID);
+}
+
+#[test]
+fn conflicting_content_length_headers_are_refused() {
+    let f = Fixture::new(&[]);
+    f.start_console();
+    f.set_control("conflicting_content_length");
+    let response = f.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert_eq!(
+        response.error_code(),
+        "sunshine_bad_response",
+        "{}",
+        response.body
+    );
+    f.clear_control("conflicting_content_length");
+    let response = f.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(response.status, 200, "{}", response.body);
 }

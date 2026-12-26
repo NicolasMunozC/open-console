@@ -786,6 +786,11 @@ impl<'a> SunshineClient<'a> {
     }
 
     fn map_http_error(&self, error: HttpError, pairing: bool) -> PairingError {
+        if !(self.check)() {
+            return PairingError::ConsoleNotRunning {
+                console: self.console,
+            };
+        }
         match error {
             HttpError::Mismatch => PairingError::CertificateMismatch {
                 console: self.console,
@@ -983,7 +988,14 @@ impl<'a> SunshineClient<'a> {
                     if length > MAX_RESPONSE_BYTES {
                         return Err(self.map_http_error(HttpError::BadResponse, pairing));
                     }
-                    content_length = Some(length as usize);
+                    let length = length as usize;
+                    if let Some(previous) = content_length {
+                        if previous != length {
+                            return Err(self.map_http_error(HttpError::BadResponse, pairing));
+                        }
+                    } else {
+                        content_length = Some(length);
+                    }
                 }
                 "transfer-encoding"
                     if value
