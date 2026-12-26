@@ -182,6 +182,7 @@ async fn run(options: Options) {
         },
         window: WindowSettings {
             enabled: options.window,
+            wayland: options.window,
         },
         ..LauncherConfig::default()
     };

@@ -101,9 +101,14 @@ let image = images.load("oc-image://...").await?; // LoadedImage { bytes: Arc<[u
 (with optional `where`) or `unavailable`. `game.state` is `opening`,
 `running` or `closing`; `game.attention: true` is additive and present only
 while the source needs an answer from the player (for Steam, a launch-log
-step waiting for the user that was not answered at once). `show_source()` is
-an additive page action valid on `opening_game`; the pad `menu` chord on
-`opening_game` raises the launcher again (`LauncherFront`). `key` and image values are opaque strings: raw
+step waiting for the user that was not answered at once). `game.waiting: true`
+and `game.source_window: true` are additive (version stays 1, omitted when
+false): `waiting` marks the `playing` waiting view when the launcher is in
+front without an eligible game window, and `source_window` says an existing
+source/game window can be shown. `show_source()` is valid on `opening_game` and
+on `playing`; `open_menu()` is the visible waiting-view equivalent of the pad
+chord on `playing`. The pad `menu` chord on every non-playing screen raises the
+launcher (`LauncherFront`). `key` and image values are opaque strings: raw
 source/id text from the slot is never put into keys or paths; ids are encoded
 and lengths bounded.
 
@@ -138,13 +143,16 @@ text. Effects are API calls, games/details fetches and window intents.
   active profile goes directly to `games`; a failed pick shows `error`. The
   launcher never waits for the source to prepare; games appear at once.
 - Launch: `games` → `opening_game` → `playing` (snapshot `opening`/`running`).
-  `show_source()` on `opening_game` emits `WindowIntent::ShowSource`; the
-  `menu` chord on `opening_game` (and on every other non-playing screen too)
-  emits `WindowIntent::LauncherFront`.
-  `cancel_opening()` before launch answers remembers the cancel and sends
-  `close-game` only after the launch result (ocd allows one operation per
-  console); racing cancels end in `games` without a stuck waiting screen.
-  `cancel_opening()` after launch was accepted sends `close-game` at once.
+  The screen follows ocd and player actions only, never windows: `running` is
+  always `playing` (or `menu` when opened); there is no GameWindow-driven
+  return to `opening_game`. On `playing` the launcher shows the waiting view
+  whenever it is in front without an eligible game window; `show_source()`
+  emits `WindowIntent::ShowSource`, `open_menu()` opens the menu like the chord.
+  `cancel_opening()` is valid only while ocd's game is `opening`: the flow
+  ignores it once the game is running (and before the launch result it
+  remembers the cancel and sends `close-game` only after the launch result, so
+  racing cancels end in `games` without a stuck waiting screen; after launch
+  was accepted it sends `close-game` at once).
 - Menu over a running game: SELECT+START or `menu` toggles `playing` ↔
   `menu`; `resume_game()` returns to `playing` and asks the window policy to
   refocus the game's window. `close_game()` goes `menu` → `closing_game` →
@@ -155,7 +163,10 @@ text. Effects are API calls, games/details fetches and window intents.
   without a game exit `playing`/`menu`/`opening_game`/`closing_game` and
   bring the launcher to the front (`WindowIntent::GameEnded`), including over
   windows the source leaves open. `failed` while opening/playing shows
-  `game_failed`; `failed` during a requested close is just closed.
+  `game_failed`; `failed` during a requested close is just closed. Menu,
+  Error and closing screens always keep the launcher in front from the action
+  that enters them (`WindowIntent::MenuOpened` too), even while ocd still
+  reports the game running.
 - External changes: a profile released or switched by the admin socket is
   reconciled from the next snapshot; profile changes reload the games list.
 - Reconnect: connection lost marks `connection: reconnecting`, invalidates
@@ -232,15 +243,29 @@ text. Effects are API calls, games/details fetches and window intents.
   `open-console-launcher` is ours; a later window claiming the same app_id is
   an ordinary window, and every other toplevel is a game/source window
   regardless of its class or steam-like name.
-- `Start` brings the launcher up only when no other toplevel exists, unless
-  the session snapshot already said no game is running (a leftover source
-  window on games/profiles never buries the launcher, including after a
-  restart). While a game opens the launcher keeps the front even when the
-  source window appears; it gives way only to a window that appears after the
-  game is running, when the source needs an answer (`attention`) or when the
-  player asks (`ShowSource`); `LauncherFront` brings it back. `MenuOpened` and
-  `GameEnded` show/activate the launcher over leftover source windows;
-  `ResumeGame` activates the last activated non-launcher window still open.
+- One front rule, in one place (`WindowPolicy::desired_target`): the launcher
+  owns the front and the pad on every screen except (a) `Playing` with an
+  eligible game window and (b) the source shown by request or because it needs
+  an answer (`attention`). Eligible windows appeared after the game was known
+  to run, or were explicitly chosen by the player through resume/see, and stay
+  chosen until that window closes or the launcher is brought back. A window
+  present before is never brought forward by itself, including when the first
+  snapshot after Launch already says running; Launch's own scan covers the
+  gap. Error, Menu and closing screens always keep the launcher in front from
+  the moment the action is taken. `Start` keeps the existing restart behaviour
+  during a running game: existing game windows keep the front and the launcher
+  stays hidden. `ResumeGame` explicitly chooses the newest open non-launcher
+  window; `ShowSource` chooses it for source view; `MenuOpened`,
+  `GameEnded`, `LauncherFront` and launcher-owned screens clear chosen windows
+  and show/activate the launcher. The source exception is scoped to Opening or
+  Playing; `LauncherFront` dismisses attention until it changes or ShowSource is
+  requested again.
+- Runtime wires the flow and policy together in one update per flow event, so
+  the screen never follows windows and the policy recomputes one target from
+  the new screen plus the event's intents. `WindowSettings { enabled, wayland }`
+  lets tests enable the policy with injected `WindowEvent`s and no real
+  display (`Launcher::window_event`). With window control unavailable a
+  running game is still `playing` (waiting view, menu reachable).
 - `wayland.rs` only relays `zwlr_foreign_toplevel_manager_v1` v3
   (`app_id`, `state`, `done`, `closed`) and calls `activate(seat)`. The
   protocol thread uses a self-pipe so activation requests do not wait for the

@@ -29,6 +29,7 @@ export default {
     openingProfile: 'Abriendo perfil',
     openingGame: 'Abriendo el juego',
     playing: 'Juego en pantalla',
+    waiting: 'Juego en marcha',
     menu: 'Menú del juego',
     closingGame: 'Cerrando el juego',
     closingProfile: 'Cambiando de perfil',
@@ -82,6 +83,14 @@ export default {
     elapsed: 'Lleva {seconds} s',
     back: 'Volver a los juegos',
     viewSource: 'Ver qué está pasando',
+  },
+  waiting: {
+    kicker: 'Juego en marcha',
+    title: '{name} está en marcha',
+    titleGeneric: 'El juego está en marcha',
+    body: 'El juego ya está abierto, pero su ventana todavía no ha aparecido. Cuando aparezca, se mostrará sola en pantalla.',
+    viewSource: 'Ver qué está pasando',
+    menu: 'Abrir menú',
   },
   playing: {
     kicker: 'En pantalla',

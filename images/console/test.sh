@@ -3047,6 +3047,13 @@ wait_game_absent "$C4" 60
 run_ok "$C4" oc-profile stop --timeout 10
 pass "T6f K4: prepared boot is recorded when it happens and survives rotation/truncation before first launch"
 
+# F7/F8: prepared boot watcher follows a source pid change and is cheap.
+bash "$DIR/test/test-watch-boot.sh" "$DIR/launch.sh" >"$TMP/watch-boot.out" 2>&1 \
+    || fail "watch_boot focused test failed: $(cat "$TMP/watch-boot.out")"
+grep -q 'PASS: F7' "$TMP/watch-boot.out" || fail "watch_boot F7 check did not run: $(cat "$TMP/watch-boot.out")"
+grep -q 'PASS: F8' "$TMP/watch-boot.out" || fail "watch_boot F8 check did not run: $(cat "$TMP/watch-boot.out")"
+pass "T6f F7/F8: boot watcher follows the source across a pid change and stays cheap ($(grep 'watch_boot cpu' "$TMP/watch-boot.out"))"
+
 # Waiting step raises attention (reported to ocd) and answer clears it.
 run_ok "$C4" oc-profile pick a
 : > "$GAME_API4_LOG"
@@ -3502,9 +3509,25 @@ pad_key "$E2E_C" /dev/input/event90 304
 wait_state 'screen=opening_game connection=ok profile=a game=opening' 100
 wait_api_game_running "$E2E_CTL"
 sleep 0.3
-# Running without a window still shows the opening screen (not "playing").
-wait_state 'screen=opening_game connection=ok profile=a game=opening' 20
+# F3/F4: running without a window is Playing with the waiting view; A/B
+# never close/cancel it and the visible menu option opens the menu.
+wait_state 'screen=playing connection=ok profile=a game=running' 40
 wait_focus true 40
+shot_pair waiting
+api_ctl "$E2E_CTL" '{"cmd":"requests","clear":true}' >/dev/null
+pad_key "$E2E_C" /dev/input/event90 304
+sleep 0.2
+pad_key "$E2E_C" /dev/input/event90 305
+sleep 0.3
+wait_state 'screen=playing connection=ok profile=a game=running' 20
+assert_eq "$(last_focus | grep -c 'focused=true label=main' || true)" "1" "waiting view left the launcher"
+REQS=$(api_ctl "$E2E_CTL" '{"cmd":"requests"}')
+assert_not_grep "$REQS" '"path": "/session/close-game"' "A/B closed a running game from the waiting view"
+pad_key "$E2E_C" /dev/input/event90 304
+wait_state 'screen=menu connection=ok profile=a game=running' 40
+pad_key "$E2E_C" /dev/input/event90 305
+wait_state 'screen=playing connection=ok profile=a game=running' 40
+sleep 0.2
 spawn_testwin "$E2E_C" a "Sendero de Faroles" steam_app_100 game-main
 wait_state 'screen=playing connection=ok profile=a game=running' 80
 wait_focus false 50
@@ -3562,19 +3585,60 @@ wait_state 'screen=menu connection=ok profile=a game=running' 40
 wait_focus true 40
 pass "T6d SELECT+START raises the menu over the game and toggles back; pad menu input is ignored by the page and handled by logic; menu screen captured at both sizes"
 
-# Close the game from the menu confirmation; launcher returns to games.
+# F2: close the game from the menu confirmation while ocd has not reported
+# closing yet; the closing screen keeps the launcher front at once and never
+# jumps back to the game. Then it returns to games over leftover windows.
+api_set close_report_delay 1.2
 pad_hat "$E2E_C" /dev/input/event90 17 1
 pad_key "$E2E_C" /dev/input/event90 304
 sleep 0.3
 pad_hat "$E2E_C" /dev/input/event90 16 1
 pad_key "$E2E_C" /dev/input/event90 304
 wait_log_count "$E2E_LOG" 'page: action CloseGame' 1 40
+wait_state 'screen=closing_game connection=ok profile=a game=closing' 40
+sleep 0.4
+assert_grep "$(last_focus)" 'focused=true label=main' "closing screen jumped back to the game before ocd reported closing"
+REQS=$(api_ctl "$E2E_CTL" '{"cmd":"requests"}')
+assert_grep "$REQS" '"path": "/session/close-game"' "close-game was not requested"
 wait_state 'screen=games connection=ok profile=a game=-' 120
 wait_focus true 40
+api_set close_report_delay 0
 kill_testwin "$E2E_C" TERM
 sleep 0.4
 assert_grep "$(cat "$E2E_PROFILES/a/home/game-main.log")" 'event=closing' "test game did not close on menu close"
-pass "T6d closing the game from the menu returns to games over leftover windows"
+pass "T6d closing the game from the menu keeps launcher front while closing and returns to games over leftover windows"
+
+# F1: Close game request fails: the Error screen stays in front with the pad
+# even though ocd's game is still running.
+pad_hat "$E2E_C" /dev/input/event90 16 1
+pad_key "$E2E_C" /dev/input/event90 304
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 100
+wait_api_game_running "$E2E_CTL"
+sleep 0.2
+spawn_testwin "$E2E_C" a "Sendero de Faroles" steam_app_100 game-failclose
+wait_state 'screen=playing connection=ok profile=a game=running' 80
+wait_focus false 40
+pad_chord "$E2E_C" /dev/input/event90
+wait_state 'screen=menu connection=ok profile=a game=running' 40
+wait_focus true 40
+api_set fail_close true
+pad_hat "$E2E_C" /dev/input/event90 17 1
+pad_key "$E2E_C" /dev/input/event90 304
+sleep 0.3
+pad_hat "$E2E_C" /dev/input/event90 16 1
+pad_key "$E2E_C" /dev/input/event90 304
+wait_log_count "$E2E_LOG" 'page: action CloseGame' 2 40
+wait_state 'screen=error connection=ok profile=a game=running' 60
+sleep 0.3
+assert_grep "$(last_focus)" 'focused=true label=main' "Error screen left the running game in front after a failed close"
+api_set fail_close false
+kill_testwin "$E2E_C" TERM
+api_ctl "$E2E_CTL" '{"cmd":"end_game","reason":"exited"}' >/dev/null
+wait_state 'screen=error connection=ok profile=a game=-' 60
+pad_key "$E2E_C" /dev/input/event90 305
+wait_state 'screen=games connection=ok profile=a game=-' 80
+wait_focus true 40
+pass "T6d failed close shows Error in front with the pad and dismisses back to games"
 
 # Game ends normally; game crashes; both return focus to the launcher.
 pad_hat "$E2E_C" /dev/input/event90 16 1
@@ -3668,10 +3732,11 @@ wait_log_count "$E2E_LOG" 'window: show fullscreen' $((SHOW + 1)) 40
 pass "T6d launcher killed while a game opens restarts on opening_game"
 
 # Game running with its window in front: kill launcher -> restart hidden,
-# game unaffected. Running without a window keeps the opening screen until
-# the new window appears.
+# game unaffected. Running without a window shows the waiting view in front
+# until the new window appears after running.
 api_ctl "$E2E_CTL" '{"cmd":"game_state","state":"running"}' >/dev/null
-wait_state 'screen=opening_game connection=ok profile=a game=opening' 80
+wait_state 'screen=playing connection=ok profile=a game=running' 80
+wait_focus true 40
 spawn_testwin "$E2E_C" a "Sendero de Faroles" steam_app_100 game-main2
 wait_state 'screen=playing connection=ok profile=a game=running' 80
 wait_focus false 50
@@ -3826,28 +3891,33 @@ pad_chord "$E2E_C" /dev/input/event90
 wait_focus true 40
 pass "T6f Ver qué está pasando shows the source and SELECT+START brings the launcher back"
 
-# Game becomes running while the old source window is still open: the
-# launcher keeps the front with the opening screen, its ways out, and no
-# "playing" state until a window appears AFTER running.
+# Game becomes running while the old source window is still open: the screen
+# is Playing and the launcher stays in front with the waiting view (the old
+# window is not eligible); A shows it, chord opens the menu, and a window
+# appearing AFTER running takes the front by itself.
 api_ctl "$E2E_CTL" '{"cmd":"game_state","state":"running"}' >/dev/null
-wait_state 'screen=opening_game connection=ok profile=a game=opening' 60
-sleep 0.5
-assert_not_grep "$(last_state)" 'screen=playing' "launcher said playing while in front without a window"
+wait_state 'screen=playing connection=ok profile=a game=running' 60
+sleep 0.4
 wait_focus true 40
-# Ways out still work while the game runs without a window (the opening
-# screen kept its focus on Ver qué está pasando).
 SHOW_BEFORE=$(grep -c 'page: action ShowSource' "$E2E_LOG" || true)
 pad_key "$E2E_C" /dev/input/event90 304
 wait_log_count "$E2E_LOG" 'page: action ShowSource' $((SHOW_BEFORE + 1)) 40
 wait_focus false 40
 pad_chord "$E2E_C" /dev/input/event90
+wait_state 'screen=menu connection=ok profile=a game=running' 40
 wait_focus true 40
-wait_state 'screen=opening_game connection=ok profile=a game=opening' 20
+# Remove the old source window while the menu is open so resuming returns to
+# the launcher's waiting view; the new game window then takes the front.
+kill_testwin "$E2E_C" TERM
+sleep 0.3
+pad_chord "$E2E_C" /dev/input/event90
+wait_state 'screen=playing connection=ok profile=a game=running' 40
+wait_focus true 40
 spawn_testwin "$E2E_C" a "Juego" steam_app_100 t6f-game-win
 wait_state 'screen=playing connection=ok profile=a game=running' 80
 wait_focus false 50
 assert_eq "$(last_state | grep -o 'screen=playing')" "screen=playing" "launcher left playing when the game window appeared"
-pass "T6f game window appearing after running takes the front and the launcher gives way"
+pass "T6f waiting view keeps front while running without a window; A shows source, chord opens menu, a new window takes the front"
 
 # End the game and leave a source window behind; restart the launcher over
 # it on the games screen and make sure it still owns the front.

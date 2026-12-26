@@ -306,6 +306,8 @@ function buildScenario(query) {
     pad: { connected: params.get('pad') !== 'off' },
     connection: params.get('connection') === 'reconnecting' ? 'reconnecting' : 'ok',
     screen: params.get('screen'),
+    waiting: params.get('waiting') === '1',
+    sourceWindow: params.get('source') === '1',
     code: params.get('code'),
     retry: params.get('retry') !== '0',
     free,
@@ -500,6 +502,19 @@ export function createFakeBridge(options = {}) {
         startLaunch(arg);
         return;
       }
+      case 'open_menu': {
+        if (state.screen === 'playing' && state.game?.state === 'running') {
+          setScreen('menu');
+        }
+        return;
+      }
+      case 'show_source': {
+        if (state.screen === 'playing' && state.game?.waiting) {
+          const { waiting: _waiting, ...game } = state.game;
+          setScreen('playing', { game });
+        }
+        return;
+      }
       case 'resume_game': {
         if (state.screen === 'menu' && state.game) {
           setScreen('playing', { game: { ...state.game, state: 'running' } });
@@ -593,7 +608,13 @@ export function createFakeBridge(options = {}) {
       };
     }
     if (['playing', 'menu'].includes(requested) && scenario.firstGame) {
-      state.game = { key: scenario.firstGame.key, name: scenario.firstGame.name, state: 'running' };
+      state.game = {
+        key: scenario.firstGame.key,
+        name: scenario.firstGame.name,
+        state: 'running',
+        ...(requested === 'playing' && scenario.waiting ? { waiting: true } : {}),
+        ...(requested === 'playing' && scenario.sourceWindow ? { source_window: true } : {}),
+      };
     }
     if (requested === 'error') {
       const params = parseQuery(query);

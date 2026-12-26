@@ -29,6 +29,7 @@ export default {
     openingProfile: 'Opening profile',
     openingGame: 'Opening the game',
     playing: 'Game on screen',
+    waiting: 'Game running',
     menu: 'Game menu',
     closingGame: 'Closing the game',
     closingProfile: 'Changing profile',
@@ -82,6 +83,14 @@ export default {
     elapsed: '{seconds} s elapsed',
     back: 'Back to games',
     viewSource: 'See what’s happening',
+  },
+  waiting: {
+    kicker: 'Game running',
+    title: '{name} is running',
+    titleGeneric: 'The game is running',
+    body: 'The game is already running, but its window has not appeared yet. When it does, it will be shown on screen by itself.',
+    viewSource: 'See what’s happening',
+    menu: 'Open menu',
   },
   playing: {
     kicker: 'On screen',

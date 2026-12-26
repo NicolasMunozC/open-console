@@ -111,6 +111,8 @@ struct Inner {
     image_inflight: usize,
     image_max_inflight: usize,
     ws_connections: usize,
+    launch_initial_state: String,
+    fail_close: bool,
 }
 
 pub struct FakeServer {
@@ -142,6 +144,8 @@ impl FakeServer {
             image_inflight: 0,
             image_max_inflight: 0,
             ws_connections: 0,
+            launch_initial_state: "opening".into(),
+            fail_close: false,
         }));
         let (kill, _) = broadcast::channel(16);
         let accept = tokio::spawn(accept_loop(listener, inner.clone(), kill.subscribe()));
@@ -284,6 +288,14 @@ impl FakeServer {
 
     pub fn set_image_delay(&self, ms: u64) {
         self.inner.lock().unwrap().image_delay_ms = ms;
+    }
+
+    pub fn set_launch_initial_state(&self, state: &str) {
+        self.inner.lock().unwrap().launch_initial_state = state.into();
+    }
+
+    pub fn set_fail_close(&self, fail: bool) {
+        self.inner.lock().unwrap().fail_close = fail;
     }
 
     pub fn image_max_inflight(&self) -> usize {
@@ -781,11 +793,12 @@ async fn route(
                     .iter()
                     .find(|g| g.source == source && g.id == id)
                     .map(|g| g.name.clone());
+                let initial = inner.launch_initial_state.clone();
                 inner.session_game = Some(SessionGame {
                     source: source.into(),
                     id: id.into(),
                     name,
-                    state: "opening".into(),
+                    state: initial,
                 });
                 let _ = snapshot_frame_lock(&mut inner);
                 json_reply(200, json!({"launched": {"source": source, "id": id}}))
@@ -793,6 +806,12 @@ async fn route(
         }
         ("POST", ["session", "close-game"]) => {
             let mut inner = inner.lock().unwrap();
+            if inner.fail_close {
+                return json_reply(
+                    500,
+                    json!({"error": {"code": "internal_error", "message": "close failed"}}),
+                );
+            }
             if let Some(game) = &mut inner.session_game {
                 game.state = "closing".into();
                 let _ = snapshot_frame_lock(&mut inner);

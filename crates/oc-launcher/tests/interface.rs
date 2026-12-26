@@ -182,8 +182,7 @@ fn state_json_matches_l74_fields_and_omits_absent_optionals() {
         },
         fresh: false,
     });
-    assert_eq!(flow.state().screen, Screen::OpeningGame);
-    flow.handle(FlowEvent::GameWindow(true));
+    assert_eq!(flow.state().screen, Screen::Playing);
     let value = serde_json::to_value(flow.state()).unwrap();
     assert_no_nulls(&value);
     assert_eq!(value["screen"], "playing");
@@ -291,6 +290,14 @@ fn actions_inputs_screens_and_error_codes_are_closed_lists() {
         serde_json::json!({"action": "cancel_opening"})
     );
     assert_eq!(
+        serde_json::to_value(Action::ShowSource).unwrap(),
+        serde_json::json!({"action": "show_source"})
+    );
+    assert_eq!(
+        serde_json::to_value(Action::OpenMenu).unwrap(),
+        serde_json::json!({"action": "open_menu"})
+    );
+    assert_eq!(
         serde_json::to_value(Action::ResumeGame).unwrap(),
         serde_json::json!({"action": "resume_game"})
     );
@@ -341,6 +348,14 @@ fn page_actions_parse_from_the_tauri_command_arguments() {
     assert_eq!(
         parse_page_action("cancel_opening", Some(&null)),
         Some(Action::CancelOpening)
+    );
+    assert_eq!(
+        parse_page_action("show_source", Some(&null)),
+        Some(Action::ShowSource)
+    );
+    assert_eq!(
+        parse_page_action("open_menu", Some(&null)),
+        Some(Action::OpenMenu)
     );
     assert_eq!(
         parse_page_action("resume_game", None),
@@ -566,4 +581,28 @@ fn t6f_show_source_action_and_game_attention_are_additive() {
     });
     let state = serde_json::to_value(flow.state()).unwrap();
     assert!(state["game"].get("attention").is_none());
+}
+
+#[test]
+fn t6f_waiting_fields_are_additive_and_omitted_when_false() {
+    let running: GameStatus = serde_json::from_str(
+        r#"{"key":"k","name":"N","state":"running","waiting":true,"source_window":true}"#,
+    )
+    .expect("waiting fields must deserialize");
+    assert!(running.waiting);
+    assert!(running.source_window);
+    let plain = serde_json::json!({"key":"k","name":"N","state":"running"});
+    let decoded: GameStatus = serde_json::from_value(plain).expect("old state still parses");
+    assert!(!decoded.waiting);
+    assert!(!decoded.source_window);
+    let value = serde_json::to_value(decoded).unwrap();
+    assert!(value.get("waiting").is_none());
+    assert!(value.get("source_window").is_none());
+    let action: Action =
+        serde_json::from_str(r#"{"action":"open_menu"}"#).expect("open_menu action");
+    assert_eq!(
+        serde_json::to_value(action).unwrap(),
+        serde_json::json!({"action": "open_menu"})
+    );
+    assert_eq!(parse_page_action("open_menu", None), Some(Action::OpenMenu));
 }

@@ -413,3 +413,152 @@ describe('T6f opening game source view', () => {
     expect(text(h.target.querySelector('[data-opening-source]'))).toBe('See what’s happening');
   });
 });
+
+describe('T6f waiting view for a running game without a window', () => {
+  function waitingState(over = {}) {
+    return gamesState({
+      screen: 'playing',
+      game: {
+        key: 'steam:1',
+        name: 'LEGO Worlds',
+        state: 'running',
+        waiting: true,
+        source_window: true,
+      },
+      ...over,
+    });
+  }
+
+  it('shows truthful copy, focuses the source view, offers a visible menu and never cancels', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(waitingState());
+    const waiting = h.target.querySelector('[data-waiting]');
+    expect(waiting).toBeTruthy();
+    expect(text(waiting)).toMatch(/LEGO Worlds/);
+    expect(text(waiting)).toMatch(/en marcha|ya está abierto/i);
+    expect(text(waiting)).toMatch(/ventana/i);
+    expect(text(waiting)).not.toMatch(/Se abrirá solo/);
+    expect(text(waiting)).not.toMatch(/Volver a los juegos/);
+    const source = h.target.querySelector('[data-waiting-source]');
+    const menu = h.target.querySelector('[data-waiting-menu]');
+    expect(source).toBeTruthy();
+    expect(menu).toBeTruthy();
+    expect(text(menu)).toMatch(/menú/i);
+    expect(document.activeElement).toBe(source);
+
+    // B never closes or cancels a running game.
+    await h.input('back');
+    expect(bridge.actions).toEqual([]);
+    // A on the focused option shows the already existing window.
+    await h.input('accept');
+    expect(bridge.actions).toEqual([{ action: 'show_source' }]);
+    bridge.clearActions();
+    // The visible menu option is reachable with the pad.
+    await h.input('right');
+    expect(document.activeElement).toBe(menu);
+    await h.input('accept');
+    expect(bridge.actions).toEqual([{ action: 'open_menu' }]);
+    bridge.clearActions();
+    await h.input('back');
+    expect(bridge.actions).toEqual([]);
+    // The chord itself stays logic-owned and is ignored by the page.
+    await h.input('menu');
+    expect(bridge.actions).toEqual([]);
+  });
+
+  it('focuses the visible menu option when there is no window to show', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(
+      waitingState({
+        game: {
+          key: 'steam:1',
+          name: 'LEGO Worlds',
+          state: 'running',
+          waiting: true,
+        },
+      }),
+    );
+    expect(h.target.querySelector('[data-waiting]')).toBeTruthy();
+    expect(h.target.querySelector('[data-waiting-source]')).toBeNull();
+    const menu = h.target.querySelector('[data-waiting-menu]');
+    expect(menu).toBeTruthy();
+    expect(document.activeElement).toBe(menu);
+    await h.input('back');
+    expect(bridge.actions).toEqual([]);
+    await h.input('accept');
+    expect(bridge.actions).toEqual([{ action: 'open_menu' }]);
+    expect(bridge.actions).not.toContainEqual({ action: 'close_game' });
+    expect(bridge.actions).not.toContainEqual({ action: 'cancel_opening' });
+  });
+
+  it('uses English waiting copy and does not promise the old opening text', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(
+      waitingState({
+        locale: 'en',
+        game: {
+          key: 'steam:1',
+          name: 'LEGO Worlds',
+          state: 'running',
+          waiting: true,
+          source_window: true,
+        },
+      }),
+    );
+    const waiting = h.target.querySelector('[data-waiting]');
+    expect(text(waiting)).toMatch(/running/i);
+    expect(text(waiting)).toMatch(/window/i);
+    expect(text(waiting)).not.toMatch(/It will open by itself/i);
+    expect(text(h.target.querySelector('[data-waiting-menu]'))).toMatch(/menu/i);
+  });
+
+  it('never sends a close, cancel or leave action from A/B-only sequences', async () => {
+    const starts = [
+      waitingState(),
+      waitingState({
+        game: {
+          key: 'steam:1',
+          name: 'LEGO Worlds',
+          state: 'running',
+          waiting: true,
+        },
+      }),
+      gamesState({
+        screen: 'menu',
+        game: { key: 'steam:1', name: 'LEGO Worlds', state: 'running' },
+      }),
+    ];
+    const sequences = [['accept'], ['back'], ['accept', 'accept'], ['accept', 'back'], ['back', 'accept'], ['back', 'back'], ['accept', 'back', 'accept']];
+    for (const start of starts) {
+      for (const seq of sequences) {
+        const bridge = makeManualBridge();
+        const h = await boot(bridge);
+        await h.push(start);
+        for (const name of seq) await h.input(name);
+        for (const action of bridge.actions) {
+          expect(
+            ['close_game', 'cancel_opening', 'leave_profile'].includes(action.action),
+            `${JSON.stringify(seq)} from ${start.screen} sent ${JSON.stringify(action)}`,
+          ).toBe(false);
+        }
+        await h.destroy();
+      }
+    }
+  });
+
+  it('keeps the normal playing screen when the game window is in front', async () => {
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(
+      gamesState({
+        screen: 'playing',
+        game: { key: 'steam:1', name: 'LEGO Worlds', state: 'running' },
+      }),
+    );
+    expect(h.target.querySelector('[data-waiting]')).toBeNull();
+    expect(text(h.target)).toContain('LEGO Worlds está abierto');
+  });
+});

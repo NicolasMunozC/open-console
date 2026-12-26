@@ -48,6 +48,7 @@
   let dialogFocus = $state(0);
   let menuFocus = $state(0);
   let openingFocus = $state(0);
+  let waitingFocus = $state(0);
   let errorFocus = $state(0);
   let cueLeft = $state(false);
   let cueRight = $state(false);
@@ -128,6 +129,21 @@
       : null,
   );
 
+  const gameWaiting = $derived(state.screen === 'playing' && state.game?.waiting === true);
+  const waitingHasSource = $derived(state.game?.source_window === true);
+  const waitingItems = $derived([
+    ...(waitingHasSource ? [{ id: 'source', label: strings.waiting.viewSource }] : []),
+    { id: 'menu', label: strings.waiting.menu },
+  ]);
+  const waitingFocusIndex = $derived(
+    Math.min(Math.max(waitingFocus, 0), Math.max(0, waitingItems.length - 1)),
+  );
+  const waitingMenuIndex = $derived(waitingHasSource ? 1 : 0);
+  const waitingTitle = $derived(
+    state.game?.name
+      ? format(strings.waiting.title, { name: state.game.name })
+      : strings.waiting.titleGeneric,
+  );
   const playingTitle = $derived(
     state.game?.name
       ? format(strings.playing.title, { name: state.game.name })
@@ -238,6 +254,10 @@
       if (n.screen === 'menu') menuFocus = 0;
       if (n.screen === 'error') errorFocus = 0;
       if (n.screen === 'opening_game') openingFocus = 0;
+      if (n.screen === 'playing') waitingFocus = 0;
+    }
+    if (n.game?.key !== state.game?.key || n.game?.waiting !== state.game?.waiting) {
+      waitingFocus = 0;
     }
     if (dialog) {
       if (n.screen !== 'menu' || !n.game || n.game.key !== dialogGameKey) {
@@ -308,6 +328,14 @@
     closeDialog();
     if (kind === 'confirmClose') send('close_game');
     else if (kind === 'confirmSwitch') send('leave_profile');
+  }
+
+  function activateWaitingItem(index) {
+    const item = waitingItems[index];
+    if (!item) return;
+    waitingFocus = index;
+    if (item.id === 'source') send('show_source');
+    else send('open_menu');
   }
 
   function activateError(index) {
@@ -400,6 +428,23 @@
       return;
     }
 
+    if (screen === 'playing' && gameWaiting) {
+      const count = waitingItems.length;
+      if (name === 'left' || name === 'right' || name === 'up' || name === 'down') {
+        if (count > 1) {
+          waitingFocus = wrapIndex(
+            waitingFocusIndex,
+            name === 'left' || name === 'up' ? -1 : 1,
+            count,
+          );
+        }
+      } else if (name === 'accept') {
+        activateWaitingItem(waitingFocusIndex);
+      }
+      // A and B never close or cancel a running game from the waiting view.
+      return;
+    }
+
     if (screen === 'menu') {
       if (name === 'up' || name === 'down') {
         menuFocus = wrapIndex(menuFocus, name === 'up' ? -1 : 1, menuItems.length);
@@ -439,7 +484,10 @@
     void dialogFocus;
     void menuFocus;
     void openingFocus;
+    void waitingFocus;
     void state.game?.attention;
+    void state.game?.waiting;
+    void state.game?.source_window;
     void errorFocusIndex;
     if (typeof document === 'undefined') return;
     const el = document.querySelector('.focused');
@@ -612,6 +660,38 @@
           >{strings.openingGame.viewSource}</button>
         </div>
       </section>
+    {:else if state.screen === 'playing' && gameWaiting}
+      <section
+        class="screen center"
+        aria-label={strings.aria.waiting}
+        data-screen="playing"
+        data-waiting
+      >
+        <div class="kicker">{strings.waiting.kicker}</div>
+        {#if openingGameCover}
+          <div class="launch-cover">
+            <GameCover game={openingGameCover} />
+          </div>
+        {/if}
+        <h1>{waitingTitle}</h1>
+        <p>{strings.waiting.body}</p>
+        <div class="btn-row">
+          {#if waitingHasSource}
+            <button
+              type="button"
+              class={`btn${waitingFocusIndex === 0 ? ' focused' : ''}`}
+              data-waiting-source
+              onclick={() => activateWaitingItem(0)}
+            >{strings.waiting.viewSource}</button>
+          {/if}
+          <button
+            type="button"
+            class={`btn${waitingFocusIndex === waitingMenuIndex ? ' focused' : ''}`}
+            data-waiting-menu
+            onclick={() => activateWaitingItem(waitingMenuIndex)}
+          >{strings.waiting.menu}</button>
+        </div>
+      </section>
     {:else if state.screen === 'playing'}
       <section class="screen center" aria-label={strings.aria.playing} data-screen="playing">
         <div class="kicker">{strings.playing.kicker}</div>
@@ -726,6 +806,8 @@
       {dialog}
       gameCount={games.length}
       profileCount={profiles.length}
+      waiting={gameWaiting}
+      sourceWindow={waitingHasSource}
     />
   </div>
 </main>

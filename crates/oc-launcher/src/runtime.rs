@@ -8,8 +8,8 @@ use crate::image::ImageLoader;
 use crate::pad::{GrabError, OpenError, PadBackend, PadHub, PadHubEvent, ReadError};
 use crate::state::*;
 use crate::wayland::{spawn_wayland, WaylandHandle};
-use crate::windows::{FrontPhase, WindowCommand, WindowEvent, WindowIntent, WindowPolicy};
-use crate::wire::{ApiFailure, ServerEvent, WireGameDetail, WireGamePhase, DEFAULT_SOCKET_PATH};
+use crate::windows::{FrontScreen, WindowCommand, WindowEvent, WindowIntent, WindowPolicy};
+use crate::wire::{ApiFailure, ServerEvent, WireGameDetail, DEFAULT_SOCKET_PATH};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,11 +41,18 @@ impl Default for PadSettings {
 #[derive(Debug, Clone)]
 pub struct WindowSettings {
     pub enabled: bool,
+    /// Connect to the real Wayland foreign-toplevel manager. Tests enable the
+    /// policy with injected `WindowEvent`s and turn this off so no desktop
+    /// display is ever touched.
+    pub wayland: bool,
 }
 
 impl Default for WindowSettings {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            wayland: true,
+        }
     }
 }
 
@@ -85,7 +92,10 @@ impl LauncherConfig {
                 enabled: false,
                 input_dir: PathBuf::from(DEFAULT_INPUT_DIR),
             },
-            window: WindowSettings { enabled: false },
+            window: WindowSettings {
+                enabled: false,
+                wayland: false,
+            },
             timeouts: ClientTimeouts::default(),
             image_max_entries: DEFAULT_IMAGE_MAX_ENTRIES,
             image_max_bytes: DEFAULT_IMAGE_MAX_BYTES,
@@ -185,7 +195,7 @@ impl Launcher {
             stop_rx.clone(),
         ));
 
-        let wayland = if window_enabled {
+        let wayland = if window_enabled && config.window.wayland {
             let (window_tx_raw, window_rx_raw) = mpsc::unbounded_channel::<WindowEvent>();
             tokio::spawn(run_window_events(
                 window_rx_raw,
@@ -257,6 +267,11 @@ impl Launcher {
 
     pub fn action(&self, action: Action) -> bool {
         self.action_tx.try_send(ActorMsg::Action(action)).is_ok()
+    }
+
+    /// Feed one window-policy event (test harness / injected compositor).
+    pub fn window_event(&self, event: WindowEvent) -> bool {
+        self.action_tx.try_send(ActorMsg::Window(event)).is_ok()
     }
 
     pub fn images(&self) -> ImageLoader {
@@ -367,15 +382,13 @@ impl Actor {
             self.prefetched.clear();
         }
         let effects = self.flow.handle(event);
-        self.process_effects(effects);
-        self.sync_window_session();
-        if self.sync_flow_game_window() {
-            self.sync_window_session();
-        }
+        let mut intents = Vec::new();
+        self.process_effects(effects, &mut intents);
+        self.sync_window_session(&intents);
         self.publish();
     }
 
-    fn process_effects(&mut self, effects: Vec<Effect>) {
+    fn process_effects(&mut self, effects: Vec<Effect>, intents: &mut Vec<WindowIntent>) {
         for effect in effects {
             match effect {
                 Effect::Api { token, request } => {
@@ -418,9 +431,7 @@ impl Actor {
                 }
                 Effect::Window(intent) => {
                     if self.window_enabled {
-                        let commands = self.policy.intent(intent);
-                        self.apply_window_commands(commands);
-                        self.update_pad_flags();
+                        intents.push(intent);
                     }
                 }
             }
@@ -437,29 +448,10 @@ impl Actor {
             commands.extend(self.policy.intent(WindowIntent::Start));
         }
         self.apply_window_commands(commands);
-        if self.sync_flow_game_window() {
-            self.sync_window_session();
-            self.publish();
-        } else {
-            self.update_pad_flags();
-        }
+        self.publish();
     }
 
-    fn sync_flow_game_window(&mut self) -> bool {
-        let visible = if self.window_enabled {
-            self.policy.game_window_visible()
-        } else {
-            self.flow.session_phase() == Some(WireGamePhase::Running)
-        };
-        if self.flow.game_window_shown() == visible {
-            return false;
-        }
-        let effects = self.flow.handle(FlowEvent::GameWindow(visible));
-        self.process_effects(effects);
-        true
-    }
-
-    fn sync_window_session(&mut self) {
+    fn sync_window_session(&mut self, intents: &[WindowIntent]) {
         if !self.window_enabled {
             return;
         }
@@ -467,21 +459,25 @@ impl Actor {
         if state.screen == Screen::Loading {
             return;
         }
-        let phase = match self.flow.session_phase() {
-            Some(WireGamePhase::Opening) => FrontPhase::Opening,
-            Some(WireGamePhase::Running) => FrontPhase::Running,
-            Some(WireGamePhase::Closing) => FrontPhase::Closing,
-            None => FrontPhase::None,
+        let screen = match state.screen {
+            Screen::Loading
+            | Screen::Profiles
+            | Screen::OpeningProfile
+            | Screen::Games
+            | Screen::ClosingProfile => FrontScreen::Launcher,
+            Screen::OpeningGame => FrontScreen::Opening,
+            Screen::Playing => FrontScreen::Playing,
+            Screen::Menu => FrontScreen::Menu,
+            Screen::ClosingGame => FrontScreen::Closing,
+            Screen::Error => FrontScreen::Error,
         };
         let attention = state
             .game
             .as_ref()
             .map(|game| game.attention)
             .unwrap_or(false);
-        let menu_open = state.screen == Screen::Menu;
-        let commands = self.policy.set_session(phase, attention, menu_open);
+        let commands = self.policy.update(screen, attention, intents);
         self.apply_window_commands(commands);
-        self.update_pad_flags();
     }
 
     fn apply_window_commands(&mut self, commands: Vec<WindowCommand>) {
@@ -517,7 +513,17 @@ impl Actor {
     }
 
     fn publish(&mut self) {
-        let new_state = Arc::new(self.flow.state());
+        let mut flow_state = self.flow.state();
+        let screen = flow_state.screen;
+        if let Some(game) = &mut flow_state.game {
+            let waiting = screen == Screen::Playing
+                && game.state == GamePhase::Running
+                && self.effective_front();
+            game.waiting = waiting;
+            game.source_window =
+                waiting && self.window_enabled && self.policy.view().any_game_window;
+        }
+        let new_state = Arc::new(flow_state);
         let changed = self
             .state
             .as_ref()

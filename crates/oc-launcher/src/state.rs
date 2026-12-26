@@ -113,6 +113,14 @@ pub struct GameStatus {
     pub state: GamePhase,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub attention: bool,
+    /// Additive (L90): the running game has no eligible window in front and
+    /// the launcher is showing its waiting view.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
+    /// Additive (L90): a source/game window already exists that the waiting
+    /// view can show on request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_window: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +200,7 @@ pub enum Action {
     Launch { key: String },
     CancelOpening,
     ShowSource,
+    OpenMenu,
     ResumeGame,
     CloseGame,
     Retry,
@@ -254,6 +263,7 @@ pub fn parse_page_action(action: &str, arg: Option<&Value>) -> Option<Action> {
         "leave_profile" => Some(Action::LeaveProfile),
         "cancel_opening" => Some(Action::CancelOpening),
         "show_source" => Some(Action::ShowSource),
+        "open_menu" => Some(Action::OpenMenu),
         "resume_game" => Some(Action::ResumeGame),
         "close_game" => Some(Action::CloseGame),
         "retry" => Some(Action::Retry),

@@ -105,6 +105,8 @@ config = {
     "launch_delay": 0.0,
     "running_delay": 1.5,
     "close_delay": 0.8,
+    "close_report_delay": 0.0,
+    "fail_close": False,
     "fail_profile": None,
 }
 request_log = []
@@ -472,14 +474,22 @@ def handle_conn(conn):
                 game = state["session"].get("game")
                 if not game:
                     err = (409, "no_game", "no game")
+                elif config.get("fail_close"):
+                    err = (500, "internal_error", "close failed")
                 else:
                     err = None
                     source, gid = game["source"], game["id"]
-                    game["state"] = "closing"
                     delay = config.get("close_delay", 0.0)
+                    report_delay = config.get("close_report_delay", 0.0)
             if err:
                 error(conn, *err)
                 return
+            if report_delay and report_delay > 0:
+                time.sleep(report_delay)
+            with lock:
+                game = state["session"].get("game")
+                if game and game["source"] == source and game["id"] == gid:
+                    game["state"] = "closing"
             emit_snapshot()
             if delay and delay > 0:
                 time.sleep(delay)

@@ -29,6 +29,8 @@ const SCENARIOS = [
   { id: 'games', query: '?screen=games', expectScreen: 'games' },
   { id: 'opening_game', query: '?screen=opening_game', expectScreen: 'opening_game' },
   { id: 'playing', query: '?screen=playing', expectScreen: 'playing' },
+  { id: 'waiting', query: '?screen=playing&waiting=1&source=1', expectScreen: 'playing' },
+  { id: 'waiting_no_source', query: '?screen=playing&waiting=1', expectScreen: 'playing' },
   { id: 'menu', query: '?screen=menu', expectScreen: 'menu' },
   {
     id: 'closing_game',
@@ -160,7 +162,7 @@ const MEASURE = `JSON.stringify((() => {
       }
     }
   }
-  const blockSelector = '.top, .hints, .foot-left, .brandline, .pad-note, .grow-clip, .ginfo, .gtitle, .gdesc, .gmeta, .prow-clip, .welcome, .p-empty, .pnotice, .panel, .panel > *, .btn-row, .btn-row > *, .crow, .crow > *, .mstack, .mstack > *, .launch-cover, .mark, .combo-note, .bar, .elapsed, .games-empty, .screen > h1, .screen > p, .screen > .kicker, .screen > .btn';
+  const blockSelector = '.top, .hints, .foot-left, .brandline, .pad-note, .grow-clip, .ginfo, .gtitle, .gdesc, .gmeta, .prow-clip, .welcome, .p-empty, .pnotice, .panel, .panel > *, .btn-row, .btn-row > *, .crow, .crow > *, .mstack, .mstack > *, .launch-cover, .mark, .combo-note, .bar, .elapsed, .games-empty, .screen > h1, .screen > p, .screen > .kicker, .screen > .btn, .screen > .btn-row';
   const blocks = [];
   for (const el of document.querySelectorAll(blockSelector)) {
     if (el.closest(skipSelector) && !el.matches('.prow-clip, .grow-clip')) continue;

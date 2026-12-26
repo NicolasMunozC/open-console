@@ -32,15 +32,22 @@ SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOU
 
 die() { printf '[profile-launch] %s\n' "$*" >&2; exit 1; }
 
-starttime() { # pid
-    sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'
+starttime() { # pid (shell builtins: no per-poll process forks)
+    local line
+    { read -r line < "/proc/$1/stat"; } 2>/dev/null || return 1
+    line=${line##*) }
+    set -- $line
+    printf '%s\n' "${20}"
 }
 
 alive_identity() { # pid starttime
-    local st
-    st=$(awk '/^State:/{print $2; exit}' "/proc/$1/status" 2>/dev/null) || return 1
+    local p=$1 want=$2 line st
+    { read -r line < "/proc/$p/stat"; } 2>/dev/null || return 1
+    line=${line##*) }
+    set -- $line
+    st=$1
     [ -n "$st" ] && [ "$st" != Z ] || return 1
-    [ "$(starttime "$1")" = "$2" ]
+    [ "${20}" = "$want" ]
 }
 
 find_steam_process() { # prints "pid starttime" of a live -gamepadui process
@@ -100,11 +107,28 @@ read_boot_state() { # sets BOOT_ID, BOOT_OFF and BOOT_SEEN
     return 0
 }
 
+write_boot_file() { # id offset seen: replace the boot state atomically
+    local id=$1 off=$2 seen=$3 dir tmp
+    dir=${BOOT_FILE%/*}
+    [ "$dir" != "$BOOT_FILE" ] || dir=.
+    safe_log "$BOOT_FILE" || return 1
+    tmp=$(mktemp "$dir/.steam.boot.XXXXXX" 2>/dev/null) || return 1
+    if ! printf '%s %s %s\n' "$id" "$off" "$seen" > "$tmp"; then
+        rm -f -- "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    chmod 0644 "$tmp" 2>/dev/null || true
+    if ! mv -f -- "$tmp" "$BOOT_FILE"; then
+        rm -f -- "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
 mark_boot_seen() { # persist that ExecCommandLine was seen for this Steam process
     read_boot_state || return 1
     [ "$BOOT_SEEN" = 1 ] && return 0
-    safe_log "$BOOT_FILE"
-    printf '%s %s 1\n' "$BOOT_ID" "$BOOT_OFF" > "$BOOT_FILE"
+    write_boot_file "$BOOT_ID" "$BOOT_OFF" 1
 }
 
 scan_boot_up() { # true once ExecCommandLine -gamepadui appeared since the boot state
@@ -310,14 +334,31 @@ run_request_process() { # appid
     return 0
 }
 
-watch_boot() { # pid start: record the prepared source's boot when it happens
-    local pid=${1:-} pstart=${2:-}
+watch_boot() { # pid start: record the prepared source's boot across pid changes
+    local pid=${1:-} pstart=${2:-} line miss_since="" now
     [ -n "$pid" ] && [ -n "$pstart" ] || exit 2
-    while alive_identity "$pid" "$pstart"; do
+    while :; do
         if scan_boot_up; then exit 0; fi
-        sleep 0.05
+        if alive_identity "$pid" "$pstart"; then
+            miss_since=""
+        else
+            # An update restart replaces Steam with a new -gamepadui pid; follow
+            # it (reusing the launch scan) and only stop after it is really gone.
+            if line=$(find_steam_process); then
+                read -r pid pstart <<< "$line"
+                miss_since=""
+                printf '%s %s\n' "$pid" "$pstart" > "$PIDFILE" 2>/dev/null || true
+            else
+                now=$(date +%s)
+                if [ -z "$miss_since" ]; then
+                    miss_since=$now
+                elif [ $((now - miss_since)) -ge 2 ]; then
+                    exit 0
+                fi
+            fi
+        fi
+        sleep 0.5
     done
-    exit 0
 }
 
 pending_matches() { # appid: the pending record still exists for this game
@@ -393,8 +434,7 @@ prepare_steam() {
     seed_libraryfolders || die "cannot seed libraryfolders.vdf"
     safe_log "$LOGDIR/steam.log"
     record_log_state
-    safe_log "$BOOT_FILE"
-    printf '%s %s 0\n' "${SCAN_ID:--}" "$SCAN_OFF" > "$BOOT_FILE" \
+    write_boot_file "${SCAN_ID:--}" "$SCAN_OFF" 0 \
         || die "cannot record Steam boot state"
     setsid steam -gamepadui >>"$LOGDIR/steam.log" 2>&1 </dev/null &
     local launched=$! pid="" start="" found=""

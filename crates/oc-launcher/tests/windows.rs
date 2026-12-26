@@ -15,6 +15,14 @@ fn closed(policy: &mut WindowPolicy, id: u64) -> Vec<WindowCommand> {
     policy.handle(WindowEvent::Closed { id })
 }
 
+fn base_with_launcher() -> WindowPolicy {
+    let mut policy = WindowPolicy::new();
+    let _ = policy.intent(WindowIntent::Start);
+    let _ = top(&mut policy, 1, L, false);
+    let _ = top(&mut policy, 1, L, true);
+    policy
+}
+
 #[test]
 fn only_the_exact_launcher_app_id_is_special() {
     assert!(is_launcher_app_id("open-console-launcher"));
@@ -22,7 +30,6 @@ fn only_the_exact_launcher_app_id_is_special() {
     assert!(!is_launcher_app_id("steam_app_1"));
     assert!(!is_launcher_app_id(""));
     let mut policy = WindowPolicy::new();
-    // arbitrary classes are all game/source windows
     let mut game_ids = HashSet::new();
     for (id, name) in [
         (2, "steam_app_1"),
@@ -38,7 +45,6 @@ fn only_the_exact_launcher_app_id_is_special() {
     let view = policy.view();
     assert!(view.any_game_window);
     assert_eq!(view.last_game, None);
-    // no command without an explicit intent
     assert_eq!(top(&mut policy, 1, L, false), vec![]);
     assert!(!policy.view().launcher_in_front);
 }
@@ -50,7 +56,6 @@ fn start_brings_launcher_front_when_no_other_window_exists() {
         policy.intent(WindowIntent::Start),
         vec![WindowCommand::ShowLauncher]
     );
-    // own toplevel appears unactivated: pending activation is sent once
     assert_eq!(
         top(&mut policy, 1, L, false),
         vec![WindowCommand::Activate(1)]
@@ -65,24 +70,46 @@ fn start_brings_launcher_front_when_no_other_window_exists() {
 #[test]
 fn start_after_restart_with_game_stays_hidden_and_does_not_activate() {
     let mut policy = WindowPolicy::new();
-    // existing windows enumerated before Start
-    assert_eq!(top(&mut policy, 2, "steam_app_1", true), vec![]);
+    let _ = top(&mut policy, 2, "steam_app_1", true);
     assert_eq!(policy.intent(WindowIntent::Start), vec![]);
     assert_eq!(top(&mut policy, 1, L, false), vec![]);
     let view = policy.view();
     assert!(!view.launcher_in_front);
     assert!(view.any_game_window);
     assert_eq!(view.last_game, Some(2));
+    // The first snapshot during that running game keeps the game in front.
+    let cmds = policy.update(FrontScreen::Playing, false, &[]);
+    assert!(
+        cmds.is_empty(),
+        "restart over running game changed front: {cmds:?}"
+    );
+    assert!(policy.game_window_visible());
+    assert!(!policy.launcher_should_be_front());
+}
+
+#[test]
+fn restart_snapshot_before_the_compositor_enumerates_the_game_stays_hidden() {
+    let mut policy = WindowPolicy::new();
+    // The first snapshot arrives before Wayland has enumerated toplevels.
+    assert!(policy.update(FrontScreen::Playing, false, &[]).is_empty());
+    // Existing game window is then enumerated before Ready/Start.
+    assert!(top(&mut policy, 2, "steam_app_1", true).is_empty());
+    assert_eq!(policy.intent(WindowIntent::Start), vec![]);
+    assert!(policy.game_window_visible());
+    assert!(!policy.launcher_should_be_front());
+    assert!(!policy.view().launcher_in_front);
 }
 
 #[test]
 fn menu_opens_over_game_and_resume_focuses_last_game_window() {
-    let mut policy = WindowPolicy::new();
-    let _ = policy.intent(WindowIntent::Start);
-    let _ = top(&mut policy, 1, L, false);
-    let _ = top(&mut policy, 1, L, true);
-    // game appears and takes the front
-    let _ = top(&mut policy, 2, "game", true);
+    let mut policy = base_with_launcher();
+    let _ = policy.update(FrontScreen::Opening, false, &[]);
+    let _ = policy.update(FrontScreen::Playing, false, &[]);
+    // game appears after running and takes the front
+    assert_eq!(
+        top(&mut policy, 2, "game", true),
+        vec![WindowCommand::Activate(2)]
+    );
     let _ = top(&mut policy, 1, L, false);
     assert!(!policy.view().launcher_in_front);
     assert_eq!(policy.view().last_game, Some(2));
@@ -94,40 +121,46 @@ fn menu_opens_over_game_and_resume_focuses_last_game_window() {
     let _ = top(&mut policy, 1, L, true);
     let _ = top(&mut policy, 2, "game", false);
     assert!(policy.view().launcher_in_front);
+    assert!(policy.launcher_should_be_front());
     // resume sends focus back to game's window
     assert_eq!(
         policy.intent(WindowIntent::ResumeGame),
         vec![WindowCommand::Activate(2)]
     );
-    // multiple game windows: last activated wins
-    let _ = top(&mut policy, 3, "game-dialog", true);
+    let _ = policy.update(FrontScreen::Playing, false, &[]);
+    // multiple game windows appearing after running: newest wins
+    assert_eq!(
+        top(&mut policy, 3, "game-dialog", true),
+        vec![WindowCommand::Activate(3)]
+    );
     let _ = policy.intent(WindowIntent::MenuOpened);
     let _ = top(&mut policy, 1, L, true);
     assert_eq!(
         policy.intent(WindowIntent::ResumeGame),
         vec![WindowCommand::Activate(3)]
     );
-    // closing the last game window falls back to the previous game window
-    let _ = closed(&mut policy, 3);
+    // Closing the explicitly resumed window brings the launcher back; the
+    // older window was cleared when the launcher came back, so only an
+    // explicit see/resume shows it again.
+    assert_eq!(closed(&mut policy, 3), vec![WindowCommand::Activate(1)]);
+    assert!(policy.launcher_should_be_front());
     assert_eq!(
-        policy.intent(WindowIntent::ResumeGame),
+        policy.intent(WindowIntent::ShowSource),
         vec![WindowCommand::Activate(2)]
     );
 }
 
 #[test]
 fn game_ended_brings_launcher_over_windows_the_source_leaves_open() {
-    let mut policy = WindowPolicy::new();
-    let _ = policy.intent(WindowIntent::Start);
-    let _ = top(&mut policy, 1, L, false);
-    let _ = top(&mut policy, 1, L, true);
+    let mut policy = base_with_launcher();
+    let _ = policy.update(FrontScreen::Opening, false, &[]);
+    let _ = policy.update(FrontScreen::Playing, false, &[]);
     let _ = top(&mut policy, 2, "game", true);
     let _ = top(&mut policy, 1, L, false);
-    // Steam's own windows stay open after the game ends
     let _ = top(&mut policy, 3, "Steam", true);
     let _ = top(&mut policy, 4, "steamwebhelper", false);
     assert_eq!(
-        policy.intent(WindowIntent::GameEnded),
+        policy.update(FrontScreen::Launcher, false, &[WindowIntent::GameEnded]),
         vec![WindowCommand::Activate(1)]
     );
     let _ = top(&mut policy, 1, L, true);
@@ -139,14 +172,8 @@ fn game_ended_brings_launcher_over_windows_the_source_leaves_open() {
 
 #[test]
 fn opening_keeps_launcher_front_until_a_window_after_running_appears() {
-    let mut policy = WindowPolicy::new();
-    let _ = policy.intent(WindowIntent::Start);
-    let _ = top(&mut policy, 1, L, false);
-    let _ = top(&mut policy, 1, L, true);
-    // Launch begins: opening phase.
-    let _ = policy.set_session(FrontPhase::Opening, false, false);
-    // Steam's source window appears while the game is opening: the launcher
-    // stays in front (it is re-activated when the source tries to take over).
+    let mut policy = base_with_launcher();
+    let _ = policy.update(FrontScreen::Opening, false, &[]);
     assert_eq!(
         top(&mut policy, 2, "Steam", true),
         vec![WindowCommand::Activate(1)]
@@ -154,11 +181,8 @@ fn opening_keeps_launcher_front_until_a_window_after_running_appears() {
     let _ = top(&mut policy, 1, L, true);
     let _ = top(&mut policy, 2, "Steam", false);
     assert!(policy.launcher_should_be_front());
-    // The game is running: a window that appeared before running still does
-    // not take the front by itself (L89); only resuming or a new window does.
-    assert!(policy
-        .set_session(FrontPhase::Running, false, false)
-        .is_empty());
+    // A window seen before running never takes the front by itself.
+    assert!(policy.update(FrontScreen::Playing, false, &[]).is_empty());
     assert!(policy.launcher_should_be_front());
     // A newer window that comes after the game is running makes way.
     assert_eq!(
@@ -167,46 +191,39 @@ fn opening_keeps_launcher_front_until_a_window_after_running_appears() {
     );
     let _ = top(&mut policy, 2, "Steam", false);
     let _ = top(&mut policy, 1, L, false);
-    let _ = top(&mut policy, 1, L, false);
     assert!(!policy.launcher_should_be_front());
     assert_eq!(policy.view().last_game, Some(3));
     // If the game ends, the explicit intent raises the launcher over what the
     // source leaves open.
     assert_eq!(
-        policy.intent(WindowIntent::GameEnded),
+        policy.update(FrontScreen::Launcher, false, &[WindowIntent::GameEnded]),
         vec![WindowCommand::Activate(1)]
     );
 }
 
 #[test]
 fn attention_and_show_source_give_way_and_the_chord_brings_the_launcher_back() {
-    let mut policy = WindowPolicy::new();
-    let _ = policy.intent(WindowIntent::Start);
-    let _ = top(&mut policy, 1, L, false);
-    let _ = top(&mut policy, 1, L, true);
-    let _ = policy.set_session(FrontPhase::Opening, false, false);
+    let mut policy = base_with_launcher();
+    let _ = policy.update(FrontScreen::Opening, false, &[]);
     let _ = top(&mut policy, 2, "Steam", true);
     let _ = top(&mut policy, 1, L, true);
-    // The source needs an answer: the source window gets the front.
     assert_eq!(
-        policy.set_session(FrontPhase::Opening, true, false),
+        policy.update(FrontScreen::Opening, true, &[]),
         vec![WindowCommand::Activate(2)]
     );
     assert!(!policy.launcher_should_be_front());
-    // Chord brings the launcher back while attention stays true.
     assert_eq!(
         policy.intent(WindowIntent::LauncherFront),
         vec![WindowCommand::Activate(1)]
     );
     assert!(policy.launcher_should_be_front());
-    // The player asks to see again.
     assert_eq!(
         policy.intent(WindowIntent::ShowSource),
         vec![WindowCommand::Activate(2)]
     );
     // Answer arrives: launcher returns to the opening screen.
     assert_eq!(
-        policy.set_session(FrontPhase::Opening, false, false),
+        policy.update(FrontScreen::Opening, false, &[]),
         vec![WindowCommand::Activate(1)]
     );
     assert!(policy.launcher_should_be_front());
@@ -215,14 +232,12 @@ fn attention_and_show_source_give_way_and_the_chord_brings_the_launcher_back() {
 #[test]
 fn launcher_not_yet_mapped_is_shown_then_activated_when_it_appears() {
     let mut policy = WindowPolicy::new();
-    // restart hidden with a running game
     let _ = top(&mut policy, 2, "game", true);
     let _ = policy.intent(WindowIntent::Start);
     assert_eq!(
         policy.intent(WindowIntent::MenuOpened),
         vec![WindowCommand::ShowLauncher]
     );
-    // extra events before own window maps do not duplicate the request
     let _ = top(&mut policy, 3, "Steam", false);
     assert_eq!(
         policy.intent(WindowIntent::MenuOpened),
@@ -266,7 +281,6 @@ fn closed_toplevels_are_cleaned_up() {
     assert!(!view.any_game_window);
     assert_eq!(view.last_game, None);
     assert_eq!(policy.intent(WindowIntent::ResumeGame), vec![]);
-    // closing own window clears own id
     assert_eq!(closed(&mut policy, 1), vec![]);
     assert!(!policy.view().launcher_in_front);
     assert_eq!(
@@ -300,7 +314,7 @@ fn randomized_policy_commands_target_open_toplevels_and_view_is_consistent() {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        let commands = match seed % 6 {
+        let commands = match seed % 8 {
             0 => {
                 let id = next_id;
                 next_id += 1;
@@ -333,7 +347,20 @@ fn randomized_policy_commands_target_open_toplevels_and_view_is_consistent() {
             }
             3 => policy.intent(WindowIntent::MenuOpened),
             4 => policy.intent(WindowIntent::ResumeGame),
-            _ => policy.intent(WindowIntent::GameEnded),
+            5 => policy.intent(WindowIntent::ShowSource),
+            6 => policy.intent(WindowIntent::LauncherFront),
+            _ => {
+                let screen = match seed % 6 {
+                    0 => FrontScreen::Launcher,
+                    1 => FrontScreen::Opening,
+                    2 => FrontScreen::Playing,
+                    3 => FrontScreen::Menu,
+                    4 => FrontScreen::Closing,
+                    _ => FrontScreen::Error,
+                };
+                let attention = seed & 4 != 0;
+                policy.update(screen, attention, &[WindowIntent::GameEnded])
+            }
         };
         for command in commands {
             match command {
@@ -356,12 +383,8 @@ fn randomized_policy_commands_target_open_toplevels_and_view_is_consistent() {
 
 #[test]
 fn t6f_f2_no_game_source_window_never_buries_launcher_and_restart_returns_to_it() {
-    let mut policy = WindowPolicy::new();
-    let _ = policy.intent(WindowIntent::Start);
-    let _ = top(&mut policy, 1, L, false);
-    let _ = top(&mut policy, 1, L, true);
-    // Games/profiles screens: no game running, a source window appears.
-    let _ = policy.set_session(FrontPhase::None, false, false);
+    let mut policy = base_with_launcher();
+    let _ = policy.update(FrontScreen::Launcher, false, &[]);
     let commands = top(&mut policy, 2, "Steam", true);
     assert!(
         commands.contains(&WindowCommand::Activate(1)),
@@ -369,13 +392,11 @@ fn t6f_f2_no_game_source_window_never_buries_launcher_and_restart_returns_to_it(
     );
     assert!(policy.launcher_should_be_front());
 
-    // Restart while a source window is still open on a no-game screen:
-    // whichever order the snapshot and Ready arrive in, the launcher shows.
     for snapshot_first in [false, true] {
         let mut policy = WindowPolicy::new();
         let _ = top(&mut policy, 2, "Steam", true);
         if snapshot_first {
-            let _ = policy.set_session(FrontPhase::None, false, false);
+            let _ = policy.update(FrontScreen::Launcher, false, &[]);
             let cmds = policy.intent(WindowIntent::Start);
             assert!(
                 cmds.contains(&WindowCommand::ShowLauncher)
@@ -384,7 +405,7 @@ fn t6f_f2_no_game_source_window_never_buries_launcher_and_restart_returns_to_it(
             );
         } else {
             let _ = policy.intent(WindowIntent::Start);
-            let cmds = policy.set_session(FrontPhase::None, false, false);
+            let cmds = policy.update(FrontScreen::Launcher, false, &[]);
             assert!(
                 !cmds.is_empty(),
                 "restart with a source window stayed hidden after the snapshot"
@@ -407,19 +428,15 @@ fn t6f_f3_only_the_first_launcher_window_is_ours() {
 
 #[test]
 fn t6f_k2_window_appearing_while_opening_waits_for_resume() {
-    let mut policy = WindowPolicy::new();
-    let _ = policy.intent(WindowIntent::Start);
-    let _ = top(&mut policy, 1, L, false);
-    let _ = top(&mut policy, 1, L, true);
-    let _ = policy.set_session(FrontPhase::Opening, false, false);
-    // The game window appears before the session knows the game is running.
+    let mut policy = base_with_launcher();
+    let _ = policy.update(FrontScreen::Opening, false, &[]);
     let cmds = top(&mut policy, 2, "game", true);
     assert!(
         cmds.contains(&WindowCommand::Activate(1)),
         "launcher lost the front while opening: {cmds:?}"
     );
     let _ = top(&mut policy, 1, L, true);
-    let cmds = policy.set_session(FrontPhase::Running, false, false);
+    let cmds = policy.update(FrontScreen::Playing, false, &[]);
     assert!(
         cmds.is_empty(),
         "window that appeared before running was activated by itself: {cmds:?}"
@@ -436,51 +453,15 @@ fn t6f_k2_window_appearing_while_opening_waits_for_resume() {
 }
 
 #[test]
-fn t6f_k2_source_window_during_opening_stays_back_until_a_new_window_after_running() {
-    let mut policy = WindowPolicy::new();
-    let _ = policy.intent(WindowIntent::Start);
-    let _ = top(&mut policy, 1, L, false);
-    let _ = top(&mut policy, 1, L, true);
-    let _ = policy.set_session(FrontPhase::Opening, false, false);
-    // Steam's source window (or a splash) appears while opening.
-    let cmds = top(&mut policy, 2, "Steam", true);
-    assert!(cmds.contains(&WindowCommand::Activate(1)));
-    let _ = top(&mut policy, 1, L, true);
-    // When the game runs, that earlier window still does not take the front.
-    let cmds = policy.set_session(FrontPhase::Running, false, false);
-    assert!(
-        cmds.is_empty(),
-        "source window during opening took the front at Running: {cmds:?}"
-    );
-    assert!(policy.launcher_should_be_front());
-    // A new window that appears after running does take the front.
-    assert_eq!(
-        top(&mut policy, 3, "game", true),
-        vec![WindowCommand::Activate(3)]
-    );
-    let _ = top(&mut policy, 1, L, false);
-    assert!(!policy.launcher_should_be_front());
-}
-
-#[test]
 fn t6f_k2_pre_existing_source_window_still_never_comes_front_by_itself() {
-    let mut policy = WindowPolicy::new();
-    let _ = policy.intent(WindowIntent::Start);
-    let _ = top(&mut policy, 1, L, false);
-    let _ = top(&mut policy, 1, L, true);
-    // Source window already there before this launch.
+    let mut policy = base_with_launcher();
     let _ = top(&mut policy, 2, "Steam", false);
-    let _ = policy.set_session(FrontPhase::Opening, false, false);
-    // During opening it does not bury the launcher.
+    let _ = policy.update(FrontScreen::Opening, false, &[]);
     let cmds = top(&mut policy, 2, "Steam", true);
     assert!(cmds.contains(&WindowCommand::Activate(1)));
     let _ = top(&mut policy, 1, L, true);
-    // When running it still does not take over by itself.
-    assert!(policy
-        .set_session(FrontPhase::Running, false, false)
-        .is_empty());
+    assert!(policy.update(FrontScreen::Playing, false, &[]).is_empty());
     assert!(policy.launcher_should_be_front());
-    // Resuming always shows the newest window that is not the launcher's.
     let _ = policy.intent(WindowIntent::MenuOpened);
     assert_eq!(
         policy.intent(WindowIntent::ResumeGame),
@@ -490,31 +471,120 @@ fn t6f_k2_pre_existing_source_window_still_never_comes_front_by_itself() {
 
 #[test]
 fn t6f_k2_splash_then_main_window_and_source_window_during_opening() {
-    let mut policy = WindowPolicy::new();
-    let _ = policy.intent(WindowIntent::Start);
-    let _ = top(&mut policy, 1, L, false);
-    let _ = top(&mut policy, 1, L, true);
-    let _ = policy.set_session(FrontPhase::Opening, false, false);
-    // Splash (or source window) appears while opening: launcher keeps front.
+    let mut policy = base_with_launcher();
+    let _ = policy.update(FrontScreen::Opening, false, &[]);
     let cmds = top(&mut policy, 2, "splash", true);
     assert!(cmds.contains(&WindowCommand::Activate(1)));
     let _ = top(&mut policy, 1, L, true);
-    // Running does not activate the splash that appeared before running.
-    assert!(policy
-        .set_session(FrontPhase::Running, false, false)
-        .is_empty());
+    assert!(policy.update(FrontScreen::Playing, false, &[]).is_empty());
     let _ = top(&mut policy, 2, "splash", true);
-    // Main window appeared after running: it takes the front.
     assert_eq!(
         top(&mut policy, 3, "main", true),
         vec![WindowCommand::Activate(3)]
     );
     let _ = top(&mut policy, 1, L, false);
     assert_eq!(policy.view().last_game, Some(3));
-    // And resuming always shows the newest non-launcher window.
     let _ = policy.intent(WindowIntent::MenuOpened);
     assert_eq!(
         policy.intent(WindowIntent::ResumeGame),
         vec![WindowCommand::Activate(3)]
     );
+}
+
+#[test]
+fn f1_f2_error_menu_and_closing_always_keep_launcher_front() {
+    for screen in [
+        FrontScreen::Launcher,
+        FrontScreen::Menu,
+        FrontScreen::Closing,
+        FrontScreen::Error,
+    ] {
+        let mut policy = base_with_launcher();
+        let _ = policy.update(FrontScreen::Opening, false, &[]);
+        let _ = policy.update(FrontScreen::Playing, false, &[]);
+        let _ = top(&mut policy, 2, "game", true);
+        assert!(!policy.launcher_should_be_front());
+        let cmds = policy.update(screen, true, &[]);
+        assert!(
+            cmds.contains(&WindowCommand::Activate(1)),
+            "screen {screen:?} left the game in front: {cmds:?}"
+        );
+        assert!(policy.launcher_should_be_front(), "screen {screen:?}");
+    }
+}
+
+#[test]
+fn table_front_rule_over_all_screens_and_window_situations() {
+    #[derive(Clone, Copy, Debug)]
+    enum Situation {
+        NoWindow,
+        PreExisting,
+        Eligible,
+        Attention,
+        SourceRequested,
+        ChosenThenBack,
+    }
+    let situations = [
+        Situation::NoWindow,
+        Situation::PreExisting,
+        Situation::Eligible,
+        Situation::Attention,
+        Situation::SourceRequested,
+        Situation::ChosenThenBack,
+    ];
+    let screens = [
+        FrontScreen::Launcher,
+        FrontScreen::Opening,
+        FrontScreen::Playing,
+        FrontScreen::Menu,
+        FrontScreen::Closing,
+        FrontScreen::Error,
+    ];
+    for screen in screens {
+        for situation in situations {
+            let mut policy = base_with_launcher();
+            let has_window = !matches!(situation, Situation::NoWindow);
+            if has_window {
+                // A window already present before the game is known to run.
+                let _ = top(&mut policy, 2, "Steam", false);
+            }
+            let _ = policy.update(FrontScreen::Opening, false, &[]);
+            let mut attention = false;
+            match situation {
+                Situation::NoWindow => {}
+                Situation::PreExisting => {}
+                Situation::Eligible => {
+                    let _ = policy.update(FrontScreen::Playing, false, &[]);
+                    let _ = top(&mut policy, 3, "game", true);
+                    let _ = policy.update(screen, false, &[]);
+                }
+                Situation::Attention => {
+                    attention = true;
+                }
+                Situation::SourceRequested => {
+                    let _ = policy.intent(WindowIntent::ShowSource);
+                }
+                Situation::ChosenThenBack => {
+                    let _ = policy.update(FrontScreen::Playing, false, &[]);
+                    let _ = policy.intent(WindowIntent::ResumeGame);
+                    let _ = policy.intent(WindowIntent::LauncherFront);
+                }
+            }
+            if !matches!(situation, Situation::Eligible) {
+                let _ = policy.update(screen, attention, &[]);
+            }
+            let exception_a = matches!(screen, FrontScreen::Playing)
+                && matches!(situation, Situation::Eligible)
+                && has_window;
+            let exception_b = matches!(screen, FrontScreen::Opening | FrontScreen::Playing)
+                && has_window
+                && matches!(situation, Situation::Attention | Situation::SourceRequested);
+            let expect_launcher = !(exception_a || exception_b);
+            assert_eq!(
+                policy.launcher_should_be_front(),
+                expect_launcher,
+                "screen={screen:?} situation={situation:?}"
+            );
+        }
+    }
 }

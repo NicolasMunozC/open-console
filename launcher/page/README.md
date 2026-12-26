@@ -9,9 +9,14 @@ The page is deliberately self-contained: it has **no network, file or socket
 access**. While a profile opens the page offers no cancel button and ignores
 accept/back; `opening_game` offers «Volver a los juegos» (`cancel_opening()`)
 and «Ver qué está pasando» (`show_source()`) and shows that the game needs an
-answer when `game.attention` is true. The opening texts do not promise a time
-and never mention Steam; the missing-pad notice only asks to connect a
-controller (the product has no keyboard handling).
+answer when `game.attention` is true. `playing` with `game.waiting: true` is the
+waiting view for a game that already runs while its window has not appeared:
+it offers «Ver qué está pasando» (`show_source()`) when `game.source_window`
+says a source/game window exists (default focus there) and a visible «Abrir
+menú» (`open_menu()`), and A/B never close or cancel the running game; the pad
+chord opens the menu through the logic. The opening and waiting texts do not
+promise a time and never mention Steam; the missing-pad notice only asks to
+connect a controller (the product has no keyboard handling).
  It receives whole state snapshots and input events, draws them, and
 sends small actions back through one module (`src/bridge.js`). All logic — the
 slot socket, pad reading, windows and screen ownership — lives in the Rust
@@ -25,7 +30,7 @@ Requirements: Node `^22.12` (or `>=24`), `npm`, and Firefox for the layout check
 ```bash
 npm ci          # install the committed lockfile
 npm run dev     # Vite dev server with the fake bridge (development only)
-npm test        # Vitest: 51 tests (logic helpers, fake bridge, bridge, build, DOM flows)
+npm test        # Vitest: 61 tests (logic helpers, fake bridge, bridge, build, DOM flows)
 npm run build   # production build in dist/, relative paths, no fake bridge
 npm run check   # svelte-check (0 errors, 0 warnings)
 npm run layout  # Firefox layout check + screenshots at 1920x1080
@@ -34,7 +39,7 @@ npm run layout  # Firefox layout check + screenshots at 1920x1080
 `npm run layout` builds a test-mode bundle (with the fake bridge) into a
 temporary directory outside the repository, serves it locally under the
 production CSP, drives headless Firefox through WebDriver BiDi with its own
-temporary profile, checks 23 scenarios at 6 viewports (1920x1080, 1280x720,
+temporary profile, checks 25 scenarios at 6 viewports (1920x1080, 1280x720,
 3840x2160, 1920x1200, 1024x768, 2400x1080) and writes screenshots to
 `/tmp/oc-page-shots/`. It removes its build and profile scratch directories and
 stops Firefox when done.
@@ -65,7 +70,8 @@ Sent whole at start and on every change:
   games: [{ key, source, name, installed,
             description?, genres?, developer?,
             images: { cover?, wide?, logo? } }],
-  game?: { key, name, state: "opening" | "running" | "closing", attention?: true },
+  game?: { key, name, state: "opening" | "running" | "closing", attention?: true,
+            waiting?: true, source_window?: true },
   error?: { code, retry },
   pad: { connected }
 }
@@ -84,6 +90,11 @@ Sent whole at start and on every change:
   with `in_use` or `unavailable` cannot be picked; the page explains why.
 - `game.attention: true` shows the page text that the game needs an answer in
   the opening screen (never mentions any source; no time promise).
+- `game.waiting: true` is additive (interface version stays 1): on `playing`,
+  the launcher is in front without an eligible game window and the page shows
+  the waiting view. `game.source_window: true` says a non-launcher window
+  already exists that `show_source()` can bring to the front. Both are omitted
+  when false.
 - `locale`: anything starting with `es` selects Spanish; everything else uses
   English. Missing pieces fall back to English. Texts live in
   `src/i18n/es.js` and `src/i18n/en.js`.
@@ -107,7 +118,8 @@ the visible controls, with:
 | `games` | left/right move (clamp), prev/next move by 4, accept launches (`launch(key)`), back sends `leave_profile()` with no confirmation |
 | `opening_profile` | no action (the logic cannot cancel a pick in flight; the page offers no cancel) |
 | `opening_game` | left/right/up/down move focus between «Volver a los juegos» and «Ver qué está pasando»; accept sends `cancel_opening()` or `show_source()` for the focused button; back always sends `cancel_opening()` |
-| `playing` | no page action (the game is in front) |
+| `playing` (window in front) | no page action (the game is in front) |
+| `playing` (waiting view) | left/right/up/down move between «Ver qué está pasando» (when `source_window` is true) and «Abrir menú»; accept sends `show_source()` or `open_menu()`; back/B does nothing (never closes or cancels the running game) |
 | `menu` | up/down cycle the three items, accept chooses, back sends `resume_game()`; «Cerrar juego» opens a page confirmation → `close_game()`; «Cambiar perfil» opens a page confirmation → `leave_profile()` |
 | `closing_game`, `closing_profile`, `loading` | ignored |
 | `error` | left/right cycle the buttons, accept triggers `retry()` or `dismiss_error()`, back sends `dismiss_error()` |
@@ -126,8 +138,8 @@ menu to the game without closing it.
 ### Actions (page → logic)
 
 `pick_profile(id)`, `leave_profile()`, `launch(key)`, `cancel_opening()`,
-`show_source()`, `resume_game()`, `close_game()`, `retry()`, `dismiss_error()`. An action that
-does not fit the current screen is not sent.
+`show_source()`, `open_menu()`, `resume_game()`, `close_game()`, `retry()`,
+`dismiss_error()`. An action that does not fit the current screen is not sent.
 
 ### Page-owned state
 
@@ -207,7 +219,7 @@ scripts; inline `style` attributes are used only for CSS variables referencing
 - Debug query parameters (dev only) select a screen/state immediately for review:
   `?screen=<screen>`, `?locale=en|es`, `?code=<error code>`, `?retry=0`,
   `?empty=profiles|games`, `?hundred=1`, `?long=1`, `?broken=1`,
-  `?pad=off`, `?connection=reconnecting`. Normal development (`npm run dev`
+  `?pad=off`, `?connection=reconnecting`, `?waiting=1`, `?source=1`. Normal development (`npm run dev`
   without a query) starts at loading and runs the full flow.
 
 ## How to replace the page
@@ -259,8 +271,10 @@ launcher/page/
   shown as text. Transitions respect `prefers-reduced-motion`.
 - The error screen does not show a raw daemon detail line: only mapped readable
   text and recovery buttons (never raw codes/messages).
-- `playing` has no menu button: raising the menu is logic-owned state (pad
-  combination / screen `menu`); the page only shows the explanation and combo.
+- `playing` with the game window in front has no menu button: raising the menu
+  is logic-owned state (pad combination / screen `menu`); the waiting view
+  (launcher in front, no eligible window) has a visible «Abrir menú» option as
+  well as the pad combination.
 - The game information block is anchored above the bottom safe margin
   (`--safe-bottom`) so it never collides with the hints or the pad notice.
 - Sample data uses fictional profile names and generated programmatic art in
