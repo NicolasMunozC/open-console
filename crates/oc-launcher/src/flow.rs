@@ -69,6 +69,8 @@ pub enum FlowEvent {
     Action(Action),
     Input(InputEvent),
     PadConnected(bool),
+    /// Whether a game window that appeared after running can take the front.
+    GameWindow(bool),
 }
 
 fn operation_failure_code(failure: &ApiFailure, fallback: ErrorCode) -> ErrorCode {
@@ -161,6 +163,7 @@ pub struct Flow {
     pad_connected: bool,
     leave_after_game: bool,
     cancel_requested: bool,
+    game_window: bool,
     game_ref: Option<ActiveGame>,
     failed_candidate: Option<ActiveGame>,
     next_token: u64,
@@ -187,6 +190,7 @@ impl Flow {
             pad_connected: false,
             leave_after_game: false,
             cancel_requested: false,
+            game_window: false,
             game_ref: None,
             failed_candidate: None,
             next_token: 1,
@@ -226,6 +230,9 @@ impl Flow {
             FlowEvent::Input(input) => self.on_input(input, &mut emit),
             FlowEvent::PadConnected(connected) => {
                 self.pad_connected = connected;
+            }
+            FlowEvent::GameWindow(visible) => {
+                self.on_game_window(visible);
             }
         }
         emit
@@ -278,6 +285,7 @@ impl Flow {
 
         if fresh {
             // Fresh snapshot after start/reconnect: rebuild everything.
+            self.game_window = false;
             self.pending_op = None;
             self.cancel_requested = false;
             self.leave_after_game = false;
@@ -407,7 +415,11 @@ impl Flow {
             Screen::Playing | Screen::Menu => match self.session_game.clone() {
                 Some(g) => match g.state {
                     WireGamePhase::Opening => self.screen = Screen::OpeningGame,
-                    WireGamePhase::Running => {}
+                    WireGamePhase::Running => {
+                        if self.screen == Screen::Playing && !self.game_window {
+                            self.screen = Screen::OpeningGame;
+                        }
+                    }
                     WireGamePhase::Closing => self.screen = Screen::ClosingGame,
                 },
                 None => {
@@ -485,12 +497,41 @@ impl Flow {
     fn set_game_screen_from_phase(&mut self, phase: WireGamePhase, emit: &mut Vec<Effect>) {
         self.screen = match phase {
             WireGamePhase::Opening => Screen::OpeningGame,
-            WireGamePhase::Running => Screen::Playing,
+            WireGamePhase::Running if self.game_window => Screen::Playing,
+            WireGamePhase::Running => Screen::OpeningGame,
             WireGamePhase::Closing => Screen::ClosingGame,
         };
         if self.active_profile().is_some() {
             self.ensure_games_fetch(emit);
         }
+    }
+
+    fn on_game_window(&mut self, visible: bool) {
+        if self.game_window == visible {
+            return;
+        }
+        self.game_window = visible;
+        let running = self
+            .session_game
+            .as_ref()
+            .map(|g| g.state == WireGamePhase::Running)
+            .unwrap_or(false);
+        if !running {
+            return;
+        }
+        match self.screen {
+            Screen::OpeningGame if visible => self.screen = Screen::Playing,
+            Screen::Playing if !visible => self.screen = Screen::OpeningGame,
+            _ => {}
+        }
+    }
+
+    pub fn session_phase(&self) -> Option<WireGamePhase> {
+        self.session_game.as_ref().map(|g| g.state)
+    }
+
+    pub fn game_window_shown(&self) -> bool {
+        self.game_window
     }
 
     fn enter_games(&mut self, emit: &mut Vec<Effect>) {
@@ -512,6 +553,7 @@ impl Flow {
     }
 
     fn after_game_gone(&mut self, emit: &mut Vec<Effect>) {
+        self.game_window = false;
         if self.leave_after_game {
             self.leave_after_game = false;
             if self.active_profile().is_some() {
@@ -905,6 +947,7 @@ impl Flow {
             .map(|r| r.key.clone())
             .or_else(|| Some(make_game_key(source, id)));
         self.session_game = None;
+        self.game_window = false;
         self.pending_op = None;
         self.cancel_requested = false;
         self.failed_candidate = None;
@@ -1192,6 +1235,7 @@ impl Flow {
         self.failed_candidate = None;
         self.cancel_requested = false;
         self.leave_after_game = false;
+        self.game_window = false;
         self.game_ref = Some(ActiveGame {
             key: entry.key.clone(),
             source: entry.source.clone(),

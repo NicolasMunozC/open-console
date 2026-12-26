@@ -418,6 +418,7 @@ fn profile_released_or_taken_from_outside_reconciles() {
             fresh: false,
         },
     );
+    feed(&mut flow, FlowEvent::GameWindow(true));
     assert_eq!(flow.state().screen, Screen::Playing);
     let eff = feed(
         &mut flow,
@@ -512,6 +513,8 @@ fn launch_game_enters_opening_then_playing() {
         },
     );
     assert!(eff.is_empty());
+    assert_eq!(flow.state().screen, Screen::OpeningGame);
+    feed(&mut flow, FlowEvent::GameWindow(true));
     let s = flow.state();
     assert_eq!(s.screen, Screen::Playing);
     assert_eq!(s.game.as_ref().unwrap().state, GamePhase::Running);
@@ -642,6 +645,7 @@ fn game_ended_while_playing_returns_to_games_and_brings_launcher_front() {
             fresh: false,
         },
     );
+    feed(&mut flow, FlowEvent::GameWindow(true));
     assert_eq!(flow.state().screen, Screen::Playing);
     let eff = feed(
         &mut flow,
@@ -687,6 +691,7 @@ fn menu_toggles_over_running_game_and_resume_returns_focus() {
             fresh: false,
         },
     );
+    feed(&mut flow, FlowEvent::GameWindow(true));
     let eff = feed(&mut flow, FlowEvent::Input(InputEvent::Menu));
     assert_eq!(flow.state().screen, Screen::Menu);
     assert_eq!(
@@ -726,6 +731,7 @@ fn game_ended_while_menu_open_closes_menu() {
             fresh: false,
         },
     );
+    feed(&mut flow, FlowEvent::GameWindow(true));
     feed(&mut flow, FlowEvent::Input(InputEvent::Menu));
     assert_eq!(flow.state().screen, Screen::Menu);
     let eff = feed(
@@ -760,6 +766,7 @@ fn close_game_from_menu_waits_for_game_gone() {
             fresh: false,
         },
     );
+    feed(&mut flow, FlowEvent::GameWindow(true));
     feed(&mut flow, FlowEvent::Input(InputEvent::Menu));
     let eff = feed(&mut flow, FlowEvent::Action(Action::CloseGame));
     assert_eq!(flow.state().screen, Screen::ClosingGame);
@@ -818,6 +825,7 @@ fn close_game_failure_shows_error_and_retry_retries_close() {
             fresh: false,
         },
     );
+    feed(&mut flow, FlowEvent::GameWindow(true));
     feed(&mut flow, FlowEvent::Input(InputEvent::Menu));
     let eff = feed(&mut flow, FlowEvent::Action(Action::CloseGame));
     let close_token = find_api(&eff, |r| matches!(r, ApiRequest::CloseGame)).unwrap();
@@ -856,6 +864,7 @@ fn change_profile_from_menu_closes_game_then_releases_then_profiles() {
             fresh: false,
         },
     );
+    feed(&mut flow, FlowEvent::GameWindow(true));
     feed(&mut flow, FlowEvent::Input(InputEvent::Menu));
     let eff = feed(&mut flow, FlowEvent::Action(Action::LeaveProfile));
     assert_eq!(flow.state().screen, Screen::ClosingGame);
@@ -1044,6 +1053,10 @@ fn restart_at_any_point_derives_from_fresh_snapshot() {
                 fresh: true,
             },
         );
+        if phase == WireGamePhase::Running {
+            assert_eq!(flow.state().screen, Screen::OpeningGame);
+            feed(&mut flow, FlowEvent::GameWindow(true));
+        }
         let s = flow.state();
         assert_eq!(s.screen, screen);
         assert_eq!(s.game.as_ref().unwrap().state, state);
@@ -1111,6 +1124,7 @@ fn ocd_gone_and_back_rebuilds_and_never_stays_stuck_waiting() {
             fresh: true,
         },
     );
+    feed(&mut flow, FlowEvent::GameWindow(true));
     let s = flow.state();
     assert_eq!(s.connection, ConnectionState::Ok);
     assert_eq!(s.screen, Screen::Playing);
@@ -1462,7 +1476,7 @@ fn check_invariants(
         if let Some(g) = &latest.session.game {
             let expected = match g.state {
                 WireGamePhase::Opening => Screen::OpeningGame,
-                WireGamePhase::Running => Screen::Playing,
+                WireGamePhase::Running => Screen::OpeningGame,
                 WireGamePhase::Closing => Screen::ClosingGame,
             };
             assert_eq!(state.screen, expected, "fresh snapshot screen mismatch");
@@ -1835,4 +1849,79 @@ fn t6f_f2_menu_chord_brings_launcher_back_on_every_screen() {
             "menu chord did nothing on screen {before:?}"
         );
     }
+}
+
+#[test]
+fn t6f_l89_running_without_a_window_keeps_the_opening_screen_and_ways_out() {
+    let mut flow = start_on_games();
+    let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(1) }));
+    let token = find_api(&eff, |r| matches!(r, ApiRequest::LaunchGame { .. })).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token,
+            result: api_ok(),
+        },
+    );
+    feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_game("steam", "1", WireGamePhase::Opening),
+            fresh: false,
+        },
+    );
+    feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_game("steam", "1", WireGamePhase::Running),
+            fresh: false,
+        },
+    );
+    let s = flow.state();
+    assert_eq!(
+        s.screen,
+        Screen::OpeningGame,
+        "running without a window must not show playing"
+    );
+    assert_eq!(s.game.as_ref().unwrap().state, GamePhase::Opening);
+    // Ways out remain available: view the source and cancel/close the game.
+    let eff = feed(&mut flow, FlowEvent::Action(Action::ShowSource));
+    assert_eq!(window_effects(&eff), vec![WindowIntent::ShowSource]);
+    let eff = feed(&mut flow, FlowEvent::Action(Action::CancelOpening));
+    assert!(find_api(&eff, |r| matches!(r, ApiRequest::CloseGame)).is_some());
+    assert_eq!(flow.state().screen, Screen::ClosingGame);
+
+    // A window after running shows playing; if it closes, opening returns.
+    let mut flow = start_on_games();
+    let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(1) }));
+    let token = find_api(&eff, |r| matches!(r, ApiRequest::LaunchGame { .. })).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token,
+            result: api_ok(),
+        },
+    );
+    feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_game("steam", "1", WireGamePhase::Opening),
+            fresh: false,
+        },
+    );
+    feed(&mut flow, FlowEvent::GameWindow(true));
+    feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_game("steam", "1", WireGamePhase::Running),
+            fresh: false,
+        },
+    );
+    assert_eq!(flow.state().screen, Screen::Playing);
+    feed(&mut flow, FlowEvent::GameWindow(false));
+    assert_eq!(flow.state().screen, Screen::OpeningGame);
+    assert_eq!(
+        flow.state().game.as_ref().unwrap().state,
+        GamePhase::Opening
+    );
 }

@@ -888,3 +888,51 @@ fn initial_state_is_read_when_pad_opens_and_after_grab_changes() {
     let _ = press(&mut hub, &fake, 30, BTN_B, 0);
     assert_eq!(press(&mut hub, &fake, 40, BTN_B, 1), vec![InputEvent::Back]);
 }
+
+#[test]
+fn input_is_withheld_while_waiting_for_the_grab_except_the_chord() {
+    let (mut hub, fake) = hub_with_pad();
+    hub.set_front(false);
+    let _ = hub.poll(0);
+    // A stuck third button keeps the launcher waiting to grab the pad.
+    let _ = press(&mut hub, &fake, 0, 0x133, 1);
+    hub.set_front(true);
+    let _ = hub.poll(10);
+    assert!(fake.grabbed().is_empty());
+    // A fresh A press while waiting must not act in the launcher.
+    assert!(press(&mut hub, &fake, 20, BTN_A, 1).is_empty());
+    let _ = press(&mut hub, &fake, 30, BTN_A, 0);
+    // SELECT+START still works while waiting.
+    assert!(press(&mut hub, &fake, 40, BTN_SELECT, 1).is_empty());
+    assert_eq!(
+        press(&mut hub, &fake, 40, BTN_START, 1),
+        vec![InputEvent::Menu]
+    );
+    let _ = press(&mut hub, &fake, 50, BTN_START, 0);
+    let _ = press(&mut hub, &fake, 50, BTN_SELECT, 0);
+    // After the 1 s forced hand-over the pad is grabbed and A works again.
+    let _ = hub.poll(1000);
+    assert_eq!(fake.grabbed(), HashSet::from([PathBuf::from(PAD)]));
+    assert_eq!(
+        press(&mut hub, &fake, 1100, BTN_A, 1),
+        vec![InputEvent::Accept]
+    );
+
+    // If the grab fails for good, input still works after the timeout.
+    let (mut hub, fake) = hub_with_pad();
+    fake.set_grab_fail(true);
+    hub.set_front(false);
+    let _ = hub.poll(0);
+    let _ = press(&mut hub, &fake, 0, 0x133, 1);
+    hub.set_front(true);
+    let _ = hub.poll(10);
+    assert!(fake.grabbed().is_empty());
+    assert!(press(&mut hub, &fake, 20, BTN_A, 1).is_empty());
+    let _ = press(&mut hub, &fake, 30, BTN_A, 0);
+    let _ = hub.poll(1000);
+    assert!(fake.grabbed().is_empty());
+    assert_eq!(
+        press(&mut hub, &fake, 1100, BTN_A, 1),
+        vec![InputEvent::Accept]
+    );
+}

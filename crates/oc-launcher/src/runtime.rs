@@ -9,7 +9,7 @@ use crate::pad::{GrabError, OpenError, PadBackend, PadHub, PadHubEvent, ReadErro
 use crate::state::*;
 use crate::wayland::{spawn_wayland, WaylandHandle};
 use crate::windows::{FrontPhase, WindowCommand, WindowEvent, WindowIntent, WindowPolicy};
-use crate::wire::{ApiFailure, ServerEvent, WireGameDetail, DEFAULT_SOCKET_PATH};
+use crate::wire::{ApiFailure, ServerEvent, WireGameDetail, WireGamePhase, DEFAULT_SOCKET_PATH};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -369,6 +369,9 @@ impl Actor {
         let effects = self.flow.handle(event);
         self.process_effects(effects);
         self.sync_window_session();
+        if self.sync_flow_game_window() {
+            self.sync_window_session();
+        }
         self.publish();
     }
 
@@ -434,7 +437,26 @@ impl Actor {
             commands.extend(self.policy.intent(WindowIntent::Start));
         }
         self.apply_window_commands(commands);
-        self.update_pad_flags();
+        if self.sync_flow_game_window() {
+            self.sync_window_session();
+            self.publish();
+        } else {
+            self.update_pad_flags();
+        }
+    }
+
+    fn sync_flow_game_window(&mut self) -> bool {
+        let visible = if self.window_enabled {
+            self.policy.game_window_visible()
+        } else {
+            self.flow.session_phase() == Some(WireGamePhase::Running)
+        };
+        if self.flow.game_window_shown() == visible {
+            return false;
+        }
+        let effects = self.flow.handle(FlowEvent::GameWindow(visible));
+        self.process_effects(effects);
+        true
     }
 
     fn sync_window_session(&mut self) {
@@ -445,11 +467,11 @@ impl Actor {
         if state.screen == Screen::Loading {
             return;
         }
-        let phase = match state.screen {
-            Screen::OpeningGame => FrontPhase::Opening,
-            Screen::Playing | Screen::Menu => FrontPhase::Running,
-            Screen::ClosingGame => FrontPhase::Closing,
-            _ => FrontPhase::None,
+        let phase = match self.flow.session_phase() {
+            Some(WireGamePhase::Opening) => FrontPhase::Opening,
+            Some(WireGamePhase::Running) => FrontPhase::Running,
+            Some(WireGamePhase::Closing) => FrontPhase::Closing,
+            None => FrontPhase::None,
         };
         let attention = state
             .game

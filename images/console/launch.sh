@@ -310,6 +310,16 @@ run_request_process() { # appid
     return 0
 }
 
+watch_boot() { # pid start: record the prepared source's boot when it happens
+    local pid=${1:-} pstart=${2:-}
+    [ -n "$pid" ] && [ -n "$pstart" ] || exit 2
+    while alive_identity "$pid" "$pstart"; do
+        if scan_boot_up; then exit 0; fi
+        sleep 0.05
+    done
+    exit 0
+}
+
 pending_matches() { # appid: the pending record still exists for this game
     [ -f "$PENDING_FILE" ] && [ ! -L "$PENDING_FILE" ] || return 1
     local pg rest
@@ -360,12 +370,11 @@ watch_mode() { # appid pid start logfile offset identity [cold|prepared]
             elif [ "$resent" = 0 ] && [ $((now - up_seen)) -ge "$UP_RESEND_GRACE" ]; then
                 # Like the cold path, resend once after the grace if no
                 # confirmation arrived; never after a cancel removed pending.
-                if pending_matches "$appid"; then
-                    resent=1
-                    safe_log "$LOGDIR/steam.log"
-                    timeout --kill-after=1 5 steam "steam://rungameid/$appid" \
-                        >>"$LOGDIR/steam.log" 2>&1 </dev/null || true
-                fi
+                if ! pending_matches "$appid"; then exit 0; fi
+                resent=1
+                safe_log "$LOGDIR/steam.log"
+                timeout --kill-after=1 5 steam "steam://rungameid/$appid" \
+                    >>"$LOGDIR/steam.log" 2>&1 </dev/null || true
                 continue
             fi
         fi
@@ -420,6 +429,11 @@ prepare_steam() {
         break
     done
     [ "$ok" = 1 ] || die "Steam exited before it could prepare"
+    # Record the prepared source's boot as it happens, not only at launch,
+    # so log rotation or truncation before the first launch is harmless.
+    safe_log "$LOGDIR/steam-watch.log"
+    setsid "$SELF" --watch-boot "$pid" "$start" \
+        >>"$LOGDIR/steam-watch.log" 2>&1 </dev/null &
     printf 'Steam is preparing\n'
 }
 
@@ -429,6 +443,11 @@ case "$source" in
         if [ "$prepare_mode" != 1 ]; then
             [[ "$game" =~ ^[0-9]+$ ]] || die "invalid Steam appid '$game'"
         fi
+        ;;
+    --watch-boot)
+        shift
+        watch_boot "$@"
+        exit $?
         ;;
     --watch)
         shift

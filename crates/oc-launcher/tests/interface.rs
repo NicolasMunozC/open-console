@@ -182,6 +182,8 @@ fn state_json_matches_l74_fields_and_omits_absent_optionals() {
         },
         fresh: false,
     });
+    assert_eq!(flow.state().screen, Screen::OpeningGame);
+    flow.handle(FlowEvent::GameWindow(true));
     let value = serde_json::to_value(flow.state()).unwrap();
     assert_no_nulls(&value);
     assert_eq!(value["screen"], "playing");

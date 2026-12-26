@@ -154,19 +154,19 @@ fn opening_keeps_launcher_front_until_a_window_after_running_appears() {
     let _ = top(&mut policy, 1, L, true);
     let _ = top(&mut policy, 2, "Steam", false);
     assert!(policy.launcher_should_be_front());
-    // The game is running: the window that appeared since the launch was
-    // requested is shown now (K2), even though it arrived while opening.
-    assert_eq!(
-        policy.set_session(FrontPhase::Running, false, false),
-        vec![WindowCommand::Activate(2)]
-    );
-    let _ = top(&mut policy, 1, L, false);
+    // The game is running: a window that appeared before running still does
+    // not take the front by itself (L89); only resuming or a new window does.
+    assert!(policy
+        .set_session(FrontPhase::Running, false, false)
+        .is_empty());
+    assert!(policy.launcher_should_be_front());
     // A newer window that comes after the game is running makes way.
     assert_eq!(
         top(&mut policy, 3, "anything", true),
         vec![WindowCommand::Activate(3)]
     );
     let _ = top(&mut policy, 2, "Steam", false);
+    let _ = top(&mut policy, 1, L, false);
     let _ = top(&mut policy, 1, L, false);
     assert!(!policy.launcher_should_be_front());
     assert_eq!(policy.view().last_game, Some(3));
@@ -406,7 +406,7 @@ fn t6f_f3_only_the_first_launcher_window_is_ours() {
 }
 
 #[test]
-fn t6f_k2_window_appearing_while_opening_is_shown_when_running_and_resume_shows_it() {
+fn t6f_k2_window_appearing_while_opening_waits_for_resume() {
     let mut policy = WindowPolicy::new();
     let _ = policy.intent(WindowIntent::Start);
     let _ = top(&mut policy, 1, L, false);
@@ -420,11 +420,11 @@ fn t6f_k2_window_appearing_while_opening_is_shown_when_running_and_resume_shows_
     );
     let _ = top(&mut policy, 1, L, true);
     let cmds = policy.set_session(FrontPhase::Running, false, false);
-    assert_eq!(
-        cmds,
-        vec![WindowCommand::Activate(2)],
-        "window that appeared since launch was never shown"
+    assert!(
+        cmds.is_empty(),
+        "window that appeared before running was activated by itself: {cmds:?}"
     );
+    assert!(policy.launcher_should_be_front());
     assert_eq!(
         policy.intent(WindowIntent::MenuOpened),
         vec![WindowCommand::Activate(1)]
@@ -433,6 +433,33 @@ fn t6f_k2_window_appearing_while_opening_is_shown_when_running_and_resume_shows_
         policy.intent(WindowIntent::ResumeGame),
         vec![WindowCommand::Activate(2)]
     );
+}
+
+#[test]
+fn t6f_k2_source_window_during_opening_stays_back_until_a_new_window_after_running() {
+    let mut policy = WindowPolicy::new();
+    let _ = policy.intent(WindowIntent::Start);
+    let _ = top(&mut policy, 1, L, false);
+    let _ = top(&mut policy, 1, L, true);
+    let _ = policy.set_session(FrontPhase::Opening, false, false);
+    // Steam's source window (or a splash) appears while opening.
+    let cmds = top(&mut policy, 2, "Steam", true);
+    assert!(cmds.contains(&WindowCommand::Activate(1)));
+    let _ = top(&mut policy, 1, L, true);
+    // When the game runs, that earlier window still does not take the front.
+    let cmds = policy.set_session(FrontPhase::Running, false, false);
+    assert!(
+        cmds.is_empty(),
+        "source window during opening took the front at Running: {cmds:?}"
+    );
+    assert!(policy.launcher_should_be_front());
+    // A new window that appears after running does take the front.
+    assert_eq!(
+        top(&mut policy, 3, "game", true),
+        vec![WindowCommand::Activate(3)]
+    );
+    let _ = top(&mut policy, 1, L, false);
+    assert!(!policy.launcher_should_be_front());
 }
 
 #[test]
@@ -472,11 +499,10 @@ fn t6f_k2_splash_then_main_window_and_source_window_during_opening() {
     let cmds = top(&mut policy, 2, "splash", true);
     assert!(cmds.contains(&WindowCommand::Activate(1)));
     let _ = top(&mut policy, 1, L, true);
-    // Running shows the window that appeared since the launch was requested.
-    assert_eq!(
-        policy.set_session(FrontPhase::Running, false, false),
-        vec![WindowCommand::Activate(2)]
-    );
+    // Running does not activate the splash that appeared before running.
+    assert!(policy
+        .set_session(FrontPhase::Running, false, false)
+        .is_empty());
     let _ = top(&mut policy, 2, "splash", true);
     // Main window appeared after running: it takes the front.
     assert_eq!(

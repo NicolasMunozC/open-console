@@ -179,6 +179,7 @@ struct DevicePolicy {
     keys: HashSet<u16>,
     held_keys: HashSet<u16>,
     suppressed_keys: HashSet<u16>,
+    withheld: bool,
     select: bool,
     start: bool,
     hat_x: i32,
@@ -383,6 +384,12 @@ impl PadMapper {
         }
     }
 
+    fn set_device_withheld(&mut self, id: u64, withheld: bool) {
+        if let Some(device) = self.devices.get_mut(&id) {
+            device.withheld = withheld;
+        }
+    }
+
     fn set_front(&mut self, front: bool) {
         if self.front == front {
             return;
@@ -486,7 +493,7 @@ impl PadMapper {
                     }
                     BTN_TL if front => {
                         if let Some(d) = self.devices.get_mut(&device_id) {
-                            if !d.suppressed_keys.contains(&code) {
+                            if !d.withheld && !d.suppressed_keys.contains(&code) {
                                 d.prev_held = true;
                                 d.prev_next_repeat = now.saturating_add(REPEAT_DELAY_MS);
                                 out.push(InputEvent::Prev);
@@ -495,7 +502,7 @@ impl PadMapper {
                     }
                     BTN_TR if front => {
                         if let Some(d) = self.devices.get_mut(&device_id) {
-                            if !d.suppressed_keys.contains(&code) {
+                            if !d.withheld && !d.suppressed_keys.contains(&code) {
                                 d.next_held = true;
                                 d.next_next_repeat = now.saturating_add(REPEAT_DELAY_MS);
                                 out.push(InputEvent::Next);
@@ -504,14 +511,14 @@ impl PadMapper {
                     }
                     BTN_SOUTH if front => {
                         if let Some(d) = self.devices.get_mut(&device_id) {
-                            if !d.suppressed_keys.contains(&code) {
+                            if !d.withheld && !d.suppressed_keys.contains(&code) {
                                 out.push(InputEvent::Accept);
                             }
                         }
                     }
                     BTN_EAST if front => {
                         if let Some(d) = self.devices.get_mut(&device_id) {
-                            if !d.suppressed_keys.contains(&code) {
+                            if !d.withheld && !d.suppressed_keys.contains(&code) {
                                 out.push(InputEvent::Back);
                             }
                         }
@@ -601,8 +608,12 @@ impl PadMapper {
                 device.dir_next_repeat = 0;
             }
             Some(dir) => {
-                device.dir_next_repeat = now.saturating_add(REPEAT_DELAY_MS);
-                if self.front && !device.suppressed_dir {
+                if device.withheld {
+                    device.dir_next_repeat = 0;
+                } else {
+                    device.dir_next_repeat = now.saturating_add(REPEAT_DELAY_MS);
+                }
+                if self.front && !device.suppressed_dir && !device.withheld {
                     let _ = previous;
                     out.push(dir.to_input());
                 }
@@ -615,6 +626,9 @@ impl PadMapper {
             return;
         }
         for device in self.devices.values_mut() {
+            if device.withheld {
+                continue;
+            }
             if let Some(dir) = device.active_dir {
                 if !device.suppressed_dir
                     && device.dir_next_repeat != 0
@@ -650,6 +664,7 @@ struct HubDevice {
     grabbed: bool,
     grab_waiting: bool,
     grab_wait_since: Option<u64>,
+    handover_done: bool,
 }
 
 pub struct PadHub<B: PadBackend> {
@@ -697,43 +712,39 @@ impl<B: PadBackend> PadHub<B> {
         let front = self.front;
         let paths: Vec<PathBuf> = self.devices.keys().cloned().collect();
         for path in paths {
-            let (id, grabbed, neutral, waiting, since) = match self.devices.get(&path) {
+            let (id, grabbed, neutral, waiting, since, done) = match self.devices.get(&path) {
                 Some(d) => (
                     d.id,
                     d.grabbed,
                     self.mapper.device_neutral(d.id),
                     d.grab_waiting,
                     d.grab_wait_since,
+                    d.handover_done,
                 ),
                 None => continue,
             };
             let desired = front;
             if grabbed == desired {
-                if waiting || since.is_some() {
+                if waiting || since.is_some() || done {
                     if let Some(d) = self.devices.get_mut(&path) {
                         d.grab_waiting = false;
                         d.grab_wait_since = None;
+                        d.handover_done = false;
                     }
                 }
                 continue;
             }
             let mut new_waiting = waiting;
             let mut new_since = since;
-            let mut attempt = neutral;
-            if !neutral {
-                if !waiting || new_since.is_none() {
-                    new_waiting = true;
-                    new_since = Some(now.unwrap_or(self.last_now));
-                }
-                if let (Some(n), Some(t)) = (now, new_since) {
-                    if n.saturating_sub(t) >= HANDOVER_TIMEOUT_MS {
-                        attempt = true;
-                    }
-                }
-            } else {
-                new_waiting = false;
-                new_since = None;
+            if !new_waiting || new_since.is_none() {
+                new_waiting = true;
+                new_since = Some(now.unwrap_or(self.last_now));
             }
+            let timeout_reached = match (now, new_since) {
+                (Some(n), Some(t)) => n.saturating_sub(t) >= HANDOVER_TIMEOUT_MS,
+                _ => false,
+            };
+            let attempt = neutral || timeout_reached;
             if attempt {
                 match self.backend.set_grab(&path, desired) {
                     Ok(()) => {
@@ -741,6 +752,7 @@ impl<B: PadBackend> PadHub<B> {
                             d.grabbed = desired;
                             d.grab_waiting = false;
                             d.grab_wait_since = None;
+                            d.handover_done = false;
                         }
                         // Re-read the kernel state after every grab change so a
                         // button held across the hand-off is known and
@@ -753,6 +765,11 @@ impl<B: PadBackend> PadHub<B> {
                         if let Some(d) = self.devices.get_mut(&path) {
                             d.grab_waiting = new_waiting;
                             d.grab_wait_since = new_since;
+                            if timeout_reached {
+                                // After the bounded forced hand-over, input
+                                // still works even if the grab keeps failing.
+                                d.handover_done = true;
+                            }
                         }
                     }
                 }
@@ -806,6 +823,7 @@ impl<B: PadBackend> PadHub<B> {
                             grabbed: false,
                             grab_waiting: false,
                             grab_wait_since: None,
+                            handover_done: false,
                         },
                     );
                 }
@@ -818,9 +836,14 @@ impl<B: PadBackend> PadHub<B> {
         self.update_grabs(Some(now_ms));
         let paths: Vec<PathBuf> = self.devices.keys().cloned().collect();
         for path in paths {
-            let Some(id) = self.devices.get(&path).map(|d| d.id) else {
+            let Some((id, withheld)) = self
+                .devices
+                .get(&path)
+                .map(|d| (d.id, self.front && !d.grabbed && !d.handover_done))
+            else {
                 continue;
             };
+            self.mapper.set_device_withheld(id, withheld);
             let mut gone = false;
             for _ in 0..64 {
                 match self.backend.read(&path) {

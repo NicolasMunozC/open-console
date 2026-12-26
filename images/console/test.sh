@@ -2989,7 +2989,9 @@ assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/841' "$HOME_A/.local/s
 run_ok "$C4" oc-profile stop --timeout 5
 pass "T6f K3: prepared Steam drops URL, resends once like cold, never opens twice or after cancel"
 
-# K4: once the boot has been seen it does not depend on the log any more.
+# K4: the prepared source's boot is recorded when it happens, so log
+# rotation or truncation before the first launch does not requeue it.
+run_ok "$C4" oc-profile stop --timeout 10
 run_ok "$C4" oc-profile pick a
 write_game_cmd <<'GCMD'
 #!/bin/bash
@@ -3005,23 +3007,45 @@ for _ in $(seq 1 100); do
 done
 grep -q 'ExecCommandLine:.*-gamepadui' "$HOME_A/.local/share/Steam/logs/console_log.txt" \
     || fail "K4 prepared Steam never logged its boot"
-run_ok "$C4" oc-profile launch steam 842
-wait_game_state "$C4" steam 842 running 60
-run_ok "$C4" oc-profile close-game --timeout 2
-wait_game_absent "$C4" 60
+sleep 0.8
 mv "$HOME_A/.local/share/Steam/logs/console_log.txt" "$HOME_A/.local/share/Steam/logs/console_log.previous.txt"
 rm -f "$HOME_A/.local/share/Steam/logs/console_log.txt"
+t0=$(date +%s)
+run_ok "$C4" oc-profile launch steam 842
+wait_game_state "$C4" steam 842 running 120
+t1=$(date +%s)
+[ $((t1 - t0)) -le 12 ] || fail "K4 launch after log rotation before first launch stayed queued for ${t0}-${t1}s"
+assert_eq "$(grep -c '^invoke steam://rungameid/842$' "$HOME_A/fake-steam.log")" "1" "K4 rotated-before-launch did not send one URL"
+assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/842' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "K4 rotated-before-launch delivered wrong count"
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+
+# Truncation before the first launch is followed the same way.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+: > "$HOME_A/fake-steam.log"
+rm -rf "$HOME_A/.local/share/Steam/logs"
+rm -f "$HOME_A"/.oc-test-boot-delay
+run_ok "$C4" oc-profile prepare steam
+for _ in $(seq 1 100); do
+    grep -q 'ExecCommandLine:.*-gamepadui' "$HOME_A/.local/share/Steam/logs/console_log.txt" 2>/dev/null && break
+    sleep 0.05
+done
+grep -q 'ExecCommandLine:.*-gamepadui' "$HOME_A/.local/share/Steam/logs/console_log.txt" \
+    || fail "K4 prepared Steam never logged its boot before truncation"
+sleep 0.8
+: > "$HOME_A/.local/share/Steam/logs/console_log.txt"
 t0=$(date +%s)
 run_ok "$C4" oc-profile launch steam 843
 wait_game_state "$C4" steam 843 running 120
 t1=$(date +%s)
-[ $((t1 - t0)) -le 12 ] || fail "K4 launch after log rotation stayed queued for ${t0}-${t1}s"
-assert_eq "$(grep -c '^invoke steam://rungameid/843$' "$HOME_A/fake-steam.log")" "1" "K4 rotated log launch did not send one URL"
-assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/843' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "K4 rotated log launch delivered wrong count"
+[ $((t1 - t0)) -le 12 ] || fail "K4 launch after log truncation before first launch stayed queued for ${t0}-${t1}s"
+assert_eq "$(grep -c '^invoke steam://rungameid/843$' "$HOME_A/fake-steam.log")" "1" "K4 truncated-before-launch did not send one URL"
+assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/843' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "K4 truncated-before-launch delivered wrong count"
 run_ok "$C4" oc-profile close-game --timeout 2
 wait_game_absent "$C4" 60
 run_ok "$C4" oc-profile stop --timeout 10
-pass "T6f K4: boot-seen fact survives console_log rotation"
+pass "T6f K4: prepared boot is recorded when it happens and survives rotation/truncation before first launch"
 
 # Waiting step raises attention (reported to ocd) and answer clears it.
 run_ok "$C4" oc-profile pick a
@@ -3228,6 +3252,17 @@ api_set() { # key json-value
     local out
     out=$(api_ctl "$E2E_CTL" "{\"cmd\":\"set\",\"key\":\"$1\",\"value\":$2}")
     assert_grep "$out" '"ok": true' "fake API set $1 failed: $out"
+}
+wait_api_game_running() { # control-socket [ticks]
+    local ctl=$1 ticks=${2:-100} i out
+    for i in $(seq 1 "$ticks"); do
+        out=$(api_ctl "$ctl" '{"cmd":"snapshot"}')
+        if printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); g=(d.get("snapshot",{}).get("session",{}) or {}).get("game") or {}; sys.exit(0 if g.get("state")=="running" else 1)' 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    fail "fake API game did not become running: $out"
 }
 pad_reset() { # container path
     podman exec -u0 "$1" sh -c "mkdir -p /dev/input; rm -f '$2'; : > '$2'; chmod 0666 '$2'"
@@ -3464,8 +3499,14 @@ pass "T6d opening screen at both sizes; cancelling an opening game uses cancel_o
 # Launch a game; its window comes to the front; the launcher ignores input
 # while the game is in front; SELECT+START raises the menu.
 pad_key "$E2E_C" /dev/input/event90 304
-wait_state 'screen=playing connection=ok profile=a game=running' 100
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 100
+wait_api_game_running "$E2E_CTL"
+sleep 0.3
+# Running without a window still shows the opening screen (not "playing").
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 20
+wait_focus true 40
 spawn_testwin "$E2E_C" a "Sendero de Faroles" steam_app_100 game-main
+wait_state 'screen=playing connection=ok profile=a game=running' 80
 wait_focus false 50
 assert_grep "$(cat "$E2E_PROFILES/a/home/game-main.log")" 'event=shown title=Sendero de Faroles app_id=steam_app_100' "game window did not show"
 IN_BEFORE=$(grep -c 'input:' "$E2E_LOG" || true)
@@ -3538,8 +3579,11 @@ pass "T6d closing the game from the menu returns to games over leftover windows"
 # Game ends normally; game crashes; both return focus to the launcher.
 pad_hat "$E2E_C" /dev/input/event90 16 1
 pad_key "$E2E_C" /dev/input/event90 304
-wait_state 'screen=playing connection=ok profile=a game=running' 100
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 100
+wait_api_game_running "$E2E_CTL"
+sleep 0.3
 spawn_testwin "$E2E_C" a "Islas de Papel" steam_app_200 game-end
+wait_state 'screen=playing connection=ok profile=a game=running' 80
 wait_focus false 50
 kill_testwin "$E2E_C" TERM
 sleep 0.4
@@ -3551,8 +3595,11 @@ pass "T6d normal game end returns launcher to the front and games screen"
 
 pad_hat "$E2E_C" /dev/input/event90 16 1
 pad_key "$E2E_C" /dev/input/event90 304
-wait_state 'screen=playing connection=ok profile=a game=running' 100
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 100
+wait_api_game_running "$E2E_CTL"
+sleep 0.3
 spawn_testwin "$E2E_C" a "Carrera Nocturna" steam_app_300 game-crash
+wait_state 'screen=playing connection=ok profile=a game=running' 80
 wait_focus false 50
 kill_testwin "$E2E_C" KILL
 api_ctl "$E2E_CTL" '{"cmd":"end_game","reason":"exited"}' >/dev/null
@@ -3621,10 +3668,12 @@ wait_log_count "$E2E_LOG" 'window: show fullscreen' $((SHOW + 1)) 40
 pass "T6d launcher killed while a game opens restarts on opening_game"
 
 # Game running with its window in front: kill launcher -> restart hidden,
-# game unaffected.
+# game unaffected. Running without a window keeps the opening screen until
+# the new window appears.
 api_ctl "$E2E_CTL" '{"cmd":"game_state","state":"running"}' >/dev/null
-wait_state 'screen=playing connection=ok profile=a game=running' 80
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 80
 spawn_testwin "$E2E_C" a "Sendero de Faroles" steam_app_100 game-main2
+wait_state 'screen=playing connection=ok profile=a game=running' 80
 wait_focus false 50
 GAME_BEFORE=$(cat "$E2E_PROFILES/a/home/game-main2.log")
 OLD=$(launcher_pid "$E2E_C")
@@ -3778,12 +3827,24 @@ wait_focus true 40
 pass "T6f Ver qué está pasando shows the source and SELECT+START brings the launcher back"
 
 # Game becomes running while the old source window is still open: the
-# launcher keeps the front until a window appears AFTER running.
+# launcher keeps the front with the opening screen, its ways out, and no
+# "playing" state until a window appears AFTER running.
 api_ctl "$E2E_CTL" '{"cmd":"game_state","state":"running"}' >/dev/null
-wait_state 'screen=playing connection=ok profile=a game=running' 60
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 60
 sleep 0.5
+assert_not_grep "$(last_state)" 'screen=playing' "launcher said playing while in front without a window"
 wait_focus true 40
+# Ways out still work while the game runs without a window (the opening
+# screen kept its focus on Ver qué está pasando).
+SHOW_BEFORE=$(grep -c 'page: action ShowSource' "$E2E_LOG" || true)
+pad_key "$E2E_C" /dev/input/event90 304
+wait_log_count "$E2E_LOG" 'page: action ShowSource' $((SHOW_BEFORE + 1)) 40
+wait_focus false 40
+pad_chord "$E2E_C" /dev/input/event90
+wait_focus true 40
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 20
 spawn_testwin "$E2E_C" a "Juego" steam_app_100 t6f-game-win
+wait_state 'screen=playing connection=ok profile=a game=running' 80
 wait_focus false 50
 assert_eq "$(last_state | grep -o 'screen=playing')" "screen=playing" "launcher left playing when the game window appeared"
 pass "T6f game window appearing after running takes the front and the launcher gives way"
