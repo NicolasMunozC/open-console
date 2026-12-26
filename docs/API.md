@@ -11,7 +11,7 @@ Contract for phase 1 (`ocd serve`, T5e2). The daemon speaks HTTP/1.1 with JSON o
 
 - `XDG_RUNTIME_DIR` must be an existing directory owned by the current user with mode `0700` (not accessible by group or others); otherwise the daemon and CLI refuse it. The runtime directory `$XDG_RUNTIME_DIR/open-console` and per-console directories are mode `0700`; socket files are mode `0600`.
 - At a socket path, only an existing socket owned by the current user that is dead (`ECONNREFUSED`) is replaced. A regular file, symlink, directory, foreign socket or live socket is an error and is left untouched.
-- The host directory `$XDG_RUNTIME_DIR/open-console/consoles/<n>/` is created before console `n` starts and mounted read-only at `/run/oc-api` inside that console only (container contract version `2`).
+- The host directory `$XDG_RUNTIME_DIR/open-console/consoles/<n>/` is created before console `n` starts and mounted read-only at `/run/oc-api` inside that console only (container contract version `3`).
 - A slot's identity is the socket it connected to, never a request field. Admin routes do not exist on a slot socket and return `404`.
 - Only the console's session sees `/run/oc-api`; profile processes never do.
 - Firewall rules are not part of this API: the daemon gains no privileges and exposes no firewall endpoint (admin or slot). Only the user's `ocd` CLI runs the installed `oc-firewall` helper through `pkexec`; see `docs/CONFIG.md`.
@@ -57,7 +57,7 @@ Every error response has the same shape:
 | 404 | `not_found`, `console_not_found`, `profile_not_found`, `saves_not_found`, `game_not_found`, `image_not_found` |
 | 405 | `method_not_allowed` |
 | 408 | `request_timeout` |
-| 409 | `console_busy`, `console_has_session`, `console_not_active`, `console_not_running`, `console_already_running`, `console_not_unknown`, `console_pending`, `profile_in_use`, `profile_may_be_in_use`, `profile_home_missing`, `profile_not_mounted`, `library_in_use`, `launch_requires_active`, `game_running`, `no_game`, `game_mismatch`, `contract_mismatch`, `update_not_available`, `stale_operation`, `rebuild_already_done`, `config_in_use`, `port_busy`, `path_overlap`, `container_conflict`, `invalid_saves_path`, `saves_already_present`, `game_running_on_pc`, `legacy_profile_layer`, `helper_usage_or_state`, `helper_profile_not_mounted` |
+| 409 | `console_busy`, `console_has_session`, `console_not_active`, `console_not_running`, `console_already_running`, `console_not_unknown`, `console_pending`, `profile_in_use`, `profile_may_be_in_use`, `profile_home_missing`, `profile_not_mounted`, `library_in_use`, `launch_requires_active`, `game_running`, `game_not_available`, `no_game`, `game_mismatch`, `contract_mismatch`, `update_not_available`, `stale_operation`, `rebuild_already_done`, `config_in_use`, `port_busy`, `path_overlap`, `container_conflict`, `invalid_saves_path`, `saves_already_present`, `game_running_on_pc`, `legacy_profile_layer`, `helper_usage_or_state`, `helper_profile_not_mounted` |
 | 413 | `body_too_large` |
 | 507 | `insufficient_space` |
 | 500 | `internal_error`, `config_write_failed`, `helper_setup_failed`, `helper_stray_state`, `helper_unexpected_exit`, `invalid_port_block`, `port_probe_failed`, `invalid_mount_path`, `subgid_invalid`, `io_error`, `user_lookup_failed`, `container_not_removed`, `stop_unconfirmed` |
@@ -91,7 +91,7 @@ Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `Orche
 
 - Profile `state`: `free`, `in_use`, `conflict`, `unknown`. `message` is present when relevant; in-use text is always `en uso en <console display name>`. A profile reserved by a saves import is shown as `in_use` with message `importing saves` (no console fields) and is unavailable to picks and other imports.
 - Session `state`: `idle`, `starting`, `active`, `switching`, `stopping`, `stop_failed`, `start_failed`, `blocked`, `unknown`. `access` is `play` or `update`.
-- Session `game` (optional, absent when no game was launched or after it ended): `source`, `id`, optional `name`, `state` `opening` | `running` | `closing`, and optional `attention: true` (present only while the source's own rules say it needs an answer from the player; for Steam, a launch-log step waiting for the user that is not answered at once; steps that only take time do not raise it). It is source-neutral (`source` + `id`); Steam is currently the only source. `opening` starts when `launch` is accepted and never turns into a failure by time alone (cold Steam, updates and dialogs can take minutes); it fails only when the source or launch is known to have ended before the game ran: for Steam, a launch-log `LaunchApp failed with AppError_*` (or `changed task to Failed`) line newer than the launch request, for the same appid and latest action. Steam's `Install=1` helper runs (an `Install=1` argument before the first `--`) are never the game and never its end. A failed report carries a short source-neutral `message` (`the game could not be opened`), never host paths or source error text. `running` is reported by the image when the game processes are seen. `closing` is set while a running game closes; that close is bounded (ask each process once, wait, force). Cancelling an `opening` ends it at once for the player (the game leaves the session with end reason `closed`) while the image keeps an on-disk guard that closes a late start unseen; that guard ends after 5 minutes or as soon as any other game runs, whichever is first. The state is stored in the console and restored by `ocd` after a daemon restart, including `attention`; the launcher can restart freely because it reads the slot API.
+- Session `game` (optional, absent when no game was launched or after it ended): `source`, `id`, optional `name`, `state` `opening` | `running` | `closing`, and optional `attention: true` (present only while the source's own rules say it needs an answer from the player; for Steam, a launch-log step waiting for the user that is not answered at once; steps that only take time do not raise it). It is source-neutral (`source` + `id`); `steam` and `local` are the supported sources. Local games run Proton directly in the profile without a Steam client. `opening` starts when `launch` is accepted and never turns into a failure by time alone (cold Steam, updates and dialogs can take minutes); it fails only when the source or launch is known to have ended before the game ran: for Steam, a launch-log `LaunchApp failed with AppError_*` (or `changed task to Failed`) line newer than the launch request, for the same appid and latest action. Steam's `Install=1` helper runs (an `Install=1` argument before the first `--`) are never the game and never its end. A failed report carries a short source-neutral `message` (`the game could not be opened`), never host paths or source error text. `running` is reported by the image when the game processes are seen. `closing` is set while a running game closes; that close is bounded (ask each process once, wait, force). Cancelling an `opening` ends it at once for the player (the game leaves the session with end reason `closed`) while the image keeps an on-disk guard that closes a late start unseen; that guard ends after 5 minutes or as soon as any other game runs, whichever is first. The state is stored in the console and restored by `ocd` after a daemon restart, including `attention`; the launcher can restart freely because it reads the slot API.
 - Console:
 
 ```json
@@ -125,7 +125,7 @@ Available while rebuilding: `200` with `ready:false` and a `rebuild_error` strin
 
 Admin only (not mounted on slot sockets: `404 not_found` there). Copies the PC's Steam Proton prefix `<library>/compatdata/<appid>` into profile `{id}`'s own `<data dir>/profiles/<id>/lib-upper/compatdata/<appid>`. A fresh profile (no layer, empty `lib-upper`, and missing or empty old `<id>/compatdata`/`<id>/shadercache`) gets the image's `<id>/.steamapps-v2` marker as an empty regular file with mode `0600` owned by the user, durably before `lib-upper` becomes non-empty. Requires the daemon to be ready.
 
-Request: `{"source":"steam","id":"332310","replace":false}` (`{"game":"332310"}` is accepted as an alias for `id`; `replace` defaults to `false`). Only `source: "steam"` is supported now (`400 invalid_game_source` otherwise); `id` must be a positive decimal Steam appid (`400 invalid_game_id` otherwise).
+Request: `{"source":"steam","id":"332310","replace":false}` (`{"game":"332310"}` is accepted as an alias for `id`; `replace` defaults to `false`). `source` is `"steam"` (`id` a positive decimal Steam appid) or `"local"` (a configured local game id), else `400 invalid_game_id`/`400 invalid_game_source`. For `local` the body requires `"from":"/abs/pc/prefix/dir"` (the PC prefix directory to copy; absolute, no `..`, a real directory, read-only); `from` is rejected for Steam with `400 bad_request`. Local imports copy into `<data dir>/profiles/<id>/lib-upper/local/<game>/compatdata` (the directory Proton uses as `STEAM_COMPAT_DATA_PATH`, containing `pfx`), with the same marker, reservation, copy, replace, free-space and legacy-layer guarantees as Steam. A local game not in the config is `404 game_not_found`; a missing PC prefix is `404 saves_not_found`.
 
 ```json
 // 200
@@ -140,11 +140,11 @@ Request: `{"source":"steam","id":"332310","replace":false}` (`{"game":"332310"}`
 - With `replace: true` the existing prefix (directory, file or symlink itself, never its target) is moved to a timestamped sibling `<appid>.old-<timestamp>` in the same directory (`lib-upper/compatdata`); old data is never deleted. The copied tree is synced before it can replace the old prefix, the swap marker (`.oc-import-<appid>.swap`) is written and fsynced with its directory before the exchange, and every exchange/rename is followed by a directory fsync. The marker records the old prefix inode and the staged new copy inode; device numbers are ignored because they can change across a reboot on btrfs, while inodes survive it. `RENAME_EXCHANGE` keeps the final prefix present atomically; if a crash leaves the old prefix under the temporary sibling, the next import moves it to its backup name. A temp is deleted only with positive proof that its inode is the recorded new inode (different from the old inode) while the final or restored backup is the recorded old inode; previous-format markers without the new inode and every other combination preserve the temp as `<appid>.old-<timestamp>` instead (this also covers symlink/file entries and ambiguous inode matches such as nested subvolume roots). Temps are created with a `-new-` name and only a complete copy is renamed to `-ready-` before an exchange, so a leftover `-new-` sibling is provably an unfinished copy and is removed (even if the next import refuses `saves_already_present`). When the swap marker is missing, empty, truncated or invalid, an ambiguous sibling (ready, legacy or any other `.oc-import-<appid>-...`) may be the only copy of the old prefix after an exchange and is preserved as `<appid>.old-<timestamp>` instead of deleted. A failed copy leaves the old prefix untouched.
 - The PC side is read-only and stays byte-identical. Reflinks are attempted (`FICLONE`), falling back to a plain copy. Modes, mtimes (nanoseconds) and directory times are preserved; symlinks are recreated as symlinks without following their targets (never following `/` or home links). FIFOs, sockets and devices are skipped and reported in `skipped` (`kind`: `fifo`, `socket`, `device`, `unknown`). The copy runs in a blocking worker: other routes and consoles stay responsive, the HTTP response is sent when the copy finishes, and a disconnected client does not cancel it (reservation is released when the worker finishes or the daemon exits).
 - The CLI `ocd profile import-saves` prints `importing saves ...` before waiting, uses no client read timeout (copies may take minutes), reports skipped entries on stderr and never falls back to a local copy without a daemon.
-- This copies Proton prefixes only; native Linux games keep saves in the profile HOME (not copied) and Steam Cloud games may sync by themselves.
+- This copies Proton prefixes only (Steam: `<library>/compatdata/<appid>`; local: the explicit `--from <prefix dir>`); native Linux games keep saves in the profile HOME (not copied) and Steam Cloud games may sync by themselves.
 
 ### `GET /profiles/{id}/saves`
 
-Admin only (not on slot sockets). Lists the installed Steam games plus any game with profile prefix data, with profile prefix size and PC import availability.
+Admin only (not on slot sockets). Lists the installed Steam games, the configured local games, plus any game with profile prefix data, with profile prefix size and PC import availability.
 
 ```json
 // 200
@@ -154,7 +154,7 @@ Admin only (not on slot sockets). Lists the installed Steam games plus any game 
 ]}
 ```
 
-- `size` is the profile's `lib-upper/compatdata/<appid>` regular-file bytes (symlinks are never followed). `in_profile` is true when that directory exists; `pc_has_data` is true when the PC's `compatdata/<appid>` is a real directory available to import. Games with profile data but no installed manifest appear with `Steam app <appid>` as name. A fresh profile (no layer, empty `lib-upper` and missing or empty old `<id>/compatdata`/`<id>/shadercache`) lists normally and is read-only (it creates no marker or directories). A legacy layer (non-empty `lib-upper`, or non-empty old `<id>/compatdata`/`<id>/shadercache`, without `.steamapps-v2`) is refused with `409 legacy_profile_layer` rather than reporting misleading data, matching the image; empty old directories are not legacy, and with the marker present old directories are ignored. A symlink/non-regular marker is `409 invalid_saves_path`. `ocd` never creates or deletes the old `<id>/compatdata` and `<id>/shadercache` directories. `404 profile_not_found` for an unknown profile. `ocd profile saves <profile>` uses this route with a running daemon and computes the same listing locally from config/data dirs when no daemon is running.
+- `size` is the profile's `lib-upper/compatdata/<appid>` regular-file bytes for Steam or `<profile>/lib-upper/local/<id>/compatdata` for local games (symlinks are never followed). `in_profile` is true when that directory exists; `pc_has_data` is true only for Steam when the PC's `compatdata/<appid>` is a real directory available to import (local games always report `false`: their import takes an explicit `from`). Games with profile data but no installed manifest appear with `Steam app <appid>` or `Local game <id>` as name; configured local games appear with `source: "local"`. A fresh profile (no layer, empty `lib-upper` and missing or empty old `<id>/compatdata`/`<id>/shadercache`) lists normally and is read-only (it creates no marker or directories). A legacy layer (non-empty `lib-upper`, or non-empty old `<id>/compatdata`/`<id>/shadercache`, without `.steamapps-v2`) is refused with `409 legacy_profile_layer` rather than reporting misleading data, matching the image; empty old directories are not legacy, and with the marker present old directories are ignored. A symlink/non-regular marker is `409 invalid_saves_path`. `ocd` never creates or deletes the old `<id>/compatdata` and `<id>/shadercache` directories. `404 profile_not_found` for an unknown profile. `ocd profile saves <profile>` uses this route with a running daemon and computes the same listing locally from config/data dirs when no daemon is running.
 
 ### `GET /consoles`
 
@@ -198,7 +198,7 @@ Request: `{"profile":"a"}` (`{"id":"a"}` is accepted as an alias). Reserves the 
 
 ### `GET /games`
 
-`200 {"games":[<game>, ...]}` from the configured providers (Steam currently). `503 library_unavailable` if no provider can be read; on the admin socket the message is the scan error, while the slot socket gets a safe source-neutral message without host paths. When several providers exist, games from working providers are still listed and an error is returned only if every provider fails. Scans are shared: at most one library scan runs at a time for all waiters (admin and slot), and the serialized JSON response is cached next to the scan result and invalidated by cheap metadata stamps of the library directories and `libraryfolders.vdf`, revalidated at most every 2 s, with a maximum cache age of 30 s so an in-place manifest edit is eventually seen even when the directory does not change. Cached requests reuse the immutable body bytes without re-cloning values or re-serializing. Waiting is async (never occupies the blocking pool); a disconnected client drops its wait while the shared scan still populates the cache for others.
+`200 {"games":[<game>, ...]}` from the configured providers (`steam` and `local`). `503 library_unavailable` if no provider can be read; on the admin socket the message is the scan error, while the slot socket gets a safe source-neutral message without host paths. When several providers exist, games from working providers are still listed and an error is returned only if every provider fails. Scans are shared: at most one library scan runs at a time for all waiters (admin and slot), and the serialized JSON response is cached next to the scan result and invalidated by cheap metadata stamps of the library directories and `libraryfolders.vdf`, revalidated at most every 2 s, with a maximum cache age of 30 s so an in-place manifest edit is eventually seen even when the directory does not change. Cached requests reuse the immutable body bytes without re-cloning values or re-serializing. Waiting is async (never occupies the blocking pool); a disconnected client drops its wait while the shared scan still populates the cache for others.
 
 ### `GET /games/{source}/{id}`
 
@@ -228,7 +228,7 @@ Returns the resolved image bytes with the detected `Content-Type` (`image/jpeg`,
 
 ### `POST /consoles/{n}/launch`
 
-Request: `{"source":"steam","id":"332310"}`. Requires an active profile. On success the session `game` becomes `opening`. Launching the same source/id again while it is `opening` or `running` keeps the existing behaviour (the launch request is sent again); while a running game is `closing`, any launch (same or different game) is refused with `409 game_running`, naming the open game; launching a different game while one is `opening`, `running` or `closing` is also `409 game_running`. After a cancelled opening the game is absent, so launching the same game again is a new opening. If the source refuses or fails before the game ever ran, the game is cleared and a `game_ended` event with reason `failed` and a short safe message is published.
+Request: `{"source":"steam","id":"332310"}` or `{"source":"local","id":"graveyard-keeper"}`. Requires an active profile. On success the session `game` becomes `opening`. A local game must be configured and its folder mounted in this console (mounts are fixed at console start); otherwise launch is refused with `409 game_not_available` (or `404 game_not_found` when not configured), and the message says to restart the console. A local start is tracked by the processes that launch started (`source` adapter rule), never a prepared Steam running beside it; a start failure before the game ran reports `failed` with `the game could not be opened`. Launching the same source/id again while it is `opening` or `running` keeps the existing behaviour (the launch request is sent again); while a running game is `closing`, any launch (same or different game) is refused with `409 game_running`, naming the open game; launching a different game while one is `opening`, `running` or `closing` is also `409 game_running`. After a cancelled opening the game is absent, so launching the same game again is a new opening. If the source refuses or fails before the game ever ran, the game is cleared and a `game_ended` event with reason `failed` and a short safe message is published.
 
 ```json
 // 200
@@ -306,6 +306,29 @@ Removes an idle console (admin only; used by `ocd console remove`). Refused with
 // 404 console_not_found, 409 config_in_use
 ```
 
+### `POST /config/games`
+
+Adds a hand-added local game through the daemon (admin only; used by `ocd game add` when a daemon is running). Same strict validation as the CLI (id, name, absolute folder without `..`, executable relative inside the folder and a regular file, optional arguments, optional Proton tool or PC default; path overlap rules). Refused with `409 config_in_use` while a console operation is in flight only for removals/changes; additions are accepted. Refused with `409 config_in_use` on reload/removal while a running console has the game's folder mounted.
+
+```json
+// Request
+{"id":"graveyard-keeper","name":"Graveyard Keeper",
+ "dir":"/home/example/Juegos/Graveyard Keeper v1.4",
+ "exe":"Graveyard Keeper.exe","args":["--windowed"],
+ "proton":"GE-Proton11-14"}
+// 200
+{"game":{"id":"graveyard-keeper","name":"Graveyard Keeper"}}
+```
+
+### `DELETE /config/games/{id}`
+
+Removes a local game from the config (admin only; used by `ocd game remove`). Never deletes game files, profile prefixes or saves. Refused with `409 config_in_use` while a running console has that game folder mounted; `404 game_not_found` when absent.
+
+```json
+// 200
+{"removed":{"id":"graveyard-keeper"}}
+```
+
 ### `GET /events`
 
 WebSocket. See [Events](#events).
@@ -349,7 +372,7 @@ Same source-neutral detail and image endpoints as the admin API, limited to game
 
 ### `POST /session/launch`
 
-Request: `{"source":"steam","id":"332310"}`.
+Request: `{"source":"steam","id":"332310"}` or `{"source":"local","id":"graveyard-keeper"}`.
 
 `200 {"launched":{"source":"steam","id":"332310"}}`.
 

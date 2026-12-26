@@ -13,6 +13,9 @@ use crate::daemon::{
 use crate::details::{details_language, details_online};
 use crate::error::OcdError;
 use crate::images::{resolve_image, ResolvedImage};
+use crate::local_game::{
+    add_local_game_in_config, remove_local_game_from_config, validate_game_id, LocalGameInput,
+};
 use crate::orchestrator::{
     valid_game_id_token, valid_game_source_token, GameReport, GameSource, Orchestrator,
     OrchestratorError, RecheckOutcome, ReportedEndReason, ReportedGame,
@@ -35,6 +38,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -261,6 +265,8 @@ pub fn build_admin_router(daemon: Arc<DaemonState>) -> Router {
         .route("/games/{source}/{id}/images/{image}", get(game_image))
         .route("/config/reload", post(reload_config))
         .route("/config/profiles", post(config_add_profile))
+        .route("/config/games", post(config_add_game))
+        .route("/config/games/{id}", delete(config_remove_game))
         .route("/config/consoles", post(config_add_console))
         .route("/config/consoles/{n}", delete(config_remove_console))
         .route("/events", get(ws_events))
@@ -316,6 +322,8 @@ struct ImportSavesRequest {
     #[serde(alias = "game")]
     id: String,
     #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
     replace: bool,
 }
 
@@ -360,8 +368,33 @@ async fn profile_import_saves(
     ensure_ready(&ctx)?;
     let request: ImportSavesRequest = parse_json(&body)?;
     let source = parse_source(&request.source)?;
-    let appid = crate::saves::parse_appid(&request.id).map_err(ApiError::from)?;
-    let game = appid.to_string();
+    let game = match source {
+        GameSource::Steam => {
+            if request.from.is_some() {
+                return Err(ApiError::bad_request(
+                    "'from' is only valid for local games",
+                ));
+            }
+            let appid = crate::saves::parse_appid(&request.id).map_err(ApiError::from)?;
+            appid.to_string()
+        }
+        GameSource::Local => {
+            validate_game_id(&request.id).map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_game_id",
+                    "invalid game id",
+                )
+            })?;
+            if request.from.is_none() {
+                return Err(ApiError::bad_request(
+                    "a local game import requires 'from' (the PC prefix directory)",
+                ));
+            }
+            request.id.clone()
+        }
+    };
+    let from = request.from.map(PathBuf::from);
     let orchestrator = ctx.daemon.orchestrator.clone();
     // Reserve synchronously before handing the copy to the blocking pool so
     // the profile is held from the moment the request is accepted.
@@ -372,7 +405,7 @@ async fn profile_import_saves(
     let publish_daemon = ctx.daemon.clone();
     let replace = request.replace;
     let joined = tokio::task::spawn_blocking(move || {
-        let result = orchestrator.run_import_saves(reservation, source, &game, replace);
+        let result = orchestrator.run_import_saves(reservation, source, &game, from, replace);
         publish_daemon.publish_state();
         result
     })
@@ -462,6 +495,7 @@ struct LaunchRequest {
 fn parse_source(source: &str) -> Result<GameSource, ApiError> {
     match source {
         "steam" => Ok(GameSource::Steam),
+        "local" => Ok(GameSource::Local),
         other => Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_game_source",
@@ -695,6 +729,18 @@ async fn admin_launch(
     if request.id.is_empty() {
         return Err(ApiError::bad_request("game id must not be empty"));
     }
+    if source == GameSource::Local {
+        validate_game_id(&request.id).map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_game_id",
+                format!(
+                    "invalid game id '{}'",
+                    crate::text::bounded_echo(&request.id, 32)
+                ),
+            )
+        })?;
+    }
     let id = request.id.clone();
     if let Some(err) = ctx.daemon.orchestrator.closing_game_error(console) {
         return Err(ApiError::from(err));
@@ -910,6 +956,18 @@ async fn slot_launch(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>,
     let source = parse_source(&request.source)?;
     if request.id.is_empty() {
         return Err(ApiError::bad_request("game id must not be empty"));
+    }
+    if source == GameSource::Local {
+        validate_game_id(&request.id).map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_game_id",
+                format!(
+                    "invalid game id '{}'",
+                    crate::text::bounded_echo(&request.id, 32)
+                ),
+            )
+        })?;
     }
     let id = request.id.clone();
     if let Some(err) = ctx.daemon.orchestrator.closing_game_error(console) {
@@ -1264,6 +1322,11 @@ fn config_validation_error(err: OcdError) -> ApiError {
         {
             ApiError::new(StatusCode::NOT_FOUND, "console_not_found", message)
         }
+        OcdError::Failure(_)
+            if message.starts_with("game ") && message.ends_with(" does not exist") =>
+        {
+            ApiError::new(StatusCode::NOT_FOUND, "game_not_found", message)
+        }
         OcdError::Failure(_) => ApiError::new(StatusCode::BAD_REQUEST, "invalid_config", message),
     }
 }
@@ -1273,6 +1336,78 @@ struct AddProfileRequest {
     id: String,
     name: String,
     home: String,
+}
+
+#[derive(Deserialize)]
+struct AddGameRequest {
+    id: String,
+    name: String,
+    dir: String,
+    exe: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    proton: Option<String>,
+}
+
+async fn config_add_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, ApiError> {
+    let request: AddGameRequest = parse_json(&body)?;
+    let input = LocalGameInput {
+        id: request.id.clone(),
+        name: request.name.clone(),
+        dir: request.dir.clone(),
+        exe: request.exe.clone(),
+        args: request.args.clone(),
+        proton: request.proton.clone(),
+    };
+    let value = run_config_task(&ctx.daemon, move |daemon| {
+        let path = daemon.config_path.clone();
+        let orchestrator = daemon.orchestrator.clone();
+        with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
+            let mut config = load_config(&path).map_err(ApiError::from)?;
+            let game =
+                add_local_game_in_config(&mut config, &input).map_err(config_validation_error)?;
+            let persist_path = path.clone();
+            let applied = orchestrator
+                .persist_and_reload_config(config, move |cfg| {
+                    write_config_atomic(&persist_path, cfg)?;
+                    crate::daemon::maybe_pause_after_config_write();
+                    Ok(())
+                })
+                .map_err(ApiError::from)?;
+            Ok((json!({"game": {"id": game.id, "name": game.name}}), applied))
+        })
+    })
+    .await?;
+    Ok(Json(value))
+}
+
+async fn config_remove_game(
+    State(ctx): State<Ctx>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    validate_game_id(&id)
+        .map_err(|message| ApiError::new(StatusCode::BAD_REQUEST, "invalid_game_id", message))?;
+    let value = run_config_task(&ctx.daemon, move |daemon| {
+        let path = daemon.config_path.clone();
+        let orchestrator = daemon.orchestrator.clone();
+        with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
+            let mut config = load_config(&path).map_err(ApiError::from)?;
+            let removed =
+                remove_local_game_from_config(&mut config, &id).map_err(config_validation_error)?;
+            let persist_path = path.clone();
+            let applied = orchestrator
+                .persist_and_reload_config(config, move |cfg| {
+                    write_config_atomic(&persist_path, cfg)?;
+                    crate::daemon::maybe_pause_after_config_write();
+                    Ok(())
+                })
+                .map_err(ApiError::from)?;
+            Ok((json!({"removed": {"id": removed.id}}), applied))
+        })
+    })
+    .await?;
+    Ok(Json(value))
 }
 
 #[derive(Deserialize)]

@@ -59,12 +59,14 @@ struct track {
     pid_t pid;
     unsigned long long start;
     int termed;
+    unsigned long session;
 };
 
 struct proc_info {
     pid_t pid;
     pid_t ppid;
     unsigned long long start;
+    unsigned long session;
     char state;
     char comm[32];
     bool nested;
@@ -100,6 +102,7 @@ static char g_id[128];
 static char g_rule[256];
 static struct rule_spec {
     bool tree;
+    bool proton;
     int npats;
     char pats[4][96];
     /* Rule data may exclude helpers: a `!token` rejects argv carrying that
@@ -117,6 +120,7 @@ static long long g_launch_gone_since = 0;
 static int g_close_timeout = 10;
 static long long g_close_deadline = 0;
 static int g_attention = 0;
+static unsigned long g_launch_sid = 0;
 static char g_attention_rule[64] = "";
 static pid_t g_att_pid = -1;
 static int g_att_fd = -1;
@@ -138,6 +142,7 @@ struct guard {
     int close_timeout;
     long long close_deadline;
     long long created_ms;
+    unsigned long launch_sid;
     struct track tracked[MAX_TRACKED];
     int ntracked;
     struct track baseline[MAX_BASELINE];
@@ -268,6 +273,7 @@ static bool cmd_is_launch_helper(const char *cmd, size_t len);
 static bool valid_rule_text(const char *rule) {
     if (!rule || !*rule || strlen(rule) > 200) return false;
     if (strcmp(rule, "tree") == 0) return true;
+    if (strcmp(rule, "p") == 0) return true;
     if (strncmp(rule, "m:", 2) != 0) return false;
     for (const char *p = rule; *p; p++) {
         if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
@@ -286,6 +292,10 @@ static bool parse_rule(const char *rule, struct rule_spec *spec) {
     }
     if (strcmp(rule, "tree") == 0) {
         spec->tree = true;
+        return true;
+    }
+    if (strcmp(rule, "p") == 0) {
+        spec->proton = true;
         return true;
     }
     char copy[256];
@@ -340,7 +350,8 @@ static bool read_active(pid_t *init_pid, unsigned long long *init_start) {
 }
 
 static bool parse_stat(pid_t pid, char *state_out, pid_t *ppid_out,
-                       unsigned long long *start_out, char *comm_out, size_t comm_sz) {
+                       unsigned long long *start_out, char *comm_out, size_t comm_sz,
+                       unsigned long *session_out) {
     char path[64], buf[4096];
     snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
     if (!read_file(path, buf, sizeof buf)) return false;
@@ -359,6 +370,7 @@ static bool parse_stat(pid_t pid, char *state_out, pid_t *ppid_out,
     int tok = 0;
     pid_t ppid = 0;
     unsigned long long start = 0;
+    unsigned long session = 0;
     while (*p) {
         while (*p == ' ') p++;
         if (!*p) break;
@@ -368,6 +380,7 @@ static bool parse_stat(pid_t pid, char *state_out, pid_t *ppid_out,
         char save = *next;
         *next = '\0';
         if (tok == 2) ppid = (pid_t)strtol(p, NULL, 10);
+        if (tok == 4) session = strtoul(p, NULL, 10);
         if (tok == 20) {
             start = strtoull(p, NULL, 10);
             *next = save;
@@ -380,6 +393,7 @@ static bool parse_stat(pid_t pid, char *state_out, pid_t *ppid_out,
     *state_out = state;
     *ppid_out = ppid;
     *start_out = start;
+    if (session_out) *session_out = session;
     return true;
 }
 
@@ -596,6 +610,136 @@ static bool cmd_is_source_adapter(const char *cmd, size_t len) {
     return cmd_has_prefix_token(cmd, len, "/usr/local/lib/oc-profile/sources/");
 }
 
+static bool baseline_has_session(const struct track *baseline, int nbaseline,
+                                 unsigned long session) {
+    if (session == 0) return false;
+    for (int i = 0; i < nbaseline; i++) {
+        if (baseline[i].session == session) return true;
+    }
+    return false;
+}
+
+static bool token_basename_equals(const char *tok, size_t tlen, const char *want) {
+    size_t start = 0;
+    for (size_t i = 0; i < tlen; i++) {
+        if (tok[i] == '/' || tok[i] == '\\') start = i + 1;
+    }
+    size_t blen = tlen - start;
+    size_t wlen = strlen(want);
+    if (blen != wlen) return false;
+    for (size_t i = 0; i < wlen; i++) {
+        char a = tok[start + i], b = want[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static bool cmd_has_win_token(const char *cmd, size_t len) {
+    if (!cmd) return false;
+    size_t i = 0;
+    while (i < len) {
+        size_t start = i;
+        while (i < len && cmd[i] != '\0') i++;
+        size_t tlen = i - start;
+        for (size_t k = 0; k < tlen; k++) {
+            if (cmd[start + k] == '\\' ||
+                (k == 1 && cmd[start] && cmd[start + 1] == ':'))
+                return true;
+        }
+        i++;
+    }
+    return false;
+}
+
+/* Match a Windows game executable in one argv token (Z:\games\...\game.exe). */
+static bool cmd_has_win_basename(const char *cmd, size_t len, const char *want) {
+    if (!cmd || !want || !*want) return false;
+    size_t i = 0;
+    while (i < len) {
+        size_t start = i;
+        while (i < len && cmd[i] != '\0') i++;
+        size_t tlen = i - start;
+        bool has_bs = false;
+        for (size_t k = 0; k < tlen; k++)
+            if (cmd[start + k] == '\\') has_bs = true;
+        if (has_bs && token_basename_equals(cmd + start, tlen, want)) return true;
+        i++;
+    }
+    return false;
+}
+
+static bool is_wine_helper(const char *cmd, size_t len) {
+    static const char *const helpers[] = {
+        "wineserver", "services.exe", "winedevice.exe", "plugplay.exe",
+        "svchost.exe", "explorer.exe", "conhost.exe", "rpcss.exe",
+        "lsass.exe", "wininit.exe", "winlogon.exe", "start.exe",
+        "wineboot.exe", "steam.exe", "umu.exe", "winemenubuilder.exe",
+        "tabtip.exe", "spoolsv.exe", "dllhost.exe"
+    };
+    if (!cmd) return false;
+    size_t i = 0;
+    while (i < len) {
+        size_t start = i;
+        while (i < len && cmd[i] != '\0') i++;
+        size_t tlen = i - start;
+        for (size_t h = 0; h < sizeof helpers / sizeof helpers[0]; h++) {
+            if (token_basename_equals(cmd + start, tlen, helpers[h])) return true;
+        }
+        i++;
+    }
+    return false;
+}
+
+/* Read the relative executable from /run/oc-games-meta/<id> and return its
+ * basename for matching the Windows game process. */
+static bool load_proton_exe(const char *id, char *out, size_t out_sz) {
+    out[0] = '\0';
+    if (!id || !valid_id_token(id) || out_sz == 0) return false;
+    char path[256];
+    snprintf(path, sizeof path, "/run/oc-games-meta/%s", id);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    char buf[8192];
+    size_t used = 0;
+    while (used + 1 < sizeof buf) {
+        ssize_t n = read(fd, buf + used, sizeof buf - 1 - used);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        used += (size_t)n;
+    }
+    close(fd);
+    buf[used] = '\0';
+    size_t pos = 0;
+    while (pos < used) {
+        size_t kstart = pos;
+        while (pos < used && buf[pos] != '\0') pos++;
+        size_t klen = pos - kstart;
+        if (pos >= used) break;
+        pos++;
+        size_t vstart = pos;
+        while (pos < used && buf[pos] != '\0') pos++;
+        size_t vlen = pos - vstart;
+        if (pos < used) pos++;
+        if (klen == 3 && memcmp(buf + kstart, "exe", 3) == 0 && vlen > 0) {
+            size_t base = 0;
+            for (size_t i = 0; i < vlen; i++) {
+                if (buf[vstart + i] == '/' || buf[vstart + i] == '\\') base = i + 1;
+            }
+            size_t blen = vlen - base;
+            if (blen >= out_sz) blen = out_sz - 1;
+            memcpy(out, buf + vstart + base, blen);
+            out[blen] = '\0';
+            return out[0] != '\0';
+        }
+    }
+    return false;
+}
+
 static int track_cmp(const void *a, const void *b) {
     const struct track *ta = a, *tb = b;
     if (ta->pid < tb->pid) return -1;
@@ -709,11 +853,14 @@ static int collect_processes(struct proc_info **out) {
         char state = 0;
         pid_t ppid = 0;
         unsigned long long start = 0;
+        unsigned long session = 0;
         char comm[32] = {0};
-        if (!parse_stat(pid, &state, &ppid, &start, comm, sizeof comm)) continue;
+        if (!parse_stat(pid, &state, &ppid, &start, comm, sizeof comm, &session))
+            continue;
         procs[n].pid = pid;
         procs[n].ppid = ppid;
         procs[n].start = start;
+        procs[n].session = session;
         procs[n].state = state;
         snprintf(procs[n].comm, sizeof procs[n].comm, "%s", comm);
         procs[n].nested = false;
@@ -916,8 +1063,68 @@ static bool under_main_launch_without_adapter(struct proc_info *procs, int n, in
 static int compute_pids(struct proc_info *procs, int n, const struct rule_spec *spec,
                         const struct track *baseline, int nbaseline,
                         const struct track *prev, int nprev,
-                        bool allow_new, struct track *out, int max_out) {
+                        bool allow_new, struct track *out, int max_out,
+                        const char *id, unsigned long *launch_sid,
+                        int ever_running, bool guard) {
     int out_n = 0;
+    if (spec->proton) {
+        char exe[256];
+        bool have_exe = load_proton_exe(id, exe, sizeof exe);
+        struct track roots[MAX_ROOTS];
+        int nroots = 0;
+        if (have_exe) {
+            for (int i = 0; i < n && nroots < MAX_ROOTS; i++) {
+                if (!procs[i].active_profile) continue;
+                if (in_track(baseline, nbaseline, procs[i].pid, procs[i].start))
+                    continue;
+                if (baseline_has_session(baseline, nbaseline, procs[i].session))
+                    continue;
+                if (cmd_is_launch_helper(procs[i].cmd, procs[i].cmd_len))
+                    continue;
+                if (cmd_is_source_adapter(procs[i].cmd, procs[i].cmd_len))
+                    continue;
+                if (is_wine_helper(procs[i].cmd, procs[i].cmd_len)) continue;
+                if (cmd_has_win_basename(procs[i].cmd, procs[i].cmd_len, exe)) {
+                    roots[nroots].pid = procs[i].pid;
+                    roots[nroots].start = procs[i].start;
+                    roots[nroots].termed = 0;
+                    roots[nroots].session = procs[i].session;
+                    nroots++;
+                }
+            }
+        }
+        for (int i = 0; i < n && out_n < max_out; i++) {
+            if (!procs[i].active_profile) continue;
+            if (in_track(baseline, nbaseline, procs[i].pid, procs[i].start))
+                continue;
+            if (baseline_has_session(baseline, nbaseline, procs[i].session))
+                continue;
+            if (cmd_is_launch_helper(procs[i].cmd, procs[i].cmd_len)) continue;
+            if (cmd_is_source_adapter(procs[i].cmd, procs[i].cmd_len)) continue;
+            if (is_wine_helper(procs[i].cmd, procs[i].cmd_len)) continue;
+            bool was = in_track(prev, nprev, procs[i].pid, procs[i].start) ||
+                       lineage_has_track(procs, n, i, prev, nprev);
+            bool included = false;
+            if (guard) {
+                included = true;
+            } else if (!ever_running) {
+                included = was || lineage_has_root(procs, n, i, roots, nroots);
+            } else {
+                included = was || cmd_has_win_token(procs[i].cmd, procs[i].cmd_len);
+            }
+            if (!included) continue;
+            out[out_n].pid = procs[i].pid;
+            out[out_n].start = procs[i].start;
+            out[out_n].session = procs[i].session;
+            int old = track_find(prev, nprev, procs[i].pid, procs[i].start);
+            out[out_n].termed = old >= 0 ? prev[old].termed : 0;
+            out_n++;
+        }
+        (void)launch_sid;
+        (void)allow_new;
+        sort_tracks(out, out_n);
+        return out_n;
+    }
     if (!spec->tree) {
         struct track roots[MAX_ROOTS];
         int nroots = 0;
@@ -926,6 +1133,7 @@ static int compute_pids(struct proc_info *procs, int n, const struct rule_spec *
                 roots[nroots].pid = procs[i].pid;
                 roots[nroots].start = procs[i].start;
                 roots[nroots].termed = 0;
+                roots[nroots].session = procs[i].session;
                 nroots++;
             }
         }
@@ -936,6 +1144,7 @@ static int compute_pids(struct proc_info *procs, int n, const struct rule_spec *
             if (!included) continue;
             out[out_n].pid = procs[i].pid;
             out[out_n].start = procs[i].start;
+            out[out_n].session = procs[i].session;
             int old = track_find(prev, nprev, procs[i].pid, procs[i].start);
             out[out_n].termed = old >= 0 ? prev[old].termed : 0;
             out_n++;
@@ -956,11 +1165,16 @@ static int compute_pids(struct proc_info *procs, int n, const struct rule_spec *
             if (!included) continue;
             out[out_n].pid = procs[i].pid;
             out[out_n].start = procs[i].start;
+            out[out_n].session = procs[i].session;
             int old = track_find(prev, nprev, procs[i].pid, procs[i].start);
             out[out_n].termed = old >= 0 ? prev[old].termed : 0;
             out_n++;
         }
     }
+    (void)id;
+    (void)launch_sid;
+    (void)ever_running;
+    (void)guard;
     sort_tracks(out, out_n);
     return out_n;
 }
@@ -1008,15 +1222,17 @@ static void write_state_file(void) {
     char tmp[256];
     FILE *f = open_atomic_file(STATE_FILE, tmp, sizeof tmp);
     if (!f) return;
-    fprintf(f, "source %s\nid %s\nstate %s\never %d\nrule %s\n",
-            g_source, g_id, state_name(g_state), g_ever_running, g_rule);
+    fprintf(f, "source %s\nid %s\nstate %s\never %d\nrule %s\nlaunch_sid %lu\n",
+            g_source, g_id, state_name(g_state), g_ever_running, g_rule,
+            g_launch_sid);
     fprintf(f, "attention_rule %s\nattention %d\n",
             g_attention_rule[0] ? g_attention_rule : "-", g_attention ? 1 : 0);
     fprintf(f, "seen_alive %d\nlaunch_seen %d\nclose_timeout %d\nclose_deadline %lld\n",
             g_source_seen ? 1 : 0, g_launch_seen ? 1 : 0, g_close_timeout, g_close_deadline);
     for (int i = 0; i < g_nacks; i++) fprintf(f, "ack %s\n", g_acks[i]);
     for (int i = 0; i < g_nbaseline; i++)
-        fprintf(f, "b %d %llu\n", (int)g_baseline[i].pid, g_baseline[i].start);
+        fprintf(f, "b %d %llu %lu\n", (int)g_baseline[i].pid, g_baseline[i].start,
+                g_baseline[i].session);
     for (int i = 0; i < g_ntracked; i++)
         fprintf(f, "t %d %llu %d\n", (int)g_tracked[i].pid, g_tracked[i].start,
                 g_tracked[i].termed ? 1 : 0);
@@ -1031,11 +1247,13 @@ static void write_guard_file(void) {
     char tmp[256];
     FILE *f = open_atomic_file(GUARD_FILE, tmp, sizeof tmp);
     if (!f) return;
-    fprintf(f, "source %s\nid %s\nrule %s\nseen_alive %d\nclose_timeout %d\nclose_deadline %lld\ncreated %lld\n",
+    fprintf(f, "source %s\nid %s\nrule %s\nseen_alive %d\nclose_timeout %d\nclose_deadline %lld\ncreated %lld\nlaunch_sid %lu\n",
             g_guard.source, g_guard.id, g_guard.rule, g_guard.source_seen ? 1 : 0,
-            g_guard.close_timeout, g_guard.close_deadline, g_guard.created_ms);
+            g_guard.close_timeout, g_guard.close_deadline, g_guard.created_ms,
+            g_guard.launch_sid);
     for (int i = 0; i < g_guard.nbaseline; i++)
-        fprintf(f, "b %d %llu\n", (int)g_guard.baseline[i].pid, g_guard.baseline[i].start);
+        fprintf(f, "b %d %llu %lu\n", (int)g_guard.baseline[i].pid,
+                g_guard.baseline[i].start, g_guard.baseline[i].session);
     for (int i = 0; i < g_guard.ntracked; i++)
         fprintf(f, "t %d %llu %d\n", (int)g_guard.tracked[i].pid,
                 g_guard.tracked[i].start, g_guard.tracked[i].termed ? 1 : 0);
@@ -1489,6 +1707,7 @@ static void reset_game(void) {
     g_source_seen = 0;
     g_launch_seen = 0;
     g_launch_gone_since = 0;
+    g_launch_sid = 0;
     g_close_timeout = 10;
     g_close_deadline = 0;
     g_nacks = 0;
@@ -1521,6 +1740,7 @@ static void snapshot_baseline(void) {
         g_baseline[g_nbaseline].pid = procs[i].pid;
         g_baseline[g_nbaseline].start = procs[i].start;
         g_baseline[g_nbaseline].termed = 0;
+        g_baseline[g_nbaseline].session = procs[i].session;
         g_nbaseline++;
     }
     sort_tracks(g_baseline, g_nbaseline);
@@ -1540,6 +1760,7 @@ static void load_state_file(void) {
     int attention = 0, state_num = 0, have = 0;
     int ever = 0, seen_alive = 0, launch_seen = 0, close_timeout = 10;
     long long close_deadline = 0;
+    unsigned long launch_sid = 0;
     char *save = NULL;
     char *raw = buf;
     char *line;
@@ -1548,11 +1769,13 @@ static void load_state_file(void) {
         if (line[0] == 'b' && line[1] == ' ') {
             int pid = 0;
             unsigned long long start = 0;
-            if (sscanf(line + 2, "%d %llu", &pid, &start) == 2 && pid > 1 && start > 0 &&
-                g_nbaseline < MAX_BASELINE) {
+            unsigned long session = 0;
+            int got = sscanf(line + 2, "%d %llu %lu", &pid, &start, &session);
+            if (got >= 2 && pid > 1 && start > 0 && g_nbaseline < MAX_BASELINE) {
                 g_baseline[g_nbaseline].pid = pid;
                 g_baseline[g_nbaseline].start = start;
                 g_baseline[g_nbaseline].termed = 0;
+                g_baseline[g_nbaseline].session = got >= 3 ? session : 0;
                 g_nbaseline++;
             }
             continue;
@@ -1592,6 +1815,8 @@ static void load_state_file(void) {
             if (t >= 0 && t <= 3600) close_timeout = t;
         } else if (strcmp(key, "close_deadline") == 0) {
             close_deadline = strtoll(value, NULL, 10);
+        } else if (strcmp(key, "launch_sid") == 0) {
+            launch_sid = strtoul(value, NULL, 10);
         } else if (strcmp(key, "attention") == 0) {
             attention = atoi(value) ? 1 : 0;
         } else if (strcmp(key, "attention_rule") == 0) {
@@ -1620,6 +1845,7 @@ static void load_state_file(void) {
     g_ever_running = ever;
     g_source_seen = seen_alive ? 1 : 0;
     g_launch_seen = launch_seen ? 1 : 0;
+    g_launch_sid = launch_sid;
     g_close_timeout = close_timeout;
     g_close_deadline = close_deadline;
     sort_tracks(g_baseline, g_nbaseline);
@@ -1637,6 +1863,7 @@ static void load_guard_file(void) {
     char source[64] = {0}, id[128] = {0}, rule[256] = {0}, state_str[32] = {0};
     int seen_alive = 0, close_timeout = 10;
     long long close_deadline = 0, created = 0;
+    unsigned long launch_sid = 0;
     (void)state_str;
     char *save = NULL;
     char *raw = buf;
@@ -1683,6 +1910,8 @@ static void load_guard_file(void) {
             close_deadline = strtoll(value, NULL, 10);
         } else if (strcmp(key, "created") == 0) {
             created = strtoll(value, NULL, 10);
+        } else if (strcmp(key, "launch_sid") == 0) {
+            launch_sid = strtoul(value, NULL, 10);
         }
     }
     free(buf);
@@ -1700,6 +1929,7 @@ static void load_guard_file(void) {
     g_guard.close_timeout = close_timeout;
     g_guard.close_deadline = close_deadline;
     g_guard.created_ms = created > 0 ? created : now_ms();
+    g_guard.launch_sid = launch_sid;
     sort_tracks(g_guard.baseline, g_guard.nbaseline);
     sort_tracks(g_guard.tracked, g_guard.ntracked);
 }
@@ -1711,6 +1941,7 @@ static void arm_guard_from_game(int timeout) {
     strcpy(old_rule, g_rule);
     struct rule_spec old_spec = g_spec;
     bool old_seen = g_source_seen;
+    unsigned long old_launch_sid = g_launch_sid;
     int old_nb = g_nbaseline;
     struct track *old_b = calloc((size_t)(old_nb > 0 ? old_nb : 1), sizeof *old_b);
     if (old_b) memcpy(old_b, g_baseline, (size_t)old_nb * sizeof *old_b);
@@ -1721,6 +1952,7 @@ static void arm_guard_from_game(int timeout) {
     strcpy(g_guard.rule, old_rule);
     g_guard.spec = old_spec;
     g_guard.source_seen = old_seen;
+    g_guard.launch_sid = old_launch_sid;
     g_guard.close_timeout = timeout;
     g_guard.close_deadline = 0;
     g_guard.created_ms = now_ms();
@@ -1797,6 +2029,7 @@ static void handle_request(const char *line) {
             }
             return;
         }
+        unlink(CTL "/launch-done");
         bool reuse_guard = g_guard.active &&
                            strcmp(g_guard.source, source) == 0 &&
                            strcmp(g_guard.id, id) == 0;
@@ -1879,10 +2112,34 @@ static void signal_tracks(const struct track *tracks, int n, int sig, long long 
         char st = 0, comm[32] = {0};
         pid_t ppid = 0;
         unsigned long long start = 0;
-        if (!parse_stat(tracks[i].pid, &st, &ppid, &start, comm, sizeof comm)) continue;
+        if (!parse_stat(tracks[i].pid, &st, &ppid, &start, comm, sizeof comm, NULL))
+            continue;
         if (start != tracks[i].start) continue;
         (void)kill(tracks[i].pid, sig);
     }
+}
+
+static bool proton_launch_alive(struct proc_info *procs, int n,
+                                const struct track *baseline, int nbaseline) {
+    for (int i = 0; i < n; i++) {
+        if (!procs[i].active_profile) continue;
+        if (in_track(baseline, nbaseline, procs[i].pid, procs[i].start)) continue;
+        if (baseline_has_session(baseline, nbaseline, procs[i].session)) continue;
+        if (cmd_is_launch_helper(procs[i].cmd, procs[i].cmd_len)) continue;
+        if (cmd_is_source_adapter(procs[i].cmd, procs[i].cmd_len)) continue;
+        return true;
+    }
+    return false;
+}
+
+static bool launch_done_matches(void) {
+    char buf[256];
+    if (!read_file(CTL "/launch-done", buf, sizeof buf)) return false;
+    unlink(CTL "/launch-done");
+    if (!g_have_game) return false;
+    char source[64] = {0}, id[128] = {0};
+    if (sscanf(buf, "%63s %127s", source, id) != 2) return false;
+    return strcmp(source, g_source) == 0 && strcmp(id, g_id) == 0;
 }
 
 static void scan_once(void) {
@@ -1895,8 +2152,11 @@ static void scan_once(void) {
         bool dirty = false;
         bool allow_new = (g_state == GS_OPENING);
         struct track next[MAX_TRACKED];
+        unsigned long old_launch_sid = g_launch_sid;
         int next_n = compute_pids(procs, n, &g_spec, g_baseline, g_nbaseline,
-                                  g_tracked, g_ntracked, allow_new, next, MAX_TRACKED);
+                                  g_tracked, g_ntracked, allow_new, next, MAX_TRACKED,
+                                  g_id, &g_launch_sid, g_ever_running, false);
+        if (old_launch_sid != g_launch_sid) dirty = true;
         if (!tracks_equal(next, next_n, g_tracked, g_ntracked)) {
             memcpy(g_tracked, next, (size_t)next_n * sizeof *next);
             g_ntracked = next_n;
@@ -1905,6 +2165,10 @@ static void scan_once(void) {
         bool source_alive = false, helper_present = false;
         scan_liveness(procs, n, &g_spec, g_baseline, g_nbaseline,
                       &source_alive, &helper_present);
+        if (g_spec.tree && !g_launch_seen && launch_done_matches()) {
+            g_launch_seen = true;
+            dirty = true;
+        }
         if (!g_spec.tree && g_spec.has_alive && source_alive && !g_source_seen) {
             g_source_seen = true;
             dirty = true;
@@ -1920,6 +2184,25 @@ static void scan_once(void) {
                 write_state_file();
                 dirty = false;
                 report_state_change();
+            } else if (g_spec.proton) {
+                bool session_alive = proton_launch_alive(procs, n, g_baseline, g_nbaseline);
+                if (helper_present) {
+                    if (!g_launch_seen) {
+                        g_launch_seen = true;
+                        dirty = true;
+                    }
+                    g_launch_gone_since = 0;
+                } else if (g_launch_seen && !session_alive) {
+                    if (g_launch_gone_since == 0) {
+                        g_launch_gone_since = now;
+                    } else if (now - g_launch_gone_since >= 100) {
+                        free_processes(procs, n);
+                        end_game("failed", "the game could not be opened");
+                        return;
+                    }
+                } else {
+                    g_launch_gone_since = 0;
+                }
             } else if (!g_spec.tree && g_spec.has_alive && g_source_seen && !source_alive) {
                 free_processes(procs, n);
                 end_game("failed", "the source ended before the game started");
@@ -1984,9 +2267,12 @@ static void scan_once(void) {
         }
         bool dirty = false;
         struct track next[MAX_TRACKED];
+        unsigned long old_guard_sid = g_guard.launch_sid;
         int next_n = compute_pids(procs, n, &g_guard.spec, g_guard.baseline,
                                   g_guard.nbaseline, g_guard.tracked, g_guard.ntracked,
-                                  true, next, MAX_TRACKED);
+                                  true, next, MAX_TRACKED, g_guard.id,
+                                  &g_guard.launch_sid, 1, true);
+        if (old_guard_sid != g_guard.launch_sid) dirty = true;
         if (!tracks_equal(next, next_n, g_guard.tracked, g_guard.ntracked)) {
             memcpy(g_guard.tracked, next, (size_t)next_n * sizeof *next);
             g_guard.ntracked = next_n;

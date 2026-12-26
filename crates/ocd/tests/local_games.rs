@@ -1,0 +1,1036 @@
+//! Behavioural tests for hand-added local games (T9): CLI config, provider,
+//! launch/mount contract, removal refusals and local save imports.
+
+mod common;
+
+use common::{stderr, stdout, FakePodman, TestEnv};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Output, Stdio};
+use std::time::{Duration, Instant};
+
+struct Response {
+    status: u16,
+    body: String,
+}
+
+impl Response {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body)
+            .unwrap_or_else(|err| panic!("invalid JSON response: {err}: {}", self.body))
+    }
+}
+
+struct OwnedChild(Option<Child>);
+impl OwnedChild {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+    fn kill_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        self.kill_wait();
+    }
+}
+
+struct Daemon {
+    world: TestEnv,
+    fake: FakePodman,
+    _child: OwnedChild,
+    data_dir: PathBuf,
+}
+
+impl Daemon {
+    fn new() -> Self {
+        let world = TestEnv::new();
+        let fake = FakePodman::new(world.temp.path());
+        let hostdev = world.temp.path().join("hostdev");
+        fs::create_dir_all(hostdev.join("input")).unwrap();
+        let uhid = world.temp.path().join("uhid");
+        fs::write(&uhid, "").unwrap();
+        let passwd = world.temp.path().join("passwd");
+        fs::write(&passwd, "tester:x:1000:1000:Test:/tmp:/bin/sh\n").unwrap();
+        let group = world.temp.path().join("group");
+        let mut groups = String::new();
+        for index in 1..=8 {
+            groups.push_str(&format!("oc-console-{index}:x:{}:\n", 103010 + index));
+        }
+        fs::write(&group, groups).unwrap();
+        let subgid = world.temp.path().join("subgid");
+        fs::write(&subgid, "tester:100000:65536\n").unwrap();
+        let library = world.home.join(".local/share/Steam/steamapps");
+        fs::create_dir_all(library.join("common")).unwrap();
+        for name in ["Proton - Experimental", "Proton 11.0"] {
+            install_library_proton(&library, name);
+        }
+        fs::create_dir_all(library.join("common/SteamLinuxRuntime_4")).unwrap();
+        fs::write(
+            library.join("appmanifest_4183110.acf"),
+            "\"AppState\"\n{\n  \"appid\" \"4183110\"\n  \"installdir\" \"SteamLinuxRuntime_4\"\n}\n",
+        )
+        .unwrap();
+        install_compat_proton(&world.home, "GE-Proton11-14");
+        let profiles_root = world.temp.path().join("profiles");
+        let home_a = profiles_root.join("a");
+        let home_b = profiles_root.join("b");
+        fs::create_dir_all(&home_a).unwrap();
+        fs::create_dir_all(&home_b).unwrap();
+        fs::create_dir_all(world.config_dir()).unwrap();
+        fs::write(
+            world.config_path(),
+            format!(
+                "[[profiles]]\nid = \"a\"\nname = \"Profile A\"\nhome = \"{}\"\n\
+                 [[profiles]]\nid = \"b\"\nname = \"Profile B\"\nhome = \"{}\"\n\
+                 [[consoles]]\nindex = 1\nname = \"TV comedor\"\nport = 28989\n\
+                 [library]\nsteamapps = \"{}\"\n",
+                home_a.display(),
+                home_b.display(),
+                library.display()
+            ),
+        )
+        .unwrap();
+        let data_dir = world.xdg_data_home.join("open-console");
+        let child = spawn_serve(&world, &fake, &hostdev, &uhid, &passwd, &group, &subgid);
+        let _ = library;
+        Self {
+            world,
+            fake,
+            _child: child,
+            data_dir,
+        }
+    }
+
+    fn admin(&self, method: &str, target: &str, body: Option<&str>) -> Response {
+        raw_http(
+            &self.world.admin_socket(),
+            method,
+            target,
+            body,
+            Some(Duration::from_secs(10)),
+        )
+        .expect("admin request")
+    }
+
+    fn cli(&self, args: &[&str]) -> Output {
+        self.world.ocd(args)
+    }
+}
+
+fn spawn_serve(
+    world: &TestEnv,
+    fake: &FakePodman,
+    hostdev: &Path,
+    uhid: &Path,
+    passwd: &Path,
+    group: &Path,
+    subgid: &Path,
+) -> OwnedChild {
+    let mut cmd = world.ocd_command(&["serve"]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env("OCD_PODMAN", &fake.script)
+        .env("OCD_HOST_DEV", hostdev)
+        .env("OCD_UHID", uhid)
+        .env("OCD_GPU_DEVICE", "")
+        .env("OCD_GROUP_FILE", group)
+        .env("OCD_SUBGID_FILE", subgid)
+        .env("OCD_PASSWD_FILE", passwd)
+        .env("OCD_USER", "tester")
+        .env("OCD_LIB32_BINDS", "")
+        .env("OCD_INSTANCE_ID", "inst-test")
+        .env("OCD_PORT_PROBE", "free")
+        .env("OCD_RECHECK_INTERVAL_MS", "600000")
+        .env("OCD_REBUILD_BACKOFF_MS", "20")
+        .env("OCD_EVENTS_BACKOFF_MS", "20");
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().expect("spawn ocd serve");
+    let owned = OwnedChild::new(child);
+    wait_for_path(&world.admin_socket());
+    wait_until("daemon ready", || {
+        match raw_http(
+            &world.admin_socket(),
+            "GET",
+            "/status",
+            None,
+            Some(Duration::from_secs(1)),
+        ) {
+            Ok(response) if response.status == 200 => response
+                .json()
+                .get("ready")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            _ => false,
+        }
+    });
+    owned
+}
+
+fn raw_http(
+    socket: &Path,
+    method: &str,
+    target: &str,
+    body: Option<&str>,
+    timeout: Option<Duration>,
+) -> std::io::Result<Response> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    let payload = body.unwrap_or("");
+    let request = format!(
+        "{method} {target} HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("invalid HTTP response: {text}"));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok(Response {
+        status,
+        body: body.to_string(),
+    })
+}
+
+fn wait_until(label: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {label}");
+}
+
+fn wait_for_path(path: &Path) {
+    wait_until(&format!("path {}", path.display()), || path.exists());
+}
+
+fn arg(path: &Path) -> &str {
+    path.to_str().expect("utf-8 path")
+}
+
+fn install_library_proton(library: &Path, name: &str) {
+    let dir = library.join("common").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("toolmanifest.vdf"),
+        "\"manifest\"\n{\n  \"version\" \"2\"\n  \"commandline\" \"/proton %verb%\"\n  \"require_tool_appid\" \"4183110\"\n}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("proton"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(dir.join("proton"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn install_compat_proton(home: &Path, name: &str) {
+    let dir = home
+        .join(".local/share/Steam/compatibilitytools.d")
+        .join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("toolmanifest.vdf"),
+        "\"manifest\"\n{\n  \"version\" \"2\"\n  \"commandline\" \"/proton %verb%\"\n  \"require_tool_appid\" \"4183110\"\n}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("proton"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(dir.join("proton"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn make_game_dir(root: &Path, exe: &str) -> PathBuf {
+    let dir = root.join("Graveyard Keeper v1.4");
+    fs::create_dir_all(dir.join("Graveyard Keeper_Data")).unwrap();
+    fs::write(dir.join(exe), b"Windows executable bytes\n").unwrap();
+    fs::write(dir.join("Graveyard Keeper_Data/data.bin"), b"game data\n").unwrap();
+    dir
+}
+
+fn add_steam_library(env: &TestEnv) -> PathBuf {
+    let library = env.home.join(".local/share/Steam/steamapps");
+    fs::create_dir_all(library.join("common")).unwrap();
+    for name in ["Proton - Experimental", "Proton 11.0"] {
+        install_library_proton(&library, name);
+    }
+    fs::create_dir_all(library.join("common/SteamLinuxRuntime_4")).unwrap();
+    fs::write(
+        library.join("appmanifest_4183110.acf"),
+        "\"AppState\"\n{\n  \"appid\" \"4183110\"\n  \"installdir\" \"SteamLinuxRuntime_4\"\n}\n",
+    )
+    .unwrap();
+    install_compat_proton(&env.home, "GE-Proton11-14");
+    library
+}
+
+#[test]
+fn game_add_list_remove_without_daemon_and_keeps_files_and_saves() {
+    let env = TestEnv::new();
+    add_steam_library(&env);
+    let games_root = env.home.join("Juegos");
+    let dir = make_game_dir(&games_root, "Graveyard Keeper.exe");
+    let canonical_dir = fs::canonicalize(&dir).unwrap();
+    let before = fs::read(dir.join("Graveyard Keeper.exe")).unwrap();
+
+    let out = env.ocd(&[
+        "game",
+        "add",
+        "graveyard-keeper",
+        "--name",
+        "Graveyard Keeper",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "Graveyard Keeper.exe",
+        "--proton",
+        "GE-Proton11-14",
+        "--arg",
+        "-screen-fullscreen",
+        "--arg",
+        "0",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "added game 'graveyard-keeper'\n");
+    assert!(out.stderr.is_empty());
+    let config = fs::read_to_string(env.config_path()).unwrap();
+    assert!(config.contains("[[games]]"), "{config}");
+    assert!(config.contains("id = \"graveyard-keeper\""), "{config}");
+    assert!(config.contains("proton = \"GE-Proton11-14\""), "{config}");
+    assert!(
+        config.contains("-screen-fullscreen") && config.contains("args = ["),
+        "{config}"
+    );
+    assert_eq!(
+        fs::metadata(env.config_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let out = env.ocd(&["game", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "graveyard-keeper\tGraveyard Keeper\t{}\tGraveyard Keeper.exe\tGE-Proton11-14\n",
+            canonical_dir.display()
+        )
+    );
+
+    // Default Proton comes from what the PC has: Proton - Experimental first.
+    let second = env.home.join("Juegos/Other Game");
+    fs::create_dir_all(&second).unwrap();
+    fs::write(second.join("other.exe"), b"exe\n").unwrap();
+    let out = env.ocd(&[
+        "game",
+        "add",
+        "other",
+        "--name",
+        "Other",
+        "--dir",
+        arg(&second),
+        "--exe",
+        "other.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = env.ocd(&["game", "list"]);
+    assert!(stdout(&out).contains("other\tOther\t"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("\tProton - Experimental\n"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Removing the game never deletes game files or profile saves.
+    let save = env
+        .xdg_data_home
+        .join("open-console/profiles/a/lib-upper/local/graveyard-keeper/compatdata/pfx/save.dat");
+    fs::create_dir_all(save.parent().unwrap()).unwrap();
+    fs::write(&save, b"profile save\n").unwrap();
+    let out = env.ocd(&["game", "remove", "graveyard-keeper"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "removed game 'graveyard-keeper'\n");
+    assert_eq!(fs::read(dir.join("Graveyard Keeper.exe")).unwrap(), before);
+    assert!(dir.join("Graveyard Keeper_Data/data.bin").is_file());
+    assert_eq!(fs::read(&save).unwrap(), b"profile save\n");
+    let out = env.ocd(&["game", "remove", "graveyard-keeper"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        "ocd: game 'graveyard-keeper' does not exist\n"
+    );
+}
+
+#[test]
+fn game_list_is_read_only_and_default_proton_falls_back_to_compat_tools() {
+    let env = TestEnv::new();
+    let out = env.ocd(&["game", "list"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert!(!env.config_path().exists());
+
+    install_compat_proton(&env.home, "GE-Proton11-14");
+    let dir = env.home.join("Juegos/Plain");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("game.exe"), b"exe\n").unwrap();
+    let out = env.ocd(&[
+        "game",
+        "add",
+        "plain",
+        "--name",
+        "Plain",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = env.ocd(&["game", "list"]);
+    assert!(
+        stdout(&out).ends_with("\tgame.exe\tGE-Proton11-14\n"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn game_add_validates_strictly_and_keeps_config_byte_identical() {
+    let env = TestEnv::new();
+    add_steam_library(&env);
+    fs::create_dir_all(env.config_dir()).unwrap();
+    let profile_home = env.profile_home("a");
+    fs::write(
+        env.config_path(),
+        format!(
+            "[[profiles]]\nid = \"a\"\nname = \"A\"\nhome = \"{}\"\n",
+            profile_home.display()
+        ),
+    )
+    .unwrap();
+    let dir = make_game_dir(&env.home.join("Juegos"), "Graveyard Keeper.exe");
+    let out = env.ocd(&[
+        "game",
+        "add",
+        "graveyard-keeper",
+        "--name",
+        "Graveyard Keeper",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "Graveyard Keeper.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let original = fs::read(env.config_path()).unwrap();
+
+    let reject = |args: &[&str], expected: &str| {
+        let out = env.ocd(args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "args {args:?}: {}",
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).starts_with("ocd: ") && stderr(&out).contains(expected),
+            "args {args:?}: expected '{expected}', got: {}",
+            stderr(&out)
+        );
+        assert_eq!(
+            fs::read(env.config_path()).unwrap(),
+            original,
+            "args {args:?}"
+        );
+    };
+
+    reject(
+        &[
+            "game",
+            "add",
+            "Bad",
+            "--name",
+            "Bad",
+            "--dir",
+            arg(&dir),
+            "--exe",
+            "Graveyard Keeper.exe",
+        ],
+        "invalid game id 'Bad'",
+    );
+    reject(
+        &[
+            "game",
+            "add",
+            "graveyard-keeper",
+            "--name",
+            "Again",
+            "--dir",
+            arg(&dir),
+            "--exe",
+            "Graveyard Keeper.exe",
+        ],
+        "game 'graveyard-keeper' already exists",
+    );
+    reject(
+        &[
+            "game",
+            "add",
+            "x",
+            "--name",
+            "X",
+            "--dir",
+            "relative/dir",
+            "--exe",
+            "game.exe",
+        ],
+        "game dir must be an absolute path",
+    );
+    let missing = env.temp.path().join("no-such-dir");
+    reject(
+        &[
+            "game",
+            "add",
+            "x",
+            "--name",
+            "X",
+            "--dir",
+            arg(&missing),
+            "--exe",
+            "game.exe",
+        ],
+        "game dir does not exist",
+    );
+    let dotted = format!(
+        "{}/../Juegos/Graveyard Keeper v1.4",
+        env.temp.path().display()
+    );
+    reject(
+        &[
+            "game",
+            "add",
+            "x",
+            "--name",
+            "X",
+            "--dir",
+            &dotted,
+            "--exe",
+            "Graveyard Keeper.exe",
+        ],
+        "must not contain '..'",
+    );
+    reject(
+        &[
+            "game",
+            "add",
+            "x",
+            "--name",
+            "X",
+            "--dir",
+            arg(&env.home),
+            "--exe",
+            "anything",
+        ],
+        "must not be the user HOME",
+    );
+    let inside_profile = profile_home.join("game");
+    fs::create_dir_all(&inside_profile).unwrap();
+    fs::write(inside_profile.join("game.exe"), b"exe\n").unwrap();
+    reject(
+        &[
+            "game",
+            "add",
+            "x",
+            "--name",
+            "X",
+            "--dir",
+            arg(&inside_profile),
+            "--exe",
+            "game.exe",
+        ],
+        "overlaps profile 'a' home",
+    );
+    let inside_data = env.xdg_data_home.join("open-console/testing-game");
+    fs::create_dir_all(&inside_data).unwrap();
+    fs::write(inside_data.join("game.exe"), b"exe\n").unwrap();
+    reject(
+        &[
+            "game",
+            "add",
+            "x",
+            "--name",
+            "X",
+            "--dir",
+            arg(&inside_data),
+            "--exe",
+            "game.exe",
+        ],
+        "overlaps the ocd data directory",
+    );
+    reject(
+        &[
+            "game",
+            "add",
+            "x",
+            "--name",
+            "X",
+            "--dir",
+            arg(&dir),
+            "--exe",
+            "/absolute/exe",
+        ],
+        "game exe must be a relative path",
+    );
+    reject(
+        &[
+            "game",
+            "add",
+            "x",
+            "--name",
+            "X",
+            "--dir",
+            arg(&dir),
+            "--exe",
+            "../outside.exe",
+        ],
+        "must not contain '..'",
+    );
+    reject(
+        &[
+            "game",
+            "add",
+            "x",
+            "--name",
+            "X",
+            "--dir",
+            arg(&dir),
+            "--exe",
+            "missing.exe",
+        ],
+        "game exe does not exist",
+    );
+    fs::create_dir_all(dir.join("subdir")).unwrap();
+    reject(
+        &[
+            "game",
+            "add",
+            "x",
+            "--name",
+            "X",
+            "--dir",
+            arg(&dir),
+            "--exe",
+            "subdir",
+        ],
+        "game exe is not a regular file",
+    );
+    let outside = env.temp.path().join("outside.exe");
+    fs::write(&outside, b"outside\n").unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("escape.exe")).unwrap();
+    reject(
+        &[
+            "game",
+            "add",
+            "x",
+            "--name",
+            "X",
+            "--dir",
+            arg(&dir),
+            "--exe",
+            "escape.exe",
+        ],
+        "game exe is outside the game dir",
+    );
+    reject(
+        &[
+            "game",
+            "add",
+            "x",
+            "--name",
+            "X",
+            "--dir",
+            arg(&dir),
+            "--exe",
+            "Graveyard Keeper.exe",
+            "--proton",
+            "../GE-Proton11-14",
+        ],
+        "invalid Proton tool",
+    );
+    reject(
+        &[
+            "game",
+            "add",
+            "x",
+            "--name",
+            "X",
+            "--dir",
+            arg(&dir),
+            "--exe",
+            "Graveyard Keeper.exe",
+            "--proton",
+            "No-Such-Proton",
+        ],
+        "Proton tool 'No-Such-Proton' not found",
+    );
+    reject(
+        &[
+            "game",
+            "add",
+            "x",
+            "--name",
+            "",
+            "--dir",
+            arg(&dir),
+            "--exe",
+            "Graveyard Keeper.exe",
+        ],
+        "name must not be empty",
+    );
+
+    let listed = env.ocd(&["game", "list"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+}
+
+#[test]
+fn hand_edited_config_rejects_bad_local_game_paths_on_load() {
+    let env = TestEnv::new();
+    add_steam_library(&env);
+    fs::create_dir_all(env.config_dir()).unwrap();
+    for (body, expected) in [
+        (
+            "[[games]]\nid = \"g\"\nname = \"G\"\ndir = \"/tmp/../etc\"\nexe = \"game.exe\"\n",
+            "must not contain '..'",
+        ),
+        (
+            "[[games]]\nid = \"g\"\nname = \"G\"\ndir = \"relative\"\nexe = \"game.exe\"\n",
+            "must be absolute",
+        ),
+        (
+            "[[games]]\nid = \"g\"\nname = \"G\"\ndir = \"/tmp/x\"\nexe = \"../game.exe\"\n",
+            "must not contain '..'",
+        ),
+    ] {
+        fs::write(env.config_path(), body).unwrap();
+        let out = env.ocd(&["game", "list"]);
+        assert_eq!(out.status.code(), Some(1), "body {body}: {}", stderr(&out));
+        assert!(stderr(&out).contains(expected), "{}", stderr(&out));
+        assert_eq!(fs::read_to_string(env.config_path()).unwrap(), body);
+    }
+}
+
+#[test]
+fn local_provider_lists_details_and_user_cover() {
+    let daemon = Daemon::new();
+    let dir = make_game_dir(&daemon.world.home.join("Juegos"), "Graveyard Keeper.exe");
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "graveyard-keeper",
+        "--name",
+        "Graveyard Keeper",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "Graveyard Keeper.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    let response = daemon.admin("GET", "/games", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    let games = body["games"].as_array().unwrap();
+    assert!(
+        games.iter().any(|g| g["source"] == "local"
+            && g["id"] == "graveyard-keeper"
+            && g["name"] == "Graveyard Keeper"),
+        "{body}"
+    );
+
+    let response = daemon.admin("GET", "/games/local/graveyard-keeper", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let detail = response.json();
+    assert_eq!(detail["source"], "local");
+    assert_eq!(detail["id"], "graveyard-keeper");
+    assert_eq!(detail["name"], "Graveyard Keeper");
+    assert_eq!(detail["fully_installed"], true);
+    assert_eq!(detail["images"], json!({}));
+    assert!(detail.get("description").is_none());
+
+    // A user image works through the existing user-image path for local too.
+    let cover_dir = daemon.data_dir.join("games/local/graveyard-keeper");
+    fs::create_dir_all(&cover_dir).unwrap();
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0aIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82";
+    fs::write(cover_dir.join("cover.png"), png).unwrap();
+    let response = daemon.admin("GET", "/games/local/graveyard-keeper", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let detail = response.json();
+    assert_eq!(
+        detail["images"]["cover"],
+        "/games/local/graveyard-keeper/images/cover"
+    );
+    let response = daemon.admin("GET", "/games/local/graveyard-keeper/images/cover", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+
+    let response = daemon.admin("GET", "/games/local/Not%20Valid", None);
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "invalid_game_id");
+}
+
+#[test]
+fn console_mounts_local_game_and_removal_waits_until_stopped() {
+    let daemon = Daemon::new();
+    let dir = make_game_dir(&daemon.world.home.join("Juegos"), "Graveyard Keeper.exe");
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "graveyard-keeper",
+        "--name",
+        "Graveyard Keeper",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "Graveyard Keeper.exe",
+        "--proton",
+        "GE-Proton11-14",
+        "--arg",
+        "--windowed",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    daemon.fake.clear_log();
+    let response = daemon.admin("POST", "/consoles/1/start", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let calls = daemon.fake.invocations();
+    let run = calls
+        .iter()
+        .find(|call| call.first().map(String::as_str) == Some("run"))
+        .expect("podman run");
+    let canonical_dir = fs::canonicalize(&dir).unwrap();
+    assert!(
+        run.windows(2).any(|w| w[0] == "-v"
+            && w[1]
+                == format!(
+                    "{}:/run/oc-games/graveyard-keeper:ro",
+                    canonical_dir.display()
+                )),
+        "{run:?}"
+    );
+    assert!(
+        run.windows(2)
+            .any(|w| w[0] == "-v" && w[1].ends_with(":/run/oc-games-meta:ro")),
+        "{run:?}"
+    );
+    assert!(
+        run.windows(2)
+            .any(|w| w[0] == "-v" && w[1].ends_with(":/run/oc-compat-tools:ro")),
+        "{run:?}"
+    );
+    assert!(
+        run.windows(2)
+            .any(|w| w[0] == "--label" && w[1] == "open-console.games=graveyard-keeper"),
+        "{run:?}"
+    );
+    let meta = daemon
+        .data_dir
+        .join("consoles/1/local-games-meta/graveyard-keeper");
+    let bytes = fs::read(&meta).expect("metadata file");
+    let fields: Vec<&[u8]> = bytes.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
+    assert!(
+        fields
+            .windows(2)
+            .any(|w| w[0] == b"runner" && w[1] == b"proton"),
+        "{fields:?}"
+    );
+    assert!(
+        fields
+            .windows(2)
+            .any(|w| w[0] == b"proton" && w[1] == b"GE-Proton11-14"),
+        "{fields:?}"
+    );
+    assert!(
+        fields
+            .windows(2)
+            .any(|w| w[0] == b"exe" && w[1] == b"Graveyard Keeper.exe"),
+        "{fields:?}"
+    );
+    assert!(
+        fields
+            .windows(2)
+            .any(|w| w[0] == b"arg" && w[1] == b"--windowed"),
+        "{fields:?}"
+    );
+
+    // Removing while the console has the folder mounted is refused.
+    let original = fs::read(daemon.world.config_path()).unwrap();
+    let out = daemon.cli(&["game", "remove", "graveyard-keeper"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("in use") && stderr(&out).contains("console"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read(daemon.world.config_path()).unwrap(), original);
+    let response = daemon.admin("DELETE", "/config/games/graveyard-keeper", None);
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "config_in_use");
+
+    // A game added after the console started is listed but launch says restart.
+    let later = daemon.world.home.join("Juegos/Later Game");
+    fs::create_dir_all(&later).unwrap();
+    fs::write(later.join("later.exe"), b"exe\n").unwrap();
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "later",
+        "--name",
+        "Later Game",
+        "--dir",
+        arg(&later),
+        "--exe",
+        "later.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let response = daemon.admin("POST", "/consoles/1/profile", Some(r#"{"profile":"a"}"#));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let response = daemon.admin(
+        "POST",
+        "/consoles/1/launch",
+        Some(r#"{"source":"local","id":"later"}"#),
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "game_not_available");
+    assert!(
+        response.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("restart the console"),
+        "{}",
+        response.body
+    );
+
+    // Release then stop, then removal succeeds and leaves files/saves alone.
+    let response = daemon.admin("DELETE", "/consoles/1/profile", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let response = daemon.admin("POST", "/consoles/1/stop", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let save = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/graveyard-keeper/compatdata/pfx/save.dat");
+    fs::create_dir_all(save.parent().unwrap()).unwrap();
+    fs::write(&save, b"save stays\n").unwrap();
+    let out = daemon.cli(&["game", "remove", "graveyard-keeper"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(dir.join("Graveyard Keeper.exe").is_file());
+    assert_eq!(fs::read(&save).unwrap(), b"save stays\n");
+}
+
+#[test]
+fn local_import_saves_copies_pc_prefix_once_with_explicit_from() {
+    let daemon = Daemon::new();
+    let dir = make_game_dir(&daemon.world.home.join("Juegos"), "Graveyard Keeper.exe");
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "graveyard-keeper",
+        "--name",
+        "Graveyard Keeper",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "Graveyard Keeper.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    let pc_prefix = daemon.world.temp.path().join("pc-prefix");
+    let pc_save_dir = pc_prefix
+        .join("pfx/drive_c/users/steamuser/AppData/LocalLow/Lazy Bear Games/Graveyard Keeper");
+    fs::create_dir_all(&pc_save_dir).unwrap();
+    let save = pc_save_dir.join("save.dat");
+    fs::write(&save, b"pc save\n").unwrap();
+
+    let body = json!({
+        "source": "local",
+        "id": "graveyard-keeper",
+        "from": pc_prefix,
+        "replace": false,
+    })
+    .to_string();
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(&body));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let json = response.json();
+    assert_eq!(json["imported"]["source"], "local");
+    assert_eq!(json["imported"]["id"], "graveyard-keeper");
+    let dest = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/graveyard-keeper/compatdata/pfx/drive_c/users/steamuser/AppData/LocalLow/Lazy Bear Games/Graveyard Keeper/save.dat");
+    assert_eq!(fs::read(&dest).unwrap(), b"pc save\n");
+    assert_eq!(fs::read(&save).unwrap(), b"pc save\n");
+    let marker = daemon.data_dir.join("profiles/a/.steamapps-v2");
+    assert_eq!(
+        fs::symlink_metadata(&marker).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(&body));
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "saves_already_present");
+
+    let out = daemon.cli(&["profile", "saves", "a"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Graveyard Keeper\tlocal\tgraveyard-keeper\t"),
+        "{}",
+        stdout(&out)
+    );
+    let response = daemon.admin("GET", "/profiles/a/saves", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let listing = response.json();
+    let local = listing["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["source"] == "local" && g["id"] == "graveyard-keeper")
+        .expect("local game listed");
+    assert_eq!(local["in_profile"], true);
+    assert_eq!(local["pc_has_data"], false);
+
+    let out = daemon.cli(&["profile", "import-saves", "a", "local", "graveyard-keeper"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--from"), "{}", stderr(&out));
+}

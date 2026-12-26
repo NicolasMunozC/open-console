@@ -26,19 +26,26 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameSource {
     Steam,
+    Local,
 }
 
 impl GameSource {
-    pub const ALL: [GameSource; 1] = [GameSource::Steam];
+    pub const ALL: [GameSource; 2] = [GameSource::Steam, GameSource::Local];
 
     pub fn container_arg(self) -> &'static str {
         match self {
             Self::Steam => "steam",
+            Self::Local => "local",
         }
     }
 
     pub fn name(self) -> &'static str {
         self.container_arg()
+    }
+
+    /// Only sources with a background prepare step are started on pick.
+    pub fn has_prepare(self) -> bool {
+        matches!(self, Self::Steam)
     }
 }
 
@@ -240,6 +247,8 @@ pub enum OrchestratorError {
     ContractMismatch { console: u32 },
     LaunchRequiresActive { console: u32 },
     GameRunning { console: u32, game: String },
+    GameNotFound { source: String, id: String },
+    GameNotAvailable { console: u32, game: String },
     NoGame { console: u32 },
     GameMismatch { console: u32 },
     ProfileHomeMissing { profile: String, path: PathBuf },
@@ -294,6 +303,13 @@ impl fmt::Display for OrchestratorError {
             Self::GameRunning { game, .. } => {
                 write!(f, "game {game} is already running; close it first")
             }
+            Self::GameNotFound { source, id } => {
+                write!(f, "game '{source}:{id}' does not exist")
+            }
+            Self::GameNotAvailable { console, game } => write!(
+                f,
+                "game '{game}' is not available in console {console}; restart the console and try again"
+            ),
             Self::NoGame { console } => write!(f, "console {console} has no game to close"),
             Self::GameMismatch { console } => {
                 write!(f, "console {console} reported a game state that does not match the current game")
@@ -347,6 +363,7 @@ pub enum RecheckOutcome {
 struct RunningConsole {
     instance: String,
     mounted_profiles: BTreeSet<String>,
+    mounted_games: BTreeSet<String>,
     contract_compatible: bool,
     lifecycle: ContainerLifecycle,
     sunshine_ready: bool,
@@ -364,6 +381,7 @@ impl Default for RunningConsole {
         Self {
             instance: String::new(),
             mounted_profiles: BTreeSet::new(),
+            mounted_games: BTreeSet::new(),
             contract_compatible: false,
             lifecycle: ContainerLifecycle::Unknown,
             sunshine_ready: false,
@@ -426,6 +444,11 @@ fn config_is_additions_only(current: &Config, candidate: &Config) -> bool {
         {
             Some(new) if new == old => {}
             _ => return false,
+        }
+    }
+    for old in &current.games {
+        if !candidate.games.iter().any(|new| new == old) {
+            return false;
         }
     }
     true
@@ -695,6 +718,15 @@ impl Orchestrator {
     }
 
     fn lookup_game_name(&self, source: &str, id: &str) -> Option<String> {
+        if source == "local" {
+            return self
+                .config_snapshot()
+                .games
+                .into_iter()
+                .find(|game| game.id == id)
+                .map(|game| crate::text::plain_text(&game.name, 200))
+                .filter(|name| !name.is_empty());
+        }
         if source != "steam" {
             return None;
         }
@@ -830,9 +862,25 @@ impl Orchestrator {
                 )));
             }
         }
+        for old in &current.games {
+            let changed = !candidate.games.iter().any(|new| new == old);
+            if !changed {
+                continue;
+            }
+            let mounted = running
+                .values()
+                .any(|entry| entry.mounted_games.contains(&old.id));
+            if mounted {
+                return Err(OrchestratorError::ConfigReload(format!(
+                    "game '{}' is in use; stop the console before removing or changing it",
+                    old.id
+                )));
+            }
+        }
         let old_library = current.steamapps_path().ok();
         let new_library = candidate.steamapps_path().ok();
         let library_changed = old_library != new_library;
+        let games_changed = current.games != candidate.games;
         let any_in_use = !running.is_empty()
             || registry_snapshot
                 .sessions
@@ -858,12 +906,13 @@ impl Orchestrator {
             *config = candidate.clone();
         }
         self.registry.sync_catalog(&candidate);
-        if library_changed {
+        if library_changed || games_changed {
             let old_runtime = self.runtime();
             let mut runtime_config = old_runtime.config().clone();
             if let Ok(path) = candidate.steamapps_path() {
                 runtime_config.library_steamapps = path;
             }
+            runtime_config.local_games = candidate.games.clone();
             let runtime = PodmanRuntime::new_arc(runtime_config, old_runtime.port_probe());
             *self
                 .runtime
@@ -897,12 +946,9 @@ impl Orchestrator {
         reservation: ImportReservation,
         source: GameSource,
         game: &str,
+        from: Option<PathBuf>,
         replace: bool,
     ) -> Result<ImportReport, SavesError> {
-        let appid = saves::parse_appid(game)?;
-        match source {
-            GameSource::Steam => {}
-        }
         let _lock = self
             .rebuild_lock
             .read()
@@ -919,13 +965,40 @@ impl Orchestrator {
         }
         let runtime = self.runtime();
         let runtime_config = runtime.config();
-        saves::import_saves_prefix(
-            &runtime_config.data_dir,
-            &runtime_config.library_steamapps,
-            &reservation.profile,
-            appid,
-            replace,
-        )
+        match source {
+            GameSource::Steam => {
+                let appid = saves::parse_appid(game)?;
+                saves::import_saves_prefix(
+                    &runtime_config.data_dir,
+                    &runtime_config.library_steamapps,
+                    &reservation.profile,
+                    appid,
+                    replace,
+                )
+            }
+            GameSource::Local => {
+                crate::local_game::validate_game_id(game)
+                    .map_err(|_| SavesError::InvalidGameId(crate::text::bounded_echo(game, 32)))?;
+                if !config.games.iter().any(|entry| entry.id == game) {
+                    return Err(SavesError::UnknownGame {
+                        source: "local".to_string(),
+                        id: game.to_string(),
+                    });
+                }
+                let from = from.ok_or_else(|| {
+                    SavesError::InvalidPath(
+                        "a local game import requires --from <prefix dir>".to_string(),
+                    )
+                })?;
+                saves::import_local_saves_prefix(
+                    &runtime_config.data_dir,
+                    &reservation.profile,
+                    game,
+                    &from,
+                    replace,
+                )
+            }
+        }
     }
 
     /// Convenience wrapper for direct callers/tests.
@@ -938,7 +1011,7 @@ impl Orchestrator {
     ) -> Result<ImportReport, SavesError> {
         let _ = saves::parse_appid(game)?;
         let reservation = self.reserve_import_saves(profile)?;
-        self.run_import_saves(reservation, source, game, replace)
+        self.run_import_saves(reservation, source, game, None, replace)
     }
 
     pub fn list_profile_saves(&self, profile: &str) -> Result<SavesListing, SavesError> {
@@ -959,6 +1032,7 @@ impl Orchestrator {
             &runtime_config.data_dir,
             &runtime_config.library_steamapps,
             profile,
+            &config.games,
         )
     }
 
@@ -1066,6 +1140,7 @@ impl Orchestrator {
                     RunningConsole {
                         instance: started.instance,
                         mounted_profiles: started.mounted_profiles.into_iter().collect(),
+                        mounted_games: started.mounted_games.into_iter().collect(),
                         contract_compatible: true,
                         lifecycle: ContainerLifecycle::Running,
                         sunshine_ready: true,
@@ -1080,6 +1155,7 @@ impl Orchestrator {
                     RuntimeError::ContainerNotRemoved {
                         instance,
                         mounted_profiles,
+                        mounted_games,
                         ..
                     } => {
                         self.lock_state().running.insert(
@@ -1087,6 +1163,7 @@ impl Orchestrator {
                             RunningConsole {
                                 instance: instance.clone(),
                                 mounted_profiles: mounted_profiles.iter().cloned().collect(),
+                                mounted_games: mounted_games.iter().cloned().collect(),
                                 contract_compatible: true,
                                 lifecycle: ContainerLifecycle::Unknown,
                                 sunshine_ready: false,
@@ -1098,6 +1175,7 @@ impl Orchestrator {
                     RuntimeError::RunPending {
                         instance,
                         mounted_profiles,
+                        mounted_games,
                         ..
                     } => {
                         self.lock_state().running.insert(
@@ -1105,6 +1183,7 @@ impl Orchestrator {
                             RunningConsole {
                                 instance: instance.clone(),
                                 mounted_profiles: mounted_profiles.iter().cloned().collect(),
+                                mounted_games: mounted_games.iter().cloned().collect(),
                                 contract_compatible: true,
                                 lifecycle: ContainerLifecycle::Unknown,
                                 sunshine_ready: false,
@@ -1444,6 +1523,9 @@ impl Orchestrator {
         };
         let runtime = self.runtime();
         for source in GameSource::ALL {
+            if !source.has_prepare() {
+                continue;
+            }
             runtime.exec_prepare(console, &instance, source.container_arg())?;
         }
         Ok(())
@@ -1484,6 +1566,28 @@ impl Orchestrator {
             return Err(OrchestratorError::LaunchRequiresActive { console });
         }
         let source_name = source.name().to_string();
+        if source == GameSource::Local {
+            let config = self.config_snapshot();
+            if !config.games.iter().any(|game| game.id == id) {
+                return Err(OrchestratorError::GameNotFound {
+                    source: source_name,
+                    id: id.to_string(),
+                });
+            }
+            let mounted = {
+                let state = self.lock_state();
+                state
+                    .running
+                    .get(&console)
+                    .is_some_and(|entry| entry.mounted_games.contains(id))
+            };
+            if !mounted {
+                return Err(OrchestratorError::GameNotAvailable {
+                    console,
+                    game: id.to_string(),
+                });
+            }
+        }
         let existing = self.game_for(console);
         if let Some(game) = &existing {
             let same_open =
@@ -1940,11 +2044,14 @@ impl Orchestrator {
                 }
                 Ok(Some(info)) => {
                     let parsed_profiles = info.mounted_profiles();
+                    let parsed_games = info.mounted_games();
                     let labels_ok = info.console == Some(console)
                         && info.instance.is_some()
-                        && parsed_profiles.is_some();
+                        && parsed_profiles.is_some()
+                        && parsed_games.is_some();
                     let instance = info.instance.clone().unwrap_or_default();
                     let mounted_profiles = parsed_profiles.clone().unwrap_or_default();
+                    let mounted_games = parsed_games.clone().unwrap_or_default();
                     if !labels_ok {
                         let mut detail = String::new();
                         if info.console != Some(console) {
@@ -1956,6 +2063,9 @@ impl Orchestrator {
                         if parsed_profiles.is_none() {
                             detail.push_str("profiles label missing or invalid; ");
                         }
+                        if parsed_games.is_none() {
+                            detail.push_str("games label invalid; ");
+                        }
                         let detail = detail.trim_end_matches("; ").to_string();
                         conflicts.push(RebuildConflict::InvalidContainerLabels {
                             console,
@@ -1966,6 +2076,7 @@ impl Orchestrator {
                             RunningConsole {
                                 instance,
                                 mounted_profiles: mounted_profiles.into_iter().collect(),
+                                mounted_games: mounted_games.into_iter().collect(),
                                 contract_compatible: info.contract_compatible(),
                                 lifecycle: info.lifecycle,
                                 sunshine_ready: false,
@@ -1979,6 +2090,7 @@ impl Orchestrator {
                     let entry = RunningConsole {
                         instance: instance.clone(),
                         mounted_profiles: mounted_profiles.iter().cloned().collect(),
+                        mounted_games: mounted_games.iter().cloned().collect(),
                         contract_compatible: info.contract_compatible(),
                         lifecycle: info.lifecycle,
                         sunshine_ready: false,
@@ -2213,6 +2325,11 @@ impl Orchestrator {
             instance,
             mounted_profiles: info
                 .mounted_profiles()
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            mounted_games: info
+                .mounted_games()
                 .unwrap_or_default()
                 .into_iter()
                 .collect(),

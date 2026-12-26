@@ -89,6 +89,7 @@ fn fixture(env: &TestEnv, command_timeout: Duration) -> Fixture {
     let config = Config {
         profiles,
         consoles,
+        games: Vec::new(),
         library: LibraryConfig {
             steamapps: Some(library.clone()),
         },
@@ -100,6 +101,7 @@ fn fixture(env: &TestEnv, command_timeout: Duration) -> Fixture {
         image: "localhost/open-console:dev".to_string(),
         data_dir: env.temp.path().join("data").join("open-console"),
         library_steamapps: library,
+        local_games: Vec::new(),
         host_dev: hostdev,
         uhid: Some(uhid),
         gpu_device: Some("nvidia.com/gpu=all".to_string()),
@@ -903,6 +905,7 @@ fn registry_unknown_state_is_fail_closed_for_library_and_releasable() {
                 port: 29089,
             },
         ],
+        games: Vec::new(),
         library: LibraryConfig::default(),
         discovery: Default::default(),
         prepare: Default::default(),
@@ -1705,7 +1708,7 @@ fn rebuild_recovers_mounted_profiles_and_treats_missing_labels_as_conflicts() {
         &[
             ("open-console.console", "1"),
             ("open-console.version", env!("CARGO_PKG_VERSION")),
-            ("open-console.contract", "2"),
+            ("open-console.contract", "3"),
             ("open-console.profiles", "a"),
             ("open-console.instance", "inst-recovered"),
         ],
@@ -2057,7 +2060,7 @@ fn version_is_informational_and_contract_mismatch_only_blocks_new_picks() {
         &[
             ("open-console.console", "1"),
             ("open-console.version", "0.0.1-old"),
-            ("open-console.contract", "2"),
+            ("open-console.contract", "3"),
             ("open-console.profiles", "a,b"),
             ("open-console.instance", "inst-old-version"),
         ],
@@ -2210,7 +2213,7 @@ fn stopped_leftover_is_removed_by_start_or_stop_and_foreign_leftover_is_a_confli
                 "open-console.version",
                 env!("CARGO_PKG_VERSION").to_string(),
             ),
-            ("open-console.contract", "2".to_string()),
+            ("open-console.contract", "3".to_string()),
             ("open-console.profiles", "a,b".to_string()),
             ("open-console.instance", instance.to_string()),
         ]
@@ -2318,7 +2321,7 @@ fn late_container_after_run_timeout_is_pending_and_stop_removes_it() {
     let labels = [
         ("open-console.console", "1"),
         ("open-console.version", env!("CARGO_PKG_VERSION")),
-        ("open-console.contract", "2"),
+        ("open-console.contract", "3"),
         ("open-console.profiles", "a,b"),
         ("open-console.instance", instance.as_str()),
     ];
@@ -2350,7 +2353,7 @@ fn stop_works_on_labelled_container_missing_from_config_and_lists_it() {
         &[
             ("open-console.console", "9"),
             ("open-console.version", env!("CARGO_PKG_VERSION")),
-            ("open-console.contract", "2"),
+            ("open-console.contract", "3"),
             ("open-console.profiles", "a"),
             ("open-console.instance", "inst-9"),
         ],
@@ -2465,7 +2468,7 @@ fn recovery_table_every_state_returns_to_idle_once_podman_works() {
             &[
                 ("open-console.console", "9"),
                 ("open-console.version", env!("CARGO_PKG_VERSION")),
-                ("open-console.contract", "2"),
+                ("open-console.contract", "3"),
                 ("open-console.profiles", "a"),
                 ("open-console.instance", "inst-9"),
             ],
@@ -2745,7 +2748,7 @@ fn untracked_late_container_is_adopted_by_stop_and_start() {
                 "open-console.version",
                 env!("CARGO_PKG_VERSION").to_string(),
             ),
-            ("open-console.contract", "2".to_string()),
+            ("open-console.contract", "3".to_string()),
             ("open-console.profiles", "a,b".to_string()),
             ("open-console.instance", instance.to_string()),
         ]

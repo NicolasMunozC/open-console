@@ -125,6 +125,9 @@ impl From<SavesError> for ApiError {
             SavesError::InvalidGameId(_) => {
                 ApiError::new(StatusCode::BAD_REQUEST, "invalid_game_id", message)
             }
+            SavesError::UnknownGame { .. } => {
+                ApiError::new(StatusCode::NOT_FOUND, "game_not_found", message)
+            }
             SavesError::PcSavesMissing { .. } => {
                 ApiError::new(StatusCode::NOT_FOUND, "saves_not_found", message)
             }
@@ -323,6 +326,12 @@ impl From<OrchestratorError> for ApiError {
             OrchestratorError::GameRunning { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "game_running", message)
             }
+            OrchestratorError::GameNotFound { .. } => {
+                ApiError::new(StatusCode::NOT_FOUND, "game_not_found", message)
+            }
+            OrchestratorError::GameNotAvailable { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "game_not_available", message)
+            }
             OrchestratorError::NoGame { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "no_game", message)
             }
@@ -375,6 +384,9 @@ pub fn slot_error(err: ApiError) -> ApiError {
         "launch_requires_active" => "pick a profile first".to_string(),
         "no_game" => "no game is running".to_string(),
         "game_running" | "game_mismatch" => err.message.clone(),
+        "game_not_available" => {
+            "the game is not available in this console; restart the console".to_string()
+        }
         "update_not_available" => "Update is not available yet".to_string(),
         "library_in_use" => "the library is in use".to_string(),
         "port_busy" => "the console cannot start because a port is busy".to_string(),

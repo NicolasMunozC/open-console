@@ -8,7 +8,7 @@
 
 use crate::config::{
     config_dir_from_env, paths_overlap, resolved_home, validate_profile_id, Config, Console,
-    Profile,
+    LocalGame, Profile,
 };
 use crate::console::{
     base_port, block_for_base, ephemeral_range_note_for_block, ephemeral_range_note_for_port,
@@ -44,7 +44,7 @@ pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 90;
 pub const DEFAULT_CONTAINER_GONE_TIMEOUT_SECS: u64 = 60;
 /// Container label contract version. The package version label is
 /// informational; this one gates new picks, never stop/release/recheck.
-pub const CONTAINER_CONTRACT_VERSION: &str = "2";
+pub const CONTAINER_CONTRACT_VERSION: &str = "3";
 
 /// Typed failure of the in-container `oc-profile` helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,12 +192,14 @@ pub enum RuntimeError {
         console: u32,
         instance: String,
         mounted_profiles: Vec<String>,
+        mounted_games: Vec<String>,
         detail: String,
     },
     RunPending {
         console: u32,
         instance: String,
         mounted_profiles: Vec<String>,
+        mounted_games: Vec<String>,
         detail: String,
     },
     ContainerConflict {
@@ -426,6 +428,7 @@ pub struct ListedConsoles {
 pub struct StartedConsole {
     pub instance: String,
     pub mounted_profiles: Vec<String>,
+    pub mounted_games: Vec<String>,
 }
 
 /// Container lifecycle from Podman `State.Running` + `State.Status`.
@@ -451,6 +454,7 @@ pub(crate) struct ContainerInfo {
     pub version: Option<String>,
     pub instance: Option<String>,
     pub profiles_label: Option<String>,
+    pub games_label: Option<String>,
     pub contract: Option<String>,
 }
 
@@ -477,6 +481,23 @@ impl ContainerInfo {
         }
         Some(profiles)
     }
+
+    pub(crate) fn mounted_games(&self) -> Option<Vec<String>> {
+        let Some(label) = self.games_label.as_deref() else {
+            return Some(Vec::new());
+        };
+        if label.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut games = Vec::new();
+        for part in label.split(',') {
+            if crate::local_game::validate_game_id(part).is_err() {
+                return None;
+            }
+            games.push(part.to_string());
+        }
+        Some(games)
+    }
 }
 
 /// Injectable runtime settings. Tests point every path at temporary files
@@ -487,6 +508,7 @@ pub struct RuntimeConfig {
     pub image: String,
     pub data_dir: PathBuf,
     pub library_steamapps: PathBuf,
+    pub local_games: Vec<LocalGame>,
     pub host_dev: PathBuf,
     pub uhid: Option<PathBuf>,
     pub gpu_device: Option<String>,
@@ -535,6 +557,7 @@ impl Default for RuntimeConfig {
             image: DEFAULT_IMAGE.to_string(),
             data_dir: data_root.join("open-console"),
             library_steamapps: library,
+            local_games: Vec::new(),
             host_dev: PathBuf::from("/dev"),
             uhid: Some(PathBuf::from("/dev/uhid")),
             gpu_device: Some("nvidia.com/gpu=all".to_string()),
@@ -642,7 +665,9 @@ impl RuntimeConfig {
     }
 
     pub fn for_config(config: &Config) -> Result<Self, OcdError> {
-        Ok(Self::for_host(config.steamapps_path()?))
+        let mut runtime = Self::for_host(config.steamapps_path()?);
+        runtime.local_games = config.games.clone();
+        Ok(runtime)
     }
 }
 
@@ -770,6 +795,42 @@ impl PodmanRuntime {
             .iter()
             .map(|profile| profile.id.clone())
             .collect();
+        let existing_games: Vec<&LocalGame> = self
+            .config
+            .local_games
+            .iter()
+            .filter(|game| {
+                fs::canonicalize(&game.dir)
+                    .ok()
+                    .filter(|dir| dir.is_dir())
+                    .and_then(|dir| {
+                        fs::canonicalize(dir.join(&game.exe))
+                            .ok()
+                            .filter(|exe| exe.starts_with(&dir) && exe.is_file())
+                            .map(|_| dir)
+                    })
+                    .is_some()
+            })
+            .collect();
+        let mounted_games: Vec<String> =
+            existing_games.iter().map(|game| game.id.clone()).collect();
+        for game in &existing_games {
+            validate_mount_path(&game.dir)?;
+        }
+        let compat_tools_host =
+            crate::local_game::compat_tools_dir_for_steamapps(&self.config.library_steamapps);
+        let compat_tools = if compat_tools_host.is_dir() {
+            validate_mount_path(&compat_tools_host)?;
+            compat_tools_host
+        } else {
+            self.console_state_dir(console.index)
+                .join("compat-tools-empty")
+        };
+        let metadata_dir = self
+            .console_state_dir(console.index)
+            .join("local-games-meta");
+        validate_mount_path(&compat_tools)?;
+        validate_mount_path(&metadata_dir)?;
         let instance = self
             .config
             .instance_id
@@ -806,6 +867,7 @@ impl PodmanRuntime {
 
         let container_gid = self.resolve_container_gid(console.index)?;
         self.prepare_host_layout(console.index, &existing_profiles)?;
+        self.write_local_game_metadata(&metadata_dir, &existing_games)?;
 
         let image = &self.config.image;
         let image_args = vec!["image".to_string(), "exists".to_string(), image.clone()];
@@ -819,10 +881,14 @@ impl PodmanRuntime {
         let args = self.run_args(
             console,
             &existing_profiles,
+            &existing_games,
             container_gid,
             &lib32_binds,
             &instance,
             &mounted_profiles,
+            &mounted_games,
+            &compat_tools,
+            &metadata_dir,
         );
         // `podman run` is a committed start step: if ocd dies while it runs,
         // let podman finish creating/starting the labelled container so the
@@ -834,6 +900,7 @@ impl PodmanRuntime {
                     console.index,
                     &instance,
                     &mounted_profiles,
+                    &mounted_games,
                     err,
                 ))
             }
@@ -845,7 +912,13 @@ impl PodmanRuntime {
                 code: run_result.code,
                 stderr: run_result.stderr,
             };
-            return Err(self.fail_run_after_run(console.index, &instance, &mounted_profiles, err));
+            return Err(self.fail_run_after_run(
+                console.index,
+                &instance,
+                &mounted_profiles,
+                &mounted_games,
+                err,
+            ));
         }
 
         let deadline = Instant::now() + self.config.start_timeout;
@@ -855,6 +928,7 @@ impl PodmanRuntime {
                     return Ok(StartedConsole {
                         instance,
                         mounted_profiles,
+                        mounted_games,
                     });
                 }
             }
@@ -871,13 +945,14 @@ impl PodmanRuntime {
             console: console.index,
             tail: tail.trim().to_string(),
         };
-        match self.cleanup_after_run(console.index, &instance, &mounted_profiles) {
+        match self.cleanup_after_run(console.index, &instance, &mounted_profiles, &mounted_games) {
             Ok(_) => Err(not_ready),
             Err(RuntimeError::ContainerNotRemoved { detail, .. }) => {
                 Err(RuntimeError::ContainerNotRemoved {
                     console: console.index,
                     instance,
                     mounted_profiles,
+                    mounted_games,
                     detail: format!("{not_ready}; cleanup failed: {detail}"),
                 })
             }
@@ -968,19 +1043,28 @@ impl PodmanRuntime {
         console: u32,
         instance: &str,
         mounted_profiles: &[String],
+        mounted_games: &[String],
         cause: RuntimeError,
     ) -> RuntimeError {
-        match self.cleanup_after_run(console, instance, mounted_profiles) {
+        match self.cleanup_after_run(console, instance, mounted_profiles, mounted_games) {
             Ok(CleanupOutcome::Absent) if matches!(cause, RuntimeError::Timeout { .. }) => {
                 RuntimeError::RunPending {
                     console,
                     instance: instance.to_string(),
                     mounted_profiles: mounted_profiles.to_vec(),
+                    mounted_games: mounted_games.to_vec(),
                     detail: cause.to_string(),
                 }
             }
             Ok(_) => cause,
-            Err(err) => self.wrap_cleanup_error(console, instance, mounted_profiles, cause, err),
+            Err(err) => self.wrap_cleanup_error(
+                console,
+                instance,
+                mounted_profiles,
+                mounted_games,
+                cause,
+                err,
+            ),
         }
     }
 
@@ -989,6 +1073,7 @@ impl PodmanRuntime {
         console: u32,
         instance: &str,
         mounted_profiles: &[String],
+        mounted_games: &[String],
         cause: RuntimeError,
         cleanup: RuntimeError,
     ) -> RuntimeError {
@@ -1006,12 +1091,14 @@ impl PodmanRuntime {
                 console,
                 instance: instance.to_string(),
                 mounted_profiles: mounted_profiles.to_vec(),
+                mounted_games: mounted_games.to_vec(),
                 detail: format!("{cause}; cleanup failed: {detail}"),
             },
             err => RuntimeError::ContainerNotRemoved {
                 console,
                 instance: instance.to_string(),
                 mounted_profiles: mounted_profiles.to_vec(),
+                mounted_games: mounted_games.to_vec(),
                 detail: format!("{cause}; cleanup failed: {err}"),
             },
         }
@@ -1022,6 +1109,7 @@ impl PodmanRuntime {
         console: u32,
         instance: &str,
         mounted_profiles: &[String],
+        mounted_games: &[String],
     ) -> Result<CleanupOutcome, RuntimeError> {
         let info = match self.inspect(console) {
             Ok(Some(info)) => info,
@@ -1031,6 +1119,7 @@ impl PodmanRuntime {
                     console,
                     instance: instance.to_string(),
                     mounted_profiles: mounted_profiles.to_vec(),
+                    mounted_games: mounted_games.to_vec(),
                     detail: format!("cannot inspect container before cleanup: {err}"),
                 })
             }
@@ -1049,6 +1138,7 @@ impl PodmanRuntime {
                 console,
                 instance: instance.to_string(),
                 mounted_profiles: mounted_profiles.to_vec(),
+                mounted_games: mounted_games.to_vec(),
                 detail: "container state is unknown (stopping/removing/paused); refusing cleanup"
                     .to_string(),
             });
@@ -1063,6 +1153,7 @@ impl PodmanRuntime {
                 console,
                 instance: instance.to_string(),
                 mounted_profiles: mounted_profiles.to_vec(),
+                mounted_games: mounted_games.to_vec(),
                 detail: match rm_error {
                     Some(rm) => format!("rm -f failed: {rm}; {detail}"),
                     None => detail,
@@ -1318,6 +1409,7 @@ impl PodmanRuntime {
         let version = label("open-console.version");
         let instance = label("open-console.instance").filter(|v| !v.is_empty());
         let profiles_label = label("open-console.profiles");
+        let games_label = label("open-console.games");
         let contract = label("open-console.contract");
         Ok(Some(ContainerInfo {
             id,
@@ -1326,6 +1418,7 @@ impl PodmanRuntime {
             version,
             instance,
             profiles_label,
+            games_label,
             contract,
         }))
     }
@@ -1654,14 +1747,19 @@ impl PodmanRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_args(
         &self,
         console: &Console,
         profiles: &[&Profile],
+        games: &[&LocalGame],
         container_gid: u32,
         lib32_binds: &[PathBuf],
         instance: &str,
         mounted_profiles: &[String],
+        mounted_games: &[String],
+        compat_tools: &Path,
+        metadata_dir: &Path,
     ) -> Vec<String> {
         let name = self.container_name(console.index);
         let state_dir = self.console_state_dir(console.index);
@@ -1682,6 +1780,8 @@ impl PodmanRuntime {
             format!("open-console.contract={CONTAINER_CONTRACT_VERSION}"),
             "--label".into(),
             format!("open-console.profiles={}", mounted_profiles.join(",")),
+            "--label".into(),
+            format!("open-console.games={}", mounted_games.join(",")),
             "--label".into(),
             format!("open-console.instance={instance}"),
             "--userns=keep-id".into(),
@@ -1763,6 +1863,21 @@ impl PodmanRuntime {
         ));
         args.push("-v".into());
         args.push(format!(
+            "{}:/run/oc-compat-tools:ro",
+            compat_tools.display()
+        ));
+        args.push("-v".into());
+        args.push(format!("{}:/run/oc-games-meta:ro", metadata_dir.display()));
+        for game in games {
+            args.push("-v".into());
+            args.push(format!(
+                "{}:/run/oc-games/{}:ro",
+                game.dir.display(),
+                game.id
+            ));
+        }
+        args.push("-v".into());
+        args.push(format!(
             "{}:/run/oc-host-dev:ro",
             self.config.host_dev.display()
         ));
@@ -1809,6 +1924,76 @@ impl PodmanRuntime {
             ensure_private_dir(&self.profile_layer_dir(&profile.id, "home"))?;
             ensure_private_dir(&self.profile_layer_dir(&profile.id, "lib-upper"))?;
             ensure_private_dir(&self.profile_layer_dir(&profile.id, "lib-work"))?;
+        }
+        ensure_private_dir(&self.console_state_dir(console).join("compat-tools-empty"))?;
+        Ok(())
+    }
+
+    fn write_local_game_metadata(
+        &self,
+        metadata_dir: &Path,
+        games: &[&LocalGame],
+    ) -> Result<(), RuntimeError> {
+        ensure_private_dir(metadata_dir)?;
+        let entries = fs::read_dir(metadata_dir).map_err(|err| RuntimeError::Io {
+            context: format!("cannot read '{}'", metadata_dir.display()),
+            message: err.to_string(),
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|err| RuntimeError::Io {
+                context: "cannot read local game metadata entry".to_string(),
+                message: err.to_string(),
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|err| RuntimeError::Io {
+                context: format!("cannot inspect '{}'", path.display()),
+                message: err.to_string(),
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(RuntimeError::Io {
+                    context: format!("cannot clean '{}'", path.display()),
+                    message: "not a regular file".to_string(),
+                });
+            }
+            fs::remove_file(&path).map_err(|err| RuntimeError::Io {
+                context: format!("cannot clean '{}'", path.display()),
+                message: err.to_string(),
+            })?;
+        }
+        for game in games {
+            let mut bytes = Vec::new();
+            let mut push_pair = |key: &str, value: &str| {
+                bytes.extend_from_slice(key.as_bytes());
+                bytes.push(0);
+                bytes.extend_from_slice(value.as_bytes());
+                bytes.push(0);
+            };
+            push_pair("runner", &game.runner);
+            push_pair("proton", game.proton.as_deref().unwrap_or("-"));
+            push_pair("exe", &game.exe);
+            for arg in &game.args {
+                push_pair("arg", arg);
+            }
+            let path = metadata_dir.join(&game.id);
+            let tmp = metadata_dir.join(format!(".{}.tmp", game.id));
+            fs::write(&tmp, &bytes).map_err(|err| RuntimeError::Io {
+                context: format!("cannot write '{}'", tmp.display()),
+                message: err.to_string(),
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).map_err(|err| {
+                    RuntimeError::Io {
+                        context: format!("cannot chmod '{}'", tmp.display()),
+                        message: err.to_string(),
+                    }
+                })?;
+            }
+            fs::rename(&tmp, &path).map_err(|err| RuntimeError::Io {
+                context: format!("cannot install '{}'", path.display()),
+                message: err.to_string(),
+            })?;
         }
         Ok(())
     }

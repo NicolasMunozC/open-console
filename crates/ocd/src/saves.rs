@@ -47,13 +47,35 @@ pub enum SavesError {
     NotReady,
     Registry(RegistryError),
     InvalidGameId(String),
-    PcSavesMissing { id: String },
-    AlreadyPresent { profile: String, id: String },
-    PrefixInUse { id: String },
-    LegacyLayer { profile: String },
-    InsufficientSpace { required: u64, available: u64 },
+    UnknownGame {
+        source: String,
+        id: String,
+    },
+    PcSavesMissing {
+        source: String,
+        id: String,
+    },
+    AlreadyPresent {
+        profile: String,
+        source: String,
+        id: String,
+    },
+    PrefixInUse {
+        source: String,
+        id: String,
+    },
+    LegacyLayer {
+        profile: String,
+    },
+    InsufficientSpace {
+        required: u64,
+        available: u64,
+    },
     InvalidPath(String),
-    Io { context: String, message: String },
+    Io {
+        context: String,
+        message: String,
+    },
 }
 
 impl std::fmt::Display for SavesError {
@@ -61,17 +83,18 @@ impl std::fmt::Display for SavesError {
         match self {
             Self::NotReady => f.write_str("daemon has not rebuilt from running containers yet"),
             Self::Registry(err) => write!(f, "{err}"),
-            Self::InvalidGameId(raw) => write!(f, "invalid Steam game id '{raw}'"),
-            Self::PcSavesMissing { id } => {
-                write!(f, "the PC has no Proton saves for steam:{id}")
+            Self::InvalidGameId(raw) => write!(f, "invalid game id '{raw}'"),
+            Self::UnknownGame { source, id } => write!(f, "game '{source}:{id}' does not exist"),
+            Self::PcSavesMissing { source, id } => {
+                write!(f, "the PC has no Proton saves for {source}:{id}")
             }
-            Self::AlreadyPresent { profile, id } => write!(
+            Self::AlreadyPresent { profile, source, id } => write!(
                 f,
-                "profile '{profile}' already has data for steam:{id}; use --replace to move it aside"
+                "profile '{profile}' already has data for {source}:{id}; use --replace to move it aside"
             ),
-            Self::PrefixInUse { id } => write!(
+            Self::PrefixInUse { source, id } => write!(
                 f,
-                "steam:{id} is running on the PC with that prefix; close it before importing"
+                "{source}:{id} is running on the PC with that prefix; close it before importing"
             ),
             Self::LegacyLayer { profile } => write!(
                 f,
@@ -289,6 +312,7 @@ fn resolve_source_prefix(library: &Path, appid: &str) -> Result<PathBuf, SavesEr
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(SavesError::PcSavesMissing {
+                source: "steam".to_string(),
                 id: appid.to_string(),
             })
         }
@@ -305,6 +329,7 @@ fn resolve_source_prefix(library: &Path, appid: &str) -> Result<PathBuf, SavesEr
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(SavesError::PcSavesMissing {
+                source: "steam".to_string(),
                 id: appid.to_string(),
             })
         }
@@ -1303,19 +1328,24 @@ fn copy_dir_contents(
     Ok(())
 }
 
-pub fn import_saves_prefix(
+#[allow(clippy::too_many_arguments)]
+fn import_prefix_at(
     data_dir: &Path,
-    library: &Path,
     profile: &str,
-    appid: u32,
+    source_name: &str,
+    game_id: &str,
+    source: &Path,
+    extra_dest_components: &[String],
+    entry_name: &str,
     replace: bool,
 ) -> Result<ImportReport, SavesError> {
-    let appid_text = appid.to_string();
-    let source = resolve_source_prefix(library, &appid_text)?;
-    if prefix_in_use(&source) {
-        return Err(SavesError::PrefixInUse { id: appid_text });
+    if prefix_in_use(source) {
+        return Err(SavesError::PrefixInUse {
+            source: source_name.to_string(),
+            id: game_id.to_string(),
+        });
     }
-    let required = measure_source_tree(&source)?;
+    let required = measure_source_tree(source)?;
 
     // Validate existing destination components and the format marker before
     // creating or cleaning anything; a symlink anywhere in the destination
@@ -1323,26 +1353,30 @@ pub fn import_saves_prefix(
     let profiles_dir = data_dir.join("profiles");
     let profile_dir = profiles_dir.join(profile);
     let lib_upper = profile_dir.join("lib-upper");
-    let compatdata = lib_upper.join("compatdata");
-    let mut compatdata_existed = false;
-    for path in [
-        data_dir,
-        profiles_dir.as_path(),
-        profile_dir.as_path(),
-        lib_upper.as_path(),
-        compatdata.as_path(),
-    ] {
+    let mut dest_parent = lib_upper.clone();
+    let mut checked_paths = vec![
+        data_dir.to_path_buf(),
+        profiles_dir.clone(),
+        profile_dir.clone(),
+        lib_upper.clone(),
+    ];
+    for component in extra_dest_components {
+        dest_parent = dest_parent.join(component);
+        checked_paths.push(dest_parent.clone());
+    }
+    let mut dest_existed = false;
+    for path in &checked_paths {
         let existed = inspect_existing_component(path)?.is_some();
-        if path == compatdata.as_path() {
-            compatdata_existed = existed;
+        if path == &dest_parent {
+            dest_existed = existed;
         }
     }
     let _ = profile_marker_state(&profile_dir, profile)?;
-    let final_path = compatdata.join(&appid_text);
+    let final_path = dest_parent.join(entry_name);
     // Recover/clean stale temporary siblings from an interrupted copy before
     // deciding whether existing profile data must be refused.
-    if compatdata_existed {
-        cleanup_stale_temps(&compatdata, &appid_text)?;
+    if dest_existed {
+        cleanup_stale_temps(&dest_parent, entry_name)?;
     }
     let old_exists = match fs::symlink_metadata(&final_path) {
         Ok(_) => true,
@@ -1357,14 +1391,15 @@ pub fn import_saves_prefix(
     if old_exists && !replace {
         return Err(SavesError::AlreadyPresent {
             profile: profile.to_string(),
-            id: appid_text,
+            source: source_name.to_string(),
+            id: game_id.to_string(),
         });
     }
 
-    let probe_dir = if compatdata_existed {
-        compatdata.clone()
+    let probe_dir = if dest_existed {
+        dest_parent.clone()
     } else {
-        let mut probe = compatdata.clone();
+        let mut probe = dest_parent.clone();
         while !probe.exists() {
             let Some(parent) = probe.parent() else {
                 break;
@@ -1385,7 +1420,13 @@ pub fn import_saves_prefix(
     }
     // Marker creation happens inside ensure_profile_layout before lib-upper
     // becomes non-empty.
-    let compatdata = ensure_profile_layout(data_dir, profile)?;
+    let _ = ensure_profile_layout(data_dir, profile)?;
+    // Recompute the destination path from the profile directory.
+    let mut dest_base = profile_dir.join("lib-upper");
+    for component in extra_dest_components {
+        dest_base = dest_base.join(component);
+        ensure_private_dir_strict(&dest_base)?;
+    }
 
     let fail_after_entries = test_overrides::var("OCD_TEST_IMPORT_FAIL_AFTER_ENTRIES")
         .and_then(|value| value.parse::<usize>().ok());
@@ -1394,7 +1435,7 @@ pub fn import_saves_prefix(
         required,
         available,
     };
-    let temp = create_temp_dir(&compatdata, &appid_text)?;
+    let temp = create_temp_dir(&dest_base, entry_name)?;
     if fail_after_entries == Some(0) {
         return Err(SavesError::InsufficientSpace {
             required,
@@ -1408,9 +1449,9 @@ pub fn import_saves_prefix(
         skipped: Vec::new(),
         entries: 0,
     };
-    let source_meta = fs::symlink_metadata(&source)
+    let source_meta = fs::symlink_metadata(source)
         .map_err(|err| io_error(format!("cannot inspect '{}'", source.display()), err))?;
-    copy_dir_contents(&source, &source, &temp, &mut stats, &limits, 0)?;
+    copy_dir_contents(source, source, &temp, &mut stats, &limits, 0)?;
     fs::set_permissions(
         &temp,
         fs::Permissions::from_mode(source_meta.mode() & 0o7777),
@@ -1434,13 +1475,14 @@ pub fn import_saves_prefix(
     if old_exists_now && !replace {
         return Err(SavesError::AlreadyPresent {
             profile: profile.to_string(),
-            id: appid_text,
+            source: source_name.to_string(),
+            id: game_id.to_string(),
         });
     }
     // Make the complete copied tree durable before it can replace old data.
-    sync_filesystem(&compatdata)?;
+    sync_filesystem(&dest_base)?;
     if old_exists_now {
-        let backup_path = unique_backup_path(&compatdata, &appid_text)?;
+        let backup_path = unique_backup_path(&dest_base, entry_name)?;
         let backup_name = backup_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1451,7 +1493,7 @@ pub fn import_saves_prefix(
                 err,
             )
         })?;
-        let ready_temp = stage_temp_dir(&compatdata, &appid_text, &temp)?;
+        let ready_temp = stage_temp_dir(&dest_base, entry_name, &temp)?;
         let new_meta = fs::symlink_metadata(&ready_temp).map_err(|err| {
             io_error(
                 format!("cannot inspect staged import '{}'", ready_temp.display()),
@@ -1462,7 +1504,7 @@ pub fn import_saves_prefix(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let marker = swap_marker_path(&compatdata, &appid_text);
+        let marker = swap_marker_path(&dest_base, entry_name);
         let marker_text = format!(
             "temp={temp_name}\nbackup={backup_name}\ndev={}\nino={}\nnew_ino={}\n",
             old_meta.dev(),
@@ -1476,26 +1518,29 @@ pub fn import_saves_prefix(
         }
         // Marker file is fsynced; sync the directory to make the marker entry
         // and the staged rename durable before the exchange.
-        sync_dir(&compatdata)?;
+        sync_dir(&dest_base)?;
         // Recheck right before the swap: a game may have started while the
         // copy was in progress.
-        if prefix_in_use(&source) {
+        if prefix_in_use(source) {
             let _ = fs::remove_file(&marker);
             let _ = remove_entry_nofollow(&ready_temp);
-            let _ = sync_dir(&compatdata);
-            return Err(SavesError::PrefixInUse { id: appid_text });
+            let _ = sync_dir(&dest_base);
+            return Err(SavesError::PrefixInUse {
+                source: source_name.to_string(),
+                id: game_id.to_string(),
+            });
         }
         match rename_exchange(&ready_temp, &final_path) {
             Ok(()) => {
                 // final now holds the new complete prefix; ready_temp holds the
                 // old prefix. Make the exchange durable before moving old data.
                 debug_pause("after-exchange")?;
-                sync_dir(&compatdata)?;
+                sync_dir(&dest_base)?;
                 match fs::rename(&ready_temp, &backup_path) {
                     Ok(()) => {
-                        sync_dir(&compatdata)?;
+                        sync_dir(&dest_base)?;
                         let _ = fs::remove_file(&marker);
-                        let _ = sync_dir(&compatdata);
+                        let _ = sync_dir(&dest_base);
                         replaced = true;
                         backup = Some(backup_name);
                     }
@@ -1504,9 +1549,9 @@ pub fn import_saves_prefix(
                             // Leave the marker so the next import preserves the
                             // old prefix at its backup name.
                         } else {
-                            sync_dir(&compatdata)?;
+                            sync_dir(&dest_base)?;
                             let _ = fs::remove_file(&marker);
-                            let _ = sync_dir(&compatdata);
+                            let _ = sync_dir(&dest_base);
                             let _ = remove_entry_nofollow(&ready_temp);
                         }
                         return Err(io_error(
@@ -1521,7 +1566,7 @@ pub fn import_saves_prefix(
                 // restores old if interrupted between the two renames.
                 if let Err(rename_err) = fs::rename(&final_path, &backup_path) {
                     let _ = fs::remove_file(&marker);
-                    let _ = sync_dir(&compatdata);
+                    let _ = sync_dir(&dest_base);
                     let _ = remove_entry_nofollow(&ready_temp);
                     return Err(io_error(
                         format!(
@@ -1531,20 +1576,20 @@ pub fn import_saves_prefix(
                         rename_err,
                     ));
                 }
-                sync_dir(&compatdata)?;
+                sync_dir(&dest_base)?;
                 match fs::rename(&ready_temp, &final_path) {
                     Ok(()) => {
-                        sync_dir(&compatdata)?;
+                        sync_dir(&dest_base)?;
                         let _ = fs::remove_file(&marker);
-                        let _ = sync_dir(&compatdata);
+                        let _ = sync_dir(&dest_base);
                         replaced = true;
                         backup = Some(backup_name);
                     }
                     Err(rename_err) => {
                         if fs::rename(&backup_path, &final_path).is_ok() {
-                            let _ = sync_dir(&compatdata);
+                            let _ = sync_dir(&dest_base);
                             let _ = fs::remove_file(&marker);
-                            let _ = sync_dir(&compatdata);
+                            let _ = sync_dir(&dest_base);
                             let _ = remove_entry_nofollow(&ready_temp);
                         }
                         return Err(io_error(
@@ -1556,7 +1601,7 @@ pub fn import_saves_prefix(
             }
             Err(err) => {
                 let _ = fs::remove_file(&marker);
-                let _ = sync_dir(&compatdata);
+                let _ = sync_dir(&dest_base);
                 let _ = remove_entry_nofollow(&ready_temp);
                 return Err(io_error(
                     format!(
@@ -1568,10 +1613,13 @@ pub fn import_saves_prefix(
             }
         }
     } else {
-        if prefix_in_use(&source) {
+        if prefix_in_use(source) {
             let _ = remove_entry_nofollow(&temp);
-            let _ = sync_dir(&compatdata);
-            return Err(SavesError::PrefixInUse { id: appid_text });
+            let _ = sync_dir(&dest_base);
+            return Err(SavesError::PrefixInUse {
+                source: source_name.to_string(),
+                id: game_id.to_string(),
+            });
         }
         fs::rename(&temp, &final_path).map_err(|err| {
             io_error(
@@ -1579,13 +1627,13 @@ pub fn import_saves_prefix(
                 err,
             )
         })?;
-        sync_dir(&compatdata)?;
+        sync_dir(&dest_base)?;
     }
 
     Ok(ImportReport {
         profile: profile.to_string(),
-        source: "steam".to_string(),
-        id: appid_text,
+        source: source_name.to_string(),
+        id: game_id.to_string(),
         bytes: stats.bytes,
         files: stats.files,
         symlinks: stats.symlinks,
@@ -1595,10 +1643,84 @@ pub fn import_saves_prefix(
     })
 }
 
+pub fn import_saves_prefix(
+    data_dir: &Path,
+    library: &Path,
+    profile: &str,
+    appid: u32,
+    replace: bool,
+) -> Result<ImportReport, SavesError> {
+    let appid_text = appid.to_string();
+    let source = resolve_source_prefix(library, &appid_text)?;
+    import_prefix_at(
+        data_dir,
+        profile,
+        "steam",
+        &appid_text,
+        &source,
+        &["compatdata".to_string()],
+        &appid_text,
+        replace,
+    )
+}
+
+pub fn import_local_saves_prefix(
+    data_dir: &Path,
+    profile: &str,
+    game_id: &str,
+    from: &Path,
+    replace: bool,
+) -> Result<ImportReport, SavesError> {
+    crate::local_game::validate_game_id(game_id)
+        .map_err(|_| SavesError::InvalidGameId(crate::text::bounded_echo(game_id, 32)))?;
+    if !from.is_absolute() {
+        return Err(SavesError::InvalidPath(format!(
+            "local game prefix path must be absolute: '{}'",
+            from.display()
+        )));
+    }
+    if from
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(SavesError::InvalidPath(format!(
+            "local game prefix path must not contain '..': '{}'",
+            from.display()
+        )));
+    }
+    let meta = match fs::symlink_metadata(from) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(SavesError::PcSavesMissing {
+                source: "local".to_string(),
+                id: game_id.to_string(),
+            })
+        }
+        Err(err) => return Err(io_error("cannot inspect local game prefix", err)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(SavesError::InvalidPath(format!(
+            "local game prefix is not a real directory: '{}'",
+            from.display()
+        )));
+    }
+    import_prefix_at(
+        data_dir,
+        profile,
+        "local",
+        game_id,
+        from,
+        &["local".to_string(), game_id.to_string()],
+        "compatdata",
+        replace,
+    )
+}
+
 pub fn list_profile_saves(
     data_dir: &Path,
     library: &Path,
     profile: &str,
+    local_games: &[crate::config::LocalGame],
 ) -> Result<SavesListing, SavesError> {
     let installed: BTreeMap<u32, String> = oc_steam::scan(library)
         .map(|listing| {
@@ -1681,6 +1803,55 @@ pub fn list_profile_saves(
             size: profile_sizes.get(&appid).copied().unwrap_or(0),
             in_profile,
             pc_has_data,
+        });
+    }
+    // Local games: configured entries plus any valid local data folder that
+    // still exists in the profile layer.
+    let mut local_ids: BTreeSet<String> = local_games.iter().map(|game| game.id.clone()).collect();
+    let local_root = lib_upper.join("local");
+    let mut local_sizes: BTreeMap<String, u64> = BTreeMap::new();
+    if profile_exists && inspect_existing_component(&local_root)?.is_some() {
+        let entries = fs::read_dir(&local_root)
+            .map_err(|err| io_error(format!("cannot read '{}'", local_root.display()), err))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| io_error("cannot read directory entry", err))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if crate::local_game::validate_game_id(name).is_err() {
+                continue;
+            }
+            let game_dir = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&game_dir) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let compat = game_dir.join("compatdata");
+            let Ok(meta) = fs::symlink_metadata(&compat) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            local_ids.insert(name.to_string());
+            local_sizes.insert(name.to_string(), tree_size_nofollow(&compat)?);
+        }
+    }
+    for id in local_ids {
+        let in_profile = local_sizes.contains_key(&id);
+        let name = local_games
+            .iter()
+            .find(|game| game.id == id)
+            .map(|game| game.name.clone())
+            .unwrap_or_else(|| format!("Local game {id}"));
+        games.push(SavedGame {
+            name,
+            source: "local".to_string(),
+            id: id.clone(),
+            size: local_sizes.get(&id).copied().unwrap_or(0),
+            in_profile,
+            pc_has_data: false,
         });
     }
     Ok(SavesListing {

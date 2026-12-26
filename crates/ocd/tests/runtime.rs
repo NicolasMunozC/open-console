@@ -55,6 +55,7 @@ fn fixture(env: &TestEnv) -> (RuntimeConfig, FakePodman, Console, Vec<Profile>) 
         image: "localhost/open-console:dev".to_string(),
         data_dir: env.temp.path().join("data").join("open-console"),
         library_steamapps: library,
+        local_games: Vec::new(),
         host_dev: hostdev,
         uhid: Some(uhid),
         gpu_device: Some("nvidia.com/gpu=all".to_string()),
@@ -168,9 +169,11 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         "--label".into(),
         version_label,
         "--label".into(),
-        "open-console.contract=2".into(),
+        "open-console.contract=3".into(),
         "--label".into(),
         "open-console.profiles=a,b".into(),
+        "--label".into(),
+        "open-console.games=".into(),
         "--label".into(),
         "open-console.instance=inst-test".into(),
         "--userns=keep-id".into(),
@@ -228,6 +231,16 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         format!("{}:/run/oc-library:ro", library.display()),
         "-v".into(),
         format!("{}:/run/oc-api:ro", api_dir.display()),
+        "-v".into(),
+        format!(
+            "{}:/run/oc-compat-tools:ro",
+            state.join("compat-tools-empty").display()
+        ),
+        "-v".into(),
+        format!(
+            "{}:/run/oc-games-meta:ro",
+            state.join("local-games-meta").display()
+        ),
         "-v".into(),
         format!("{}:/run/oc-host-dev:ro", hostdev.display()),
         "-v".into(),
@@ -1296,7 +1309,7 @@ fn stop_removes_a_stopped_leftover_by_id_without_stop_command() {
         &[
             ("open-console.console", "1"),
             ("open-console.version", env!("CARGO_PKG_VERSION")),
-            ("open-console.contract", "2"),
+            ("open-console.contract", "3"),
             ("open-console.profiles", "a,b"),
             ("open-console.instance", "inst-test"),
         ],
@@ -1354,7 +1367,7 @@ fn absence_is_only_confirmed_by_container_exists_exit_one() {
         &[
             ("open-console.console", "1"),
             ("open-console.version", env!("CARGO_PKG_VERSION")),
-            ("open-console.contract", "2"),
+            ("open-console.contract", "3"),
             ("open-console.profiles", "a,b"),
             ("open-console.instance", "inst-test"),
         ],
@@ -1433,7 +1446,7 @@ fn console_api_dir_is_created_at_0700_before_the_container_starts_and_mounted_re
         .iter()
         .find(|arg| arg.starts_with("open-console.contract="))
         .expect("contract label");
-    assert_eq!(contract, "open-console.contract=2");
+    assert_eq!(contract, "open-console.contract=3");
 }
 
 #[test]

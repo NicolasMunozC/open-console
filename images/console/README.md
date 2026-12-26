@@ -94,8 +94,9 @@ kill it.
 
 ## Container contract (L16/L20)
 
-- Container name `open-console-<n>`, labels `open-console.console=<n>` and
-  `open-console.version`.
+- Container name `open-console-<n>`, labels `open-console.console=<n>`,
+  `open-console.version`, `open-console.profiles=<ids>` and
+  `open-console.games=<ids>` (local games mounted at start).
 - Environment: `OC_CONSOLE=<n>`, `OC_PORT=<base port>` (console n =
   `28989 + 100*(n-1)` (below the default Linux ephemeral range)), `OC_NAME=<Sunshine display name>`,
   `OC_SLOT_TAG=oc-console-<n>`, `OC_SLOT_GID=<2010 + n>`, and `TZ=<host IANA timezone name>`
@@ -114,6 +115,13 @@ kill it.
     `<data_dir>/profiles/<id>/lib-upper/...`; the old `<id>/compatdata` and
     `<id>/shadercache` host directories are no longer mounted or used.
   - `/run/oc-library` (the PC's `steamapps`, read-only)
+  - `/run/oc-games/<id>` (each local game folder, read-only), `/run/oc-games-meta`
+    (local launch metadata written by `ocd`, read-only) and
+    `/run/oc-compat-tools` (the PC Steam root's `compatibilitytools.d`,
+    read-only; empty tmpfs when absent). Session and profiles detach these
+    views fail-closed; profiles mount game overlays at `/games/<id>`,
+    per-game prefixes at `/local-games/<id>/compatdata` and read-only metadata
+    at `/local-games/config`.
   - `/run/oc-host-dev` (host `/dev`, read-only; broker only)
   - `/run/oc-api` (optional; the host's slot-scoped `ocd` socket directory,
     mounted read-only as a directory). When present it is visible and
@@ -159,6 +167,14 @@ kill it.
   requested stop can take is about 29 s**: 27 s bounded helper call plus 2 s
   bounded session shutdown, leaving 16 s margin under `ocd`'s 45 s `podman
   stop` grace. `ocd` uses `podman stop -t 45` (any value above 29 s works).
+- Local games (T9): `sources/local` resolves the configured Proton tool and
+  its required Steam Linux Runtime from the PC library's appmanifest, then runs
+  Proton in the profile namespaces with the pressure-vessel mounts for
+  `/games`, `/local-games`, `/library` and `/compat-tools`. `oc-game-watch`'s
+  `p` rule tracks the Windows game processes launched after the baseline
+  (ignoring Steam's prepared session and Wine service helpers), so wrappers
+  may exit or re-parent while the game keeps running, and a lingering
+  `winedevice.exe`/`wineserver` does not keep the game `running`.
 - Game watcher: one long-lived source-neutral `oc-game-watch` per console,
   supervised with the same bounded log helper and restarted with backoff. It
   runs as root of the slot user namespace in the container's root mount

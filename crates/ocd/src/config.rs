@@ -15,6 +15,7 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 pub struct Config {
     pub profiles: Vec<Profile>,
     pub consoles: Vec<Console>,
+    pub games: Vec<LocalGame>,
     pub library: LibraryConfig,
     pub discovery: DiscoveryConfig,
     pub prepare: PrepareConfig,
@@ -26,6 +27,8 @@ struct ConfigOnDisk<'a> {
     profiles: &'a Vec<Profile>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     consoles: &'a Vec<Console>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    games: &'a Vec<LocalGame>,
     #[serde(skip_serializing_if = "LibraryConfig::is_empty")]
     library: &'a LibraryConfig,
     #[serde(skip_serializing_if = "DetailsConfig::is_default")]
@@ -41,6 +44,7 @@ struct ConfigOnDisk<'a> {
 struct ConfigOnDiskOwned {
     profiles: Vec<Profile>,
     consoles: Vec<Console>,
+    games: Vec<LocalGame>,
     library: LibraryConfig,
     details: DetailsConfig,
     discovery: DiscoveryConfig,
@@ -52,6 +56,7 @@ impl Serialize for Config {
         ConfigOnDisk {
             profiles: &self.profiles,
             consoles: &self.consoles,
+            games: &self.games,
             library: &self.library,
             details: &self.discovery.details,
             discovery: &self.discovery,
@@ -67,6 +72,7 @@ impl<'de> Deserialize<'de> for Config {
         Ok(Config {
             profiles: raw.profiles,
             consoles: raw.consoles,
+            games: raw.games,
             library: raw.library,
             discovery: DiscoveryConfig {
                 enabled: raw.discovery.enabled,
@@ -420,6 +426,36 @@ pub struct Console {
     pub port: u16,
 }
 
+fn default_game_runner() -> String {
+    "proton".to_string()
+}
+
+fn is_default_game_runner(runner: &String) -> bool {
+    runner == "proton"
+}
+
+/// A hand-added game that is not Steam's: a folder on the PC, an executable
+/// relative to it, optional arguments and the Proton runner to use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalGame {
+    pub id: String,
+    pub name: String,
+    pub dir: PathBuf,
+    pub exe: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Tool directory name under the PC library's `common/` or the Steam
+    /// root's `compatibilitytools.d/`. Omitted means resolve the PC default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proton: Option<String>,
+    #[serde(
+        default = "default_game_runner",
+        skip_serializing_if = "is_default_game_runner"
+    )]
+    pub runner: String,
+}
+
 impl Config {
     pub fn details_config(&self) -> &DetailsConfig {
         &self.discovery.details
@@ -438,6 +474,13 @@ impl Config {
                     "library steamapps must be absolute: '{}'",
                     path.display()
                 ));
+            }
+        }
+        let mut game_ids: HashSet<&str> = HashSet::new();
+        for game in &self.games {
+            crate::local_game::validate_local_game_static(game)?;
+            if !game_ids.insert(game.id.as_str()) {
+                return Err(format!("duplicate game id '{}'", game.id));
             }
         }
         let mut ids: HashSet<&str> = HashSet::new();
@@ -495,6 +538,17 @@ impl Config {
             library.as_deref(),
             config_dir.as_deref(),
         )?;
+        for game in &self.games {
+            crate::local_game::validate_local_game_against_host(
+                self,
+                &game.id,
+                &game.dir,
+                user_home.as_deref(),
+                data_dir.as_deref(),
+                library.as_deref(),
+                config_dir.as_deref(),
+            )?;
+        }
 
         let mut indexes: HashSet<u32> = HashSet::new();
         let mut ports: HashSet<u16> = HashSet::new();
@@ -599,7 +653,7 @@ pub fn validate_console_name(index: u32, name: &str) -> Result<(), String> {
     validate_named("console", &index.to_string(), name)
 }
 
-fn validate_named(kind: &str, label: &str, name: &str) -> Result<(), String> {
+pub(crate) fn validate_named(kind: &str, label: &str, name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err(format!("{kind} '{label}' name must not be empty"));
     }

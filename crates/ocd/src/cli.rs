@@ -7,6 +7,7 @@ use crate::console::{
 use crate::daemon::run_serve;
 use crate::error::OcdError;
 use crate::firewall::{self, FirewallVerb};
+use crate::local_game::{add_local_game, remove_local_game, validate_game_id, LocalGameInput};
 use crate::profile::add_profile;
 use serde_json::{json, Value};
 use std::io::Write;
@@ -23,10 +24,15 @@ commands:\n\
 \x20 profile add <id> --name <name> --home <dir>\n\
 \x20             register an existing directory as a profile\n\
 \x20 profile list\n\
-\x20 profile import-saves <profile> <source> <game> [--replace]\n\
+\x20 profile import-saves <profile> <source> <game> [--replace] [--from <dir>]\n\
 \x20             copy the PC's Proton prefix into the profile's lib-upper layer\n\
 \x20 profile saves <profile>\n\
 \x20             list profile lib-upper save data and PC import availability\n\
+\x20 game add <id> --name <name> --dir <dir> --exe <relative path>\n\
+\x20             [--proton <tool>] [--arg <a>]...\n\
+\x20             add a non-Steam game from a folder on the PC\n\
+\x20 game list\n\
+\x20 game remove <id>\n\
 \x20 console add [--name <name>] [--no-firewall]\n\
 \x20 console list\n\
 \x20 console remove <n> [--no-firewall]\n\
@@ -85,6 +91,7 @@ fn run(args: &[String]) -> Result<(), OcdError> {
             }
             cli_games()
         }
+        Some("game") => run_game(&args[1..]),
         Some("profile") => run_profile(&args[1..]),
         Some("console") => run_console(&args[1..]),
         Some("session") => run_session(&args[1..]),
@@ -173,30 +180,62 @@ fn profile_add(args: &[String]) -> Result<(), OcdError> {
 
 fn profile_import_saves(args: &[String]) -> Result<(), OcdError> {
     let mut replace = false;
+    let mut from: Option<String> = None;
     let mut positional = Vec::new();
-    for arg in args {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
         match arg.as_str() {
             "--replace" => {
                 if replace {
                     return Err(OcdError::usage("option '--replace' given twice"));
                 }
                 replace = true;
+                i += 1;
+            }
+            "--from" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| OcdError::usage("option '--from' requires a value"))?;
+                if from.replace(value.clone()).is_some() {
+                    return Err(OcdError::usage("option '--from' given twice"));
+                }
+                i += 2;
             }
             other if other.starts_with("--") => {
                 return Err(OcdError::usage(format!("unknown option '{other}'")));
             }
-            other => positional.push(other.to_string()),
+            other => {
+                positional.push(other.to_string());
+                i += 1;
+            }
         }
     }
     if positional.len() != 3 {
         return Err(OcdError::usage(
-            "usage: ocd profile import-saves <profile> <source> <game> [--replace]",
+            "usage: ocd profile import-saves <profile> <source> <game> [--replace] [--from <dir>]",
         ));
     }
     let profile = &positional[0];
     let source = &positional[1];
     let game = &positional[2];
-    let body = json!({"source": source, "id": game, "replace": replace}).to_string();
+    if source == "local" && from.is_none() {
+        return Err(OcdError::usage(
+            "missing required option '--from' for a local game",
+        ));
+    }
+    if source != "local" && from.is_some() {
+        return Err(OcdError::usage(
+            "option '--from' is only valid for a local game",
+        ));
+    }
+    let body = json!({
+        "source": source,
+        "id": game,
+        "replace": replace,
+        "from": from,
+    })
+    .to_string();
     println!("importing saves for profile '{profile}' from {source}:{game}...");
     let _ = std::io::stdout().flush();
     let value = admin_call_unbounded(
@@ -275,7 +314,7 @@ fn local_profile_saves(profile: &str) -> Result<Value, OcdError> {
     }
     let data_dir = data_dir_from_env()?;
     let library = config.steamapps_path()?;
-    let listing = crate::saves::list_profile_saves(&data_dir, &library, profile)
+    let listing = crate::saves::list_profile_saves(&data_dir, &library, profile, &config.games)
         .map_err(|err| OcdError::failure(err.to_string()))?;
     Ok(json!({
         "profile": listing.profile,
@@ -288,6 +327,142 @@ fn local_profile_saves(profile: &str) -> Result<Value, OcdError> {
             "pc_has_data": game.pc_has_data,
         })).collect::<Vec<_>>(),
     }))
+}
+
+fn run_game(args: &[String]) -> Result<(), OcdError> {
+    match args.first().map(String::as_str) {
+        Some("add") => game_add(&args[1..]),
+        Some("list") => {
+            if args.len() != 1 {
+                return Err(OcdError::usage("game list takes no arguments"));
+            }
+            let path = config_path_from_env()?;
+            let config = load_config(&path)?;
+            for game in &config.games {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    game.id,
+                    game.name,
+                    game.dir.display(),
+                    game.exe,
+                    game.proton.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(())
+        }
+        Some("remove") => {
+            if args.len() != 2 {
+                return Err(OcdError::usage("usage: ocd game remove <id>"));
+            }
+            let id = &args[1];
+            validate_game_id(id).map_err(OcdError::Failure)?;
+            if admin_call_if_running("DELETE", &format!("/config/games/{id}"), None)?.is_some() {
+                println!("removed game '{id}'");
+                return Ok(());
+            }
+            let path = config_path_from_env()?;
+            let removed = remove_local_game(&path, id)?;
+            println!("removed game '{}'", removed.id);
+            Ok(())
+        }
+        None => Err(OcdError::usage("missing game subcommand")),
+        Some(other) => Err(OcdError::usage(format!(
+            "unknown game subcommand '{other}'"
+        ))),
+    }
+}
+
+fn game_add(args: &[String]) -> Result<(), OcdError> {
+    let mut id: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut dir: Option<String> = None;
+    let mut exe: Option<String> = None;
+    let mut proton: Option<String> = None;
+    let mut game_args: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let take_value = |label: &str, option: &str| -> Result<String, OcdError> {
+            let value = args
+                .get(i + 1)
+                .ok_or_else(|| OcdError::usage(format!("option '{option}' requires a value")))?;
+            let _ = label;
+            Ok(value.clone())
+        };
+        match arg.as_str() {
+            "--name" => {
+                let value = take_value("name", "--name")?;
+                if name.replace(value).is_some() {
+                    return Err(OcdError::usage("option '--name' given twice"));
+                }
+                i += 2;
+            }
+            "--dir" => {
+                let value = take_value("dir", "--dir")?;
+                if dir.replace(value).is_some() {
+                    return Err(OcdError::usage("option '--dir' given twice"));
+                }
+                i += 2;
+            }
+            "--exe" => {
+                let value = take_value("exe", "--exe")?;
+                if exe.replace(value).is_some() {
+                    return Err(OcdError::usage("option '--exe' given twice"));
+                }
+                i += 2;
+            }
+            "--proton" => {
+                let value = take_value("proton", "--proton")?;
+                if proton.replace(value).is_some() {
+                    return Err(OcdError::usage("option '--proton' given twice"));
+                }
+                i += 2;
+            }
+            "--arg" => {
+                let value = take_value("arg", "--arg")?;
+                game_args.push(value);
+                i += 2;
+            }
+            _ if arg.starts_with("--") => {
+                return Err(OcdError::usage(format!("unknown option '{arg}'")));
+            }
+            _ => {
+                if id.replace(arg.clone()).is_some() {
+                    return Err(OcdError::usage(format!("unexpected argument '{arg}'")));
+                }
+                i += 1;
+            }
+        }
+    }
+    let id = id.ok_or_else(|| OcdError::usage("missing game id"))?;
+    let name = name.ok_or_else(|| OcdError::usage("missing required option '--name'"))?;
+    let dir = dir.ok_or_else(|| OcdError::usage("missing required option '--dir'"))?;
+    let exe = exe.ok_or_else(|| OcdError::usage("missing required option '--exe'"))?;
+    let input = LocalGameInput {
+        id: id.clone(),
+        name,
+        dir,
+        exe,
+        args: game_args,
+        proton,
+    };
+    let body = json!({
+        "id": input.id,
+        "name": input.name,
+        "dir": input.dir,
+        "exe": input.exe,
+        "args": input.args,
+        "proton": input.proton,
+    })
+    .to_string();
+    if admin_call_if_running("POST", "/config/games", Some(&body))?.is_some() {
+        println!("added game '{id}'");
+        return Ok(());
+    }
+    let path = config_path_from_env()?;
+    let added = add_local_game(&path, input)?;
+    println!("added game '{}'", added.id);
+    Ok(())
 }
 
 fn run_console(args: &[String]) -> Result<(), OcdError> {

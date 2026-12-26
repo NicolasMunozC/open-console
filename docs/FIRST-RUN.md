@@ -502,10 +502,75 @@ List the installed games (read from the PC's library, read-only):
 ocd games
 ```
 
-Each line is `source`, `id` (Steam appid) and `name`, for example
-`steam	332310	LEGO Worlds`.
+Each line is `source`, `id` and `name`, for example
+`steam	332310	LEGO Worlds` or `local	graveyard-keeper	Graveyard Keeper`.
 
-Profile saves live in `<data dir>/profiles/<id>/lib-upper/compatdata/<appid>`
+### Non-Steam games added by hand (T9)
+
+Games installed outside Steam are registered by hand. They appear in the
+launcher with the Steam games and open through Proton in the profile's
+namespaces without a Steam client, account or Steam in the profile. Game
+folders and the PC's Proton tools are read-only lower layers; game-folder
+writes, the Proton prefix and saves stay in the profile's own layer per game.
+
+Add Graveyard Keeper (adjust the folder name if it differs on the PC; the
+folder and executable are validated strictly, canonicalized and must stay
+inside the game folder):
+
+```sh
+ocd game add graveyard-keeper \
+  --name "Graveyard Keeper" \
+  --dir "/home/nicolas/Juegos/Graveyard Keeper v1.4" \
+  --exe "Graveyard Keeper.exe" \
+  --proton GE-Proton11-14
+ocd game list
+```
+
+The `--proton` tool name is looked up in the PC library `common/` and in the
+Steam root's `compatibilitytools.d/` (its `toolmanifest.vdf` names the required
+Steam Linux Runtime, for example `require_tool_appid` 4183110 =
+`SteamLinuxRuntime_4` in the PC library). Omit `--proton` to let `ocd` pick a
+sensible default from what the PC has (`Proton - Experimental`, then the
+highest library Proton, then compatibilitytools.d). Optional `--arg <value>`
+flags repeat. Uses `ocd game remove graveyard-keeper` to unregister it; that
+never deletes the game folder, profile prefixes or saves.
+
+Game-folder mounts are fixed when a console starts: if console 1 was already
+running before the game was added, restart it so the console can open it:
+
+```sh
+ocd console stop 1
+ocd console start 1
+```
+
+The game list shows the entry; no artwork or text is required (a name alone
+looks finished), and a user cover can be placed at
+`~/.local/share/open-console/games/local/graveyard-keeper/cover.png` (or
+`.jpg`/`.webp`).
+
+To copy the PC's existing prefix for that game into one profile once (for
+example profile `a`), on request and without modifying the PC prefix (the
+profile must not be in use; release/stop it first, and stop the game on the
+PC):
+
+```sh
+ocd session release 1              # if a profile is active in console 1
+ocd profile import-saves a local graveyard-keeper \
+  --from /home/nicolas/.local/share/Steam/steamapps/compatdata/2860818578
+ocd profile saves a
+```
+
+`--from` is the PC prefix directory (the one containing `pfx`) of the
+non-Steam shortcut; on this PC the Graveyard Keeper shortcut prefix is
+`2860818578` (identified by its registry/save data). The import has the same
+guarantees as for Steam: the profile is reserved, existing data is refused
+unless `--replace` (old data moved aside, never deleted), special files are
+skipped with warnings, insufficient space is refused before writing, and the
+profile gets the `.steamapps-v2` marker. Local games are run by the named
+runner kind `proton`; emulator and native Linux runners stay out of scope for
+now.
+
+Profile saves live in `<data dir>/profiles/<id>/lib-upper/compatdata/<appid>` for Steam and `<data dir>/profiles/<id>/lib-upper/local/<game>/compatdata` for local games
 with the image's `<id>/.steamapps-v2` marker; the old `<id>/compatdata` and
 `<id>/shadercache` directories are no longer used or deleted. Without the
 marker, a non-empty `lib-upper` or a non-empty old `<id>/compatdata` or

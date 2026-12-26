@@ -1190,24 +1190,20 @@ fn library_errors_keep_admin_detail_and_safe_slot_text_on_both_endpoints() {
     let mut h = Harness::new(&[(100, "Game 100")], false);
     let missing_library = h.library.clone();
     fs::remove_dir_all(&missing_library).unwrap();
-    let expected = oc_steam::scan(&missing_library)
-        .expect_err("missing library must fail")
-        .to_string();
     h.start(&[]);
-    for target in ["/games", "/games/steam/100"] {
-        let admin = h.admin("GET", target);
-        assert_error(&admin, 503, "library_unavailable");
-        assert_eq!(admin.json()["error"]["message"], expected, "{target}");
-        let slot = h.slot(1, "GET", target);
-        assert_error(&slot, 503, "library_unavailable");
-        assert_eq!(
-            slot.json()["error"]["message"],
-            "game library is not available",
-            "{target}"
-        );
-        assert!(!slot
-            .text()
-            .contains(&h.env.temp.path().display().to_string()));
+    // The local provider still works with no entries, so /games succeeds with
+    // an empty list and Steam-only lookups are not in the current listing.
+    for response in [h.admin("GET", "/games"), h.slot(1, "GET", "/games")] {
+        assert_eq!(response.status, 200, "{}", response.text());
+        assert_eq!(response.json()["games"], json!([]));
+    }
+    for target in ["/games/steam/100", "/games/steam/100/images/cover"] {
+        for response in [h.admin("GET", target), h.slot(1, "GET", target)] {
+            assert_error(&response, 404, "game_not_found");
+            assert!(!response
+                .text()
+                .contains(&h.env.temp.path().display().to_string()));
+        }
     }
 }
 

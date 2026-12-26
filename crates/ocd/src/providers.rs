@@ -127,10 +127,12 @@ impl ProviderRegistry {
     }
 }
 
-/// Built-in providers. Steam is currently the first and only provider; adding
-/// another source only adds another provider here.
+/// Built-in providers: Steam and hand-added local games.
 pub fn default_registry() -> Arc<ProviderRegistry> {
-    ProviderRegistry::new(vec![Arc::new(crate::steam_provider::SteamProvider::new())])
+    ProviderRegistry::new(vec![
+        Arc::new(crate::steam_provider::SteamProvider::new()),
+        Arc::new(crate::local_provider::LocalProvider::new()),
+    ])
 }
 
 #[cfg(test)]
