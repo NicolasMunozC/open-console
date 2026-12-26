@@ -183,6 +183,10 @@ export default {
       title: 'The game is already open',
       body: 'Close it on the PC and try again, or choose another game.',
     },
+    game_failed: {
+      title: 'Could not open the game',
+      body: 'The game could not be opened. Try again in a moment.',
+    },
     launch_state: {
       title: 'Choose a profile first',
       body: 'Go back to profile choice and try again.',

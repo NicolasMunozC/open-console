@@ -3093,6 +3093,196 @@ wait_game_absent "$C4" 60
 rm -f "$HOME_A/.oc-test-auto-steps" "$HOME_A/.oc-test-slow-step"
 pass "T6f Steam time-only and automatic waiting steps never raise attention"
 
+# W1: Steam's install-script Step is not the game and not its end. Steam's
+# reaper helper carries Install=1 before --; the watcher's Steam rule ignores
+# it, so opening continues through ShowInterstitials until the real reaper
+# starts the game.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+rm -f "$HOME_A"/.oc-test-install-step "$HOME_A"/.oc-test-install-release \
+    "$HOME_A"/.oc-test/install-started "$HOME_A"/.oc-test-wait-step \
+    "$HOME_A"/.oc-test/wait-answered "$HOME_A"/.oc-test-fail-launch \
+    "$HOME_A"/.oc-test-old-failed "$HOME_A"/.oc-test/action-910
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/.oc-test-install-step"
+echo ShowInterstitials > "$HOME_A/.oc-test-wait-step"
+: > "$HOME_A/fake-steam.log"
+rm -f "$HOME_A/.oc-test/install-cancel-started"
+run_ok "$C4" oc-profile launch steam 910
+assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "W1 launch was not queued"
+wait_for_file "$HOME_A/.oc-test/install-started" "W1 install-script helper never started"
+wait_game_state "$C4" steam 910 opening 60
+sleep 0.4
+game_state_of "$C4"
+assert_eq "$GAME_STATE" "opening" "W1: Steam's Install=1 helper counted as the running game"
+helper_cmd=$(podman exec -u 0 "$C4" sh -c 'for p in /proc/[0-9]*; do cmd=$(tr "\0" " " < "$p/cmdline" 2>/dev/null || true); case "$cmd" in *reaper*SteamLaunch*AppId=910*Install=1*--) printf "%s\n" "$cmd"; break ;; esac; done' 2>/dev/null || true)
+assert_grep "$helper_cmd" 'reaper SteamLaunch AppId=910 Install=1 --' "W1 stand-in did not use the real Install=1 helper shape"
+: > "$HOME_A/.oc-test-install-release"
+wait_attention "$C4" yes 120
+game_state_of "$C4"
+assert_eq "$GAME_STATE" "opening" "W1: interstitial wait started the game or ended opening"
+: > "$HOME_A/.oc-test/wait-answered"
+wait_game_state "$C4" steam 910 running 120
+wait_attention "$C4" no 40
+run_ok "$C4" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "W1 close after real game started"
+wait_game_absent "$C4" 60
+rm -f "$HOME_A"/.oc-test-install-step "$HOME_A"/.oc-test-install-release \
+    "$HOME_A"/.oc-test/install-started "$HOME_A"/.oc-test-wait-step \
+    "$HOME_A"/.oc-test/wait-answered
+pass "T6f W1: Install=1 helper is not running/end; interstitial wait keeps opening and the real game then runs"
+
+# W2: a Steam LaunchApp failed line for this appid and current action reports
+# game_failed with a source-neutral message (no host path) even after an
+# Install=1 step.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+rm -f "$HOME_A"/.oc-test-install-step "$HOME_A"/.oc-test-install-release \
+    "$HOME_A"/.oc-test/install-started "$HOME_A"/.oc-test-wait-step \
+    "$HOME_A"/.oc-test/wait-answered "$HOME_A"/.oc-test-fail-launch \
+    "$HOME_A"/.oc-test/action-911
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/.oc-test-install-step"
+: > "$HOME_A/.oc-test-fail-launch"
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+run_ok "$C4" oc-profile launch steam 911
+assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "W2 failure launch was not queued"
+wait_for_file "$HOME_A/.oc-test/install-started" "W2 install-script helper never started before failure"
+wait_game_state "$C4" steam 911 opening 60
+sleep 0.2
+: > "$HOME_A/.oc-test-install-release"
+wait_game_absent "$C4" 120
+assert_grep "$(cat "$GAME_API4_LOG")" '\{"state":"ended","source":"steam","id":"911","reason":"failed","message":"the game could not be opened"\}' "W2 failure was not reported as game_failed with the source-neutral message"
+assert_not_grep "$(cat "$GAME_API4_LOG")" '/library|/home/|/steamapps|AppError|Proton' "W2 failed report leaked a path or Steam detail"
+assert_not_grep "$(cat "$HOME_A/.oc-test/game-starts.log" 2>/dev/null || true)" '^911$' "W2 failed launch started a game process"
+expect_rc 2 "$C4" oc-profile close-game --timeout 1
+assert_grep "$LAST_ERR" 'no game' "W2 failed game was still tracked when closed"
+rm -f "$HOME_A"/.oc-test-fail-launch "$HOME_A"/.oc-test-install-step \
+    "$HOME_A"/.oc-test-install-release "$HOME_A"/.oc-test/install-started
+pass "T6f W2: Install=1 then LaunchApp failed reports game_failed with a safe source-neutral message"
+
+# W2 retry: after the failure the same game can be retried and opens.
+run_ok "$C4" oc-profile launch steam 911
+wait_game_state "$C4" steam 911 running 120
+assert_grep "$(cat "$HOME_A/.local/share/Steam/logs/console_log.txt")" 'GameAction \[AppID 911, ActionID 2\] : LaunchApp changed task to ProcessingInstallScript' "W2 retry did not use a newer action id"
+run_ok "$C4" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "W2 retry close outcome"
+wait_game_absent "$C4" 60
+rm -f "$HOME_A"/.oc-test-install-step "$HOME_A"/.oc-test-install-release \
+    "$HOME_A"/.oc-test/install-started "$HOME_A"/.oc-test-fail-launch
+pass "T6f W2: after a failed opening, retrying the same game opens it"
+
+# W2 old failure: a Failed line from an earlier action (or another appid) is
+# ignored; the current action's launch still opens.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+rm -f "$HOME_A"/.oc-test-install-step "$HOME_A"/.oc-test-install-release \
+    "$HOME_A"/.oc-test/install-started "$HOME_A"/.oc-test-wait-step \
+    "$HOME_A"/.oc-test/wait-answered "$HOME_A"/.oc-test-fail-launch \
+    "$HOME_A"/.oc-test-old-failed "$HOME_A"/.oc-test/action-912
+: > "$HOME_A/.oc-test-game"
+run_ok "$C4" oc-profile launch steam 912
+wait_game_state "$C4" steam 912 running 120
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+rm -f "$HOME_A/.oc-test-old-failed"
+: > "$HOME_A/.oc-test-old-failed"
+run_ok "$C4" oc-profile launch steam 912
+wait_game_state "$C4" steam 912 running 120
+old_log=$(cat "$HOME_A/.local/share/Steam/logs/console_log.txt")
+assert_grep "$old_log" 'GameAction \[AppID 912, ActionID 1\] : LaunchApp failed with AppError_13' "W2 old-failure test did not write the earlier Failed line"
+assert_grep "$old_log" 'GameAction \[AppID 999999, ActionID 99\] : LaunchApp failed with AppError_13' "W2 old-failure test did not write the other appid Failed line"
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+rm -f "$HOME_A/.oc-test-old-failed"
+pass "T6f W2: an old Failed line from an earlier action or another appid is ignored"
+
+# W1 cancel: cancelling during Install=1 ends at once and the guard closes the
+# real game if Steam starts it after the helper finishes, unseen.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+cat > "$HOME_A/.oc-test-game-cmd" <<'GCMD'
+#!/bin/bash
+: > "$HOME/.oc-test/install-cancel-started"
+exec -a oc-test-w1-late sleep 300
+GCMD
+chmod 0755 "$HOME_A/.oc-test-game-cmd"
+rm -f "$HOME_A"/.oc-test-install-step "$HOME_A"/.oc-test-install-release \
+    "$HOME_A"/.oc-test/install-started "$HOME_A"/.oc-test-wait-step \
+    "$HOME_A"/.oc-test/wait-answered "$HOME_A"/.oc-test-fail-launch \
+    "$HOME_A"/.oc-test/action-913 "$HOME_A"/.oc-test/install-cancel-started
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/.oc-test-install-step"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 913
+assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "W1 cancel launch was not queued"
+wait_for_file "$HOME_A/.oc-test/install-started" "W1 cancel install helper never started"
+wait_game_state "$C4" steam 913 opening 60
+sleep 0.3
+run_ok "$C4" oc-profile close-game --timeout 1
+assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "W1 cancel during Install=1 outcome"
+wait_game_absent "$C4" 30
+: > "$HOME_A/.oc-test-install-release"
+wait_for_file "$HOME_A/.oc-test/install-cancel-started" "W1 guard test: real game never started after Install=1"
+for _ in $(seq 1 50); do
+    if ! podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[o]c-test-w1-late"' 2>/dev/null; then break; fi
+    sleep 0.1
+done
+if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[o]c-test-w1-late"' 2>/dev/null; then
+    fail "W1: cancelled opening during Install=1 was not closed by the guard"
+fi
+game_state_of "$C4"
+assert_eq "$GAME_STATE" "-" "W1: cancelled late start during Install=1 appeared as a game"
+rm -f "$HOME_A"/.oc-test-install-step "$HOME_A"/.oc-test-install-release \
+    "$HOME_A"/.oc-test/install-started "$HOME_A"/.oc-test/install-cancel-started
+pass "T6f W1: cancelling during Install=1 ends at once and the guard closes a later real start unseen"
+
+# W1 restart: a watcher restart during Install=1 keeps the source opening and
+# the Install=1 helper does not become the game.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+rm -f "$HOME_A"/.oc-test-install-step "$HOME_A"/.oc-test-install-release \
+    "$HOME_A"/.oc-test/install-started "$HOME_A"/.oc-test-wait-step \
+    "$HOME_A"/.oc-test/wait-answered "$HOME_A"/.oc-test-fail-launch \
+    "$HOME_A"/.oc-test/action-914
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/.oc-test-install-step"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 914
+assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "W1 restart launch was not queued"
+wait_for_file "$HOME_A/.oc-test/install-started" "W1 restart install helper never started"
+wait_game_state "$C4" steam 914 opening 60
+sleep 0.3
+kill_watcher_and_wait
+sleep 0.4
+game_state_of "$C4"
+assert_eq "$GAME_SOURCE/$GAME_ID/$GAME_STATE" "steam/914/opening" "W1: watcher restart during Install=1 lost opening or counted the helper"
+: > "$HOME_A/.oc-test-install-release"
+wait_game_state "$C4" steam 914 running 120
+run_ok "$C4" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "W1 restart close outcome"
+wait_game_absent "$C4" 60
+rm -f "$HOME_A"/.oc-test-install-step "$HOME_A"/.oc-test-install-release \
+    "$HOME_A"/.oc-test/install-started
+pass "T6f W1: watcher restart during Install=1 keeps opening and then follows the real game"
+
 # K5: attention watcher follows rotation and truncation of console_log.
 run_ok "$C4" oc-profile stop --timeout 10
 run_ok "$C4" oc-profile pick a

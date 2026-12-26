@@ -30,6 +30,7 @@
     pad: { connected: true },
   };
 
+  const OPENING_GUARD_MS = 2500;
   const HERO_SCREENS = ['games', 'opening_game', 'playing', 'menu', 'closing_game'];
   const VEIL_SCREENS = ['opening_game', 'playing', 'menu', 'closing_game'];
 
@@ -47,7 +48,8 @@
   let dialogGameKey = $state(null);
   let dialogFocus = $state(0);
   let menuFocus = $state(0);
-  let openingFocus = $state(0);
+  let openingFocus = $state(1);
+  let openingSince = $state(0);
   let waitingFocus = $state(0);
   let errorFocus = $state(0);
   let cueLeft = $state(false);
@@ -253,8 +255,14 @@
       noticeProfileId = null;
       if (n.screen === 'menu') menuFocus = 0;
       if (n.screen === 'error') errorFocus = 0;
-      if (n.screen === 'opening_game') openingFocus = 0;
       if (n.screen === 'playing') waitingFocus = 0;
+    }
+    if (
+      n.screen === 'opening_game' &&
+      (prevScreen !== 'opening_game' || state.game?.key !== n.game?.key)
+    ) {
+      openingFocus = 1;
+      openingSince = Date.now();
     }
     if (n.game?.key !== state.game?.key || n.game?.waiting !== state.game?.waiting) {
       waitingFocus = 0;
@@ -328,6 +336,20 @@
     closeDialog();
     if (kind === 'confirmClose') send('close_game');
     else if (kind === 'confirmSwitch') send('leave_profile');
+  }
+
+  function openingChoiceReady() {
+    return openingSince > 0 && Date.now() - openingSince >= OPENING_GUARD_MS;
+  }
+
+  function activateOpeningCancel() {
+    if (!openingChoiceReady()) return;
+    send('cancel_opening');
+  }
+
+  function activateOpeningSource() {
+    if (!openingChoiceReady()) return;
+    send('show_source');
   }
 
   function activateWaitingItem(index) {
@@ -420,10 +442,10 @@
       if (name === 'left' || name === 'right' || name === 'up' || name === 'down') {
         openingFocus = wrapIndex(openingFocus, name === 'left' || name === 'up' ? -1 : 1, 2);
       } else if (name === 'accept') {
-        if (openingFocus === 1) send('show_source');
-        else send('cancel_opening');
+        if (openingFocus === 1) activateOpeningSource();
+        else activateOpeningCancel();
       } else if (name === 'back') {
-        send('cancel_opening');
+        activateOpeningCancel();
       }
       return;
     }
@@ -650,13 +672,13 @@
             type="button"
             class={`btn${openingFocus === 0 ? ' focused' : ''}`}
             data-opening-cancel
-            onclick={() => send('cancel_opening')}
+            onclick={() => activateOpeningCancel()}
           >{strings.openingGame.back}</button>
           <button
             type="button"
             class={`btn${openingFocus === 1 ? ' focused' : ''}`}
             data-opening-source
-            onclick={() => send('show_source')}
+            onclick={() => activateOpeningSource()}
           >{strings.openingGame.viewSource}</button>
         </div>
       </section>
@@ -806,6 +828,7 @@
       {dialog}
       gameCount={games.length}
       profileCount={profiles.length}
+      {openingFocus}
       waiting={gameWaiting}
       sourceWindow={waitingHasSource}
     />

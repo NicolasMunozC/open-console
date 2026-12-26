@@ -538,7 +538,11 @@ the source or launch is known to have ended before the game ran. Launching a
 different game while one is `opening`, `running` or `closing`, or any launch
 while a running game is `closing`, is refused with `409 game_running` naming the
 open game (the same game while `opening` or `running` keeps today's behaviour;
-after a cancelled opening it is a new opening).
+after a cancelled opening it is a new opening). A Steam `LaunchApp failed`
+line for the current action ends the opening with `failed` and the safe message
+`the game could not be opened`; Steam's `Install=1` install-script helper is
+not counted as the game or as its end, so a long first-time install stays
+`opening`.
 
 Close only the game (Steam stays signed in and running, as do the profile and
 console):
@@ -605,10 +609,14 @@ Opening a game from the launcher (T6e phone checklist, real pad and real Steam):
    the pad until the game is on screen. Time it from A until the game appears
    (or note the seconds in «Lleva N s» on «Abriendo <name>…»). While opening,
    the launcher stays in front with «Abriendo <name>…», «Volver a los juegos»
-   and «Ver qué está pasando» even if Steam's window appears behind; it gives
-   way by itself only when the game's own window appears after the game is
-   running, or when Steam needs an answer. Report whether the game opened by
-   itself and the time.
+   and «Ver qué está pasando» even if Steam's window appears behind; the
+   default focus is the harmless «Ver qué está pasando» and A/B are ignored
+   during the first 2.5 s after the screen appears (a held or repeated
+   launching press never cancels). It gives way by itself only when the
+   game's own window appears after the game is running, or when Steam needs an
+   answer. If Steam logs a launch failure, the launcher shows «No se pudo abrir
+   el juego» / «No se pudo abrir el juego. Inténtalo de nuevo en un momento.»
+   with «Reintentar». Report whether the game opened by itself and the time.
 4. **Pad, rumble and event nodes only (L86).** In Steam's window and in the
    game confirm the on-screen pad is seen (D-pad/stick, A/B, etc.) and that
    rumble works in the game. The console exposes no `/dev/hidraw*`: the pad
@@ -657,10 +665,12 @@ Opening a game from the launcher (T6e phone checklist, real pad and real Steam):
    the running game; closing is only through the menu. Report if the waiting
    view stays although the game window is visible or was there (and whether
    «Ver qué está pasando» brings it back).
-10. **Cancel an opening (when it happens).** From «Abriendo <name>…» choose
-    «Volver a los juegos» (A on the default focus, or B). The opening cancels
-    and the launcher returns to the games row; changing profile stops the
-    profile cleanly and a later launch starts Steam again.
+10. **Cancel an opening (when it happens).** On «Abriendo <name>…» the
+    default focus is «Ver qué está pasando»; A and B do nothing during the
+    first 2.5 s (so a second A shortly after launching does not cancel). After
+    that time, move focus to «Volver a los juegos» and press A, or press B;
+    the opening cancels and the launcher returns to the games row. Changing
+    profile stops the profile cleanly and a later launch starts Steam again.
 
 Optional: for a genuinely cold Steam in the two openings, set
 `enabled = false` under `[prepare]` (or `prepare = false` in one profile) in

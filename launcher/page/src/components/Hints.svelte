@@ -7,6 +7,7 @@
     profileCount = 0,
     waiting = false,
     sourceWindow = false,
+    openingFocus = 1,
   } = $props();
 </script>
 
@@ -71,7 +72,7 @@
     </span>
     <span class="hint">
       <span class="glyph a" aria-hidden="true">A</span>
-      <span>{strings.hints.choose}</span>
+      <span>{openingFocus === 1 ? strings.openingGame.viewSource : strings.openingGame.back}</span>
     </span>
     <span class="hint">
       <span class="glyph b" aria-hidden="true">B</span>

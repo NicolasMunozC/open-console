@@ -183,6 +183,10 @@ export default {
       title: 'El juego ya está abierto',
       body: 'Ciérralo en el equipo e inténtalo de nuevo, o elige otro juego.',
     },
+    game_failed: {
+      title: 'No se pudo abrir el juego',
+      body: 'No se pudo abrir el juego. Inténtalo de nuevo en un momento.',
+    },
     launch_state: {
       title: 'Primero hay que elegir un perfil',
       body: 'Vuelve a la elección de perfil e inténtalo de nuevo.',

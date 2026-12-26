@@ -8,8 +8,12 @@ information block stays inside the safe margin.
 The page is deliberately self-contained: it has **no network, file or socket
 access**. While a profile opens the page offers no cancel button and ignores
 accept/back; `opening_game` offers «Volver a los juegos» (`cancel_opening()`)
-and «Ver qué está pasando» (`show_source()`) and shows that the game needs an
-answer when `game.attention` is true. `playing` with `game.waiting: true` is the
+and «Ver qué está pasando» (`show_source()`), focuses «Ver qué está pasando»
+by default and ignores A/B during the first 2.5 s after the screen appears (a
+held or repeated launching press never cancels), and shows that the game needs
+an answer when `game.attention` is true. `game_failed` maps to «No se pudo
+abrir el juego» / «No se pudo abrir el juego. Inténtalo de nuevo en un
+momento.». `playing` with `game.waiting: true` is the
 waiting view for a game that already runs while its window has not appeared:
 it offers «Ver qué está pasando» (`show_source()`) when `game.source_window`
 says a source/game window exists (default focus there) and a visible «Abrir
@@ -30,7 +34,7 @@ Requirements: Node `^22.12` (or `>=24`), `npm`, and Firefox for the layout check
 ```bash
 npm ci          # install the committed lockfile
 npm run dev     # Vite dev server with the fake bridge (development only)
-npm test        # Vitest: 61 tests (logic helpers, fake bridge, bridge, build, DOM flows)
+npm test        # Vitest: 63 tests (logic helpers, fake bridge, bridge, build, DOM flows)
 npm run build   # production build in dist/, relative paths, no fake bridge
 npm run check   # svelte-check (0 errors, 0 warnings)
 npm run layout  # Firefox layout check + screenshots at 1920x1080
@@ -117,7 +121,7 @@ the visible controls, with:
 | `profiles` | left/right move (wrap), prev/next move by 3, accept picks a free profile (`pick_profile(id)`); locked profiles show a notice and send nothing |
 | `games` | left/right move (clamp), prev/next move by 4, accept launches (`launch(key)`), back sends `leave_profile()` with no confirmation |
 | `opening_profile` | no action (the logic cannot cancel a pick in flight; the page offers no cancel) |
-| `opening_game` | left/right/up/down move focus between «Volver a los juegos» and «Ver qué está pasando»; accept sends `cancel_opening()` or `show_source()` for the focused button; back always sends `cancel_opening()` |
+| `opening_game` | default focus on the harmless «Ver qué está pasando»; left/right/up/down move focus between «Volver a los juegos» and «Ver qué está pasando»; A and B are ignored during the first 2.5 s after the screen appears; then accept sends `show_source()` or `cancel_opening()` for the focused button and back sends `cancel_opening()`; hints show the focused A choice (`Ver qué está pasando` / `Volver a los juegos`) and B `Volver a los juegos` |
 | `playing` (window in front) | no page action (the game is in front) |
 | `playing` (waiting view) | left/right/up/down move between «Ver qué está pasando» (when `source_window` is true) and «Abrir menú»; accept sends `show_source()` or `open_menu()`; back/B does nothing (never closes or cancels the running game) |
 | `menu` | up/down cycle the three items, accept chooses, back sends `resume_game()`; «Cerrar juego» opens a page confirmation → `close_game()`; «Cambiar perfil» opens a page confirmation → `leave_profile()` |
@@ -144,8 +148,10 @@ menu to the game without closing it.
 ### Page-owned state
 
 Focus, dialogs, elapsed counters, the clock/greeting and animation belong to
-the page. Focus is remembered by profile `id` and game `key` and reconciled when
-lists reorder or change, falling back to the previous index clamped to the list.
+the page. The opening screen's 2.5 s A/B guard is page-owned and starts again
+whenever `opening_game` appears or its game key changes. Focus is remembered by
+profile `id` and game `key` and reconciled when lists reorder or change,
+falling back to the previous index clamped to the list.
 Only the focused row window is rendered: the game row keeps at most 17 items in
 the DOM (spacers preserve the real row width and scroll position) so a hundred
 games stay fluid and images are only loaded when their item enters the window.

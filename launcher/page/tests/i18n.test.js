@@ -106,6 +106,21 @@ describe('i18n', () => {
     expect(en.openingProfile.body).toMatch(/may take a little while/i);
   });
 
+  it('game_failed says the game could not be opened and to try again in a moment', () => {
+    expect(ERROR_CODES).toContain('game_failed');
+    const esMsg = formatError(es, 'game_failed');
+    const enMsg = formatError(en, 'game_failed');
+    expect(esMsg.title).toMatch(/No se pudo abrir el juego/);
+    expect(esMsg.body).toMatch(/Inténtalo de nuevo en un momento/);
+    expect(enMsg.title).toMatch(/could not open the game/i);
+    expect(enMsg.body).toMatch(/try again in a moment/i);
+    for (const msg of [esMsg, enMsg]) {
+      const all = `${msg.title} ${msg.body}`;
+      expect(all).not.toMatch(/steam|library|apperror/i);
+      expect(all).not.toMatch(/\/\w/);
+    }
+  });
+
   it('the missing-pad notice only offers connecting a controller', () => {
     expect(es.pad.disconnected).toMatch(/conecta un mando/i);
     expect(en.pad.disconnected).toMatch(/connect (a|one)/i);

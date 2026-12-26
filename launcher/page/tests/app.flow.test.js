@@ -1,8 +1,9 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { baseState, makeManualBridge, mountApp, sampleGame, sampleProfile, text } from './helpers.js';
 
 let cleanup = [];
 afterEach(async () => {
+  vi.useRealTimers();
   for (const c of cleanup.reverse()) await c();
   cleanup = [];
   document.body.innerHTML = '';
@@ -234,6 +235,7 @@ describe('launcher page flow', () => {
   });
 
   it('shows opening, closing, loading and error screens with their actions', async () => {
+    vi.useFakeTimers({ now: 1000000 });
     const bridge = makeManualBridge();
     const h = await boot(bridge);
     await h.push(
@@ -259,6 +261,10 @@ describe('launcher page flow', () => {
     );
     expect(text(h.target)).toContain('Abriendo LEGO Worlds');
     expect(text(h.target)).not.toMatch(/minuto/i);
+    expect(document.activeElement?.hasAttribute('data-opening-source')).toBe(true);
+    await h.input('back');
+    expect(bridge.actions).toEqual([]);
+    vi.advanceTimersByTime(2500);
     await h.input('back');
     expect(bridge.actions).toEqual([{ action: 'cancel_opening' }]);
     bridge.clearActions();
@@ -324,6 +330,19 @@ describe('launcher page flow', () => {
       }),
     );
     expect(text(h.target)).toContain('Volver a los juegos');
+
+    await h.push(
+      baseState({
+        screen: 'error',
+        profiles: [sampleProfile()],
+        error: { code: 'game_failed', retry: true },
+      }),
+    );
+    const failedText = text(h.target);
+    expect(failedText).toMatch(/No se pudo abrir el juego/);
+    expect(failedText).toMatch(/Inténtalo de nuevo en un momento/);
+    expect(failedText).not.toMatch(/steam|library|\//i);
+    expect(text(h.target.querySelector('[data-error-action="retry"]'))).toBe('Reintentar');
   });
 
   it('ignores the pad menu input (the logic owns playing/menu) and confirms leaving a running game', async () => {
@@ -361,7 +380,8 @@ describe('launcher page flow', () => {
 });
 
 describe('T6f opening game source view', () => {
-  it('offers Ver qué está pasando and navigates with the pad', async () => {
+  it('offers Ver qué está pasando as the default focus and navigates with the pad', async () => {
+    vi.useFakeTimers({ now: 1000000 });
     const bridge = makeManualBridge();
     const h = await boot(bridge);
     await h.push(
@@ -375,19 +395,73 @@ describe('T6f opening game source view', () => {
     expect(cancel).toBeTruthy();
     expect(source).toBeTruthy();
     expect(text(source)).toBe('Ver qué está pasando');
-    expect(document.activeElement).toBe(cancel);
-    await h.input('right');
     expect(document.activeElement).toBe(source);
+    expect(text(h.target.querySelector('.hints'))).toContain('Ver qué está pasando');
+    // A/B are ignored during the first 2.5 s after the screen appears.
+    await h.input('accept');
+    await h.input('back');
+    expect(bridge.actions).toEqual([]);
+    vi.advanceTimersByTime(2500);
     await h.input('accept');
     expect(bridge.actions).toEqual([{ action: 'show_source' }]);
     bridge.clearActions();
     await h.input('left');
     expect(document.activeElement).toBe(cancel);
+    expect(text(h.target.querySelector('.hints'))).toContain('Volver a los juegos');
     await h.input('accept');
     expect(bridge.actions).toEqual([{ action: 'cancel_opening' }]);
     bridge.clearActions();
     await h.input('back');
     expect(bridge.actions).toEqual([{ action: 'cancel_opening' }]);
+  });
+
+  it('ignores a repeated A for 2.5 s and never cancels an opening by accident', async () => {
+    vi.useFakeTimers({ now: 1000000 });
+    const bridge = makeManualBridge();
+    const h = await boot(bridge);
+    await h.push(
+      gamesState({
+        screen: 'opening_game',
+        game: { key: 'steam:1', name: 'LEGO Worlds', state: 'opening' },
+      }),
+    );
+    // 1.6 s after the launching press (the phone bug): a repeated A is ignored.
+    vi.advanceTimersByTime(1600);
+    await h.input('accept');
+    await h.input('accept');
+    await h.input('back');
+    expect(bridge.actions).toEqual([]);
+    // Moving focus to cancel early still needs the guard to elapse.
+    await h.input('left');
+    expect(document.activeElement?.hasAttribute('data-opening-cancel')).toBe(true);
+    await h.input('accept');
+    expect(bridge.actions).toEqual([]);
+    vi.advanceTimersByTime(899);
+    await h.input('accept');
+    expect(bridge.actions).toEqual([]);
+    vi.advanceTimersByTime(1);
+    await h.input('accept');
+    expect(bridge.actions).toEqual([{ action: 'cancel_opening' }]);
+    bridge.clearActions();
+    // A new opening screen starts a fresh guard and the harmless default.
+    await h.push(
+      gamesState({
+        screen: 'games',
+        game: undefined,
+      }),
+    );
+    await h.push(
+      gamesState({
+        screen: 'opening_game',
+        game: { key: 'steam:1', name: 'LEGO Worlds', state: 'opening' },
+      }),
+    );
+    expect(document.activeElement?.hasAttribute('data-opening-source')).toBe(true);
+    await h.input('accept');
+    expect(bridge.actions).toEqual([]);
+    vi.advanceTimersByTime(2500);
+    await h.input('accept');
+    expect(bridge.actions).toEqual([{ action: 'show_source' }]);
   });
 
   it('shows that the game needs an answer without naming any source', async () => {

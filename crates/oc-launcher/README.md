@@ -125,7 +125,7 @@ and lengths bounded.
 | `release_failed` | true | `DELETE /session/profile` failed |
 | `launch_failed` | true | any other launch failure |
 | `game_running` | false | launch answered `game_running` |
-| `game_failed` | true | ended event with reason `failed` outside a requested close |
+| `game_failed` | true | ended event with reason `failed` outside a requested close (page text: «No se pudo abrir el juego. Inténtalo de nuevo en un momento.» / «The game could not be opened. Try again in a moment.») |
 | `close_failed` | true | `POST /session/close-game` failed |
 
 `retry()` re-runs the failed operation while the snapshot/connection allows;
@@ -145,7 +145,10 @@ text. Effects are API calls, games/details fetches and window intents.
 - Launch: `games` → `opening_game` → `playing` (snapshot `opening`/`running`).
   The screen follows ocd and player actions only, never windows: `running` is
   always `playing` (or `menu` when opened); there is no GameWindow-driven
-  return to `opening_game`. On `playing` the launcher shows the waiting view
+  return to `opening_game`. The page ignores A/B on `opening_game` during the
+  first 2.5 s and defaults focus to «Ver qué está pasando», so the flow's
+  `cancel_opening()` only arrives from a deliberate choice after that; a Steam
+  `Install=1` helper never marks the game running or ended. On `playing` the launcher shows the waiting view
   whenever it is in front without an eligible game window; `show_source()`
   emits `WindowIntent::ShowSource`, `open_menu()` opens the menu like the chord.
   `cancel_opening()` is valid only while ocd's game is `opening`: the flow

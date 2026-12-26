@@ -474,7 +474,7 @@ game_state_read() {
     [[ "${GAME_SOURCE:-}" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || return 1
     [[ "${GAME_ID:-}" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || return 1
     case "${GAME_STATE:-}" in opening|running|closing) ;; *) return 1 ;; esac
-    if [ "${GAME_RULE:-}" != "tree" ] && ! [[ "${GAME_RULE:-}" =~ ^m:[A-Za-z0-9=._:-]{1,190}$ ]]; then
+    if [ "${GAME_RULE:-}" != "tree" ] && ! [[ "${GAME_RULE:-}" =~ ^m:[A-Za-z0-9=._:!-]{1,190}$ ]]; then
         GAME_RULE=tree
     fi
     return 0
@@ -656,7 +656,7 @@ launch() {
     fi
     if [ "$play_existing" = 0 ]; then
         if [ "$source" = "steam" ]; then
-            rule="m:reaper:SteamLaunch:AppId=$game:a:-gamepadui"
+            rule="m:reaper:SteamLaunch:AppId=$game:!Install=1:a:-gamepadui"
         else
             rule="tree"
         fi

@@ -37,6 +37,7 @@ export const ERROR_CODE_MAP = {
   invalid_game_source: 'game_missing',
   invalid_game_id: 'game_missing',
   game_running_on_pc: 'game_running',
+  game_failed: 'game_failed',
   launch_requires_active: 'launch_state',
   insufficient_space: 'space',
   runtime_timeout: 'timeout',
