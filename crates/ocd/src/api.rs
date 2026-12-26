@@ -6,6 +6,7 @@
 
 use crate::error::OcdError;
 use crate::orchestrator::OrchestratorError;
+use crate::pairing::PairingError;
 use crate::registry::RegistryError;
 use crate::runtime::{HelperError, RuntimeError};
 use crate::saves::SavesError;
@@ -68,6 +69,83 @@ impl From<OcdError> for ApiError {
             }
             OcdError::Failure(_) => {
                 ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
+            }
+        }
+    }
+}
+
+impl From<PairingError> for ApiError {
+    fn from(err: PairingError) -> Self {
+        let message = err.to_string();
+        match err {
+            PairingError::UnknownConsole { .. } => {
+                ApiError::new(StatusCode::NOT_FOUND, "console_not_found", message)
+            }
+            PairingError::ConsoleNotRunning { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "console_not_running", message)
+            }
+            PairingError::CredentialsUnavailable { .. } => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sunshine_credentials_unavailable",
+                message,
+            ),
+            PairingError::CertificateUnavailable { .. } => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sunshine_certificate_unavailable",
+                message,
+            ),
+            PairingError::CertificateMismatch { .. } => ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "sunshine_certificate_mismatch",
+                message,
+            ),
+            PairingError::SunshineUnavailable { .. } => {
+                ApiError::new(StatusCode::BAD_GATEWAY, "sunshine_unavailable", message)
+            }
+            PairingError::SunshineAuthFailed { .. } => {
+                ApiError::new(StatusCode::BAD_GATEWAY, "sunshine_auth_failed", message)
+            }
+            PairingError::SunshineUnexpected { .. } => ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "sunshine_unexpected_response",
+                message,
+            ),
+            PairingError::SunshineBadResponse { .. } => {
+                ApiError::new(StatusCode::BAD_GATEWAY, "sunshine_bad_response", message)
+            }
+            PairingError::NoPendingRequest { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "no_pairing_request", message)
+            }
+            PairingError::MultiplePendingRequests { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "multiple_pairing_requests", message)
+            }
+            PairingError::RequestNotFound { .. } => {
+                ApiError::new(StatusCode::NOT_FOUND, "pairing_request_not_found", message)
+            }
+            PairingError::PinRejected { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "pin_rejected", message)
+            }
+            PairingError::PairingTimeout { .. } => {
+                ApiError::new(StatusCode::GATEWAY_TIMEOUT, "pairing_timeout", message)
+            }
+            PairingError::PairingNotConfirmed { .. } => {
+                ApiError::new(StatusCode::BAD_GATEWAY, "pairing_not_confirmed", message)
+            }
+            PairingError::DuplicateCleanupFailed { .. } => ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "pairing_duplicate_cleanup_failed",
+                message,
+            ),
+            PairingError::StateUnavailable { .. } => ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "sunshine_state_unavailable",
+                message,
+            ),
+            PairingError::DeviceNotFound { .. } => {
+                ApiError::new(StatusCode::NOT_FOUND, "device_not_found", message)
+            }
+            PairingError::Busy { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "pairing_busy", message)
             }
         }
     }

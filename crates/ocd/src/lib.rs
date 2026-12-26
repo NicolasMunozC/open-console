@@ -16,6 +16,7 @@ mod library;
 mod local_game;
 mod local_provider;
 mod orchestrator;
+mod pairing;
 mod profile;
 mod providers;
 mod registry;
