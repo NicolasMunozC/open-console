@@ -264,9 +264,10 @@ Steam's writes and renames between them (for example `downloading/` or
 `temp/` into `shadercache/` or `workshop/content/`) stay on one filesystem and
 never hit `EXDEV`. `common/` is a read-only bind of the PC library's `common`
 on top of the overlay, except each Steam tool directory listed by
-`tool-dirs.sh` (Proton, Steam Linux Runtime, Steamworks Shared), which gets a
-small writable overlay into the profile layer. Game file writes fail with
-`EROFS`; the real library stays byte-identical.
+`tool-dirs.sh` (its rule now lives in `tool-state.sh`: Proton, Steam Linux
+Runtime, Steamworks Shared), which gets a small writable overlay into the
+profile layer. Game file writes fail with `EROFS`; the real library stays
+byte-identical.
 
 - Because the PC's other `steamapps` entries are not in the private lower,
   they are hidden by construction: PC `compatdata/`, `shadercache/`,
@@ -296,10 +297,44 @@ small writable overlay into the profile layer. Game file writes fail with
   the same rule again just before mounting; a refused legacy layer is left
   byte-for-byte untouched, including whiteouts and xattrs.
 
-On `pick`, stale `appmanifest_*.acf` copies, symlinks, FIFOs and overlay
+On `pick`, stale game `appmanifest_*.acf` copies, symlinks, FIFOs and overlay
 whiteouts in the profile layer are removed so the PC's real manifests are
 never hidden. Overlay whiteout/opaque markers hiding `common/` or tool
 directories are cleared; saves in `lib-upper` are never deleted.
+
+**Steam tool manifest/files coherence (W4).** A Steam tool's manifest and its
+files always come from the same side; this applies only to the tools with a
+writable overlay selected by `tool-dirs.sh`'s rule, never to games (a game's
+manifest is always the PC's). When a tool overlay is first used, `setup-a.sh`
+calls `tool-state.sh ensure-record`, recording `appid`, `installdir`,
+`buildid` and the sorted `InstalledDepots` depot/manifest pairs in
+`<profile>/.tool-state/<appid>.rec` (not timestamps, `StateFlags` or
+`TargetBuildID`, which the PC's Steam rewrites on its own). On `pick`,
+`tool-state.sh clean` keeps a tool's profile copy
+`lib-upper/common/<tool>` together with the profile's
+`appmanifest_<appid>.acf` only while both hold: the PC's current installed
+version still matches the record, and the profile manifest says fully
+installed with no update half done (`StateFlags` exactly the
+fully-installed bit 4, `TargetBuildID` absent or equal to `buildid`). If no
+profile manifest exists, the PC's manifest applies (allowing its pending-update
+flag 2, never half-done flags). Otherwise it drops both sides for that tool —
+its `lib-upper/common/<tool>` content, its profile manifest, its
+`lib-work/tools/<tool>` overlay work dir and `downloading/<appid>` leftovers —
+and the next setup starts again from the PC's. An existing profile without a
+record (today's state) is dropped once this way. A profile-side tool update
+released normally stays kept across picks while the PC base is unchanged; a
+PC tool update drops the profile copy even if it happened while the profile
+was active; a console killed during a tool update leaves a manifest that is
+not clean (or no manifest) and the next pick drops it. The record is unlinked
+before anything moves, dropped entries are renamed on the same filesystem into
+`<profile>/.tool-trash/` (labels not user names) and purged in a detached
+background process or on the next pick, so picks stay fast under crashes, a
+full disk and hostile entries (symlinks, whiteouts, FIFOs, odd installdirs are
+refused/ignored as before). Only re-downloadable tool files are moved; game
+files, `compatdata`, `shadercache`, saves and the PC library are never
+touched. `tool-state.sh` is also the direct implementation behind
+`tool-dirs.sh`.
+
 Layer traversal and `tool-dirs.sh` use NUL-delimited paths so file names with
 newlines cannot redirect cleanup or tool mounts outside the layer.
 Symlinks in any component that setup would create, chown or mount under
@@ -399,7 +434,12 @@ all exit codes; isolation (mounts, uid, caps, no-new-privs, other profiles,
 host `/dev`, console state); session PID stability across switches; library
 Play (EROFS, byte-identical snapshot covering contents/files/dirs/symlinks/
 modes, tool-dir detection for Proton, Steam Linux Runtime and Steamworks
-Shared, stale appmanifests/whiteouts/opaque/symlinks/FIFOs, saves kept);
+Shared, stale appmanifests/whiteouts/opaque/symlinks/FIFOs, saves kept; W4
+tool manifest/files coherence with a fake tool manifest and files: kept
+together across picks after a profile-side update, dropped on PC update or
+half-done update, dropped once without a record, games/saves/caches untouched
+byte for byte, interrupted cleanup and trash leftovers, hostile entries and odd
+installdir);
 graceful stop and timeout kill; stray/surviving state fail-closed; concurrent
 pick serialization; `status --json` including `busy` during a slow lock,
 after success/failure/killed client; underscore profile ids; machine-id

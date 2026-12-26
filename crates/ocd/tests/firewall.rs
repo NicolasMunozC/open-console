@@ -240,7 +240,7 @@ fn firewall_usage_errors_exit_2_without_running_anything() {
 #[test]
 fn console_add_opens_firewall_and_no_firewall_skips_it() {
     let env = TestEnv::new();
-    let out = env.ocd(&["console", "add"]);
+    let out = env.ocd_netns(&["console", "add"]);
     let (index, name) = parse_added_console(&out);
     assert_eq!(name, format!("Open Console {index}"));
     assert!(stderr(&out).is_empty(), "stderr: {}", stderr(&out));
@@ -254,7 +254,7 @@ fn console_add_opens_firewall_and_no_firewall_skips_it() {
     );
 
     env.fake_pkexec.clear_log();
-    let out = env.ocd(&["console", "add", "--name", "Sala", "--no-firewall"]);
+    let out = env.ocd_netns(&["console", "add", "--name", "Sala", "--no-firewall"]);
     let (index2, name2) = parse_added_console(&out);
     assert_eq!(name2, "Sala");
     assert_ne!(index2, index);
@@ -319,7 +319,7 @@ fn console_add_firewall_failures_keep_stdout_exit_code_and_config() {
         if let Some(detail) = case.detail {
             env.fake_pkexec.set_stderr(detail);
         }
-        let out = env.ocd(&["console", "add"]);
+        let out = env.ocd_netns(&["console", "add"]);
         let (index, _name) = parse_added_console(&out);
         let err = single_stderr_line(&out);
         assert_eq!(
@@ -352,7 +352,7 @@ fn console_add_without_helper_reports_install_and_never_prompts() {
     let env = TestEnv::new();
     let missing = env.temp.path().join("missing-oc-firewall");
     let missing_text = missing.to_str().expect("utf-8 path");
-    let out = env.ocd_with_env(
+    let out = env.ocd_netns_with_env(
         &["console", "add"],
         &[("OCD_FIREWALL_HELPER", missing_text)],
     );
@@ -390,7 +390,7 @@ fn console_add_without_pkexec_still_succeeds_with_one_clear_message() {
     let env = TestEnv::new();
     let missing = env.temp.path().join("missing-pkexec");
     let missing_text = missing.to_str().expect("utf-8 path");
-    let out = env.ocd_with_env(&["console", "add"], &[("OCD_PKEXEC", missing_text)]);
+    let out = env.ocd_netns_with_env(&["console", "add"], &[("OCD_PKEXEC", missing_text)]);
     let (index, _name) = parse_added_console(&out);
     let err = single_stderr_line(&out);
     assert!(

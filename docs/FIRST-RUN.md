@@ -516,6 +516,18 @@ are ignored. To copy the PC's prefix for one game (for example
 legacy layer (the command refuses with `legacy_profile_layer`);
 `ocd profile saves <id>` is read-only and refuses that legacy state too.
 
+Steam tool copies in the profile layer follow the same-side rule (W4): on
+picks the image records the PC's tool version under `<id>/.tool-state/` and
+keeps a profile's tool copy together with its own profile manifest only while
+the PC's installed version is still the one the copy was made over and that
+manifest is fully installed with no update half done. When the PC updates a
+tool, when an interrupted update left it half done, or for an existing profile
+without a record, the next pick drops that tool's profile copy, manifest,
+work dir and `downloading/<appid>` leftovers and uses the PC's version again;
+only re-downloadable tool files are involved. Games, `compatdata` (saves),
+`shadercache` and the PC library are never touched; the first pick after
+upgrading drops old tool copies once. No manual step is needed.
+
 Pick profile A in console 1 and launch a game that account owns:
 
 ```sh

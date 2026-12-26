@@ -26,6 +26,7 @@ export PATH
 
 CTL=/run/oc-ctl
 LIB=/usr/local/lib/oc-profile
+SHARED=/run/oc-library
 SESSION_MNT=$CTL/session.mnt
 SESSION_PIDNS=$CTL/session.pidns
 PROFILE_MNT=$CTL/profile.mnt
@@ -140,10 +141,9 @@ clear_opaque() {
     setfattr -h -x trusted.overlay.opaque "$p" 2>/dev/null || true
 }
 
-# Remove stale appmanifest copies/whiteouts/symlinks/FIFOs, and clear
-# whiteout/opaque markers that hide PC library directories the Play view needs
-# (common, tool dirs). Old lib-upper compatdata/shadercache is left untouched
-# (hidden by the per-profile mounts). Never deletes saves.
+# Clear stale profile-layer markers, then let tool-state.sh apply W4's
+# tool manifest/files coherence rule (it moves stale tool copies, manifests,
+# work dirs and downloading leftovers aside and keeps valid tool pairs).
 clean_profile_layer() {
     local P=$1
     check_no_symlink_path "$P/lib-upper"
@@ -151,33 +151,33 @@ clean_profile_layer() {
     [ -d "$P/lib-upper" ] || die "profile lib-upper is missing" 4
     [ -d "$P/lib-work" ] || die "profile lib-work is missing" 4
     clear_opaque "$P/lib-upper"
-    local name q
-    for name in common; do
-        q="$P/lib-upper/$name"
-        check_no_symlink_path "$q"
-        if [ -e "$q" ] || [ -L "$q" ] || [ -c "$q" ]; then
-            if [ -L "$q" ]; then die "refusing symlink component in profile layer: $q" 4; fi
-            if [ -d "$q" ]; then
-                clear_opaque "$q"
-            else
-                rm -f -- "$q" || die "cannot remove whiteout/marker $q" 4
-            fi
+    local q="$P/lib-upper/common"
+    check_no_symlink_path "$q"
+    if [ -e "$q" ] || [ -L "$q" ] || [ -c "$q" ]; then
+        if [ -L "$q" ]; then die "refusing symlink component in profile layer: $q" 4; fi
+        if [ -d "$q" ]; then
+            clear_opaque "$q"
+        else
+            rm -f -- "$q" || die "cannot remove whiteout/marker $q" 4
         fi
-    done
-    if [ -d "$P/lib-upper/common" ]; then
-        local e wh d
-        for e in "$P/lib-upper/common"/*; do
-            [ -e "$e" ] || [ -L "$e" ] || [ -c "$e" ] || continue
+    fi
+    local e wh d
+    if [ -d "$q" ]; then
+        while IFS= read -r -d '' e; do
             check_no_symlink_path "$e"
             if [ -L "$e" ]; then die "refusing symlink component in profile layer: $e" 4; fi
             if [ ! -d "$e" ]; then
                 rm -f -- "$e" || die "cannot remove whiteout/marker $e" 4
-                continue
             fi
+        done < <(find "$q" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+    fi
+    "$LIB/tool-state.sh" clean "$P" "$SHARED" || exit $?
+    if [ -d "$q" ]; then
+        while IFS= read -r -d '' e; do
+            check_no_symlink_path "$e"
+            [ -L "$e" ] && die "refusing symlink component in profile layer: $e" 4
+            [ -d "$e" ] || continue
             clear_opaque "$e"
-            # Whiteouts inside tool upper dirs hide PC tool files; they never
-            # hold saves, so remove only character-device whiteouts and clear
-            # opaque markers on directories (never following symlinks).
             while IFS= read -r -d '' wh; do
                 [ -n "$wh" ] || continue
                 rm -f -- "$wh" || die "cannot remove whiteout $wh" 4
@@ -189,17 +189,20 @@ clean_profile_layer() {
                 setfattr -h -x user.overlay.opaque "$d" 2>/dev/null || true
                 setfattr -h -x trusted.overlay.opaque "$d" 2>/dev/null || true
             done < <(find "$e" -xdev -type d -print0 2>/dev/null)
-        done
+        done < <(find "$q" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
     fi
-    local f
-    for f in "$P/lib-upper"/appmanifest_*.acf; do
-        [ -e "$f" ] || [ -L "$f" ] || [ -c "$f" ] || continue
-        check_no_symlink_path "$P/lib-upper"
-        if [ -d "$f" ] && [ ! -L "$f" ]; then
-            die "unexpected directory named appmanifest_*.acf: $f" 4
-        fi
-        rm -f -- "$f" || die "cannot remove stale appmanifest $f" 4
-    done
+}
+
+schedule_trash_purge() { # profile dir
+    local P=$1 trash=$1/.tool-trash
+    [ -d "$trash" ] && [ ! -L "$trash" ] || return 0
+    local args=() e
+    while IFS= read -r -d '' e; do
+        [ "${e##*/}" = ".purge.lock" ] && continue
+        args+=("$e")
+    done < <(find "$trash" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+    [ "${#args[@]}" -gt 0 ] || return 0
+    setsid "$LIB/tool-state.sh" purge "$P" "${args[@]}" </dev/null >/dev/null 2>&1 9>&- &
 }
 
 lock_ops() {
@@ -603,6 +606,7 @@ pick() {
     assert_clean
     clean_profile_layer "$P"
     start_profile "$name"
+    schedule_trash_purge "$P"
 }
 
 prepare() {

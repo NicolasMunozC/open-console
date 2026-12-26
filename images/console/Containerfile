@@ -103,6 +103,7 @@ COPY images/console/input-broker.sh /usr/local/bin/oc-input-broker
 COPY images/console/oc-profile /usr/local/bin/oc-profile
 COPY images/console/setup-a.sh /usr/local/lib/oc-profile/setup-a.sh
 COPY images/console/tool-dirs.sh /usr/local/lib/oc-profile/tool-dirs.sh
+COPY images/console/tool-state.sh /usr/local/lib/oc-profile/tool-state.sh
 COPY images/console/profile-session.sh /usr/local/bin/oc-profile-session
 COPY images/console/launch.sh /usr/local/lib/oc-profile/launch.sh
 COPY images/console/close-game.sh /usr/local/lib/oc-profile/close-game.sh
@@ -112,6 +113,7 @@ COPY images/console/oc-log-cap.sh /usr/local/lib/oc-log-cap.sh
 RUN chmod 0755 /usr/local/bin/oc-slot-root /usr/local/bin/oc-slot-session \
         /usr/local/bin/oc-input-broker /usr/local/bin/oc-profile \
         /usr/local/lib/oc-profile/setup-a.sh /usr/local/lib/oc-profile/tool-dirs.sh \
+        /usr/local/lib/oc-profile/tool-state.sh \
         /usr/local/lib/oc-profile/oc-socket-bind /usr/local/lib/oc-profile/oc-pid \
         /usr/local/lib/oc-profile/launch.sh /usr/local/lib/oc-profile/close-game.sh \
         /usr/local/lib/oc-profile/stop.sh /usr/local/bin/oc-game-watch \

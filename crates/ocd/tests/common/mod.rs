@@ -348,6 +348,38 @@ impl TestEnv {
         }
         cmd.output().expect("run ocd")
     }
+    /// Run `ocd` in a fresh user+network namespace so host listeners on
+    /// console ports (for example a real console on 28984/28989) cannot make
+    /// CLI port probing depend on what else is running on the machine.
+    pub fn ocd_netns(&self, args: &[&str]) -> Output {
+        self.ocd_netns_with_env(args, &[])
+    }
+
+    pub fn ocd_netns_with_env(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let mut cmd = self.command("unshare");
+        cmd.args([
+            "--user",
+            "--map-root-user",
+            "--net",
+            "--",
+            env!("CARGO_BIN_EXE_ocd"),
+        ]);
+        cmd.args(args);
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
+        cmd.output().expect("run ocd in isolated network namespace")
+    }
 
     fn ocd_with_xdg(&self, args: &[&str], xdg: Option<&Path>) -> Output {
         let mut cmd = self.ocd_command(args);

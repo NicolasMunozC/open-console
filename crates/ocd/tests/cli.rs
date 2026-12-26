@@ -533,7 +533,7 @@ fn parse_added_console(out: &std::process::Output) -> (u32, u16, String) {
 #[test]
 fn console_add_uses_first_free_index_and_default_or_given_name() {
     let env = TestEnv::new();
-    let out = env.ocd(&["console", "add", "--name", "Living room"]);
+    let out = env.ocd_netns(&["console", "add", "--name", "Living room"]);
     let (index, port, name) = parse_added_console(&out);
     assert_eq!(name, "Living room");
 
@@ -541,7 +541,7 @@ fn console_add_uses_first_free_index_and_default_or_given_name() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(stdout(&out), format!("{index}\tLiving room\t{port}\n"));
 
-    let out = env.ocd(&["console", "add"]);
+    let out = env.ocd_netns(&["console", "add"]);
     let (index2, port2, name2) = parse_added_console(&out);
     assert_eq!(name2, format!("Open Console {index2}"));
     assert_ne!(index2, index);
@@ -561,7 +561,7 @@ fn console_add_exhaustion_is_clear_and_leaves_config_unchanged() {
     }
     write_config(&env, &config);
     let before = fs::read(env.config_path()).unwrap();
-    let out = env.ocd(&["console", "add"]);
+    let out = env.ocd_netns(&["console", "add"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     assert_eq!(

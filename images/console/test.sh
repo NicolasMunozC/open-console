@@ -563,6 +563,298 @@ GAMEPY
 
 if [ -z "${OC_TEST_ONLY_T6B2:-}" ]; then
 
+# --- W4: a Steam tool's manifest and its files always come from one side ---
+W4_C="${PREFIX}-w4"
+W4_LIB="$TMP/w4lib"
+W4_PROFILES="$TMP/w4profiles"
+W4_STATE="$TMP/w4state"
+mkdir -p "$W4_LIB/common/FakeGame" "$W4_LIB/common/Proton 11.0/files" \
+    "$W4_LIB/common/Steamworks Shared" "$W4_LIB/common/SteamLinuxRuntime_4/files" \
+    "$W4_LIB/compatdata/100/pfx/drive_c/users/steamuser/Saved Games" \
+    "$W4_LIB/shadercache/100" "$W4_LIB/downloading/100" "$W4_LIB/temp" \
+    "$W4_LIB/workshop" "$W4_LIB/sourcemods" "$W4_PROFILES" "$W4_STATE"
+printf 'w4 game data\n' > "$W4_LIB/common/FakeGame/game.bin"
+printf 'w4 save\n' > "$W4_LIB/compatdata/100/pfx/drive_c/users/steamuser/Saved Games/save.dat"
+printf 'w4 cache\n' > "$W4_LIB/shadercache/100/cache.dat"
+printf 'proton tool manifest\n' > "$W4_LIB/common/Proton 11.0/toolmanifest.vdf"
+printf 'pc-tool-v1' > "$W4_LIB/common/Proton 11.0/files/lib.so"
+printf 'pc-extra' > "$W4_LIB/common/Proton 11.0/files/extra.dat"
+printf 'shared-v1' > "$W4_LIB/common/Steamworks Shared/tool.dat"
+printf 'slr tool manifest\n' > "$W4_LIB/common/SteamLinuxRuntime_4/toolmanifest.vdf"
+printf 'ref-v1' > "$W4_LIB/common/SteamLinuxRuntime_4/files/.ref"
+printf '"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"/library"\n\t}\n}\n' > "$W4_LIB/libraryfolders.vdf"
+w4_manifest() { # path appid name dir build flags target depot manifest ...
+    local path=$1 appid=$2 name=$3 dir=$4 build=$5 flags=$6 target=$7
+    shift 7
+    {
+        printf '"AppState"\n{\n'
+        printf '\t"appid"\t\t"%s"\n' "$appid"
+        printf '\t"name"\t\t"%s"\n' "$name"
+        printf '\t"StateFlags"\t\t"%s"\n' "$flags"
+        printf '\t"installdir"\t\t"%s"\n' "$dir"
+        printf '\t"buildid"\t\t"%s"\n' "$build"
+        printf '\t"TargetBuildID"\t\t"%s"\n' "$target"
+        printf '\t"LastUpdated"\t\t"1700000000"\n'
+        printf '\t"SizeOnDisk"\t\t"1234"\n'
+        printf '\t"InstalledDepots"\n\t{\n'
+        while [ "$#" -ge 2 ]; do
+            printf '\t\t"%s"\n\t\t{\n\t\t\t"manifest"\t\t"%s"\n\t\t\t"size"\t\t"123"\n\t\t}\n' "$1" "$2"
+            shift 2
+        done
+        printf '\t}\n}\n'
+    } > "$path"
+}
+w4_manifest "$W4_LIB/appmanifest_100.acf" 100 "FakeGame" "FakeGame" 1 4 1
+w4_manifest "$W4_LIB/appmanifest_111111.acf" 111111 "Proton 11.0" "Proton 11.0" 100 4 100 1111111 500 1111112 501
+w4_manifest "$W4_LIB/appmanifest_228980.acf" 228980 "Steamworks Common Redistributables" "Steamworks Shared" 10 4 10 228983 800
+w4_manifest "$W4_LIB/appmanifest_222222.acf" 222222 "Steam Linux Runtime 4.0" "SteamLinuxRuntime_4" 20 4 20 222223 900
+# Hostile odd installdirs in the PC library must be ignored, never used as paths.
+w4_manifest "$W4_LIB/appmanifest_444444.acf" 444444 "Proton 12.0" "../w4-escape" 30 4 30 444445 100
+w4_manifest "$W4_LIB/appmanifest_444445.acf" 444445 "Steam Linux Runtime 5.0" "." 31 4 31 444446 101
+mkdir -p "$W4_PROFILES/old" "$W4_PROFILES/a" "$W4_PROFILES/b"
+for p in w1 a b old killed hostile symtool crash; do
+    if [ "$p" != old ]; then
+        mkdir -p "$W4_PROFILES/$p/home" "$W4_PROFILES/$p/lib-upper" "$W4_PROFILES/$p/lib-work"
+        printf 'profile %s\n' "$p" > "$W4_PROFILES/$p/home/IDENTITY"
+        : > "$W4_PROFILES/$p/.steamapps-v2"
+    fi
+done
+mkdir -p "$W4_PROFILES/old/home" "$W4_PROFILES/old/lib-upper" "$W4_PROFILES/old/lib-work"
+printf 'profile old\n' > "$W4_PROFILES/old/home/IDENTITY"
+: > "$W4_PROFILES/old/.steamapps-v2"
+printf 'W4-VICTIM-DATA\n' > "$W4_PROFILES/old/home/VICTIM"
+cat > "$TMP/w4-view.sh" <<'VIEW'
+m=/library/steamapps/appmanifest_111111.acf
+printf 'buildid=%s\n' "$(awk -F'"' '$2=="buildid"{print $4; exit}' "$m" 2>/dev/null || true)"
+printf 'flags=%s\n' "$(awk -F'"' '$2=="StateFlags"{print $4; exit}' "$m" 2>/dev/null || true)"
+printf 'target=%s\n' "$(awk -F'"' '$2=="TargetBuildID"{print $4; exit}' "$m" 2>/dev/null || true)"
+printf 'file=%s\n' "$(cat '/library/steamapps/common/Proton 11.0/files/lib.so' 2>/dev/null || true)"
+printf 'shared=%s\n' "$(cat '/library/steamapps/common/Steamworks Shared/tool.dat' 2>/dev/null || true)"
+VIEW
+w4_view() { # active container
+    podman exec -i -u 0 "$1" sh -c '
+        exec nsenter --mount=/run/oc-ctl/profile.mnt --pid=/run/oc-ctl/profile.pidns -- \
+            setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all \
+            --bounding-set=-all --no-new-privs -- sh -s
+    ' < "$TMP/w4-view.sh"
+}
+w4_update() { # profile build flags target depot-manifest file-content
+    local p=$1 build=$2 flags=$3 target=$4 dm=$5 content=$6
+    local d="$W4_PROFILES/$p/lib-upper"
+    mkdir -p "$d/common/Proton 11.0/files" "$d/downloading/111111"
+    printf '%s' "$content" > "$d/common/Proton 11.0/files/lib.so"
+    printf 'profile-extra-%s' "$p" > "$d/common/Proton 11.0/profile-only.txt"
+    printf 'partial' > "$d/downloading/111111/part.bin"
+    w4_manifest "$d/appmanifest_111111.acf" 111111 "Proton 11.0" "Proton 11.0" "$build" "$flags" "$target" 1111111 "$dm"
+}
+start_w4_console() {
+    CONTAINERS+=("$W4_C")
+    podman run -d --name "$W4_C" \
+        --userns=keep-id --user 0 --security-opt no-new-privileges \
+        --cap-add SYS_ADMIN --init --network=none \
+        -e OC_CONSOLE=8 -e OC_PORT=29789 -e OC_NAME="Open Console 8" \
+        -e OC_SLOT_TAG=oc-console-8 -e OC_SLOT_GID=2018 \
+        -v "$W4_STATE:/var/lib/oc-slot" \
+        -v "$W4_PROFILES:/run/oc-profiles" \
+        -v "$W4_LIB:/run/oc-library:ro" \
+        -v "$HOSTDEV:/run/oc-host-dev:ro" \
+        "$TEST_IMAGE" >/dev/null
+    wait_session "$W4_C"
+}
+start_w4_console
+
+# Fresh pick records the PC's tool version and exposes the PC view.
+run_ok "$W4_C" oc-profile pick w1
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^buildid=100$' "W4 fresh pick did not show the PC tool manifest"
+assert_grep "$W4_VIEW" '^file=pc-tool-v1$' "W4 fresh pick did not show the PC tool files"
+run_ok "$W4_C" oc-profile stop --timeout 5
+
+# Profile-side tool update (files + matching profile manifest): the next pick
+# must keep the profile manifest with the profile files, never show the old PC
+# manifest over the new files (the W4 corrupt-content failure).
+w4_update w1 101 4 101 600 profile-v2
+run_ok "$W4_C" oc-profile pick w1
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^buildid=101$' "W4: old PC manifest shown over profile-updated tool files"
+assert_grep "$W4_VIEW" '^file=profile-v2$' "W4: profile tool files lost after pick"
+[ -f "$W4_PROFILES/w1/.tool-state/111111.rec" ] || fail "W4 image did not record the PC tool version on first overlay use"
+run_ok "$W4_C" oc-profile stop --timeout 5
+# Kept together across picks.
+run_ok "$W4_C" oc-profile pick w1
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^buildid=101$' "W4: kept profile tool manifest changed on a later pick"
+assert_grep "$W4_VIEW" '^file=profile-v2$' "W4: kept profile tool files changed on a later pick"
+run_ok "$W4_C" oc-profile stop --timeout 5
+# PC rewrites StateFlags/TargetBuildID/timestamps of the same installed build:
+# those fields are ignored, so the profile copy stays together.
+w4_manifest "$W4_LIB/appmanifest_111111.acf" 111111 "Proton 11.0" "Proton 11.0" 100 6 999 1111111 500 1111112 501
+touch "$W4_LIB/appmanifest_111111.acf"
+run_ok "$W4_C" oc-profile pick w1
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^buildid=101$' "W4: PC rewrite of StateFlags/TargetBuildID dropped the kept profile copy"
+assert_grep "$W4_VIEW" '^file=profile-v2$' "W4: kept profile files lost after PC manifest rewrite"
+# PC updates the tool while the profile is active, then it is released.
+w4_manifest "$W4_LIB/appmanifest_111111.acf" 111111 "Proton 11.0" "Proton 11.0" 102 4 102 1111111 700 1111112 701
+printf 'pc-tool-v2' > "$W4_LIB/common/Proton 11.0/files/lib.so"
+W4_LIB_V2=$(lib_snapshot "$W4_LIB")
+run_ok "$W4_C" oc-profile stop --timeout 5
+run_ok "$W4_C" oc-profile pick w1
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^buildid=102$' "W4: PC tool update did not replace the profile manifest"
+assert_grep "$W4_VIEW" '^file=pc-tool-v2$' "W4: PC tool update did not replace the profile files"
+[ ! -e "$W4_PROFILES/w1/lib-upper/common/Proton 11.0/profile-only.txt" ] \
+    || fail "W4: old profile tool copy survived a PC tool update"
+[ ! -e "$W4_PROFILES/w1/lib-upper/downloading/111111" ] \
+    || fail "W4: old downloading/<appid> leftovers survived a PC tool update"
+assert_grep "$(cat "$W4_PROFILES/w1/.tool-state/111111.rec" 2>/dev/null || true)" '^buildid 102$' "W4: record not updated after PC tool update"
+run_ok "$W4_C" oc-profile stop --timeout 5
+# Half-done update (StateFlags 6, and then 2): drop both sides and start from PC.
+w4_update w1 103 6 104 601 half-a
+run_ok "$W4_C" oc-profile pick w1
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^buildid=102$' "W4: half-done profile update (flags 6) kept its manifest"
+assert_grep "$W4_VIEW" '^file=pc-tool-v2$' "W4: half-done profile update (flags 6) kept its files"
+[ ! -e "$W4_PROFILES/w1/lib-upper/common/Proton 11.0/profile-only.txt" ] \
+    || fail "W4: half-done profile tool copy (flags 6) survived"
+[ ! -e "$W4_PROFILES/w1/lib-upper/downloading/111111" ] \
+    || fail "W4: half-done downloading/<appid> leftovers survived"
+run_ok "$W4_C" oc-profile stop --timeout 5
+w4_update w1 105 2 105 602 half-b
+run_ok "$W4_C" oc-profile pick w1
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^buildid=102$' "W4: half-done profile update (flags 2) kept its manifest"
+assert_grep "$W4_VIEW" '^file=pc-tool-v2$' "W4: half-done profile update (flags 2) kept its files"
+run_ok "$W4_C" oc-profile stop --timeout 5
+# Console killed while a tool update was half-done: next pick drops it.
+run_ok "$W4_C" oc-profile pick killed
+w4_update killed 108 2 108 603 killed-half
+podman kill -s KILL "$W4_C" >/dev/null 2>&1 || true
+for _ in $(seq 1 80); do
+    [ "$(podman inspect -f '{{.State.Running}}' "$W4_C" 2>/dev/null || echo false)" = "false" ] && break
+    sleep 0.1
+done
+podman start "$W4_C" >/dev/null
+wait_session "$W4_C"
+run_ok "$W4_C" oc-profile pick killed
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^buildid=102$' "W4: killed-during-update profile kept an old manifest"
+assert_grep "$W4_VIEW" '^file=pc-tool-v2$' "W4: killed-during-update profile kept half-written files"
+[ ! -e "$W4_PROFILES/killed/lib-upper/common/Proton 11.0/profile-only.txt" ] \
+    || fail "W4: killed-during-update profile copy survived"
+run_ok "$W4_C" oc-profile stop --timeout 5
+pass "W4: profile tool copy/manifest kept together across picks and dropped on PC update or half-done update (including a killed console)"
+
+# An existing profile without a record (today's state) is dropped once; games,
+# saves and caches are untouched byte for byte.
+P_OLD="$W4_PROFILES/old"
+mkdir -p "$P_OLD/lib-upper/common/Proton 11.0/files" \
+    "$P_OLD/lib-upper/common/FakeGame" "$P_OLD/lib-upper/compatdata/100/pfx" \
+    "$P_OLD/lib-upper/shadercache/100" "$P_OLD/lib-upper/downloading/111111"
+printf 'old-profile-copy' > "$P_OLD/lib-upper/common/Proton 11.0/files/lib.so"
+printf 'old-profile-marker' > "$P_OLD/lib-upper/common/Proton 11.0/profile-only.txt"
+printf 'keep-save' > "$P_OLD/lib-upper/compatdata/100/pfx/save.dat"
+printf 'keep-cache' > "$P_OLD/lib-upper/shadercache/100/cache.dat"
+printf 'keep-game-copy' > "$P_OLD/lib-upper/common/FakeGame/game-marker.bin"
+printf 'old-download' > "$P_OLD/lib-upper/downloading/111111/part.bin"
+w4_manifest "$P_OLD/lib-upper/appmanifest_111111.acf" 111111 "Proton 11.0" "Proton 11.0" 199 4 199 1111111 699
+gen_file "$P_OLD/lib-upper/common/Proton 11.0/big.bin" 'Z' 33554432
+W4_OLD_SAVE=$(sha256sum "$P_OLD/lib-upper/compatdata/100/pfx/save.dat")
+W4_OLD_CACHE=$(sha256sum "$P_OLD/lib-upper/shadercache/100/cache.dat")
+W4_OLD_GAME=$(sha256sum "$P_OLD/lib-upper/common/FakeGame/game-marker.bin")
+W4_T0=$(date +%s)
+run_ok "$W4_C" oc-profile pick old
+W4_T1=$(date +%s)
+[ $((W4_T1 - W4_T0)) -le 5 ] || fail "W4: pick blocked on deleting the dropped profile tool copy (${W4_T0}-${W4_T1}s)"
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^buildid=102$' "W4: profile without a record was not dropped to the PC manifest"
+assert_grep "$W4_VIEW" '^file=pc-tool-v2$' "W4: profile without a record was not dropped to the PC files"
+[ ! -e "$P_OLD/lib-upper/common/Proton 11.0/profile-only.txt" ] || fail "W4: old profile tool copy not dropped"
+[ ! -e "$P_OLD/lib-upper/downloading/111111" ] || fail "W4: old profile downloading leftovers not dropped"
+[ -f "$P_OLD/.tool-state/111111.rec" ] || fail "W4: no record after dropping a legacy profile tool copy"
+assert_eq "$(sha256sum "$P_OLD/lib-upper/compatdata/100/pfx/save.dat")" "$W4_OLD_SAVE" "W4: save changed when dropping a tool"
+assert_eq "$(sha256sum "$P_OLD/lib-upper/shadercache/100/cache.dat")" "$W4_OLD_CACHE" "W4: shadercache changed when dropping a tool"
+assert_eq "$(sha256sum "$P_OLD/lib-upper/common/FakeGame/game-marker.bin")" "$W4_OLD_GAME" "W4: game file changed when dropping a tool"
+assert_eq "$(cat "$P_OLD/lib-upper/appmanifest_100.acf" 2>/dev/null || echo missing)" "missing" "W4: PC game manifest copy not removed"
+run_ok "$W4_C" oc-profile stop --timeout 5
+# Dropped once: a later valid profile update on the same profile is kept.
+w4_update old 106 4 106 604 old-kept
+run_ok "$W4_C" oc-profile pick old
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^buildid=106$' "W4: legacy profile was dropped again after its record existed"
+assert_grep "$W4_VIEW" '^file=old-kept$' "W4: kept profile files missing after legacy drop"
+run_ok "$W4_C" oc-profile stop --timeout 5
+pass "W4: profile without a record dropped once to the PC side; games, saves and caches untouched"
+
+# Interrupted cleanup and stale trash: record unlinked before the moves, trash
+# leftovers cleaned on the next pick; hostile entries moved/refused safely.
+mkdir -p "$W4_PROFILES/crash/home" "$W4_PROFILES/crash/lib-upper" "$W4_PROFILES/crash/lib-work"
+printf 'profile crash\n' > "$W4_PROFILES/crash/home/IDENTITY"
+: > "$W4_PROFILES/crash/.steamapps-v2"
+run_ok "$W4_C" oc-profile pick crash
+w4_update crash 107 4 107 605 crash-pre
+run_ok "$W4_C" oc-profile stop --timeout 5
+run_ok "$W4_C" oc-profile pick crash
+[ -f "$W4_PROFILES/crash/.tool-state/111111.rec" ] || fail "W4: crash profile missing record"
+run_ok "$W4_C" oc-profile stop --timeout 5
+# Crash after record unlink, before moving anything: next pick must drop both.
+rm -f "$W4_PROFILES/crash/.tool-state/111111.rec"
+mkdir -p "$W4_PROFILES/crash/.tool-trash/leftover-bundle"
+mkfifo "$W4_PROFILES/crash/.tool-trash/leftover-bundle/fifo"
+ln -s /run/oc-profiles/old/home/VICTIM "$W4_PROFILES/crash/.tool-trash/leftover-bundle/link"
+printf 'leftover' > "$W4_PROFILES/crash/.tool-trash/leftover-bundle/file"
+W4_VICTIM_BEFORE=$(sha256sum "$W4_PROFILES/old/home/VICTIM")
+run_ok "$W4_C" oc-profile pick crash
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^buildid=102$' "W4: interrupted cleanup did not drop the profile manifest"
+assert_grep "$W4_VIEW" '^file=pc-tool-v2$' "W4: interrupted cleanup did not drop the profile copy"
+[ ! -e "$W4_PROFILES/crash/lib-upper/common/Proton 11.0/profile-only.txt" ] \
+    || fail "W4: interrupted cleanup left the old tool copy"
+for _ in $(seq 1 80); do
+    [ ! -e "$W4_PROFILES/crash/.tool-trash/leftover-bundle" ] && break
+    sleep 0.05
+done
+[ ! -e "$W4_PROFILES/crash/.tool-trash/leftover-bundle" ] || fail "W4: trash leftover was not cleaned on the next pick"
+assert_eq "$(sha256sum "$W4_PROFILES/old/home/VICTIM")" "$W4_VICTIM_BEFORE" "W4: trash cleanup followed a symlink"
+run_ok "$W4_C" oc-profile stop --timeout 5
+# Hostile tool copy/FIFO/symlink/whiteout and profile manifest symlink/FIFO.
+mkdir -p "$W4_PROFILES/hostile/home" "$W4_PROFILES/hostile/lib-work" \
+    "$W4_PROFILES/hostile/lib-upper/common/Proton 11.0/files" \
+    "$W4_PROFILES/hostile/lib-upper/downloading/111111"
+printf 'profile hostile\n' > "$W4_PROFILES/hostile/home/IDENTITY"
+: > "$W4_PROFILES/hostile/.steamapps-v2"
+printf 'hostile-old' > "$W4_PROFILES/hostile/lib-upper/common/Proton 11.0/files/lib.so"
+ln -s /run/oc-profiles/old/home/VICTIM "$W4_PROFILES/hostile/lib-upper/common/Proton 11.0/files/link"
+mkfifo "$W4_PROFILES/hostile/lib-upper/common/Proton 11.0/files/fifo"
+mkfifo "$W4_PROFILES/hostile/lib-upper/appmanifest_111111.acf"
+ln -s /run/oc-profiles/old/home/VICTIM "$W4_PROFILES/hostile/lib-upper/appmanifest_777.acf"
+podman exec -u 0 "$W4_C" sh -euc '
+    mkdir -p /run/oc-profiles/hostile/lib-upper/common/Proton 11.0/files
+    mknod "/run/oc-profiles/hostile/lib-upper/common/Proton 11.0/files/whiteout" c 0 0
+'
+run_ok "$W4_C" oc-profile pick hostile
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^buildid=102$' "W4: hostile profile not dropped to PC manifest"
+assert_grep "$W4_VIEW" '^file=pc-tool-v2$' "W4: hostile profile not dropped to PC files"
+[ ! -e "$W4_PROFILES/hostile/lib-upper/common/Proton 11.0/files/lib.so" ] || fail "W4: hostile tool copy still present"
+[ ! -e "$W4_PROFILES/hostile/lib-upper/common/Proton 11.0/files/fifo" ] || fail "W4: hostile FIFO still present"
+assert_eq "$(sha256sum "$W4_PROFILES/old/home/VICTIM")" "$W4_VICTIM_BEFORE" "W4: hostile cleanup followed a symlink"
+run_ok "$W4_C" oc-profile stop --timeout 5
+# A symlink tool directory is refused fail-closed (as before).
+mkdir -p "$W4_PROFILES/symtool/home" "$W4_PROFILES/symtool/lib-upper/common" "$W4_PROFILES/symtool/lib-work"
+printf 'profile symtool\n' > "$W4_PROFILES/symtool/home/IDENTITY"
+: > "$W4_PROFILES/symtool/.steamapps-v2"
+ln -s /run/oc-profiles/old/home "$W4_PROFILES/symtool/lib-upper/common/Proton 11.0"
+expect_rc 4 "$W4_C" oc-profile pick symtool
+assert_eq "$(sha256sum "$W4_PROFILES/old/home/VICTIM")" "$W4_VICTIM_BEFORE" "W4: symlink tool dir refusal changed the target"
+[ ! -e "$TMP/w4-escape" ] || fail "W4: odd PC installdir escaped the library"
+[ "$(lib_snapshot "$W4_LIB")" = "$W4_LIB_V2" ] || fail "W4: the PC library changed during W4 tests"
+pass "W4: interrupted cleanup, trash leftovers, hostile entries and odd installdir handled safely; PC library unchanged"
+if [ "${OC_TEST_ONLY_W4:-}" = 1 ]; then
+    printf '[test] all checks passed (W4 only)\n'
+    exit 0
+fi
+
 C1="${PREFIX}-c1"
 start_console "$C1" "$STATE1" "$PROFILES" "$LIB" "$HOSTDEV" 1 29289
 ID1=$(run_ok "$C1" cat /etc/machine-id; printf '%s' "$LAST_OUT")
@@ -3119,7 +3411,7 @@ wait_game_state "$C4" steam 910 opening 60
 sleep 0.4
 game_state_of "$C4"
 assert_eq "$GAME_STATE" "opening" "W1: Steam's Install=1 helper counted as the running game"
-helper_cmd=$(podman exec -u 0 "$C4" sh -c 'for p in /proc/[0-9]*; do cmd=$(tr "\0" " " < "$p/cmdline" 2>/dev/null || true); case "$cmd" in *reaper*SteamLaunch*AppId=910*Install=1*--) printf "%s\n" "$cmd"; break ;; esac; done' 2>/dev/null || true)
+helper_cmd=$(podman exec -u 0 "$C4" sh -c 'for p in /proc/[0-9]*; do cmd=$(tr "\0" " " < "$p/cmdline" 2>/dev/null || true); case "$cmd" in *reaper*SteamLaunch*AppId=910*Install=1*--*) printf "%s\n" "$cmd"; break ;; esac; done' 2>/dev/null || true)
 assert_grep "$helper_cmd" 'reaper SteamLaunch AppId=910 Install=1 --' "W1 stand-in did not use the real Install=1 helper shape"
 : > "$HOME_A/.oc-test-install-release"
 wait_attention "$C4" yes 120
@@ -4072,7 +4364,11 @@ wait_focus true 40
 wait_state 'screen=opening_game connection=ok profile=a game=opening' 10
 pass "T6f attention shows the source window with the pad working there and the launcher returns afterwards"
 
-# Ver qué está pasando (pad: derecha + A) and the chord comes back.
+# Ver qué está pasando: the L95 W3 default focus is already the source
+# button after the 2.5 s guard; the pad moves focus away and back to it, then A
+# shows the source and the chord brings the launcher back.
+sleep 3
+pad_hat "$E2E_C" /dev/input/event90 16 1
 pad_hat "$E2E_C" /dev/input/event90 16 1
 pad_key "$E2E_C" /dev/input/event90 304
 wait_log_count "$E2E_LOG" 'page: action ShowSource' 1 40

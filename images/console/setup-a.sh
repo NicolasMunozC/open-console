@@ -211,6 +211,7 @@ while IFS= read -r -d '' tool; do
         -o "lowerdir=$lower,upperdir=$upper,workdir=$work,userxattr" \
         "/library/steamapps/common/$tool" \
         || fail "writable tool overlay for '$tool' failed"
+    /usr/local/lib/oc-profile/tool-state.sh ensure-record "$P" "$OL" "$tool"
 done < <(/usr/local/lib/oc-profile/tool-dirs.sh "$OL" 2>/dev/null || true)
 
 # Private /tmp with a fresh runtime dir; bind only the sockets the profile

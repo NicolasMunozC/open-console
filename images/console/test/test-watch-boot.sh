@@ -9,6 +9,17 @@ export LC_ALL=C
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 LAUNCH=${1:-$HERE/../launch.sh}
+# Run in a fresh PID namespace so the host's own Steam (-gamepadui) or other
+# games on the PC are never mistaken for the watch_boot source. The real watcher
+# runs inside a profile's PID namespace, which only contains the profile.
+if [ "${OC_WATCH_BOOT_ISOLATED:-}" != 1 ]; then
+    if command -v unshare >/dev/null 2>&1 \
+        && unshare --user --map-root-user --mount --pid --fork --mount-proc true 2>/dev/null; then
+        exec env OC_WATCH_BOOT_ISOLATED=1 unshare --user --map-root-user --mount --pid --fork --mount-proc \
+            bash "$0" "$@"
+    fi
+fi
+
 [ -x "$LAUNCH" ] || [ -f "$LAUNCH" ] || { echo "missing launch.sh: $LAUNCH" >&2; exit 2; }
 
 TMP=$(mktemp -d) || exit 2

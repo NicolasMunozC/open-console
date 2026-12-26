@@ -212,6 +212,11 @@ Cada fase cierra con un criterio que Nicolas puede probar en su PC.
 
 Después de la fase 5 (idea, sin fecha): diseños de la consola creados por la comunidad. Los mantenedores los revisan y aprueban, y cada persona elige el que quiere para su consola. El launcher se construye desde la fase 1 con la pantalla separada de la lógica para permitirlo.
 
+**Futuras features (ideas, sin fecha):**
+
+- **Iconos de botones según el mando conectado** (PlayStation, Xbox, Switch): se detectan automáticamente a partir de lo que informa Moonlight, con una elección manual en la app de escritorio cuando se quiera forzar; si no se conoce el tipo, se usan los de Xbox.
+- **Esconder el puntero del ratón**: la interfaz ya lo oculta; terminarlo de pulir en todos los flujos espera a que los juegos abran de forma fiable.
+
 ## Pendientes de diseño para la fase 1
 
 **Decisiones de Nicolas (fase 0, L27):** el dueño de la biblioteca es el primer slot/perfil y actualiza solo cuando ningún otro slot la tiene montada; los mandos siguen creándose dentro del slot (aislamiento entre slots verificado) y el caso de un slot malicioso que cree dispositivos sin marca queda como riesgo aceptado para uso doméstico, a revisar antes de publicar para terceros; el modo login y su socket restringido se diseñan junto con la UI de escritorio.
