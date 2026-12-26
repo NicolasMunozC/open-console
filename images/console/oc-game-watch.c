@@ -1386,12 +1386,6 @@ static bool parse_game_action_line(const char *line, const char *appid,
     return true;
 }
 
-static bool line_is_action_end(const char *line) {
-    return strstr(line, "changed task to Completed") != NULL ||
-           strstr(line, "changed task to Failed") != NULL ||
-           strstr(line, "LaunchApp failed with ") != NULL;
-}
-
 static bool line_executes_url(const char *line, const char *appid) {
     const char *p = strstr(line, "ExecuteSteamURL:");
     if (!p) return false;
@@ -1404,13 +1398,89 @@ static bool line_executes_url(const char *line, const char *appid) {
     return !(next >= '0' && next <= '9');
 }
 
-/* Read only the existing log tail to learn the latest action count and
- * whether that action already ended. Lines before the launch request are
- * never acted on, but their action number keeps an old Failed line ignored. */
+struct att_state {
+    int max_action;
+    bool action_ended;
+    bool pending;
+    bool attention;
+    long long deadline;
+};
+
+/* Apply one console_log line to the action tracking state. Action ids only
+ * mean something within one Steam run: a Console Log Start line begins a new
+ * numbering, in the baseline and while following live (X1). Lines written
+ * before this launch's watcher only update the baseline; only live lines may
+ * raise attention or report a failure (L79). Returns true when this was the
+ * current launch's failure line. */
+static bool process_action_line(const char *line, const char *appid,
+                                struct att_state *st, bool live) {
+    if (strstr(line, "Console Log Start")) {
+        st->max_action = 0;
+        st->action_ended = false;
+        st->pending = false;
+        if (live && st->attention) {
+            st->attention = false;
+            (void)!write(1, "0\n", 2);
+        }
+        return false;
+    }
+    if (line_executes_url(line, appid)) {
+        st->action_ended = false;
+        return false;
+    }
+    int action = 0;
+    if (!parse_game_action_line(line, appid, &action)) return false;
+    if (action < st->max_action) return false;
+    if (action == st->max_action && st->action_ended) return false;
+    if (action > st->max_action) {
+        st->max_action = action;
+        st->action_ended = false;
+        st->pending = false;
+        if (live && st->attention) {
+            st->attention = false;
+            (void)!write(1, "0\n", 2);
+        }
+    }
+    /* A LaunchApp failed line for the current action and this appid is
+     * knowledge that the launch ended before the game ran (L79). */
+    if (strstr(line, "LaunchApp failed with ") ||
+        strstr(line, "changed task to Failed")) {
+        st->action_ended = true;
+        if (live) (void)!write(1, "F\n", 2);
+        return live;
+    }
+    if (strstr(line, "LaunchApp waiting for user response to ")) {
+        if (live) {
+            st->pending = true;
+            st->deadline = now_ms() + 1000;
+        }
+    } else if (strstr(line, "LaunchApp continues with user response") ||
+               strstr(line, "changed task to Completed")) {
+        st->pending = false;
+        if (live && st->attention) {
+            st->attention = false;
+            (void)!write(1, "0\n", 2);
+        }
+        if (strstr(line, "changed task to Completed")) st->action_ended = true;
+    }
+    return false;
+}
+
+/* Read only the existing log tail (1 MiB) to learn the latest action count and
+ * whether that action already ended, resetting the numbering at every Console
+ * Log Start so lines of an earlier Steam run never apply. If the current run's
+ * start line is older than the window, the window holds only its own lines.
+ * Lines before the launch request are never acted on, but their action number
+ * keeps an old Failed line ignored. A trailing partial line started before
+ * this watcher is returned in tail to complete with the live bytes. */
 static void baseline_action_state(int fd, off_t size, const char *appid,
-                                  int *max_action, bool *action_ended) {
-    *max_action = 0;
-    *action_ended = false;
+                                  struct att_state *st,
+                                  char *tail, size_t *tail_len) {
+    st->max_action = 0;
+    st->action_ended = false;
+    st->pending = false;
+    st->deadline = 0;
+    *tail_len = 0;
     if (size <= 0) return;
     off_t start = size > 1048576 ? size - 1048576 : 0;
     bool skip_partial = start > 0;
@@ -1439,77 +1509,18 @@ static void baseline_action_state(int fd, off_t size, const char *appid,
                 if (line_len > 0) {
                     line[line_len] = '\0';
                     line_len = 0;
-                    int action = 0;
-                    if (parse_game_action_line(line, appid, &action)) {
-                        if (action > *max_action) {
-                            *max_action = action;
-                            *action_ended = line_is_action_end(line);
-                        } else if (action == *max_action &&
-                                   line_is_action_end(line)) {
-                            *action_ended = true;
-                        }
-                    }
+                    process_action_line(line, appid, st, false);
                 }
             } else if (!skip_partial && line_len + 1 < sizeof line) {
                 line[line_len++] = c;
             }
         }
     }
-}
-
-/* Returns true when this was the current launch's failure line. */
-static bool att_process_line(const char *line, const char *appid,
-                             int *max_action, bool *action_ended,
-                             bool *pending, bool *attention,
-                             long long *deadline) {
-    if (strstr(line, "Console Log Start")) {
-        *max_action = 0;
-        *action_ended = false;
-        *pending = false;
-        if (*attention) {
-            *attention = false;
-            (void)!write(1, "0\n", 2);
-        }
-        return false;
+    if (!skip_partial && line_len > 0) {
+        memcpy(tail, line, line_len);
+        tail[line_len] = '\0';
+        *tail_len = line_len;
     }
-    if (line_executes_url(line, appid)) {
-        *action_ended = false;
-        return false;
-    }
-    int action = 0;
-    if (!parse_game_action_line(line, appid, &action)) return false;
-    if (action < *max_action) return false;
-    if (action == *max_action && *action_ended) return false;
-    if (action > *max_action) {
-        *max_action = action;
-        *action_ended = false;
-        *pending = false;
-        if (*attention) {
-            *attention = false;
-            (void)!write(1, "0\n", 2);
-        }
-    }
-    /* A LaunchApp failed line for the current action and this appid is
-     * knowledge that the launch ended before the game ran (L79). */
-    if (strstr(line, "LaunchApp failed with ") ||
-        strstr(line, "changed task to Failed")) {
-        *action_ended = true;
-        (void)!write(1, "F\n", 2);
-        return true;
-    }
-    if (strstr(line, "LaunchApp waiting for user response to ")) {
-        *pending = true;
-        *deadline = now_ms() + 1000;
-    } else if (strstr(line, "LaunchApp continues with user response") ||
-               strstr(line, "changed task to Completed")) {
-        *pending = false;
-        if (*attention) {
-            *attention = false;
-            (void)!write(1, "0\n", 2);
-        }
-        if (strstr(line, "changed task to Completed")) *action_ended = true;
-    }
-    return false;
 }
 
 static void att_child_loop(const char *appid) {
@@ -1526,12 +1537,11 @@ static void att_child_loop(const char *appid) {
     int fd = -1;
     long long offset = 0;
     bool first = true;
-    bool pending = false, attention = false;
-    long long deadline = 0;
-    int max_action = 0;
-    bool action_ended = false;
+    struct att_state st;
+    memset(&st, 0, sizeof st);
     char line[4096];
     size_t line_len = 0;
+    bool carry_old = false;
     while (getppid() != 1) {
         if (fd < 0) {
             fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
@@ -1539,25 +1549,29 @@ static void att_child_loop(const char *appid) {
                 msleep(50);
                 continue;
             }
-            struct stat st;
-            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            struct stat st_fs;
+            if (fstat(fd, &st_fs) != 0 || !S_ISREG(st_fs.st_mode)) {
                 close(fd);
                 fd = -1;
                 msleep(50);
                 continue;
             }
             if (first) {
-                baseline_action_state(fd, st.st_size, appid,
-                                      &max_action, &action_ended);
-                offset = st.st_size;
+                size_t tail_len = 0;
+                baseline_action_state(fd, st_fs.st_size, appid, &st,
+                                      line, &tail_len);
+                line_len = tail_len;
+                carry_old = tail_len > 0;
+                offset = st_fs.st_size;
                 first = false;
             } else {
                 offset = 0;
                 line_len = 0;
+                carry_old = false;
             }
         }
-        struct stat st;
-        if (fstat(fd, &st) != 0) {
+        struct stat st_fs;
+        if (fstat(fd, &st_fs) != 0) {
             close(fd);
             fd = -1;
             continue;
@@ -1567,15 +1581,16 @@ static void att_child_loop(const char *appid) {
          * inode from its beginning. */
         struct stat pst;
         if (lstat(path, &pst) != 0 || !S_ISREG(pst.st_mode) ||
-            pst.st_dev != st.st_dev || pst.st_ino != st.st_ino) {
+            pst.st_dev != st_fs.st_dev || pst.st_ino != st_fs.st_ino) {
             close(fd);
             fd = -1;
             msleep(20);
             continue;
         }
-        if (st.st_size < offset) {
+        if (st_fs.st_size < offset) {
             offset = 0;
             line_len = 0;
+            carry_old = false;
         }
         if (lseek(fd, offset, SEEK_SET) < 0) {
             close(fd);
@@ -1592,9 +1607,9 @@ static void att_child_loop(const char *appid) {
                     if (line_len > 0) {
                         line[line_len] = '\0';
                         line_len = 0;
-                        if (att_process_line(line, appid, &max_action,
-                                             &action_ended, &pending,
-                                             &attention, &deadline)) {
+                        bool live = !carry_old;
+                        carry_old = false;
+                        if (process_action_line(line, appid, &st, live)) {
                             close(fd);
                             _exit(0);
                         }
@@ -1612,10 +1627,10 @@ static void att_child_loop(const char *appid) {
                 msleep(50);
             }
         }
-        if (pending && now_ms() >= deadline) {
-            pending = false;
-            if (!attention) {
-                attention = true;
+        if (st.pending && now_ms() >= st.deadline) {
+            st.pending = false;
+            if (!st.attention) {
+                st.attention = true;
                 (void)!write(1, "1\n", 2);
             }
         }

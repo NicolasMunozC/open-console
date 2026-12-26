@@ -321,35 +321,47 @@ directories are cleared; saves in `lib-upper` are never deleted.
 **Steam tool manifest/files coherence (W4).** A Steam tool's manifest and its
 files always come from the same side; this applies only to the tools with a
 writable overlay selected by `tool-dirs.sh`'s rule, never to games (a game's
-manifest is always the PC's). When a tool overlay is first used, `setup-a.sh`
-calls `tool-state.sh ensure-record`, recording `appid`, `installdir`,
-`buildid` and the sorted `InstalledDepots` depot/manifest pairs in
-`<profile>/.tool-state/<appid>.rec` (not timestamps, `StateFlags` or
-`TargetBuildID`, which the PC's Steam rewrites on its own). On `pick`,
-`tool-state.sh clean` keeps a tool's profile copy
-`lib-upper/common/<tool>` together with the profile's
-`appmanifest_<appid>.acf` only while both hold: the PC's current installed
-version still matches the record, and the profile manifest says fully
-installed with no update half done (`StateFlags` exactly the
-fully-installed bit 4, `TargetBuildID` absent or equal to `buildid`). If no
-profile manifest exists, the PC's manifest applies (allowing its pending-update
-flag 2, never half-done flags). Otherwise it drops both sides for that tool —
-its `lib-upper/common/<tool>` content, its profile manifest, its
-`lib-work/tools/<tool>` overlay work dir and `downloading/<appid>` leftovers —
-and the next setup starts again from the PC's. An existing profile without a
-record (today's state) is dropped once this way. A profile-side tool update
-released normally stays kept across picks while the PC base is unchanged; a
-PC tool update drops the profile copy even if it happened while the profile
-was active; a console killed during a tool update leaves a manifest that is
-not clean (or no manifest) and the next pick drops it. The record is unlinked
-before anything moves, dropped entries are renamed on the same filesystem into
-`<profile>/.tool-trash/` (labels not user names) and purged in a detached
-background process or on the next pick, so picks stay fast under crashes, a
-full disk and hostile entries (symlinks, whiteouts, FIFOs, odd installdirs are
-refused/ignored as before). Only re-downloadable tool files are moved; game
-files, `compatdata`, `shadercache`, saves and the PC library are never
-touched. `tool-state.sh` is also the direct implementation behind
-`tool-dirs.sh`.
+manifest is always the PC's). When tool overlays are first used, `setup-a.sh`
+calls `tool-state.sh ensure-records` once with every mounted tool, recording
+`appid`, `installdir`, `buildid` and the sorted `InstalledDepots`
+depot/manifest pairs in `<profile>/.tool-state/<appid>.rec` (not timestamps,
+`StateFlags` or `TargetBuildID`, which the PC's Steam rewrites on its own).
+`ensure-record` remains for a single tool. On `pick`, `tool-state.sh clean`
+keeps a tool's profile copy `lib-upper/common/<tool>` together with the
+profile's `appmanifest_<appid>.acf` only while both hold: the PC's current
+installed version still matches the record, and the profile manifest says
+fully installed with no update half done (`StateFlags` exactly the
+fully-installed bit 4, `TargetBuildID` absent, `0` or equal to `buildid`; real
+Steam writes `TargetBuildID "0"` for a fully installed app with nothing
+pending). If no profile manifest exists, the PC's manifest applies (allowing
+its pending-update flag 2, never half-done flags). Otherwise it drops both
+sides for that tool — its `lib-upper/common/<tool>` content, its profile
+manifest, its `lib-work/tools/<tool>` overlay work dir and
+`downloading/<appid>` leftovers — and the next setup starts again from the
+PC's. An existing profile without a record (today's state) is dropped once
+this way. A profile-side tool update released normally stays kept across picks
+while the PC base is unchanged; a PC tool update drops the profile copy even
+if it happened while the profile was active; a console killed during a tool
+update leaves a manifest that is not clean (or no manifest) and the next pick
+drops it. If a tool is gone from the PC and `clean` was killed right after
+unlinking its record, the orphan copy left under `common/` is collected by a
+later pick when the image itself identifies it as a Steam tool copy by the
+tool-directory name rule (Proton, SteamLinuxRuntime, Steamworks Shared); game
+copies (for example `Proton Game`) never match and are never touched. The
+record is unlinked before anything moves, dropped entries are renamed on the
+same filesystem into `<profile>/.tool-trash/` (labels not user names) and
+purged in a detached background process or on the next pick. Leftover trash is
+also freed by the next pick before it creates or fills a new trash bundle, so
+a filesystem full of leftovers (blocks or inodes) still completes the pick;
+the trash lock is the directory itself, so no new inode is needed to clean.
+The normal case with no leftovers only pays a cheap check. Hostile entries
+(symlinks, whiteouts, FIFOs, odd installdirs) are refused/ignored as before.
+Only re-downloadable tool files are moved; game files, `compatdata`,
+`shadercache`, saves and the PC library are never touched. Every PC manifest
+is parsed once per script step in one awk process (`clean`, `dirs`,
+`ensure-records`), whatever the number of tools or games, with the profile's
+own manifests batch-parsed too and a per-file bounded fallback; `tool-state.sh`
+is also the direct implementation behind `tool-dirs.sh`.
 
 Layer traversal and `tool-dirs.sh` use NUL-delimited paths so file names with
 newlines cannot redirect cleanup or tool mounts outside the layer.
@@ -406,7 +418,16 @@ source/id/state/rule record (plus optional attention state) read by
 small helper inside the active profile mount namespace (dropped to uid 1000,
 one-way pipe to the root watcher) that tails `console_log.txt` from the launch
 request and remembers the latest `ActionID` for this appid: lines from another
-appid or older action are ignored; a `LaunchApp waiting for user response to
+appid or older action are ignored. Action ids only mean something within one
+Steam run: a `Console Log Start` line begins a new numbering (Steam restarts
+ids at 1 each time it starts and appends to the same log), both while reading
+the existing 1 MiB baseline tail and while following live, so lines of an
+earlier run never apply to the current launch. When the current run's start
+line is older than the 1 MiB window the window holds only that run's lines; a
+line split across the baseline boundary is carried into the live reader and
+applied as an old line; log rotation, truncation, a watcher restart and a
+launch requested before the start line is written all keep the numbering
+correct. A `LaunchApp waiting for user response to
 <Step>` line not followed by `continues with user response` within one second
 reports `attention:true`; an automatic continuation, `Completed`, or the game
 entering `running` clears it; a `LaunchApp failed with AppError_*` line (or

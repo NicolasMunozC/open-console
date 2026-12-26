@@ -206,7 +206,7 @@ Cada fase cierra con un criterio que Nicolas puede probar en su PC.
 | 0. Spikes | Dos sandboxes de Steam con cuentas distintas y dos juegos a la vez; Podman rootless con gamescope headless + Sunshine por slot + NVENC (resultado: labwc headless; gamescope anidado falló); aislamiento de mandos y audio; cliente Moonlight real contra un slot. Informe en `docs/spikes/` y ADRs | Los cuatro spikes documentados y decisión de runtime tomada |
 | 1. Una sesión remota | `ocd` mínimo que levanta un slot aislado; launcher con selector de perfil dentro de la sesión; resolver los «Pendientes de diseño para la fase 1» | Desde Moonlight en la TV (PC → «Open Console») se abre el launcher, se elige perfil, se juega una hora sin cortes y el escritorio no se entera |
 | 2. Perfiles y multisesión | Perfiles con sus cuentas; biblioteca compartida; planificador de recursos | Dos remotas con perfiles distintos a la vez, sin cruce de audio ni mandos |
-| 3. App de escritorio y consola local | App de configuración (consolas, emparejamiento: ingresar el PIN, ver y desemparejar dispositivos sin la web UI de Sunshine ni su contraseña, y gestionar un dispositivo ya emparejado; clave de SteamGridDB; agregar o cambiar portadas de cualquier juego); vista consola con mando; sesión local en el monitor | Local y dos remotas a la vez, estables |
+| 3. App de escritorio y consola local | App de configuración (consolas, emparejamiento: ingresar el PIN, ver y desemparejar dispositivos sin la web UI de Sunshine ni su contraseña, y gestionar un dispositivo ya emparejado; clave de SteamGridDB; agregar o cambiar portadas de cualquier juego); vista consola con mando; sesión local en el monitor. Meta futura de esta fase, que no bloquea la fase 1 (estudio en `docs/spikes/08-sunshine-settings.md`): que lo útil del panel web de Sunshine se configure todo desde la app de escritorio, sin menús complicados ni páginas web aparte — dispositivos, calidad de imagen, sonido, controles, salud y registros, reiniciar la consola (usuario, 2026-12-26: «la idea es que todo sea configurable completamente desde la app de escritorio. No necesite tener que ir a menus complicados, ni paginas webs apartes, la idea es que sea una integracion completa») | Local y dos remotas a la vez, estables |
 | 4. Biblioteca y robustez | Epic/GOG vía legendary, ROMs con emulador, juegos agregados a mano; arranque con el PC; sesión suspendida al desconectar | Todo arranca solo al prender el PC y se reconecta a una sesión suspendida |
 | 5. Publicación | PKGBUILD, docs de hardware probado, licencia | Se instala en otro PC Arch siguiendo el README |
 
@@ -216,6 +216,7 @@ Después de la fase 5 (idea, sin fecha): diseños de la consola creados por la c
 
 - **Iconos de botones según el mando conectado** (PlayStation, Xbox, Switch): se detectan automáticamente a partir de lo que informa Moonlight, con una elección manual en la app de escritorio cuando se quiera forzar; si no se conoce el tipo, se usan los de Xbox.
 - **Esconder el puntero del ratón**: la interfaz ya lo oculta; terminarlo de pulir en todos los flujos espera a que los juegos abran de forma fiable.
+- **Juegos de emuladores (Eden, Lichii), un emulador a la vez** (usuario: "Los emuladores los vemos despues uno en uno. Como una feature futura").
 
 ## Pendientes de diseño para la fase 1
 
