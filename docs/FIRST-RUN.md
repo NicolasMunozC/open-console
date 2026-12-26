@@ -18,11 +18,11 @@ What this test proves (specs covered: **S1**, **S2** partially, **S6**, **S8**,
 - the real Steam library is **never written** by a console: it is mounted
   read-only into the console and the game files are read-only inside profiles.
 
-What this test does **not** cover yet: the launcher's full interactive flow
-with a real pad and real Steam (T6e runs the on-screen pad and real games from
-the launcher), the entry appearing in Moonlight (T8a is installed; T7 runs it
-on the TV), and the one-hour TV run (T7). The launcher now starts in the
-session by itself and shows the profile picker.
+This document also carries the pending T6e phone checklist (step f): the
+launcher's full interactive flow with the on-screen pad and real Steam, and
+Moonlight finding the console by itself on the LAN (L62). What it does
+**not** cover yet: the entry on the TV and the one-hour TV run (T7). The
+launcher starts in the session by itself and shows the profile picker.
 Nothing here writes to the real Steam library
 (`~/.local/share/Steam/steamapps`) and nothing runs the host's `steam`.
 
@@ -138,6 +138,23 @@ If it fails:
 The unit uses `KillMode=process` on purpose: stopping or restarting the daemon
 must not take running consoles down (the container's `conmon` process lives in
 the service's cgroup). You will check that in step f.
+
+### Updating an existing install
+
+A running console keeps the image it was started with, so stop it first. From
+the repository root, rebuild the image and `ocd` and reinstall:
+
+```sh
+ocd console stop 1
+podman build -t localhost/open-console:dev -f images/console/Containerfile .
+cargo build --release -p ocd
+install -Dm755 target/release/ocd ~/.local/bin/ocd
+systemctl --user restart ocd.service
+ocd console start 1
+```
+
+Stop every other running console the same way (`ocd console stop <n>`): a new
+console start is what uses the rebuilt image and binary.
 
 ## c. Register profiles A and B in place, create console 1
 
@@ -455,9 +472,10 @@ screen on the profile picker (the session launcher is T6d; profiles come from
 the slot API, in-use profiles are locked with their console name; the clock
 shows the PC's local time because `ocd` passes the host timezone name as `TZ`). With a real
 pad the launcher navigates with D-pad/stick, A accepts, B goes back, LB/RB
-move by page, and SELECT+START raises the game menu over a running game; in
-this step the terminal commands below still pick and launch so the profile
-flow is proven step by step. `Failed to create client: Daemon not running` in
+move by page, and SELECT+START raises the game menu over a running game. The
+T6e phone checklist in step f then picks and launches entirely from the
+launcher; the terminal commands later in step f remain for administration and
+as a fallback. `Failed to create client: Daemon not running` in
 the Sunshine log (no Avahi inside the console) is expected and harmless:
 discovery is published by `ocd` on the host, not by Sunshine in the slot.
 
@@ -555,31 +573,85 @@ and the same `game` state (`opening`, `running` or `closing`). A restarted
 daemon rebuilds its state from the running container, including the game
 tracked by the console's watcher; the console is never killed with the unit.
 
-Opening a game from the launcher (T6f/T6e, real pad and real Steam):
+Opening a game from the launcher (T6e phone checklist, real pad and real Steam):
 
-1. In the launcher choose a profile: its games appear at once while Steam
-   starts in the background. The list must not wait for Steam.
-2. Launch a game from the grid. While it opens, the launcher stays in front
-   with its opening screen (cancel/see-source remain available) even if
-   Steam's window appears behind; the launcher gives way when the game's own
-   window appears after the game is running, or when Steam asks a question
-   (then the opening screen says the game needs an answer and the source
-   window is shown; answer it with the pad, and the launcher returns), or when
-   you press «Ver qué está pasando». While the launcher is in front the pad
-   must not move Steam behind it; SELECT+START always brings the launcher
-   back. The pad must still work in the game (and rumble/HIDAPI in Proton).
-3. Do one cold opening **without touching the pad** until the game is on
-   screen, and one **touching/moving the pad** as soon as the opening screen
-   appears. Report both: did the game open by itself in the first, and did the
-   pad do anything in Steam behind the launcher in the second? With L86 the
-   pad reaches Steam and the game only through its event node (there is no
-   `/dev/hidraw*` in the console): confirm Steam sees the pad, rumble works in
-   the game, and the pad still works after closing the launcher menu over the
-   game.
-4. Cancel one opening and change profile while Steam is still starting: the
-   profile must stop cleanly and a later launch must start Steam again.
-5. Optional config switch for the real test: `[prepare] enabled = false` (or
-   `prepare = false` in one profile) turns background preparing off.
+1. **Moonlight finds the console by itself (L62).** In Moonlight delete any
+   old saved PC entry for this console (L61 had one). With console 1 running,
+   open Moonlight: **Open Console 1** (or the console's name) must appear on
+   the LAN by itself; open its `Open Console` app. If it does not appear,
+   report it and fall back to adding `<PC LAN IP>:28989`.
+2. **Profile picker.** The stream shows the launcher full screen on
+   «¿Quién juega?» with the profiles (round avatars, PC local time). A profile
+   in use on another console shows «En uso en <nombre>» and cannot be picked.
+   Move with the D-pad/left stick or LB/RB; A picks a free profile, B does
+   nothing. Pick profile A: its game row appears at once while Steam starts
+   in the background (the list must not wait for Steam).
+3. **Opening without touching the pad (timing).** As soon as the game row
+   appears after picking, focus a game and press A once, then do not touch
+   the pad until the game is on screen. Time it from A until the game appears
+   (or note the seconds in «Lleva N s» on «Abriendo <name>…»). While opening,
+   the launcher stays in front with «Abriendo <name>…», «Volver a los juegos»
+   and «Ver qué está pasando» even if Steam's window appears behind; it gives
+   way by itself only when the game's own window appears after the game is
+   running, or when Steam needs an answer. Report whether the game opened by
+   itself and the time.
+4. **Pad, rumble and event nodes only (L86).** In Steam's window and in the
+   game confirm the on-screen pad is seen (D-pad/stick, A/B, etc.) and that
+   rumble works in the game. The console exposes no `/dev/hidraw*`: the pad
+   reaches Steam and the game only through its event node (an Xbox One pad
+   needs only that). If Steam needs an answer while opening, the source
+   window comes forward (the opening screen also carries «El juego necesita
+   una respuesta para continuar.»); answer it with the pad, and the launcher
+   returns.
+5. **SELECT+START menu, resume, pad still works.** In the game press
+   SELECT+START on the on-screen pad: the launcher comes over the game with
+   «Juego en curso» and «Seguir jugando» / «Cerrar juego» / «Cambiar perfil».
+   Choose «Seguir jugando» (or press B): the game returns and the pad still
+   works in the game, including rumble. SELECT+START always brings the
+   launcher back.
+6. **Close the game with confirmation.** From the menu choose «Cerrar juego»:
+   the dialog «¿Cerrar juego?» opens with «Cancelar» focused. A single A on
+   «Cerrar juego» must not close the game: move left/right between «Cancelar»
+   and «Sí, cerrar juego». Try «Cancelar» (or B) first and confirm the game
+   is still running; then choose «Cerrar juego» → move to «Sí, cerrar juego»
+   → A. The launcher shows «Cerrando <name>…» and returns to the games row;
+   Steam stays open and the profile stays active.
+7. **Opening touching the pad (timing) and pad isolation.** Press B on the
+   games row to leave the profile (it stops Steam and returns to the picker),
+   pick the same profile again and launch the same game at once as soon as its
+   row appears, touching/moving the pad as soon as «Abriendo <name>…» appears;
+   time it the same way. While the launcher is in front the pad must not move
+   Steam's window or menu behind it. Report the time and whether the game
+   opened.
+8. **Change profile.** With a game running, press SELECT+START and choose
+   «Cambiar perfil»: the dialog «¿Cambiar de perfil?» opens («Cancelar»
+   focused, confirm «Cambiar perfil»). Confirm: the launcher shows «Cerrando
+   el perfil…», closes the game and profile, and returns to «¿Quién juega?».
+   Pick profile B: its game row appears and Steam starts for B. (From the
+   games row, B alone leaves the profile with no game running and no
+   confirmation.)
+9. **Waiting view for a running game without a window.** Whenever a game is
+   running but the launcher is in front with no eligible game window (its
+   window has not appeared yet, or a popup closed over it, or the window was
+   already there before), the screen must show «Juego en marcha» / «<name>
+   está en marcha» (or «El juego está en marcha») / «El juego ya está
+   abierto, pero su ventana todavía no ha aparecido. Cuando aparezca, se
+   mostrará sola en pantalla.», with «Ver qué está pasando» only when an
+   existing source/game window can be shown and «Abrir menú» (focused if it
+   is the only button); hints show SELECT+START «Menú del juego». A chooses
+   the focused button and B does nothing there: A and B never close or cancel
+   the running game; closing is only through the menu. Report if the waiting
+   view stays although the game window is visible or was there (and whether
+   «Ver qué está pasando» brings it back).
+10. **Cancel an opening (when it happens).** From «Abriendo <name>…» choose
+    «Volver a los juegos» (A on the default focus, or B). The opening cancels
+    and the launcher returns to the games row; changing profile stops the
+    profile cleanly and a later launch starts Steam again.
+
+Optional: for a genuinely cold Steam in the two openings, set
+`enabled = false` under `[prepare]` (or `prepare = false` in one profile) in
+`config.toml` before starting the console; by default choosing a profile
+starts Steam in the background.
 
 Switch profile (release, then pick; the stream and Sunshine stay up):
 
@@ -595,8 +667,9 @@ open game is closed and cleared first, in `opening`, `running` or `closing`),
 from profile A disappears and profile B's Steam appears when launched. Picking
 while another profile is still active fails with
 `ocd: console 1 already has a session; release it first`: release first (the
-in-console switch is T6). If profile B does not own the game, Steam will not
-launch it (licences are per account); launch a game B owns.
+launcher's «Cambiar perfil» does this in the console; see the T6e checklist
+above). If profile B does not own the game, Steam will not launch it (licences
+are per account); launch a game B owns.
 
 Stop:
 
@@ -624,15 +697,26 @@ Send back, in your own words (results, not files):
 4. Step d: helper and policy installed; output of `ocd console firewall 1
    status` (or the manual ufw rules if you used the fallback) and whether an
    old 49289 rule was found and removed (no screenshots with your IP).
-5. Step e: `ocd console start 1` result; web UI login worked? pairing worked?
-   stream video worked (and its quality/latency impression)?
-6. Step f: which game and which profile (A and B); gamepad worked in Steam and
-   in the game? did the launcher stay in front while opening, did attention
-   show the source window when Steam needed an answer, did «Ver qué está
-   pasando» and SELECT+START work, and did the two cold openings (without
-   touching the pad, and touching it) both open the game? sound on the client
-   and PC desktop audio untouched? desktop unaffected? daemon restart kept the
-   stream? profile switch worked? stop removed the container?
+5. Step e: `ocd console start 1` result; did Moonlight list the console by
+   itself after you deleted the old PC entry (L62)? web UI login worked?
+   pairing worked? stream video worked (and its quality/latency impression)?
+6. Step f (T6e checklist): which profile(s) and game(s); the two opening times
+   (each after picking the same profile and launching the same game at once,
+   without touching the pad and then touching it as soon as «Abriendo …»
+   appears) and whether each opened the game; whether the pad moved Steam
+   behind the launcher; did Steam and the game see the pad and did rumble
+   work (event node only, no hidraw); did «El juego necesita una respuesta
+   para continuar.» / the source window appear if Steam needed an answer; did
+   SELECT+START open the menu, «Seguir jugando» resume, and the pad still
+   work after closing the menu; did «Cerrar juego» require the confirmation
+   («Cancelar» default, «Sí, cerrar juego» to confirm) and leave Steam/profile
+   open; did «Cambiar perfil» confirm and return to the picker for the other
+   profile; did the waiting view show «Juego en marcha» / «<name> está en
+   marcha» / its body text and buttons, and did A/B never close or cancel
+   there; did it stay although the game window was visible or was there?
+   cancel-opening result? sound on the client and PC desktop audio untouched?
+   desktop unaffected? daemon restart kept the stream? profile switch worked?
+   stop removed the container?
 7. Anything that looked wrong, with the exact command and the exact message.
 
 Never send: the Sunshine web password, the pairing PIN, your LAN IP or device

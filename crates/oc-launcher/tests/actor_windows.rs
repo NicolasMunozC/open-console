@@ -467,3 +467,26 @@ async fn f6_first_snapshot_running_never_brings_an_old_window_forward() {
     );
     launcher.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_opened_under_the_menu_never_takes_the_front_and_is_the_one_resumed() {
+    let temp = TempDir::new();
+    let server = base_server(&temp).await;
+    let launcher = start_launcher(&server).await;
+    let mut commands = launcher.window_commands();
+    to_games(&launcher).await;
+    running_game_with_window(&launcher, &server, &mut commands).await;
+    assert!(launcher.action(Action::OpenMenu));
+    wait_for(&launcher, 1000, |s| s.screen == Screen::Menu).await;
+    let _ = drain(&mut commands);
+    top(&launcher, 3, "late", true);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(drain(&mut commands), vec![WindowCommand::Activate(1)]);
+    top(&launcher, 3, "late", false);
+    top(&launcher, 1, LAUNCHER_APP_ID, true);
+    assert!(launcher.action(Action::ResumeGame));
+    wait_for(&launcher, 1000, |s| s.screen == Screen::Playing).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(drain(&mut commands), vec![WindowCommand::Activate(3)]);
+    launcher.shutdown().await;
+}
