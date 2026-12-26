@@ -452,3 +452,10 @@ p {
     animation: none !important;
   }
 }
+
+/* The session compositor hides the pointer when idle and shows it on motion;
+   keep WebKit from forcing a hidden cursor over the page. */
+.page,
+.page * {
+  cursor: auto !important;
+}

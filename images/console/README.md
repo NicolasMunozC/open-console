@@ -41,17 +41,18 @@ rootless containers cannot grant them.
 `session.sh` starts, in the session's own mount/PID namespace as uid 1000
 (sees `/run/oc-api`, never a profile HOME or console `root/` state):
 
-- a held virtual keyboard device (`oc-vkbd-hold`, `zwp_virtual_keyboard_manager_v1`,
-  no key or pointer events) so headless labwc advertises a keyboard seat and
-  WebKitGTK gets keyboard focus; and
+- a held virtual keyboard device (`oc-vkbd-hold`, `zwp_virtual_keyboard_manager_v1`)
+  so headless labwc advertises a keyboard seat and WebKitGTK gets keyboard
+  focus; it also keeps the compositor pointer hidden (see "Pointer hiding"
+  below); and
 - the Tauri 2 launcher (`open-console-launcher`) built from `launcher/shell`
   and `launcher/page` (`app_id` `open-console-launcher`), rendering on Wayland
   with no `WEBKIT_*` flags (NVIDIA via CDI on the PC; pixman/software when
-  `WLR_RENDERER=pixman` in tests). The mouse cursor is hidden (blank cursor +
-  CSS `cursor: none`). While a game opens its page keeps «Ver qué está pasando»
-  focused by default; A and B are ignored during the first 2.5 s (so a held or
-  repeated launching press never cancels), after which B or A on «Volver a los
-  juegos» cancels the opening.
+  `WLR_RENDERER=pixman` in tests). The launcher no longer forces a blank cursor
+  itself: the session compositor owns pointer visibility. While a game opens
+  its page keeps «Ver qué está pasando» focused by default; A and B are ignored
+  during the first 2.5 s (so a held or repeated launching press never cancels),
+  after which B or A on «Volver a los juegos» cancels the opening.
 
 Both are supervised with `oc-supervise.sh` (own process group, 0.3 s initial
 backoff doubling to 5 s) and bounded logs (`logs/vkbd.log`, `logs/launcher.log`
@@ -83,6 +84,27 @@ CSP is strict (`default-src 'none'; script-src 'self'; ...; connect-src ipc:
 http://ipc.localhost`) and the `oc-image:` scheme is answered only by the logic
 image loader (unknown or malformed ids get 404, never a path). The launcher
 exits cleanly on SIGTERM, releasing the pad (`EVIOCGRAB` fds closed).
+
+### Pointer hiding (L96, S4/S12)
+
+Labwc 0.20.3 has a `HideCursor` action but no idle option or IPC; its cursor
+is visible by default and only pointer motion/stylus/gesture makes it visible
+again (focus and window changes do not). The image installs
+`images/console/labwc/rc.xml` as root-owned `/etc/labwc/rc.xml` and starts
+labwc with `-C /etc/labwc` (the session HOME is not used); the file has
+labwc's default keybinds plus `F24` bound to `HideCursor`. `oc-vkbd-hold`
+sends a US evdev keymap through the virtual
+keyboard protocol and presses `F24` once at start and again whenever an
+`ext_idle_notification_v1` with a 3 s timeout reports input idle
+(`get_input_idle_notification`, which ignores idle inhibitors); the key is
+consumed by the compositor keybind and never reaches clients. No pointer
+device, new capability, extra process or extra supervisor is added, and
+pointer events, pointer locks and client-drawn cursors are never filtered or
+altered. The launcher's old blank GDK cursor was removed; `tokens.css`
+overrides the page's `cursor: none` so the compositor cursor can show while a
+mouse moves. If `ext_idle_notifier_v1` is unavailable the helper fails visibly
+and the supervisor retries. The helper used 0.00% of a core in a 30 s sample
+(one consumed key press/release per idle period; no pointer polling).
 
 What holds for isolation: profile processes live in their own PID and mount
 namespaces, so they cannot see or signal the launcher and do not see
@@ -488,6 +510,17 @@ relaunch and late-start guard; J4 watcher kill/restart in opening, running and
 closing for both rules, reused pid identity, cost with 600 processes, one TERM
 per process, and the extra probes.
 
+Pointer hiding (L96) adds a separate real-session container: `grim -c`
+(wlr-screencopy with `overlay_cursor`, the protocol Sunshine captures through)
+captures are left in `/tmp/oc-slot-shots/cursor-*.png`; `test/pngdiff.py`
+checks the cursor is absent at start and over the launcher, X11 and Wayland
+windows, present after virtual pointer motion, absent again after the 3 s idle
+delay, never returns after window open/close or focus changes, and that a
+Wayland client holding a locked pointer still receives relative motion
+unchanged and draws its own marker while the system cursor hides (the test
+image adds `oc-testwayland` and a persistent `oc-testpointer` virtual
+pointer).
+
 T6f adds: `oc-profile prepare` (source starts without a game, idempotent,
 non-Steam no-op, failure keeps profile working), launch during prepare with one
 URL/one source start/delivery, launch with source ready without restart, source
@@ -580,4 +613,9 @@ of profiles/games/opening/menu/error left in `/tmp/oc-slot-shots/`.
   (it will use 128 for legacy where the header defines that field width).
 - Real Sunshine/NVENC streaming with a physical GPU, audio and the Moonlight
   on-screen gamepad after the host udev rule and groups are installed.
+- Real Moonlight mouse/touch in the production slot reaches Xwayland through
+  Sunshine's XTest fallback (the slot has no `/dev/uinput`); XTest does not
+  move labwc's compositor pointer, so real mouse motion showing the pointer is
+  proven with the compositor virtual pointer and with Wayland/X11 clients, not
+  yet with a phone. T6e should check Moonlight touch/mouse on the PC.
 - The host udev rule and groups (not installed by this task).

@@ -105,10 +105,13 @@ supervise pipewire-pulse pipewire-pulse
 for _ in $(seq 50); do timeout 1 pactl info >/dev/null 2>&1 && break; sleep 0.2; done
 log "pipewire: $(timeout 1 pactl info 2>/dev/null | grep -E '^Server Name' || echo 'pulse not answering')"
 
-# Headless wlroots compositor; labwc starts its own Xwayland on :0.
+# Headless wlroots compositor; labwc starts its own Xwayland on :0. Its
+# root-owned image config (/etc/labwc/rc.xml) binds F24 to HideCursor;
+# oc-vkbd-hold triggers that keybind at start and after input idle (the key
+# stays in the compositor keybind, never reaches clients).
 export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=1
 exec 4> >(exec "$LOG_CAP" "$LOGDIR/labwc.log" "$LOG_MAX_BYTES")
-labwc >&4 2>&1 &
+labwc -C /etc/labwc >&4 2>&1 &
 labwc_pid=$!
 labwc_ready=0
 for _ in $(seq 100); do
