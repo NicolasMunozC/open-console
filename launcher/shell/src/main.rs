@@ -150,6 +150,17 @@ fn install_window_guards(window: &WebviewWindow) -> tauri::Result<()> {
         window.with_webview(|platform| {
             use webkit2gtk::{SettingsExt, WebViewExt};
             let webview = platform.inner();
+            // The toplevel is transparent to the compositor (no opaque region)
+            // so windows behind it keep receiving frames, while the visible
+            // content stays fully opaque: the window background is set in
+            // tauri.conf.json and WebKit's own background is set opaque here
+            // before the page paints.
+            webview.set_background_color(&gtk::gdk::RGBA::new(
+                (0x0d as f64) / 255.0,
+                (0x14 as f64) / 255.0,
+                (0x12 as f64) / 255.0,
+                1.0,
+            ));
             // No context menu (right click / long press) in the console UI.
             webview.connect_context_menu(|_, _, _, _| true);
             if let Some(settings) = WebViewExt::settings(&webview) {
@@ -381,8 +392,10 @@ fn main() {
 
             let launcher = {
                 let _guard = tauri::async_runtime::handle().inner().enter();
-                let mut config = LauncherConfig::default();
-                config.socket = socket;
+                let config = LauncherConfig {
+                    socket,
+                    ..Default::default()
+                };
                 Launcher::spawn(config)
             };
             *shared.images.lock().unwrap() = Some(launcher.images());
@@ -395,7 +408,7 @@ fn main() {
                 .windows
                 .first()
                 .cloned()
-                .ok_or_else(|| tauri::Error::InvalidWebviewUrl("missing window config".into()))?;
+                .ok_or_else(|| tauri::Error::InvalidWebviewUrl("missing window config"))?;
             let window = WebviewWindowBuilder::from_config(app.handle(), &window_config)?
                 .visible(false)
                 .devtools(false)

@@ -12,6 +12,12 @@ WebKitGTK. `Cargo.lock` is committed and the image builds it with
   when the logic's window policy emits `ShowLauncher` (replay-safe via
   `Launcher::window_shown()`), so a restart with a game/source window stays
   hidden until the chord/menu asks for it.
+- The toplevel is transparent to the compositor (`transparent: true`, no
+  opaque region), so windows behind it keep receiving frame callbacks and are
+  not throttled while the launcher is fullscreen. What is visible stays fully
+  opaque: the window background and WebKit's own background are set to the
+  page's dark `#0d1412`, and the page paints an opaque background, so nothing
+  behind ever shows through (spike `docs/spikes/07-covered-windows.md`).
 - Sets the Wayland app_id `open-console-launcher`, hides the mouse pointer
   (blank GDK cursor + page CSS), disables devtools, navigation, new windows,
   downloads, drag-and-drop and the WebKit context menu, and denies every

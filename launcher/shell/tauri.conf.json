@@ -16,6 +16,8 @@
         "decorations": false,
         "resizable": true,
         "visible": false,
+        "transparent": true,
+        "backgroundColor": "#0d1412",
         "focus": true,
         "create": false,
         "devtools": false
