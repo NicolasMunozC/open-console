@@ -463,9 +463,22 @@ Pair Moonlight (phone or other client on the same LAN):
 3. On the PC, open **`https://127.0.0.1:28990/pin`** and enter the PIN. Open
    the PIN page *before* asking Moonlight for the PIN; if Moonlight closes on
    tap (known Android quirk), force-stop Moonlight, delete the PC entry, restart
-   the stream and try again.
+   the stream and try again. If you delete the PC entry or pair again, run
+   **Unpair All** first (see the note below).
 4. Moonlight now lists the host (`Open Console 1`) with the app
    `Open Console`.
+
+**Pairing troubleshooting.** If the web page says paired but the phone shows
+`pairing failed, the client is not authorized. Certificate verification
+failed.`, Sunshine (pinned 2026.914.233613) is refusing a client certificate
+stored in two device records (its log says `Client certificate identity is not
+enabled`; upstream SunshineStream/Sunshine issue #5696, fixed by PR #5737 after
+this version). Moonlight keeps its certificate when the PC is deleted, so
+re-pairing leaves the old device record behind. Fix without restarting the
+console: open **`https://127.0.0.1:28990/troubleshooting`**, click **Unpair
+All** («Desemparejar todo» in the Spanish UI), then pair once more from the
+PIN page above. It unpairs every device of this console only; profiles, games
+and saves are untouched.
 
 Connect to the app. Expected: the Open Console launcher in the stream, full
 screen on the profile picker (the session launcher is T6d; profiles come from
@@ -575,11 +588,12 @@ tracked by the console's watcher; the console is never killed with the unit.
 
 Opening a game from the launcher (T6e phone checklist, real pad and real Steam):
 
-1. **Moonlight finds the console by itself (L62).** In Moonlight delete any
-   old saved PC entry for this console (L61 had one). With console 1 running,
-   open Moonlight: **Open Console 1** (or the console's name) must appear on
-   the LAN by itself; open its `Open Console` app. If it does not appear,
-   report it and fall back to adding `<PC LAN IP>:28989`.
+1. **Moonlight finds the console by itself (L62).** With console 1 running,
+   open Moonlight *without* deleting any saved PC entry: **Open Console 1**
+   (or the console's name) must appear on the LAN by itself; open its
+   `Open Console` app. If the entry was deleted or pairing is repeated, run
+   **Unpair All** first (pairing troubleshooting in step e). If it does not
+   appear, report it and fall back to adding `<PC LAN IP>:28989`.
 2. **Profile picker.** The stream shows the launcher full screen on
    «¿Quién juega?» with the profiles (round avatars, PC local time). A profile
    in use on another console shows «En uso en <nombre>» and cannot be picked.
@@ -698,7 +712,7 @@ Send back, in your own words (results, not files):
    status` (or the manual ufw rules if you used the fallback) and whether an
    old 49289 rule was found and removed (no screenshots with your IP).
 5. Step e: `ocd console start 1` result; did Moonlight list the console by
-   itself after you deleted the old PC entry (L62)? web UI login worked?
+   itself without deleting the old PC entry (L62)? web UI login worked?
    pairing worked? stream video worked (and its quality/latency impression)?
 6. Step f (T6e checklist): which profile(s) and game(s); the two opening times
    (each after picking the same profile and launching the same game at once,
