@@ -220,6 +220,11 @@ deliver_url() { # url
     local appid=${1##*/}
     local step waitfile answered action_id seqfile old_id install_pid other_app
     mkdir -p "$HOME/.oc-test"
+    if [ -f "$HOME/.oc-test/split-start-pending" ]; then
+        # Finish the deliberate partial `Console Log Start` line (X1 split).
+        printf 'art\n' >> "$CONSOLE_LOG"
+        rm -f "$HOME/.oc-test/split-start-pending" 2>/dev/null || true
+    fi
     seqfile="$HOME/.oc-test/action-$appid"
     action_id=1
     if [ -f "$seqfile" ]; then
@@ -270,6 +275,17 @@ deliver_url() { # url
     console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp changed task to SynchronizingCloud with \"\""
     if [ -f "$HOME/.oc-test-fail-launch" ]; then
         console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp failed with AppError_13 with \"/library/steamapps/common/Proton - Experimental/files/lib/i386-linux-gnu/gstreamer-1.0/libgstdav1d.so\""
+        console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp changed task to Failed with \"\""
+        return 0
+    fi
+    if [ -f "$HOME/.oc-test-wait-then-fail" ]; then
+        # A waiting Steam step raises attention, then the launch fails.
+        console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp waiting for user response to ShowInterstitials \"\""
+        for _ in $(seq 1 200); do
+            [ -f "$HOME/.oc-test/wait-failed-now" ] && break
+            sleep 0.05
+        done
+        console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp failed with AppError_13 with \"/library/steamapps/common/Broken/x.so\""
         console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp changed task to Failed with \"\""
         return 0
     fi
@@ -367,9 +383,24 @@ for arg in "$@"; do
                 wait "$sleep_pid" 2>/dev/null || true
                 sleep_pid=""
             fi
+            rm -f "$HOME/.oc-test"/action-* 2>/dev/null || true
             : > "$HOME/.oc-test/ready"
             console_log "Client version: 1794536281"
-            console_log "Console Log Start"
+            if [ -f "$HOME/.oc-test-split-start" ]; then
+                # Deliberately split `Console Log Start` across the launch
+                # request's baseline snapshot (X1 lines split across reads).
+                printf 'Console Log St' >> "$CONSOLE_LOG"
+                : > "$HOME/.oc-test/split-start-pending"
+                for _ in $(seq 1 100); do
+                    [ -f "$HOME/.oc-test-split-start-release" ] && break
+                    sleep 0.05
+                done
+                printf 'art\n' >> "$CONSOLE_LOG"
+                rm -f "$HOME/.oc-test/split-start-pending" \
+                    "$HOME/.oc-test/split-start-release" 2>/dev/null || true
+            else
+                console_log "Console Log Start"
+            fi
             spawn_window
             console_log "ExecCommandLine: \"'/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'\""
             if [ -n "$cmd_url" ]; then

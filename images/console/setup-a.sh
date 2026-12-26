@@ -195,6 +195,7 @@ mount --bind "$OL/common" /library/steamapps/common \
 mount -o remount,ro,bind /library/steamapps/common \
     || fail "cannot make steamapps/common read-only"
 
+TOOLS=()
 while IFS= read -r -d '' tool; do
     [ -n "$tool" ] || continue
     case "$tool" in ''|.|..|*/*) fail "invalid tool directory name from manifests" ;; esac
@@ -211,8 +212,13 @@ while IFS= read -r -d '' tool; do
         -o "lowerdir=$lower,upperdir=$upper,workdir=$work,userxattr" \
         "/library/steamapps/common/$tool" \
         || fail "writable tool overlay for '$tool' failed"
-    /usr/local/lib/oc-profile/tool-state.sh ensure-record "$P" "$OL" "$tool"
+    TOOLS+=("$tool")
 done < <(/usr/local/lib/oc-profile/tool-dirs.sh "$OL" 2>/dev/null || true)
+# Record every mounted tool in one call: the PC manifests are parsed once per
+# pick instead of once per tool (X2), with the same per-tool validation.
+if [ "${#TOOLS[@]}" -gt 0 ]; then
+    /usr/local/lib/oc-profile/tool-state.sh ensure-records "$P" "$OL" "${TOOLS[@]}"
+fi
 
 # Private /tmp with a fresh runtime dir; bind only the sockets the profile
 # needs (Wayland, X11, PipeWire, pulse). The source paths are session-writable,

@@ -686,6 +686,17 @@ W4_VIEW=$(w4_view "$W4_C")
 assert_grep "$W4_VIEW" '^buildid=101$' "W4: kept profile tool manifest changed on a later pick"
 assert_grep "$W4_VIEW" '^file=profile-v2$' "W4: kept profile tool files changed on a later pick"
 run_ok "$W4_C" oc-profile stop --timeout 5
+# X3: real Steam writes TargetBuildID "0" for a fully installed app with
+# nothing pending; it means the same as absent, so a valid profile manifest
+# with TargetBuildID 0 stays together with its files.
+w4_manifest "$W4_PROFILES/w1/lib-upper/appmanifest_111111.acf" 111111 "Proton 11.0" "Proton 11.0" 101 4 0 1111111 600
+run_ok "$W4_C" oc-profile pick w1
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^buildid=101$' "X3: TargetBuildID 0 profile manifest was dropped as half-done"
+assert_grep "$W4_VIEW" '^target=0$' "X3: TargetBuildID 0 profile manifest value changed"
+assert_grep "$W4_VIEW" '^file=profile-v2$' "X3: TargetBuildID 0 profile tool files were dropped"
+run_ok "$W4_C" oc-profile stop --timeout 5
+pass "X3: TargetBuildID 0 means no pending update in a profile manifest"
 # PC rewrites StateFlags/TargetBuildID/timestamps of the same installed build:
 # those fields are ignored, so the profile copy stays together.
 w4_manifest "$W4_LIB/appmanifest_111111.acf" 111111 "Proton 11.0" "Proton 11.0" 100 6 999 1111111 500 1111112 501
@@ -850,6 +861,193 @@ assert_eq "$(sha256sum "$W4_PROFILES/old/home/VICTIM")" "$W4_VICTIM_BEFORE" "W4:
 [ ! -e "$TMP/w4-escape" ] || fail "W4: odd PC installdir escaped the library"
 [ "$(lib_snapshot "$W4_LIB")" = "$W4_LIB_V2" ] || fail "W4: the PC library changed during W4 tests"
 pass "W4: interrupted cleanup, trash leftovers, hostile entries and odd installdir handled safely; PC library unchanged"
+
+# X2: each manifest a constant number of times per pick, in one process per
+# step, whatever the number of tools and games. Add 6 Proton tools and 150
+# game manifests to the PC library and require a real pick to succeed quickly
+# while a wrapper counts awk processes over manifest files.
+for i in 1 2 3 4 5 6; do
+    appid=$((511110 + i))
+    name="Proton 2${i}.0"
+    dir="Proton 2${i}.0"
+    mkdir -p "$W4_LIB/common/$dir"
+    printf 'tm\n' > "$W4_LIB/common/$dir/toolmanifest.vdf"
+    w4_manifest "$W4_LIB/appmanifest_$appid.acf" "$appid" "$name" "$dir" "$((300 + i))" 4 "$((300 + i))" "$((appid * 10))" "$((900 + i))"
+done
+for i in $(seq 1 150); do
+    appid=$((700000 + i))
+    w4_manifest "$W4_LIB/appmanifest_$appid.acf" "$appid" "Big Game $i" "Big Game $i" "$((1000 + i))" 4 "$((1000 + i))" "$((appid * 10))" "$((2000 + i))"
+done
+mkdir -p "$W4_PROFILES/big/home" "$W4_PROFILES/big/lib-upper" "$W4_PROFILES/big/lib-work"
+printf 'profile big\n' > "$W4_PROFILES/big/home/IDENTITY"
+: > "$W4_PROFILES/big/.steamapps-v2"
+W4_LIB_BIG=$(lib_snapshot "$W4_LIB")
+cat > "$TMP/x2-wrap.sh" <<'WRAPSH'
+set -eu
+cat > /usr/local/bin/awk <<'WRAP'
+#!/bin/bash
+case "$*" in
+    *.acf*) printf 'acf\n' >> /tmp/awk-acf.log ;;
+esac
+printf 'all\n' >> /tmp/awk-all.log
+exec /usr/bin/awk "$@"
+WRAP
+chmod 0755 /usr/local/bin/awk
+: > /tmp/awk-acf.log
+: > /tmp/awk-all.log
+chmod 0666 /tmp/awk-acf.log /tmp/awk-all.log
+WRAPSH
+podman exec -i -u 0 "$W4_C" bash -eu < "$TMP/x2-wrap.sh"
+w4_t0=$(date +%s%N)
+run_ok "$W4_C" oc-profile pick big
+w4_t1=$(date +%s%N)
+w4_ms=$(( (w4_t1 - w4_t0) / 1000000 ))
+w4_acf=$(podman exec -u 0 "$W4_C" sh -c 'wc -l < /tmp/awk-acf.log')
+[ "$w4_acf" -le 3 ] || fail "X2: a pick ran awk $w4_acf times over manifest files (want at most 3 batch passes)"
+[ "$w4_ms" -le 8000 ] || fail "X2: pick with 150 games and 9 tools took ${w4_ms} ms"
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^file=pc-tool-v2$' "X2: big pick did not expose the PC tools"
+run_ok "$W4_C" oc-profile stop --timeout 5
+podman exec -u 0 "$W4_C" sh -c ': > /tmp/awk-acf.log; : > /tmp/awk-all.log'
+w4_t0=$(date +%s%N)
+run_ok "$W4_C" oc-profile pick big
+w4_t1=$(date +%s%N)
+w4_ms2=$(( (w4_t1 - w4_t0) / 1000000 ))
+w4_acf2=$(podman exec -u 0 "$W4_C" sh -c 'wc -l < /tmp/awk-acf.log')
+[ "$w4_acf2" -le 4 ] || fail "X2: a kept pick ran awk $w4_acf2 times over manifest files (want at most 4 batch passes)"
+[ "$w4_ms2" -le 8000 ] || fail "X2: kept pick with 150 games and 9 tools took ${w4_ms2} ms"
+run_ok "$W4_C" oc-profile stop --timeout 5
+podman exec -u 0 "$W4_C" sh -euc 'rm -f /usr/local/bin/awk /tmp/awk-acf.log /tmp/awk-all.log'
+[ "$(lib_snapshot "$W4_LIB")" = "$W4_LIB_BIG" ] || fail "X2: the PC library changed during the big pick"
+pass "X2: pick with 150 games and 9 tools parses manifests in one process per step ($w4_acf/$w4_acf2 manifest-awk passes, ${w4_ms}/${w4_ms2} ms)"
+
+# X4: a full filesystem (blocks or inodes) must not stop cleanup: the pick
+# frees leftover trash before creating or filling a new trash bundle.
+cat > "$TMP/x4-full.sh" <<'X4SH'
+mount -t tmpfs -o size=8M,nr_inodes=4096 tmpfs /run/oc-profiles/full
+cd /run/oc-profiles/full
+mkdir -p home lib-upper/common/"Proton 11.0"/files lib-work .tool-trash/old-bundle
+: > .steamapps-v2
+printf 'profile full\n' > home/IDENTITY
+chown 1000:1000 home
+printf 'stale-copy' > "lib-upper/common/Proton 11.0/files/lib.so"
+printf 'old-leftover' > .tool-trash/old-bundle/leftover
+cat > lib-upper/appmanifest_111111.acf <<'ACF'
+"AppState"
+{
+	"appid"		"111111"
+	"name"		"Proton 11.0"
+	"StateFlags"		"4"
+	"installdir"		"Proton 11.0"
+	"buildid"		"102"
+}
+ACF
+dd if=/dev/zero of=.tool-trash/old-bundle/big bs=4096 2>/dev/null || true
+sync
+X4SH
+cat > "$TMP/x4-inodes.sh" <<'X4SH'
+mount -t tmpfs -o size=8M,nr_inodes=80 tmpfs /run/oc-profiles/fulli
+cd /run/oc-profiles/fulli
+mkdir -p home lib-upper/common/"Proton 11.0"/files lib-work .tool-trash/old-bundle
+: > .steamapps-v2
+printf 'profile fulli\n' > home/IDENTITY
+chown 1000:1000 home
+printf 'stale-copy' > "lib-upper/common/Proton 11.0/files/lib.so"
+cat > lib-upper/appmanifest_111111.acf <<'ACF'
+"AppState"
+{
+	"appid"		"111111"
+	"name"		"Proton 11.0"
+	"StateFlags"		"4"
+	"installdir"		"Proton 11.0"
+	"buildid"		"102"
+}
+ACF
+i=0
+while [ "$i" -lt 500 ]; do
+    ( : > ".tool-trash/old-bundle/f$i" ) 2>/dev/null || break
+    i=$((i + 1))
+done
+if mkdir .tool-trash/probe 2>/dev/null; then rmdir .tool-trash/probe; echo 'inodes not exhausted' >&2; exit 1; fi
+X4SH
+mkdir -p "$W4_PROFILES/full" "$W4_PROFILES/fulli"
+podman exec -i -u 0 "$W4_C" bash -eu < "$TMP/x4-full.sh"
+podman exec -i -u 0 "$W4_C" bash -eu < "$TMP/x4-inodes.sh"
+W4_LIB_X4=$(lib_snapshot "$W4_LIB")
+run_ok "$W4_C" oc-profile pick full
+parse_status "$W4_C"
+assert_eq "$S_PROFILE" "full" "X4: full-disk blocks pick did not keep the profile active"
+assert_eq "$S_RUNNING" "true" "X4: full-disk blocks pick did not keep the profile running"
+podman exec -u 0 "$W4_C" sh -euc '
+    cd /run/oc-profiles/full
+    [ ! -e .tool-trash/old-bundle ] || { echo "X4: old trash leftover not freed" >&2; exit 1; }
+    [ ! -e "lib-upper/common/Proton 11.0/files/lib.so" ] || { echo "X4: stale tool copy was not moved aside" >&2; exit 1; }
+    [ -f .tool-state/111111.rec ] || { echo "X4: record missing after pick" >&2; exit 1; }
+'
+run_ok "$W4_C" oc-profile stop --timeout 5
+run_ok "$W4_C" oc-profile pick fulli
+parse_status "$W4_C"
+assert_eq "$S_PROFILE" "fulli" "X4: full-disk inodes pick did not keep the profile active"
+assert_eq "$S_RUNNING" "true" "X4: full-disk inodes pick did not keep the profile running"
+podman exec -u 0 "$W4_C" sh -euc '
+    cd /run/oc-profiles/fulli
+    [ ! -e .tool-trash/old-bundle ] || { echo "X4: old trash leftover not freed (inodes)" >&2; exit 1; }
+    [ ! -e "lib-upper/common/Proton 11.0/files/lib.so" ] || { echo "X4: stale tool copy was not moved aside (inodes)" >&2; exit 1; }
+    [ -f .tool-state/111111.rec ] || { echo "X4: record missing after pick (inodes)" >&2; exit 1; }
+'
+run_ok "$W4_C" oc-profile stop --timeout 5
+podman exec -u 0 "$W4_C" sh -euc 'umount /run/oc-profiles/full; umount /run/oc-profiles/fulli'
+[ "$(lib_snapshot "$W4_LIB")" = "$W4_LIB_X4" ] || fail "X4: the PC library changed during the full-disk picks"
+pass "X4: a pick frees leftover trash on a full filesystem (blocks and inodes) and completes"
+
+# X5: a tool gone from the PC whose clean was killed right after unlinking the
+# record leaves an orphan copy with no manifest; a later pick collects it and
+# leaves games and saves untouched.
+mkdir -p "$W4_PROFILES/orphan/home" "$W4_PROFILES/orphan/lib-upper/common/FakeGame" \
+    "$W4_PROFILES/orphan/lib-upper/common/Proton Game" \
+    "$W4_PROFILES/orphan/lib-upper/common/OtherGame" \
+    "$W4_PROFILES/orphan/lib-upper/compatdata/100/pfx" "$W4_PROFILES/orphan/lib-work"
+printf 'profile orphan\n' > "$W4_PROFILES/orphan/home/IDENTITY"
+: > "$W4_PROFILES/orphan/.steamapps-v2"
+printf 'orphan game copy\n' > "$W4_PROFILES/orphan/lib-upper/common/FakeGame/game.bin"
+printf 'orphan proton-game copy\n' > "$W4_PROFILES/orphan/lib-upper/common/Proton Game/game.dat"
+printf 'orphan other game\n' > "$W4_PROFILES/orphan/lib-upper/common/OtherGame/game.dat"
+printf 'orphan save\n' > "$W4_PROFILES/orphan/lib-upper/compatdata/100/pfx/save.dat"
+run_ok "$W4_C" oc-profile pick orphan
+run_ok "$W4_C" oc-profile stop --timeout 5
+w4_update orphan 102 4 102 700 orphan-kept
+run_ok "$W4_C" oc-profile pick orphan
+W4_VIEW=$(w4_view "$W4_C")
+assert_grep "$W4_VIEW" '^buildid=102$' "X5: setup kept profile tool copy not visible before the crash"
+assert_grep "$W4_VIEW" '^file=orphan-kept$' "X5: setup kept profile tool files not visible before the crash"
+run_ok "$W4_C" oc-profile stop --timeout 5
+# The tool disappears from the PC, and clean is killed right after unlinking
+# its record (the crash state): copy, work dir, manifest and download remain.
+rm -f "$W4_LIB/appmanifest_111111.acf"
+rm -rf "$W4_LIB/common/Proton 11.0"
+rm -f "$W4_PROFILES/orphan/.tool-state/111111.rec"
+W4_ORPHAN_SAVE=$(sha256sum "$W4_PROFILES/orphan/lib-upper/compatdata/100/pfx/save.dat")
+W4_ORPHAN_GAME=$(sha256sum "$W4_PROFILES/orphan/lib-upper/common/FakeGame/game.bin")
+W4_ORPHAN_PGAME=$(sha256sum "$W4_PROFILES/orphan/lib-upper/common/Proton Game/game.dat")
+W4_ORPHAN_OTHER=$(sha256sum "$W4_PROFILES/orphan/lib-upper/common/OtherGame/game.dat")
+W4_LIB_ORPHAN=$(lib_snapshot "$W4_LIB")
+run_ok "$W4_C" oc-profile pick orphan
+[ ! -e "$W4_PROFILES/orphan/lib-upper/common/Proton 11.0" ] \
+    || fail "X5: orphan tool copy was not collected after its record was unlinked"
+[ ! -e "$W4_PROFILES/orphan/lib-work/tools/Proton 11.0" ] \
+    || fail "X5: orphan tool work dir was not collected"
+[ ! -e "$W4_PROFILES/orphan/lib-upper/appmanifest_111111.acf" ] \
+    || fail "X5: orphan tool manifest was not collected"
+[ ! -e "$W4_PROFILES/orphan/lib-upper/downloading/111111" ] \
+    || fail "X5: orphan tool downloading leftovers were not collected"
+assert_eq "$(sha256sum "$W4_PROFILES/orphan/lib-upper/compatdata/100/pfx/save.dat")" "$W4_ORPHAN_SAVE" "X5: save changed when collecting an orphan tool copy"
+assert_eq "$(sha256sum "$W4_PROFILES/orphan/lib-upper/common/FakeGame/game.bin")" "$W4_ORPHAN_GAME" "X5: game copy changed when collecting an orphan tool copy"
+assert_eq "$(sha256sum "$W4_PROFILES/orphan/lib-upper/common/Proton Game/game.dat")" "$W4_ORPHAN_PGAME" "X5: a game named Proton Game was dropped as an orphan tool"
+assert_eq "$(sha256sum "$W4_PROFILES/orphan/lib-upper/common/OtherGame/game.dat")" "$W4_ORPHAN_OTHER" "X5: an unrelated game copy was dropped as an orphan tool"
+[ "$(lib_snapshot "$W4_LIB")" = "$W4_LIB_ORPHAN" ] || fail "X5: the PC library changed while collecting an orphan tool copy"
+run_ok "$W4_C" oc-profile stop --timeout 5
+pass "X5: an orphan tool copy with no record or manifest is collected without touching games or saves"
+
 if [ "${OC_TEST_ONLY_W4:-}" = 1 ]; then
     printf '[test] all checks passed (W4 only)\n'
     exit 0
@@ -3099,7 +3297,7 @@ wait_attention() { # container want ticks
         [ "$got" = "$want" ] && return 0
         sleep 0.1
     done
-    fail "game attention did not become '$want' in $c (last '$got', json $GAME_JSON)"
+    fail "game attention did not become '$want' in $c (last '$got')"
 }
 
 run_ok "$C4" oc-profile stop --timeout 10
@@ -3501,6 +3699,223 @@ run_ok "$C4" oc-profile close-game --timeout 2
 wait_game_absent "$C4" 60
 rm -f "$HOME_A/.oc-test-old-failed"
 pass "T6f W2: an old Failed line from an earlier action or another appid is ignored"
+
+x1_cleanup() {
+    rm -f "$HOME_A"/.oc-test-install-step "$HOME_A"/.oc-test-install-release \
+        "$HOME_A"/.oc-test/install-started "$HOME_A"/.oc-test/wait-step \
+        "$HOME_A"/.oc-test/wait-answered "$HOME_A"/.oc-test-fail-launch \
+        "$HOME_A"/.oc-test-old-failed "$HOME_A"/.oc-test-wait-then-fail \
+        "$HOME_A"/.oc-test/wait-failed-now "$HOME_A"/.oc-test-split-start \
+        "$HOME_A"/.oc-test-split-start-release \
+        "$HOME_A"/.oc-test/split-start-pending \
+        "$HOME_A"/.oc-test/action-* "$HOME_A"/.oc-test/wait-failed-now \
+        "$HOME_A"/.oc-test/split-start-release "$HOME_A"/.oc-test-split-start-pending
+}
+x1_seed_old_log() { # appid actionid
+    rm -rf "$HOME_A/.local/share/Steam/logs"
+    mkdir -p "$HOME_A/.local/share/Steam/logs"
+    cat > "$HOME_A/.local/share/Steam/logs/console_log.txt" <<LOG
+Client version: 1794530000
+Console Log Start
+ExecCommandLine: "'/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'"
+ExecuteSteamURL: "steam://rungameid/$1"
+GameAction [AppID $1, ActionID $2] : LaunchApp changed task to Completed with ""
+GameAction [AppID $1, ActionID $(( $2 + 1 ))] : LaunchApp failed with AppError_13 with "/library/steamapps/common/OldGame/old.so"
+GameAction [AppID $1, ActionID $(( $2 + 1 ))] : LaunchApp changed task to Failed with ""
+LOG
+}
+x1_wait_new_run() { # number of Console Log Start lines wanted
+    local want=$1 n=0
+    for _ in $(seq 1 120); do
+        n=$(grep -c '^Console Log Start$' "$HOME_A/.local/share/Steam/logs/console_log.txt" 2>/dev/null || true)
+        [ "${n:-0}" -ge "$want" ] && return 0
+        sleep 0.05
+    done
+    fail "X1: new Steam run never logged Console Log Start (have ${n:-0}, want $want)"
+}
+
+# X1-a: action ids only mean something within one Steam run. An old log with
+# high ActionIDs followed by a fresh run's Console Log Start must not hide the
+# new run's failure (its ActionID is 1 again).
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+x1_cleanup
+: > "$HOME_A/.oc-test-game"
+x1_seed_old_log 920 5
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+run_ok "$C4" oc-profile prepare steam
+x1_wait_new_run 2
+touch "$HOME_A/.oc-test-fail-launch"
+run_ok "$C4" oc-profile launch steam 920
+wait_game_absent "$C4" 140
+x1_log=$(cat "$HOME_A/.local/share/Steam/logs/console_log.txt")
+assert_grep "$x1_log" 'GameAction \[AppID 920, ActionID 1\] : LaunchApp failed with AppError_13' "X1-a: the new Steam run did not number its ActionID from 1"
+assert_grep "$(cat "$GAME_API4_LOG")" '\{"state":"ended","source":"steam","id":"920","reason":"failed","message":"the game could not be opened"\}' "X1-a: an old log with high ActionIDs hid the new run's failure"
+assert_not_grep "$(cat "$GAME_API4_LOG")" '/library|/home/|AppError|Proton|OldGame' "X1-a: failed report leaked a path or Steam detail"
+x1_cleanup
+run_ok "$C4" oc-profile stop --timeout 10
+pass "X1-a: an old log with high ActionIDs does not hide a new Steam run's failure"
+
+# X1-b (checker reproduction): high old ActionIDs, a new run's ActionID 1
+# waiting for user response then LaunchApp failed: attention and failure must
+# both fire.
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+x1_cleanup
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/.oc-test-wait-then-fail"
+x1_seed_old_log 920 3
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+run_ok "$C4" oc-profile prepare steam
+x1_wait_new_run 2
+run_ok "$C4" oc-profile launch steam 920
+wait_game_state "$C4" steam 920 opening 60
+wait_attention "$C4" yes 120
+assert_grep "$(cat "$GAME_API4_LOG")" '"state":"opening","source":"steam","id":"920","attention":true' "X1-b: attention of the new run's ActionID 1 was hidden by old high ActionIDs"
+touch "$HOME_A/.oc-test/wait-failed-now"
+wait_game_absent "$C4" 140
+assert_grep "$(cat "$GAME_API4_LOG")" '\{"state":"ended","source":"steam","id":"920","reason":"failed","message":"the game could not be opened"\}' "X1-b: failure of the new run's ActionID 1 was hidden by old high ActionIDs"
+x1_cleanup
+run_ok "$C4" oc-profile stop --timeout 10
+pass "X1-b: new-run ActionID 1 raises attention and reports its failure after old high ActionIDs"
+
+# X1-c: an old failure of the previous run is ignored; the new run's own
+# ActionID 1 opens the game normally.
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+x1_cleanup
+: > "$HOME_A/.oc-test-game"
+x1_seed_old_log 924 7
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+run_ok "$C4" oc-profile prepare steam
+x1_wait_new_run 2
+run_ok "$C4" oc-profile launch steam 924
+wait_game_state "$C4" steam 924 running 120
+assert_not_grep "$(cat "$GAME_API4_LOG")" '"id":"924","reason":"failed"' "X1-c: the previous run's Failed line ended the new launch"
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+x1_cleanup
+run_ok "$C4" oc-profile stop --timeout 10
+pass "X1-c: an old failure of the previous run is ignored by the new run"
+
+# X1-d: a launch requested before the new run writes its Console Log Start
+# (Steam still down) is queued and still uses the new numbering.
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+x1_cleanup
+: > "$HOME_A/.oc-test-game"
+x1_seed_old_log 926 4
+touch "$HOME_A/.oc-test-fail-launch"
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+run_ok "$C4" oc-profile launch steam 926
+assert_grep "$LAST_OUT" 'Steam is starting' "X1-d: launch before the source started was not queued"
+wait_game_absent "$C4" 160
+assert_grep "$(cat "$GAME_API4_LOG")" '\{"state":"ended","source":"steam","id":"926","reason":"failed","message":"the game could not be opened"\}' "X1-d: queued launch before the new Console Log Start did not report its failure"
+x1_cleanup
+run_ok "$C4" oc-profile stop --timeout 10
+pass "X1-d: a launch queued before Console Log Start is written still reports its new run's failure"
+
+# X1-e: a watcher restart while opening (after a new run started) baselines
+# the multi-run log; old high ids must not hide the current action's failure.
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+x1_cleanup
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/.oc-test-install-step"
+touch "$HOME_A/.oc-test-fail-launch"
+x1_seed_old_log 927 8
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+run_ok "$C4" oc-profile prepare steam
+x1_wait_new_run 2
+run_ok "$C4" oc-profile launch steam 927
+wait_for_file "$HOME_A/.oc-test/install-started" "X1-e: install helper never started"
+wait_game_state "$C4" steam 927 opening 60
+sleep 0.3
+kill_watcher_and_wait
+sleep 0.4
+game_state_of "$C4"
+assert_eq "$GAME_SOURCE/$GAME_ID/$GAME_STATE" "steam/927/opening" "X1-e: watcher restart lost opening or counted the helper"
+: > "$HOME_A/.oc-test-install-release"
+wait_game_absent "$C4" 160
+assert_grep "$(cat "$GAME_API4_LOG")" '\{"state":"ended","source":"steam","id":"927","reason":"failed","message":"the game could not be opened"\}' "X1-e: watcher restart baselined old high ActionIDs and hid the failure"
+x1_cleanup
+run_ok "$C4" oc-profile stop --timeout 10
+pass "X1-e: watcher restart baselines a multi-run log by its last Console Log Start"
+
+# X1-f: the 1 MiB baseline window when the new run's Console Log Start fell
+# outside it: lines inside the window belong to the current run only.
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+x1_cleanup
+: > "$HOME_A/.oc-test-game"
+touch "$HOME_A/.oc-test-fail-launch"
+x1_seed_old_log 928 9
+{
+    printf 'Console Log Start\n'
+    awk 'BEGIN { for (i = 0; i < 25000; i++) print "Log filler line padding padding padding padding padding padding padding" }'
+} >> "$HOME_A/.local/share/Steam/logs/console_log.txt"
+[ "$(stat -c %s "$HOME_A/.local/share/Steam/logs/console_log.txt")" -gt 1048576 ] \
+    || fail "X1-f: seeded log is not larger than the 1 MiB baseline window"
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+run_ok "$C4" oc-profile launch steam 928
+assert_grep "$LAST_OUT" 'Steam is starting' "X1-f: launch with a >1 MiB log was not queued"
+wait_game_absent "$C4" 160
+assert_grep "$(cat "$GAME_API4_LOG")" '\{"state":"ended","source":"steam","id":"928","reason":"failed","message":"the game could not be opened"\}' "X1-f: launch with a >1 MiB multi-run log did not report its failure"
+x1_cleanup
+run_ok "$C4" oc-profile stop --timeout 10
+pass "X1-f: the bounded baseline window keeps current-run action ids with Console Log Start outside it"
+
+# X1-g: a Console Log Start line split across the baseline boundary (partial
+# line at baseline, rest read live) still begins the new numbering.
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+x1_cleanup
+: > "$HOME_A/.oc-test-game"
+touch "$HOME_A/.oc-test-fail-launch"
+touch "$HOME_A/.oc-test-split-start"
+x1_seed_old_log 929 5
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+run_ok "$C4" oc-profile prepare steam
+wait_for_file "$HOME_A/.oc-test/split-start-pending" "X1-g: partial Console Log Start line was never written"
+run_ok "$C4" oc-profile launch steam 929
+assert_grep "$LAST_OUT" 'Steam is starting' "X1-g: launch before the source completed boot was not queued"
+touch "$HOME_A/.oc-test-split-start-release"
+wait_game_absent "$C4" 160
+x1_log=$(cat "$HOME_A/.local/share/Steam/logs/console_log.txt")
+assert_grep "$x1_log" '^Console Log Start$' "X1-g: split Console Log Start line was not completed"
+assert_grep "$(cat "$GAME_API4_LOG")" '\{"state":"ended","source":"steam","id":"929","reason":"failed","message":"the game could not be opened"\}' "X1-g: a Console Log Start split across the baseline boundary did not reset action ids"
+x1_cleanup
+run_ok "$C4" oc-profile stop --timeout 10
+pass "X1-g: a Console Log Start split across the baseline boundary resets action ids"
 
 # W1 cancel: cancelling during Install=1 ends at once and the guard closes the
 # real game if Steam starts it after the helper finishes, unseen.
@@ -3971,11 +4386,14 @@ wait_state 'screen=games connection=ok profile=a game=- pad=true' 20
 shot_pair games
 pass "T6d games screen and image scheme (oc-image 200 + missing image 404, never a path) at both sizes"
 
-# Launch and cancel while the game is opening.
+# Launch and cancel while the game is opening. The opening screen ignores
+# A/B for the first 2.5 s after it appears (W3), so wait out the guard before
+# pressing back; otherwise this races the guard boundary under fast rendering.
 api_set running_delay 20
 pad_key "$E2E_C" /dev/input/event90 304
 wait_state 'screen=opening_game connection=ok profile=a game=opening' 60
 shot_pair opening
+sleep 3
 pad_key "$E2E_C" /dev/input/event90 305
 wait_log_count "$E2E_LOG" 'page: action CancelOpening' 1 40
 wait_state 'screen=games connection=ok profile=a game=-' 120
