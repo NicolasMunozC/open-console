@@ -521,6 +521,94 @@ done
 for arg in "$@"; do
     case "$arg" in
         -gamepadui)
+            if [ -f "$HOME/.oc-test-startup" ] && [ "${OC_FAKE_STARTUP_PHASE:-0}" = "1" ]; then
+                # Second half of the real start-up shape: the first process
+                # (steam.sh -> srt wrapper) exited 0 and left a gap with no
+                # matching process; this is the new client pid. It logs a
+                # second Startup line, then takes a while before it is ready;
+                # requests (including -shutdown) before ready are ignored.
+                env_log
+                printf '%s\n' "$$" > "$HOME/.oc-test/daemon.pid"
+                rm -f -- "$HOME/.oc-test/ready" "$HOME/.oc-test/startup-ready" 2>/dev/null || true
+                mkdir -p "$HOME/.steam"
+                rm -f -- "$HOME/.steam/steam.pipe" 2>/dev/null || true
+                mkfifo "$HOME/.steam/steam.pipe" 2>/dev/null || true
+                if [ -f "$HOME/.oc-test-ignore-term" ]; then
+                    trap 'printf "term-ignored\n" >> "$LOG"' TERM
+                else
+                    trap fake_cleanup TERM
+                fi
+                printf '%s\n' "$$" > "$HOME/.oc-test/startup-second.pid"
+                : > "$HOME/.oc-test/startup-second"
+                ts_log bootstrap_log.txt "Startup - updater built Dec 21 2026 22:00:29"
+                rd=$(timeout 1 cat -- "$HOME/.oc-test-startup-ready" 2>/dev/null || true)
+                case "$rd" in ''|*[!0-9.]*|*.*.*) rd=0.4 ;; esac
+                if [ "$rd" != 0 ] && [ "$rd" != 0.0 ]; then
+                    sleep "$rd" &
+                    sleep_pid=$!
+                    wait "$sleep_pid" 2>/dev/null || true
+                    sleep_pid=""
+                fi
+                : > "$HOME/.oc-test/ready"
+                : > "$HOME/.oc-test/startup-ready"
+                ts_log console_log.txt "Client version: 1794536281"
+                console_log "Console Log Start"
+                console_log "ExecCommandLine: \"'/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'\""
+                if [ -n "$cmd_url" ]; then
+                    printf 'commandline-url %s\n' "$cmd_url" >> "$LOG"
+                    deliver_url "$cmd_url"
+                fi
+                while :; do
+                    sleep 1 &
+                    sleep_pid=$!
+                    wait "$sleep_pid" 2>/dev/null || true
+                    sleep_pid=""
+                    if [ -f "$HOME/.oc-test-steam-kill" ]; then
+                        printf 'steam-dying\n' >> "$LOG"
+                        exit 9
+                    fi
+                done
+                exit 0
+            fi
+            if [ -f "$HOME/.oc-test-startup" ]; then
+                # First half of the real start-up shape: this short-lived
+                # process logs Startup and exits cleanly; a separate launcher
+                # (no steam/-gamepadui token, so no process matches the alive
+                # rule during the gap) waits and then execs the new client.
+                gap=$(timeout 1 cat -- "$HOME/.oc-test-startup" 2>/dev/null || true)
+                case "$gap" in ''|*[!0-9.]*|*.*.*) gap=0.8 ;; esac
+                first=$(timeout 1 cat -- "$HOME/.oc-test-startup-first" 2>/dev/null || true)
+                case "$first" in ''|*[!0-9.]*|*.*.*) first=0.15 ;; esac
+                printf '%s\n' "$$" > "$HOME/.oc-test/startup-first.pid"
+                rm -f -- "$HOME/.oc-test/ready" "$HOME/.oc-test/startup-second" \
+                    "$HOME/.oc-test/startup-gap" "$HOME/.oc-test/startup-ready" \
+                    "$HOME/.oc-test/startup-second.pid" 2>/dev/null || true
+                ts_log bootstrap_log.txt "Startup - updater built Dec 21 2026 22:00:29"
+                if [ -n "$cmd_url" ]; then
+                    printf '%s\n' "$cmd_url" > "$HOME/.oc-test/startup-url"
+                else
+                    rm -f -- "$HOME/.oc-test/startup-url" 2>/dev/null || true
+                fi
+                if [ ! -f "$HOME/.oc-test-startup-strand" ]; then
+                    cp -f -- "$0" "$HOME/.oc-test/startup-steam" 2>/dev/null || true
+                    cat > "$HOME/.oc-test/startup-launcher" <<'LAUNCH'
+#!/bin/bash
+gap=$1
+sleep "$gap"
+if [ -f "$HOME/.oc-test/startup-url" ]; then
+    url=$(cat "$HOME/.oc-test/startup-url")
+    exec env OC_FAKE_STARTUP_PHASE=1 "$HOME/.oc-test/startup-steam" -gamepadui "$url" >>"$HOME/.oc-test/daemon-new.log" 2>&1 </dev/null
+fi
+exec env OC_FAKE_STARTUP_PHASE=1 "$HOME/.oc-test/startup-steam" -gamepadui >>"$HOME/.oc-test/daemon-new.log" 2>&1 </dev/null
+LAUNCH
+                    chmod 0755 "$HOME/.oc-test/startup-launcher" "$HOME/.oc-test/startup-steam" 2>/dev/null || true
+                    setsid bash "$HOME/.oc-test/startup-launcher" "$gap" \
+                        >>"$HOME/.oc-test/daemon-new.log" 2>&1 </dev/null &
+                fi
+                sleep "$first"
+                : > "$HOME/.oc-test/startup-gap"
+                exit 0
+            fi
             if [ -f "$HOME/.oc-test-update" ] && [ "${OC_FAKE_UPDATED:-0}" != "1" ]; then
                 console_log "Update state: installing client update"
                 : > "$HOME/.oc-test/update-started"
@@ -654,6 +742,11 @@ for arg in "$@"; do
             ;;
         -shutdown)
             env_log
+            if [ -f "$HOME/.oc-test-startup" ] && [ ! -f "$HOME/.oc-test/ready" ]; then
+                # A client that is still starting cannot hear the request yet.
+                printf 'shutdown-before-ready\n' >> "$LOG"
+                exit 0
+            fi
             if [ -f "$HOME/.oc-test/updating" ]; then
                 printf 'shutdown-while-updating\n' >> "$LOG"
             fi

@@ -63,8 +63,18 @@
  * release the shared close lock before giving up. */
 #define CLIENT_CLOSE_LOCK_WAIT_MS 80000
 /* If the first -shutdown is lost (client alive, no sign of closing), ask once
- * more within the same close. */
+ * more within the same close. While the client is still starting (no sign
+ * that it is listening) keep repeating at this shorter bounded interval. */
 #define CLIENT_RESEND_AFTER_MS 5000
+#define CLIENT_START_RETRY_MS 1000
+/* After a heard shutdown request, the client must stay absent this long before
+ * the close declares it gone (a restarting client must not be left alive). */
+#define CLIENT_CLOSE_CONFIRM_MS 1000
+/* A source (or client) counts as gone only after it has been continuously
+ * absent for this grace, so a start-up/re-exec gap is never mistaken for a
+ * death. Tests shorten it with the root-only hook. */
+#define SOURCE_GONE_GRACE_MS 5000
+#define SOURCE_GONE_GRACE_HOOK CTL "/test-source-gone-grace-ms"
 /* ProcessingInstallScript runs on every opening; report installing only when
  * it actually lasts. */
 #define INSTALL_SCRIPT_STAGE_DELAY_MS 3000
@@ -172,6 +182,12 @@ static int g_stage = ST_NONE;
 static int g_progress = -1;
 static bool g_opening_cancelled = 0;
 static bool g_client_updating = 0;
+static bool g_client_listening = 0;
+static bool g_client_absent = 0;
+static bool g_update_restart = 0;
+static unsigned long long g_run = 0;
+static unsigned long long g_run_seq = 0;
+static long long g_source_gone_since = 0;
 static bool g_client_stop_started = 0;
 static pid_t g_client_stop_pid = -1;
 static long long g_client_stop_retry_at = 0;
@@ -219,6 +235,7 @@ static int g_proc_index[PROC_HASH];
 static pid_t g_profile_init_pid = 0;
 
 static void write_state_file(void);
+static void set_client_listening(bool listening);
 static void report_state_change(void);
 static void spawn_client_stop(void);
 static void poll_client_stop(void);
@@ -262,6 +279,15 @@ static bool read_file(const char *path, char *buf, size_t max) {
     close(fd);
     buf[used] = '\0';
     return true;
+}
+
+static long long source_gone_grace_ms(void) {
+    char buf[32];
+    if (read_file(SOURCE_GONE_GRACE_HOOK, buf, sizeof buf)) {
+        long v = strtol(buf, NULL, 10);
+        if (v > 0 && v <= 60000) return v;
+    }
+    return SOURCE_GONE_GRACE_MS;
 }
 
 static bool write_atomic(const char *path, const char *text) {
@@ -1533,6 +1559,12 @@ static bool source_has_client(void) {
     return strcmp(g_attention_rule, "steam-log") == 0;
 }
 
+static void set_client_listening(bool listening) {
+    if (g_client_listening == listening) return;
+    g_client_listening = listening;
+    write_state_file();
+}
+
 static void write_state_file(void) {
     if (!g_have_game) {
         unlink(STATE_FILE);
@@ -1541,9 +1573,11 @@ static void write_state_file(void) {
     char tmp[256];
     FILE *f = open_atomic_file(STATE_FILE, tmp, sizeof tmp);
     if (!f) return;
-    fprintf(f, "source %s\nid %s\nstate %s\never %d\nrule %s\nlaunch_sid %lu\n",
+    fprintf(f, "source %s\nid %s\nstate %s\never %d\nrule %s\nlaunch_sid %lu\nrun %llu\n",
             g_source, g_id, state_name(g_state), g_ever_running, g_rule,
-            g_launch_sid);
+            g_launch_sid, g_run);
+    if (g_client_listening) fprintf(f, "client_listening 1\n");
+    if (g_client_absent) fprintf(f, "client_absent 1\n");
     if (g_stage != ST_NONE) {
         fprintf(f, "stage %s\n", stage_name(g_stage));
         if (g_progress >= 0) fprintf(f, "progress %d\n", g_progress);
@@ -2412,6 +2446,8 @@ static void att_handle_event(const char *line, bool *failed) {
         return;
     }
     if (strcmp(line, "C") == 0) {
+        g_update_restart = 0;
+        set_client_listening(true);
         if (g_state == GS_CLOSING) {
             set_client_updating_flag(false);
             return;
@@ -2422,6 +2458,8 @@ static void att_handle_event(const char *line, bool *failed) {
         return;
     }
     if (strcmp(line, "L") == 0) {
+        g_update_restart = 0;
+        set_client_listening(true);
         if (g_state == GS_CLOSING) {
             set_client_updating_flag(false);
             return;
@@ -2434,6 +2472,15 @@ static void att_handle_event(const char *line, bool *failed) {
     if (strncmp(line, "T:", 2) == 0) {
         int st = stage_parse(line + 2);
         if (st == ST_NONE) return;
+        bool was_updating = g_client_updating || g_stage == ST_UPDATING_CLIENT;
+        if (st == ST_STARTING_CLIENT && was_updating)
+            g_update_restart = 1;
+        else if (st != ST_STARTING_CLIENT && st != ST_UPDATING_CLIENT)
+            g_update_restart = 0;
+        if (st == ST_STARTING_CLIENT || st == ST_UPDATING_CLIENT)
+            set_client_listening(false);
+        else if (g_state != GS_CLOSING)
+            set_client_listening(true);
         if (g_state == GS_CLOSING) {
             set_client_updating_flag(st == ST_UPDATING_CLIENT);
             return;
@@ -2461,6 +2508,7 @@ static void att_handle_event(const char *line, bool *failed) {
             set_client_updating_flag(st == ST_UPDATING_CLIENT);
             return;
         }
+        if (st == ST_UPDATING_CLIENT) set_client_listening(false);
         set_stage_now(st, (int)v);
         return;
     }
@@ -2555,6 +2603,7 @@ struct ctrack {
     pid_t pid;
     unsigned long long start;
     int termed;
+    int main_client;
 };
 
 struct cstop_ctx {
@@ -2585,13 +2634,28 @@ static bool proc_client_shape(const struct proc_info *p) {
         while (i < p->cmd_len && p->cmd[i] != '\0') i++;
         size_t tlen = i - start;
         const char *tok = p->cmd + start;
-        if (tlen == 11 && memcmp(tok, "-gamepadui", 11) == 0) return true;
+        if (tlen == 10 && memcmp(tok, "-gamepadui", 10) == 0) return true;
         if (token_basename_is(tok, tlen, "steam", false)) return true;
         if (token_basename_is(tok, tlen, "steamwebhelper", true)) return true;
         if (token_basename_is(tok, tlen, "steamerrorreporter", true)) return true;
         if (token_basename_is(tok, tlen, "steam-runtime", true)) return true;
         if (token_basename_is(tok, tlen, "gameoverlayui", false)) return true;
         if (token_basename_is(tok, tlen, "fossilize_replay", false)) return true;
+        if (i < p->cmd_len) i++;
+    }
+    return false;
+}
+
+static bool proc_is_main_shape(const struct proc_info *p) {
+    if (!p->cmd || p->cmd_len == 0) return false;
+    size_t i = 0;
+    while (i < p->cmd_len) {
+        size_t start = i;
+        while (i < p->cmd_len && p->cmd[i] != '\0') i++;
+        size_t tlen = i - start;
+        const char *tok = p->cmd + start;
+        if (tlen == 10 && memcmp(tok, "-gamepadui", 10) == 0) return true;
+        if (token_basename_is(tok, tlen, "steam", false)) return true;
         if (i < p->cmd_len) i++;
     }
     return false;
@@ -2633,6 +2697,7 @@ static int cscan_client(struct cstop_ctx *ctx) {
             next.tr[idx].pid = procs[i].pid;
             next.tr[idx].start = procs[i].start;
             next.tr[idx].termed = 0;
+            next.tr[idx].main_client = proc_is_main_shape(&procs[i]) ? 1 : 0;
             added = true;
         }
         if (!added) break;
@@ -2640,6 +2705,67 @@ static int cscan_client(struct cstop_ctx *ctx) {
     *ctx = next;
     free_processes(procs, n);
     return ctx->ntr;
+}
+
+static bool ctx_has_main(const struct cstop_ctx *ctx) {
+    for (int i = 0; i < ctx->ntr; i++) {
+        if (ctx->tr[i].main_client) return true;
+    }
+    return false;
+}
+
+struct client_state {
+    bool valid;
+    bool steam;
+    bool listening;
+    bool client_absent;
+    unsigned long long run;
+};
+
+/* Read the watcher's persisted game state without modifying it. Used to know
+ * whether the client is still listening (ready to hear -shutdown), and which
+ * opening this close belongs to so retries never reach a later opening. */
+static void read_client_state(struct client_state *out) {
+    memset(out, 0, sizeof *out);
+    size_t max = 65536;
+    char *buf = malloc(max);
+    if (!buf) return;
+    if (!read_file(STATE_FILE, buf, max)) {
+        free(buf);
+        return;
+    }
+    char source[64] = {0}, id[128] = {0}, state[32] = {0};
+    int listening = -1, ever = 0;
+    unsigned long long run = 0;
+    char *save = NULL;
+    char *line = strtok_r(buf, "\n", &save);
+    while (line) {
+        char key[32] = {0}, value[128] = {0};
+        if (sscanf(line, "%31s %127s", key, value) == 2) {
+            if (strcmp(key, "source") == 0) snprintf(source, sizeof source, "%s", value);
+            else if (strcmp(key, "id") == 0) snprintf(id, sizeof id, "%s", value);
+            else if (strcmp(key, "state") == 0) snprintf(state, sizeof state, "%s", value);
+            else if (strcmp(key, "attention_rule") == 0 && strcmp(value, "steam-log") == 0)
+                out->steam = true;
+            else if (strcmp(key, "client_listening") == 0)
+                listening = atoi(value) ? 1 : 0;
+            else if (strcmp(key, "client_absent") == 0)
+                out->client_absent = atoi(value) ? true : false;
+            else if (strcmp(key, "ever") == 0)
+                ever = atoi(value) ? 1 : 0;
+            else if (strcmp(key, "run") == 0)
+                run = strtoull(value, NULL, 10);
+        }
+        line = strtok_r(NULL, "\n", &save);
+    }
+    free(buf);
+    if (!source[0] || !id[0] ||
+        (strcmp(state, "opening") != 0 && strcmp(state, "running") != 0 &&
+         strcmp(state, "closing") != 0))
+        return;
+    out->valid = true;
+    out->run = run;
+    out->listening = listening >= 0 ? (listening != 0) : (ever != 0);
 }
 
 static bool active_same(pid_t init_pid, unsigned long long init_start) {
@@ -2667,18 +2793,22 @@ enum client_marker_state {
 };
 
 static bool read_client_marker(pid_t init_pid, unsigned long long init_start,
+                               unsigned long long want_run,
                                long long *deadline_out, int *state_out,
-                               long long *sent_out) {
+                               long long *sent_out, unsigned long long *run_out) {
     char buf[256];
     if (!read_file(CLIENT_MARKER_FILE, buf, sizeof buf)) return false;
     long init = 0;
     unsigned long long istart = 0;
     long long deadline = 0, sent_ms = 0;
+    unsigned long long run = 0;
     char state[16] = {0};
-    int got = sscanf(buf, "%ld %llu %lld %15s %lld", &init, &istart,
-                     &deadline, state, &sent_ms);
+    int got = sscanf(buf, "%ld %llu %lld %15s %lld %llu", &init, &istart,
+                     &deadline, state, &sent_ms, &run);
     if (got < 4) return false;
     if (init != (long)init_pid || istart != init_start) return false;
+    /* A marker from another opening is never joined. */
+    if (run != 0 && want_run != 0 && run != want_run) return false;
     int st = 0;
     if (strcmp(state, "pending") == 0) st = CM_PENDING;
     else if (strcmp(state, "sent") == 0) st = CM_SENT;
@@ -2687,17 +2817,18 @@ static bool read_client_marker(pid_t init_pid, unsigned long long init_start,
     if (deadline_out) *deadline_out = deadline;
     if (state_out) *state_out = st;
     if (sent_out) *sent_out = sent_ms;
+    if (run_out) *run_out = run != 0 ? run : want_run;
     return true;
 }
 
 static bool write_client_marker(pid_t init_pid, unsigned long long init_start,
                                 long long deadline, int state,
-                                long long sent_ms) {
+                                long long sent_ms, unsigned long long run) {
     const char *name = state == CM_RESENT ? "resent"
                      : state == CM_SENT ? "sent" : "pending";
     char text[192];
-    snprintf(text, sizeof text, "%d %llu %lld %s %lld\n", (int)init_pid,
-             init_start, deadline, name, sent_ms);
+    snprintf(text, sizeof text, "%d %llu %lld %s %lld %llu\n", (int)init_pid,
+             init_start, deadline, name, sent_ms, run);
     return write_atomic(CLIENT_MARKER_FILE, text);
 }
 
@@ -2865,6 +2996,15 @@ static long long client_resend_delay_ms(int timeout_ms) {
     return delay;
 }
 
+static long long client_retry_interval_ms(int timeout_ms, bool listening) {
+    long long delay = client_resend_delay_ms(timeout_ms);
+    /* While the client has not shown a sign of listening, a request may still
+     * be dropped by its start-up; keep repeating at a bounded short interval
+     * so a cancel in the first second closes in a few seconds, not 60. */
+    if (!listening && delay > CLIENT_START_RETRY_MS) delay = CLIENT_START_RETRY_MS;
+    return delay;
+}
+
 static int client_stop_run(int explicit_timeout_ms, bool forced) {
     int timeout_ms = explicit_timeout_ms > 0 ? explicit_timeout_ms
                                              : client_default_timeout_ms();
@@ -2913,11 +3053,19 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
     }
     struct cstop_ctx ctx;
     memset(&ctx, 0, sizeof ctx);
+    struct client_state cstate;
+    read_client_state(&cstate);
+    unsigned long long run = cstate.valid ? cstate.run : 0;
+    bool listening = cstate.valid ? cstate.listening : false;
+    bool expect_client = cstate.valid && cstate.steam;
     long long marker_deadline = 0;
     int marker_state = 0;
     long long sent_ms = 0;
-    bool have_marker = read_client_marker(init_pid, init_start, &marker_deadline,
-                                          &marker_state, &sent_ms);
+    unsigned long long marker_run = 0;
+    bool have_marker = read_client_marker(init_pid, init_start, run,
+                                          &marker_deadline, &marker_state,
+                                          &sent_ms, &marker_run);
+    if (run == 0 && marker_run != 0) run = marker_run;
     long long close_deadline = now_ms() + timeout_ms;
     if (have_marker && marker_deadline > 0 &&
         marker_deadline < close_deadline)
@@ -2925,7 +3073,9 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
     int rc = 0;
     pid_t sd_pid = -1;
     int nclient = cscan_client(&ctx);
-    if (nclient == 0) {
+    bool saw_client = nclient > 0;
+    bool marker_sent = have_marker && marker_state >= CM_SENT;
+    if (nclient == 0 && !expect_client && !marker_sent) {
         fprintf(stderr, "[oc-client-stop] no client processes running\n");
         fflush(stderr);
         stop_marker_cleanup();
@@ -2947,69 +3097,25 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
             }
             msleep(50);
         }
-    }
-    bool marker_sent = have_marker && marker_state >= CM_SENT;
-    if (!marker_sent) {
-        write_client_marker(init_pid, init_start, close_deadline, CM_PENDING, 0);
-        /* Do not ask Steam to shut down while it is replacing its own files;
-         * wait for the update to finish inside the same close bound. */
-        bool logged_update = false;
-        while (active_same(init_pid, init_start) &&
-               game_state_client_updating()) {
-            if (now_ms() >= close_deadline) break;
-            if (!logged_update) {
-                fprintf(stderr, "[oc-client-stop] client update in progress; waiting before shutdown\n");
-                fflush(stderr);
-                logged_update = true;
-            }
-            msleep(100);
-        }
-        if (!active_same(init_pid, init_start)) {
-            rc = 0;
-            goto done;
-        }
         nclient = cscan_client(&ctx);
-        if (nclient == 0) {
-            fprintf(stderr, "[oc-client-stop] no client processes running\n");
-            fflush(stderr);
-            rc = 0;
-            goto done;
-        }
-        if (now_ms() < close_deadline && !game_state_client_updating()) {
-            long long bound = close_deadline - now_ms();
-            if (bound < 0) bound = 0;
-            fprintf(stderr, "[oc-client-stop] requesting steam -shutdown (bound %lldms)\n",
-                    bound);
-            fflush(stderr);
-            sd_pid = spawn_shutdown_request(profile_name);
-            if (sd_pid > 0) {
-                sent_ms = now_ms();
-                marker_state = CM_SENT;
-                write_client_marker(init_pid, init_start, close_deadline,
-                                    marker_state, sent_ms);
-                marker_sent = true;
-                have_marker = true;
-            } else {
-                fprintf(stderr, "[oc-client-stop] could not start steam -shutdown\n");
-                fflush(stderr);
-            }
-        } else if (game_state_client_updating()) {
-            fprintf(stderr, "[oc-client-stop] client update still in progress at bound; not requesting shutdown\n");
-            fflush(stderr);
-        }
-    } else {
+        if (nclient > 0) saw_client = true;
+    }
+    long long gone_since = 0;
+    bool saw_absent = false;
+    bool awaiting_close_sign = marker_sent && listening;
+    bool closing_seen = marker_sent && nclient > 0 && !ctx_has_main(&ctx) &&
+                        (listening || awaiting_close_sign);
+    long long next_request_at = 0;
+    if (marker_sent) {
         fprintf(stderr, "[oc-client-stop] joining client close already requested\n");
         fflush(stderr);
-    }
-    struct ctrack original[MAX_TRACKED];
-    int noriginal = ctx.ntr < MAX_TRACKED ? ctx.ntr : MAX_TRACKED;
-    memcpy(original, ctx.tr, (size_t)noriginal * sizeof *original);
-    long long resend_at = 0;
-    if (marker_state == CM_SENT) {
         long long base = sent_ms > 0 ? sent_ms : now_ms();
-        resend_at = base + client_resend_delay_ms(timeout_ms);
-        if (resend_at < now_ms()) resend_at = now_ms();
+        next_request_at = base + client_retry_interval_ms(timeout_ms, listening);
+        if (next_request_at < now_ms()) next_request_at = now_ms();
+    } else {
+        write_client_marker(init_pid, init_start, close_deadline, CM_PENDING, 0, run);
     }
+    bool logged_update = false;
     bool escalated_term = false;
     bool escalated_kill = false;
     long long term_deadline = 0;
@@ -3028,65 +3134,130 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
         }
         nclient = cscan_client(&ctx);
         long long now = now_ms();
-        if (nclient == 0) {
-            if (escalated_kill) rc = 4;
-            else if (escalated_term) rc = 3;
-            else rc = 0;
-            break;
+        struct client_state cur_state;
+        read_client_state(&cur_state);
+        if (cur_state.valid) {
+            /* Retries belong to this opening only; a later opening's state
+             * stops them instead of sending it a shutdown request. */
+            if (run != 0 && cur_state.run != 0 && cur_state.run != run) {
+                fprintf(stderr, "[oc-client-stop] close belongs to an earlier opening; stopping\n");
+                fflush(stderr);
+                rc = 1;
+                break;
+            }
+            if (run == 0 && cur_state.run != 0) run = cur_state.run;
+            listening = cur_state.listening;
         }
-        if (marker_state == CM_SENT && !escalated_term && sd_pid <= 0 &&
-            resend_at > 0 && now >= resend_at && now < close_deadline) {
-            bool all_original_alive = noriginal > 0;
-            for (int i = 0; i < noriginal; i++) {
-                if (!ctrack_alive(&original[i])) {
-                    all_original_alive = false;
-                    break;
+        if (nclient == 0) {
+            if (!saw_absent) {
+                saw_absent = true;
+                gone_since = now;
+            }
+            /* An update restart gap is not the end of the client either. */
+            if (game_state_client_updating() && now < close_deadline)
+                gone_since = now;
+            long long confirm_ms = ((awaiting_close_sign && !escalated_term) ||
+                                    (cur_state.valid && cur_state.client_absent))
+                                       ? CLIENT_CLOSE_CONFIRM_MS
+                                       : source_gone_grace_ms();
+            if (now - gone_since >= confirm_ms) {
+                if (escalated_kill) rc = 4;
+                else if (escalated_term) rc = 3;
+                else rc = 0;
+                break;
+            }
+        } else {
+            saw_client = true;
+            gone_since = 0;
+            if (saw_absent) {
+                /* A new client after an absence is a restart, not a heard
+                 * close: wait for it to listen and keep asking it. */
+                saw_absent = false;
+                awaiting_close_sign = false;
+            }
+            bool has_main = ctx_has_main(&ctx);
+            if (marker_sent && !has_main && (listening || awaiting_close_sign))
+                closing_seen = true;
+            else if (has_main)
+                closing_seen = false;
+            bool updating = game_state_client_updating();
+            if (updating) {
+                if (!logged_update) {
+                    fprintf(stderr, "[oc-client-stop] client update in progress; waiting before shutdown\n");
+                    fflush(stderr);
+                    logged_update = true;
+                }
+                if (now >= close_deadline) {
+                    fprintf(stderr, "[oc-client-stop] client update still in progress at bound; not requesting shutdown\n");
+                    fflush(stderr);
+                }
+            } else {
+                logged_update = false;
+                bool due = !marker_sent || (sd_pid <= 0 && now >= next_request_at);
+                if (due && now < close_deadline && !closing_seen) {
+                    bool retry = marker_sent;
+                    if (retry) {
+                        long long base = sent_ms > 0 ? sent_ms : now;
+                        fprintf(stderr, "[oc-client-stop] no sign of closing after %lldms; requesting steam -shutdown once more\n",
+                                now - base);
+                    } else {
+                        long long bound = close_deadline - now;
+                        if (bound < 0) bound = 0;
+                        fprintf(stderr, "[oc-client-stop] requesting steam -shutdown (bound %lldms)\n",
+                                bound);
+                    }
+                    fflush(stderr);
+                    sd_pid = spawn_shutdown_request(profile_name);
+                    if (sd_pid > 0) {
+                        sent_ms = now;
+                        marker_state = retry ? CM_RESENT : CM_SENT;
+                        write_client_marker(init_pid, init_start, close_deadline,
+                                            marker_state, sent_ms, run);
+                        marker_sent = true;
+                        have_marker = true;
+                        awaiting_close_sign = listening;
+                        next_request_at = now +
+                            client_retry_interval_ms(timeout_ms, listening);
+                    } else {
+                        fprintf(stderr, "[oc-client-stop] could not start steam -shutdown\n");
+                        fflush(stderr);
+                        next_request_at = now + 200;
+                    }
                 }
             }
-            if (all_original_alive) {
-                long long base = sent_ms > 0 ? sent_ms : now;
-                fprintf(stderr, "[oc-client-stop] no sign of closing after %lldms; requesting steam -shutdown once more\n",
-                        now - base);
+            if (!escalated_term && now >= close_deadline) {
+                fprintf(stderr, "[oc-client-stop] client still running after %dms; sending SIGTERM\n",
+                        timeout_ms);
                 fflush(stderr);
-                sd_pid = spawn_shutdown_request(profile_name);
-                marker_state = CM_RESENT;
-                write_client_marker(init_pid, init_start, close_deadline,
-                                    marker_state, sent_ms);
+                for (int i = 0; i < ctx.ntr; i++) {
+                    if (!ctrack_alive(&ctx.tr[i])) continue;
+                    kill(ctx.tr[i].pid, SIGTERM);
+                    ctx.tr[i].termed = 1;
+                }
+                escalated_term = true;
+                term_deadline = now + CLIENT_TERM_GRACE_MS;
+            } else if (escalated_term && !escalated_kill && now >= term_deadline) {
+                fprintf(stderr, "[oc-client-stop] client still running after SIGTERM; sending SIGKILL\n");
+                fflush(stderr);
+                for (int i = 0; i < ctx.ntr; i++) {
+                    if (!ctrack_alive(&ctx.tr[i])) continue;
+                    kill(ctx.tr[i].pid, SIGKILL);
+                }
+                escalated_kill = true;
+                kill_deadline = now + CLIENT_KILL_WAIT_MS;
+            } else if (escalated_term && !escalated_kill) {
+                for (int i = 0; i < ctx.ntr; i++) {
+                    if (ctx.tr[i].termed || !ctrack_alive(&ctx.tr[i])) continue;
+                    kill(ctx.tr[i].pid, SIGTERM);
+                    ctx.tr[i].termed = 1;
+                }
+            } else if (escalated_kill && now >= kill_deadline) {
+                fprintf(stderr, "[oc-client-stop] client processes survived SIGKILL (%d)\n",
+                        ctx.ntr);
+                fflush(stderr);
+                rc = 1;
+                break;
             }
-            resend_at = 0;
-        }
-        if (!escalated_term && now >= close_deadline) {
-            fprintf(stderr, "[oc-client-stop] client still running after %dms; sending SIGTERM\n",
-                    timeout_ms);
-            fflush(stderr);
-            for (int i = 0; i < ctx.ntr; i++) {
-                if (!ctrack_alive(&ctx.tr[i])) continue;
-                kill(ctx.tr[i].pid, SIGTERM);
-                ctx.tr[i].termed = 1;
-            }
-            escalated_term = true;
-            term_deadline = now + CLIENT_TERM_GRACE_MS;
-        } else if (escalated_term && !escalated_kill && now >= term_deadline) {
-            fprintf(stderr, "[oc-client-stop] client still running after SIGTERM; sending SIGKILL\n");
-            fflush(stderr);
-            for (int i = 0; i < ctx.ntr; i++) {
-                if (!ctrack_alive(&ctx.tr[i])) continue;
-                kill(ctx.tr[i].pid, SIGKILL);
-            }
-            escalated_kill = true;
-            kill_deadline = now + CLIENT_KILL_WAIT_MS;
-        } else if (escalated_term && !escalated_kill) {
-            for (int i = 0; i < ctx.ntr; i++) {
-                if (ctx.tr[i].termed || !ctrack_alive(&ctx.tr[i])) continue;
-                kill(ctx.tr[i].pid, SIGTERM);
-                ctx.tr[i].termed = 1;
-            }
-        } else if (escalated_kill && now >= kill_deadline) {
-            fprintf(stderr, "[oc-client-stop] client processes survived SIGKILL (%d)\n",
-                    ctx.ntr);
-            fflush(stderr);
-            rc = 1;
-            break;
         }
         msleep(100);
     }
@@ -3094,7 +3265,9 @@ done:
     shutdown_child_cleanup(&sd_pid);
     if (rc == 0 || rc == 3 || rc == 4) {
         stop_marker_cleanup();
-        if (rc == 0)
+        if (rc == 0 && !saw_client && !marker_sent)
+            fprintf(stderr, "[oc-client-stop] no client processes running\n");
+        else if (rc == 0)
             fprintf(stderr, "[oc-client-stop] client closed gracefully\n");
         else if (rc == 3)
             fprintf(stderr, "[oc-client-stop] client closed after SIGTERM\n");
@@ -3212,6 +3385,11 @@ static void reset_game(void) {
     g_progress = -1;
     g_opening_cancelled = 0;
     g_client_updating = 0;
+    g_client_listening = 0;
+    g_client_absent = 0;
+    g_update_restart = 0;
+    g_run = 0;
+    g_source_gone_since = 0;
     g_end_reason[0] = '\0';
     g_end_message[0] = '\0';
     g_ack_outcome[0] = '\0';
@@ -3274,6 +3452,8 @@ static void enter_closing_client(const char *reason, const char *message,
 
 static void opening_failed(const char *reason, const char *message) {
     if (!g_have_game || g_state != GS_OPENING) return;
+    if (message && strcmp(message, "the source ended before the game started") == 0)
+        g_client_absent = 1;
     if (source_has_client()) {
         enter_closing_client(reason, message, "closed");
     } else {
@@ -3319,6 +3499,8 @@ static void load_state_file(void) {
     int progress = -1, cancelled_opening = 0;
     int attention = 0, state_num = 0, have = 0, client_updating = 0;
     int ever = 0, seen_alive = 0, launch_seen = 0, close_timeout = 10;
+    int listening = -1, client_absent = 0;
+    unsigned long long run = 0;
     long long close_deadline = 0;
     unsigned long launch_sid = 0;
     char *save = NULL;
@@ -3381,6 +3563,12 @@ static void load_state_file(void) {
             close_deadline = strtoll(value, NULL, 10);
         } else if (strcmp(key, "launch_sid") == 0) {
             launch_sid = strtoul(value, NULL, 10);
+        } else if (strcmp(key, "run") == 0) {
+            run = strtoull(value, NULL, 10);
+        } else if (strcmp(key, "client_listening") == 0) {
+            listening = atoi(value) ? 1 : 0;
+        } else if (strcmp(key, "client_absent") == 0) {
+            client_absent = atoi(value) ? 1 : 0;
         } else if (strcmp(key, "stage") == 0) {
             if (stage_parse(value) != ST_NONE) snprintf(stage_text, sizeof stage_text, "%s", value);
         } else if (strcmp(key, "progress") == 0) {
@@ -3432,6 +3620,10 @@ static void load_state_file(void) {
     if (attention_rule[0]) strcpy(g_attention_rule, attention_rule);
     g_attention = (attention && g_state == GS_OPENING) ? 1 : 0;
     g_ever_running = ever;
+    g_run = run;
+    g_client_listening = listening >= 0 ? (listening != 0) : (ever != 0);
+    g_client_absent = client_absent ? true : false;
+    g_source_gone_since = 0;
     g_source_seen = seen_alive ? 1 : 0;
     g_launch_seen = launch_seen ? 1 : 0;
     g_launch_sid = launch_sid;
@@ -3595,9 +3787,17 @@ static void begin_game(const char *source, const char *id, const char *rule,
     g_stage = source_has_client() ? ST_STARTING_CLIENT : ST_LAUNCHING;
     g_progress = -1;
     g_ever_running = 0;
+    g_client_listening = 0;
+    g_client_absent = 0;
+    g_update_restart = 0;
+    g_run_seq++;
+    g_run = ((unsigned long long)now_ms() << 8) ^
+            ((unsigned long long)g_run_seq << 1) ^ (unsigned long long)getpid();
+    if (g_run == 0) g_run = 1;
     g_source_seen = 0;
     g_launch_seen = 0;
     g_launch_gone_since = 0;
+    g_source_gone_since = 0;
     g_close_timeout = timeout;
     g_close_deadline = 0;
     g_nacks = 0;
@@ -3828,6 +4028,8 @@ static void scan_once(void) {
                 g_stage = ST_NONE;
                 g_progress = -1;
                 g_ever_running = 1;
+                g_client_listening = 1;
+                g_source_gone_since = 0;
                 g_launch_gone_since = 0;
                 att_stop();
                 g_attention = 0;
@@ -3855,11 +4057,23 @@ static void scan_once(void) {
                 } else {
                     g_launch_gone_since = 0;
                 }
-            } else if (!g_spec.tree && g_spec.has_alive && g_source_seen &&
-                       !source_alive) {
-                opening_failed("failed", "the source ended before the game started");
-                if (!g_have_game) goto after_game;
-                dirty = false;
+            } else if (!g_spec.tree && g_spec.has_alive && g_source_seen) {
+                /* The client's own start-up (steam.sh -> wrapper -> re-exec)
+                 * has a gap with no matching process: count it gone only after
+                 * a continuous absence, with no launch helper working and no
+                 * client self-update restart in progress. Any reappearance
+                 * (new pid included) resets the grace. */
+                if (source_alive || helper_present || g_client_updating ||
+                    g_update_restart) {
+                    if (source_alive) g_update_restart = 0;
+                    g_source_gone_since = 0;
+                } else if (g_source_gone_since == 0) {
+                    g_source_gone_since = now;
+                } else if (now - g_source_gone_since >= source_gone_grace_ms()) {
+                    opening_failed("failed", "the source ended before the game started");
+                    if (!g_have_game) goto after_game;
+                    dirty = false;
+                }
             } else if (g_spec.tree) {
                 if (helper_present) {
                     if (!g_launch_seen) {

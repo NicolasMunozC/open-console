@@ -4283,10 +4283,14 @@ t11_cleanup() {
         "$HOME_A"/.oc-test-lost-shutdown "$HOME_A"/.oc-test-only-install-script \
         "$HOME_A"/.oc-test-install-script-delay "$HOME_A"/.oc-test-bootstrap-extra \
         "$HOME_A"/.oc-test-launch-fail-after-start \
+        "$HOME_A"/.oc-test-startup "$HOME_A"/.oc-test-startup-first \
+        "$HOME_A"/.oc-test-startup-ready "$HOME_A"/.oc-test-startup-strand \
+        "$HOME_A"/.oc-test/startup-* \
         "$HOME_A"/.oc-test/updating "$HOME_A"/.oc-test/lost-shutdown-done \
         "$HOME_A"/.oc-test/wait-failed-now "$HOME_A"/.oc-test/action-* \
         "$HOME_A"/.oc-test/current-appid 2>/dev/null || true
-    podman exec -u 0 "$C4" rm -f /run/oc-ctl/test-client-close-timeout-ms 2>/dev/null || true
+    podman exec -u 0 "$C4" rm -f /run/oc-ctl/test-client-close-timeout-ms \
+        /run/oc-ctl/test-source-gone-grace-ms 2>/dev/null || true
 }
 write_game_cmd() { # body
     cat > "$HOME_A/.oc-test-game-cmd"
@@ -4797,6 +4801,163 @@ assert_grep "$(cat "$HOME_A/.local/share/Steam/logs/console_log.txt")" 'GameActi
 t11_cleanup
 run_ok "$C4" oc-profile stop --timeout 5
 pass "T11: leftover client helpers never look alive; the next opening starts from zero"
+
+# T11-start-begin
+# Steam's real cold start has a gap with no matching process (steam.sh ->
+# wrapper -> steam re-exec): opening must tolerate it, dying for good must
+# fail only after the grace, cancel during the gap must close quickly with
+# one close and nothing left, and a late game start stays unseen and closed.
+t11_startup_reset() {
+    t11_cleanup
+    rm -f "$HOME_A"/.oc-test-startup "$HOME_A"/.oc-test-startup-first \
+        "$HOME_A"/.oc-test-startup-ready "$HOME_A"/.oc-test-startup-strand \
+        "$HOME_A"/.oc-test/startup-* 2>/dev/null || true
+    podman exec -u 0 "$C4" rm -f /run/oc-ctl/test-source-gone-grace-ms 2>/dev/null || true
+}
+
+# Opening through the gap (0.8 s and 2 s) succeeds with stages in order and
+# no closing report or shutdown request.
+for gap in 0.8 2; do
+    t11_startup_reset
+    run_ok "$C4" oc-profile stop --timeout 10
+    run_ok "$C4" oc-profile pick a
+    write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+    : > "$HOME_A/.oc-test-game"
+    : > "$HOME_A/fake-steam.log"
+    : > "$GAME_API4_LOG"
+    printf '0.15\n' > "$HOME_A/.oc-test-stage-delay"
+    printf '%s\n' "$gap" > "$HOME_A/.oc-test-startup"
+    run_ok "$C4" oc-profile launch steam 332340
+    assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "T11-start: opening with gap $gap was not queued"
+    wait_game_state "$C4" steam 332340 running 160
+    assert_eq "$(grep -c '^invoke -gamepadui' "$HOME_A/fake-steam.log")" "2" "T11-start: gap $gap did not start the client twice (first pid, new pid)"
+    [ -f "$HOME_A/.oc-test/startup-gap" ] || fail "T11-start: gap $gap did not model the start-up gap"
+    [ -f "$HOME_A/.oc-test/startup-second" ] || fail "T11-start: gap $gap did not model the new pid"
+    wait_for_file "$HOME_A/.oc-test/startup-ready" "T11-start: gap $gap client never became ready"
+    assert_eq "$(grep -c '^invoke -shutdown' "$HOME_A/fake-steam.log" || true)" "0" "T11-start: gap $gap sent a shutdown while opening"
+    python3 - "$GAME_API4_LOG" 332340 <<'PYX' || fail "T11-start: gap $gap stages were not in order or a closing report appeared"
+import json, sys
+api=[]
+for line in open(sys.argv[1]):
+    line=line.strip()
+    if not line: continue
+    d=json.loads(line)
+    if d.get("source")!="steam" or d.get("id")!=sys.argv[2]: continue
+    api.append((d.get("state"), d.get("stage")))
+order=["starting_client","signing_in","launching","installing","syncing"]
+stages=[st for state,st in api if st in order]
+assert "closing" not in [state for state,_ in api], ("closing reported while opening through gap", api)
+assert not any(state=="ended" for state,_ in api), ("ended reported while opening through gap", api)
+first={}
+for i,st in enumerate(stages): first.setdefault(st,i)
+for want in order: assert want in first, ("missing stage "+want, api)
+assert [first[w] for w in order] == sorted(first[w] for w in order), ("stages out of order", api)
+assert any(state=="running" for state,_ in api), ("never running", api)
+PYX
+    game_stage_now "$C4"
+    assert_eq "$G_STAGE" "-" "T11-start: running did not clear the stage"
+    run_ok "$C4" oc-profile close-game --timeout 2
+    assert_grep "$LAST_OUT" '^outcome=closed$' "T11-start: close after opening through gap $gap"
+    assert_eq "$(grep -c '^invoke -shutdown' "$HOME_A/fake-steam.log" || true)" "1" "T11-start: normal close after opening through gap $gap sent one shutdown"
+    wait_game_absent "$C4" 60
+done
+t11_startup_reset
+pass "T11-start: opening through the start-up gap succeeds with stages in order and no closing report"
+
+# A Steam that dies for good while opening fails only after the grace, not on
+# one scan, and still reports the safe failed message.
+t11_startup_reset
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+printf '0.8\n' > "$HOME_A/.oc-test-startup"
+printf '0.7\n' > "$HOME_A/.oc-test-startup-first"
+touch "$HOME_A/.oc-test-startup-strand"
+podman exec -u 0 "$C4" sh -c 'echo 1500 > /run/oc-ctl/test-source-gone-grace-ms'
+run_ok "$C4" oc-profile launch steam 332341
+assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "T11-start: dying opening was not queued"
+wait_for_file "$HOME_A/.oc-test/startup-gap" "T11-start: dying opening never exited its first process"
+wait_game_state "$C4" steam 332341 opening 60
+sleep 0.6
+game_state_of "$C4"
+assert_eq "$GAME_STATE" "opening" "T11-start: source death failed the opening on one scan instead of after the grace"
+wait_game_absent "$C4" 60
+assert_grep "$(cat "$GAME_API4_LOG")" '\{"state":"ended","source":"steam","id":"332341","reason":"failed","message":"the source ended before the game started"\}' "T11-start: a source dying for good during opening did not fail after the grace"
+assert_eq "$(grep -c '^invoke -shutdown' "$HOME_A/fake-steam.log" || true)" "0" "T11-start: dying during opening sent a shutdown without a client"
+t11_startup_reset
+pass "T11-start: Steam dying for good during opening fails after the grace"
+
+# Cancelling an opening in the first second, during the gap and just after it
+# ends closes in <15 s, in one close, with requests repeated until the
+# starting client can hear them, never showing or leaving a late game.
+for iter in 1 2 3 4 5; do
+    case "$iter" in
+        1) mode=early; gap=0.8 ;;
+        2) mode=gap; gap=0.8 ;;
+        3) mode=after; gap=0.8 ;;
+        4) mode=gap; gap=2 ;;
+        5) mode=after; gap=2 ;;
+    esac
+    t11_startup_reset
+    run_ok "$C4" oc-profile stop --timeout 10
+    run_ok "$C4" oc-profile pick a
+    write_game_cmd <<'GCMD'
+#!/bin/bash
+echo started > "$HOME/.oc-test/start-cancel-game"
+exec -a oc-start-cancel-game sleep 300
+GCMD
+    : > "$HOME_A/.oc-test-game"
+    : > "$HOME_A/fake-steam.log"
+    : > "$GAME_API4_LOG"
+    printf '%s\n' "$gap" > "$HOME_A/.oc-test-startup"
+    ( podman exec -u 0 "$C4" oc-profile launch steam 332342 >"$TMP/t11-start-launch.out" 2>"$TMP/t11-start-launch.err"; echo $? >"$TMP/t11-start-launch.rc" ) &
+    lp=$!
+    case "$mode" in
+        early)
+            sleep 0.3
+            ;;
+        gap)
+            wait_for_file "$HOME_A/.oc-test/startup-gap" "T11-start: gap did not open before cancel"
+            sleep 0.1
+            ;;
+        after)
+            wait_for_file "$HOME_A/.oc-test/startup-second" "T11-start: new pid did not start before cancel"
+            sleep 0.05
+            ;;
+    esac
+    t0=$(date +%s)
+    run_ok "$C4" oc-profile close-game --timeout 2
+    t1=$(date +%s)
+    assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "T11-start: cancel $iter did not report cancel_requested"
+    [ $((t1 - t0)) -lt 15 ] || fail "T11-start: cancel $iter took ${t0}-${t1}s (expected < 15s)"
+    wait "$lp" 2>/dev/null || true
+    assert_eq "$(cat "$TMP/t11-start-launch.rc")" "0" "T11-start: launch $iter failed: $(cat "$TMP/t11-start-launch.err")"
+    wait_game_absent "$C4" 60
+    assert_not_grep "$(cat "$GAME_API4_LOG")" '"state":"running","source":"steam","id":"332342"' "T11-start: cancel $iter showed the late game as running"
+    if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -qE "[s]team -gamepadui|[o]c-start-cancel-game"'; then
+        fail "T11-start: cancel $iter left a client or late game process running"
+    fi
+    if [ "$mode" = "gap" ]; then
+        [ -f "$HOME_A/.oc-test/start-cancel-game" ] \
+            || fail "T11-start: cancel $iter never had a late game start (test invalid)"
+        assert_grep "$(cat "$HOME_A/fake-steam.log")" 'shutdown-before-ready' "T11-start: cancel $iter never asked in the start-up gap"
+        [ "$(grep -c '^invoke -shutdown' "$HOME_A/fake-steam.log" || true)" -ge 2 ] \
+            || fail "T11-start: cancel $iter did not repeat a request the starting client could not hear"
+    fi
+done
+t11_startup_reset
+pass "T11-start: cancelling an opening at 0.3 s, in and after the gap closes quickly (<15 s) with one close and nothing left (5 times)"
+# T11-start-end
+
 
 # T11-10: idle watcher CPU stays low (no busy polling from the log reader).
 run_ok "$C4" oc-profile pick a
