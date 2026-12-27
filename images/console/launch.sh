@@ -21,6 +21,9 @@ WARM_CONFIRM_TIMEOUT=3
 WARM_RESEND_TIMEOUT=4
 WATCH_TIMEOUT=180
 UP_RESEND_GRACE=10
+# The client's own start-up/re-exec has a gap with no matching process; a
+# client counts as gone only after this continuous absence.
+STEAM_GONE_GRACE=5
 SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
 
 die() { printf '[profile-launch] %s\n' "$*" >&2; exit 1; }
@@ -60,6 +63,28 @@ find_steam_process() { # prints "pid starttime" of a live -gamepadui process
         return 0
     done
     return 1
+}
+
+follow_steam_process() { # updates steam_pid/start/pidfile from the live client pid
+    local line
+    if line=$(find_steam_process); then
+        read -r steam_pid steam_start <<< "$line"
+        printf '%s %s\n' "$steam_pid" "$steam_start" > "$PIDFILE" 2>/dev/null || true
+        return 0
+    fi
+    return 1
+}
+
+steam_follow_or_gone() { # 0 if alive or reappeared within the grace, 1 if gone for good
+    local gone_since="" now_s
+    while :; do
+        if alive_identity "$steam_pid" "$steam_start"; then return 0; fi
+        if follow_steam_process; then return 0; fi
+        now_s=$(date +%s)
+        [ -z "$gone_since" ] && gone_since=$now_s
+        if [ $((now_s - gone_since)) -ge "$STEAM_GONE_GRACE" ]; then return 1; fi
+        sleep 0.1
+    done
 }
 
 load_steam_pid() { # sets steam_pid/steam_start, refreshing through an update restart
@@ -229,7 +254,7 @@ wait_confirm() { # seconds appid
 }
 
 run_request_process() { # appid
-    local appid=$1 rc=0 req_pid state deadline
+    local appid=$1 rc=0 req_pid state deadline gone_since="" now_s
     safe_log "$LOGDIR/steam.log"
     setsid steam "steam://rungameid/$appid" >>"$LOGDIR/steam.log" 2>&1 </dev/null &
     req_pid=$!
@@ -241,15 +266,25 @@ run_request_process() { # appid
             break
         fi
         if ! alive_identity "$steam_pid" "$steam_start"; then
-            req_kill TERM "$req_pid"
-            for _ in $(seq 1 20); do
-                state=$(awk '/^State:/{print $2; exit}' "/proc/$req_pid/status" 2>/dev/null || true)
-                [ -z "$state" ] || [ "$state" = Z ] && break
-                sleep 0.05
-            done
-            req_kill KILL "$req_pid"
-            req_reap "$req_pid"
-            die "Steam exited while handling the launch request for $appid"
+            if follow_steam_process; then
+                gone_since=""
+            else
+                now_s=$(date +%s)
+                [ -z "$gone_since" ] && gone_since=$now_s
+                if [ $((now_s - gone_since)) -ge "$STEAM_GONE_GRACE" ]; then
+                    req_kill TERM "$req_pid"
+                    for _ in $(seq 1 20); do
+                        state=$(awk '/^State:/{print $2; exit}' "/proc/$req_pid/status" 2>/dev/null || true)
+                        [ -z "$state" ] || [ "$state" = Z ] && break
+                        sleep 0.05
+                    done
+                    req_kill KILL "$req_pid"
+                    req_reap "$req_pid"
+                    die "Steam exited while handling the launch request for $appid"
+                fi
+            fi
+        else
+            gone_since=""
         fi
         if [ "$(date +%s)" -ge "$deadline" ]; then
             req_kill KILL "$req_pid"
@@ -261,7 +296,7 @@ run_request_process() { # appid
     if [ "$rc" != 0 ]; then
         die "Steam launch request for $appid failed (rc $rc)"
     fi
-    if ! alive_identity "$steam_pid" "$steam_start"; then
+    if ! steam_follow_or_gone; then
         die "Steam exited after the launch request for $appid"
     fi
     return 0
@@ -298,7 +333,7 @@ watch_mode() { # appid pid start logfile offset identity
                 now=$(date +%s)
                 if [ -z "$miss_since" ]; then
                     miss_since=$now
-                elif [ $((now - miss_since)) -ge 2 ]; then
+                elif [ $((now - miss_since)) -ge "$STEAM_GONE_GRACE" ]; then
                     exit 0
                 fi
                 sleep 0.2
@@ -388,7 +423,8 @@ if [ -z "$steam_pid" ]; then
     # command line so the cold bootstrap honors it once Steam is up.
     record_log_state
     setsid steam -gamepadui "steam://rungameid/$game" >>"$LOGDIR/steam.log" 2>&1 </dev/null &
-    steam_pid=$!
+    cold_child=$!
+    steam_pid=$cold_child
     steam_start=""
     for _ in $(seq 1 50); do
         steam_start=$(starttime "$steam_pid")
@@ -398,25 +434,45 @@ if [ -z "$steam_pid" ]; then
     [ -n "$steam_start" ] || die "Steam did not start"
     printf '%s %s\n' "$steam_pid" "$steam_start" > "$PIDFILE" \
         || die "cannot write Steam pidfile"
+    cold_status=""
+    cold_gone_since=""
+    cold_handle_gone() { # 0 queue now (handoff), 1 followed new pid; dies after grace
+        local line now_s st
+        if scan_log "$game"; then return 0; fi
+        if follow_steam_process; then return 1; fi
+        if [ -z "${cold_status:-}" ]; then
+            st=0
+            wait "$cold_child" 2>/dev/null || st=$?
+            cold_status=$st
+        fi
+        # A clean exit is the normal steam.sh/srt wrapper handoff: the client
+        # is still starting and the watcher follows the new pid across the gap.
+        if [ "$cold_status" = 0 ]; then return 0; fi
+        while :; do
+            if scan_log "$game"; then return 0; fi
+            if follow_steam_process; then return 1; fi
+            now_s=$(date +%s)
+            [ -z "${cold_gone_since:-}" ] && cold_gone_since=$now_s
+            if [ $((now_s - cold_gone_since)) -ge "$STEAM_GONE_GRACE" ]; then
+                die "Steam exited before launch could be queued"
+            fi
+            sleep 0.1
+        done
+    }
     for _ in $(seq 1 5); do
         if ! alive_identity "$steam_pid" "$steam_start"; then
-            # If Steam already answered the request (delivered it or logged a
-            # launch failure) before the client closed, the launch was queued;
-            # the watcher owns the outcome from here.
-            if scan_log "$game"; then
+            if cold_handle_gone; then
                 printf 'Steam is starting, launch queued\n'
                 exit 0
             fi
-            die "Steam exited before launch could be queued"
         fi
         sleep 0.1
     done
     if ! alive_identity "$steam_pid" "$steam_start"; then
-        if scan_log "$game"; then
+        if cold_handle_gone; then
             printf 'Steam is starting, launch queued\n'
             exit 0
         fi
-        die "Steam exited before launch could be queued"
     fi
     safe_log "$LOGDIR/steam-watch.log"
     setsid "$SELF" --watch "$game" "$steam_pid" "$steam_start" \
@@ -488,14 +544,14 @@ run_request_process "$game"
 if wait_confirm "$WARM_CONFIRM_TIMEOUT" "$game"; then
     exit 0
 fi
-if ! alive_identity "$steam_pid" "$steam_start"; then
+if ! steam_follow_or_gone; then
     die "Steam exited after the launch request for $game"
 fi
 run_request_process "$game"
 if wait_confirm "$WARM_RESEND_TIMEOUT" "$game"; then
     exit 0
 fi
-if ! alive_identity "$steam_pid" "$steam_start"; then
+if ! steam_follow_or_gone; then
     die "Steam exited after the launch request for $game"
 fi
 die "Steam did not confirm the launch request for $game"
