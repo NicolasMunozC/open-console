@@ -139,14 +139,6 @@ fn install_window_guards(window: &WebviewWindow) -> tauri::Result<()> {
         let gtk_window = window.gtk_window()?;
         set_wayland_app_id(&gtk_window);
         gtk_window.connect_realize(set_wayland_app_id);
-        if let Some(display) = gtk::gdk::Display::default() {
-            let cursor = gtk::gdk::Cursor::for_display(&display, gtk::gdk::CursorType::BlankCursor);
-            if let Some(cursor) = cursor {
-                if let Some(gdk_window) = gtk_window.window() {
-                    gdk_window.set_cursor(Some(&cursor));
-                }
-            }
-        }
         window.with_webview(|platform| {
             use webkit2gtk::{SettingsExt, WebViewExt};
             let webview = platform.inner();
@@ -165,13 +157,6 @@ fn install_window_guards(window: &WebviewWindow) -> tauri::Result<()> {
             webview.connect_context_menu(|_, _, _, _| true);
             if let Some(settings) = WebViewExt::settings(&webview) {
                 settings.set_enable_developer_extras(false);
-            }
-            if let Some(cursor) = gtk::gdk::Display::default().and_then(|display| {
-                gtk::gdk::Cursor::for_display(&display, gtk::gdk::CursorType::BlankCursor)
-            }) {
-                if let Some(gdk_window) = gtk::prelude::WidgetExt::window(&webview) {
-                    gdk_window.set_cursor(Some(&cursor));
-                }
             }
         })?;
     }

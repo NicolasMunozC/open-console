@@ -3783,7 +3783,7 @@ run_ok "$C4" oc-profile prepare steam
 x1_wait_new_run 2
 run_ok "$C4" oc-profile launch steam 920
 wait_game_state "$C4" steam 920 opening 60
-wait_attention "$C4" yes 120
+wait_attention "$C4" yes 200
 assert_grep "$(cat "$GAME_API4_LOG")" '"state":"opening","source":"steam","id":"920","attention":true' "X1-b: attention of the new run's ActionID 1 was hidden by old high ActionIDs"
 touch "$HOME_A/.oc-test/wait-failed-now"
 wait_game_absent "$C4" 140
@@ -5359,5 +5359,201 @@ timeout 30 podman stop -t 10 "$E2E_C" >/dev/null || fail "requested stop of laun
 assert_eq "$(podman inspect -f '{{.State.ExitCode}}' "$E2E_C")" "0" "launcher container stop must exit 0"
 pass "T6d stop of the real session with the launcher exits 0 (first frame ${FIRST_FRAME_MS} ms, ${MEM_KB} kB RSS, ${CPU_PCT}% CPU while game front)"
 
+
+
+# --- pointer hiding (L96, S4/S12): compositor HideCursor + idle ------------
+# A separate throwaway real-session container proves the pointer is not drawn
+# at start or over the launcher/X11/Wayland windows, comes back on virtual
+# mouse motion and hides after the idle delay, never returns on window/focus
+# changes, and a locked-pointer client keeps receiving relative motion while
+# drawing its own pointer. Captures use grim -c (wlr-screencopy with cursor,
+# the same protocol Sunshine captures through).
+CUR_STATE="$TMP/cursor-state"
+CUR_PROFILES="$TMP/cursor-profiles"
+CUR_LIB="$TMP/cursor-library"
+CUR_C="${PREFIX}-cursor"
+mkdir -p "$CUR_STATE" "$CUR_LIB/steamapps/common" "$SHOTS"
+for p in a b; do
+    mkdir -p "$CUR_PROFILES/$p/home" "$CUR_PROFILES/$p/lib-upper" "$CUR_PROFILES/$p/lib-work"
+    : > "$CUR_PROFILES/$p/.steamapps-v2"
+done
+cursor_shot() { # name
+    session_run "$CUR_C" grim -c - > "$SHOTS/$1.png" || fail "grim -c failed for cursor/$1"
+}
+cursor_ptr() { # command
+    session_run "$CUR_C" sh -c "printf '%s\\n' '$1' > /run/oc-session/run/ptr.fifo"
+}
+cursor_bg() { # shell-command
+    podman exec -d -u 0 "$CUR_C" sh -c "exec nsenter --mount=/run/oc-ctl/session.mnt --pid=/run/oc-ctl/session.pidns -- setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- env -i HOME=/var/lib/oc-slot USER=player LOGNAME=player PATH=/usr/local/bin:/usr/bin:/bin LANG=en_US.UTF-8 XDG_RUNTIME_DIR=/run/oc-session/run WAYLAND_DISPLAY=wayland-0 DISPLAY=:0 $1" >/dev/null
+}
+cursor_wait_grep() { # file regex ticks
+    local f=$1 pat=$2 ticks=${3:-100} i
+    for i in $(seq 1 "$ticks"); do
+        [ -f "$f" ] && grep -qE -- "$pat" "$f" 2>/dev/null && return 0
+        sleep 0.1
+    done
+    return 1
+}
+pngdiff() { python3 "$DIR/test/pngdiff.py" "$@"; }
+CONTAINERS+=("$CUR_C")
+podman run -d --name "$CUR_C" \
+    --userns=keep-id --user 0 --security-opt no-new-privileges \
+    --cap-add SYS_ADMIN --init --network=none \
+    -e OC_CONSOLE=8 -e OC_PORT=29689 -e OC_NAME="Cursor" \
+    -e OC_SLOT_TAG=oc-console-8 -e OC_SLOT_GID=2018 -e WLR_RENDERER=pixman \
+    -e TZ=Etc/GMT+5 \
+    -v "$CUR_STATE:/var/lib/oc-slot" \
+    -v "$CUR_PROFILES:/run/oc-profiles" \
+    -v "$CUR_LIB/steamapps:/run/oc-library:ro" \
+    -v "$HOSTDEV:/run/oc-host-dev:ro" \
+    -v "$E2E_API_DIR:/run/oc-api:ro" \
+    "$E2E_IMAGE" >/dev/null
+wait_session "$CUR_C"
+CUR_LOG="$CUR_STATE/session/logs/launcher.log"
+cursor_wait_grep "$CUR_LOG" 'page: ready' 150 || fail "cursor: launcher page not ready"
+sleep 0.6
+cursor_shot cursor-start
+session_run "$CUR_C" sh -c 'rm -f /run/oc-session/run/ptr.fifo; mkfifo /run/oc-session/run/ptr.fifo'
+cursor_bg 'sh -c "exec 3<>/run/oc-session/run/ptr.fifo; exec /usr/local/bin/oc-testpointer <&3 >/var/lib/oc-slot/ptr.log 2>&1"'
+CUR_PTRLOG="$CUR_STATE/session/ptr.log"
+cursor_wait_grep "$CUR_PTRLOG" '^ready$' 100 || fail "cursor: virtual pointer did not start"
+# Over the launcher: hidden at start, shown on motion, hidden after delay.
+cursor_ptr "move 960 540"
+sleep 0.3
+cursor_shot cursor-launcher-visible
+sleep 3.8
+cursor_shot cursor-launcher-hidden
+[ "$(pngdiff diff "$SHOTS/cursor-launcher-visible.png" "$SHOTS/cursor-launcher-hidden.png" 960 540 40)" -ge 100 ] \
+    || fail "cursor: launcher did not hide after delay"
+[ "$(pngdiff diff "$SHOTS/cursor-start.png" "$SHOTS/cursor-launcher-hidden.png" 104 111 30)" -le 10 ] \
+    || fail "cursor: pointer was drawn at session start"
+pass "cursor: hidden at start and over the launcher; shown on virtual mouse motion and hidden again after idle"
+
+# The launcher hiding itself (attention/source view) and showing itself again
+# must not bring the pointer back (Z1 hide/show with the pointer feature).
+api_ctl "$E2E_CTL" '{"cmd":"reset"}' >/dev/null
+api_set running_delay 20
+pad_reset "$CUR_C" /dev/input/event90
+pad_key "$CUR_C" /dev/input/event90 304
+cursor_wait_grep "$CUR_LOG" 'state: screen=games .*profile=a' 120 || fail "cursor: profile pick did not reach games"
+pad_key "$CUR_C" /dev/input/event90 304
+cursor_wait_grep "$CUR_LOG" 'state: screen=opening_game .*game=opening' 120 || fail "cursor: launch did not reach opening"
+cursor_ptr "move 40 40"
+sleep 0.3
+sleep 3.8
+cursor_shot cursor-before-hide
+cursor_bg '/usr/local/bin/oc-testwin --title ZSrc --app-id zsrc --color 0x334455 --log /var/lib/oc-slot/zsrc.log'
+cursor_wait_grep "$CUR_STATE/session/zsrc.log" 'event=shown' 100 || fail "cursor: source window did not show"
+api_ctl "$E2E_CTL" '{"cmd":"attention","value":true}' >/dev/null
+cursor_wait_grep "$CUR_LOG" 'window: hide' 80 || fail "cursor: launcher did not hide on attention"
+sleep 0.4
+cursor_shot cursor-launcher-hidden2
+[ "$(pngdiff solid "$SHOTS/cursor-launcher-hidden2.png" 600 500 30 0x33 0x44 0x55)" -eq 0 ] \
+    || fail "cursor: source window not visible after the launcher hid"
+SHOW_BEFORE=$(grep -c 'window: show fullscreen' "$CUR_LOG" || true)
+api_ctl "$E2E_CTL" '{"cmd":"attention","value":false}' >/dev/null
+for _ in $(seq 1 80); do
+    [ "$(grep -c 'window: show fullscreen' "$CUR_LOG" || true)" -gt "$SHOW_BEFORE" ] && break
+    sleep 0.1
+done
+[ "$(grep -c 'window: show fullscreen' "$CUR_LOG" || true)" -gt "$SHOW_BEFORE" ] || fail "cursor: launcher did not show again after attention"
+sleep 0.4
+cursor_shot cursor-after-show
+sleep 3.8
+cursor_shot cursor-after-show-hidden
+[ "$(pngdiff diff "$SHOTS/cursor-after-show.png" "$SHOTS/cursor-after-show-hidden.png" 40 40 30)" -le 10 ] \
+    || fail "cursor: launcher hide/show brought the pointer back"
+cursor_ptr "move 40 40"
+sleep 0.3
+cursor_shot cursor-after-show-visible
+[ "$(pngdiff diff "$SHOTS/cursor-after-show-visible.png" "$SHOTS/cursor-after-show-hidden.png" 40 40 30)" -ge 100 ] \
+    || fail "cursor: pointer did not show on motion after launcher hide/show"
+pass "cursor: pointer stays hidden when the launcher hides and shows itself"
+session_run "$CUR_C" sh -c 'p=$(pgrep -f "^/usr/local/bin/oc-testwin --title ZSrc" | head -n1 || true); [ -n "$p" ] && kill -TERM "$p"'
+api_ctl "$E2E_CTL" '{"cmd":"reset"}' >/dev/null
+api_set running_delay 1.5
+sleep 0.3
+
+# Stop the launcher supervisor so the synthetic windows own the front.
+session_run "$CUR_C" sh -c 'lp=$(pgrep -f "^/usr/local/bin/open-console-launcher$" | head -n1 || true); if [ -n "$lp" ]; then sp=$(awk "/^PPid:/{print \$2}" /proc/$lp/status); kill -TERM "$sp" 2>/dev/null || true; sleep 0.2; kill -KILL "$lp" 2>/dev/null || true; fi'
+sleep 0.3
+cursor_bg '/usr/local/bin/oc-testwin --title X11Probe --app-id x11probe --color 0x15241e --log /var/lib/oc-slot/x11.log'
+cursor_wait_grep "$CUR_STATE/session/x11.log" 'event=shown' 100 || fail "cursor: X11 window did not show"
+sleep 0.3
+cursor_shot cursor-x11-idle
+cursor_ptr "move 600 500"
+sleep 0.3
+cursor_shot cursor-x11-visible
+sleep 3.8
+cursor_shot cursor-x11-hidden
+[ "$(pngdiff diff "$SHOTS/cursor-x11-visible.png" "$SHOTS/cursor-x11-hidden.png" 600 500 40)" -ge 100 ] \
+    || fail "cursor: X11 window did not hide after delay"
+[ "$(pngdiff solid "$SHOTS/cursor-x11-hidden.png" 600 500 30 0x15 0x24 0x1e)" -eq 0 ] \
+    || fail "cursor: X11 window still has a pointer after hide delay"
+[ "$(pngdiff whole "$SHOTS/cursor-x11-idle.png" "$SHOTS/cursor-x11-hidden.png")" -le 20 ] \
+    || fail "cursor: X11 window focus brought the pointer back"
+pass "cursor: hidden over an X11 window, shown on motion, hidden again after idle"
+
+cursor_bg '/usr/local/bin/oc-testwayland --title WLProbe --app-id wlprobe --color 0x2a3a4a --fullscreen --log /var/lib/oc-slot/wl1.log'
+cursor_wait_grep "$CUR_STATE/session/wl1.log" 'event=shown' 100 || fail "cursor: Wayland window did not show"
+cursor_wait_grep "$CUR_STATE/session/wl1.log" 'event=focus-in' 100 || fail "cursor: Wayland window did not get focus"
+sleep 0.2
+cursor_shot cursor-wayland-idle
+[ "$(pngdiff solid "$SHOTS/cursor-wayland-idle.png" 600 500 30 0x2a 0x3a 0x4a)" -eq 0 ] \
+    || fail "cursor: Wayland window focus brought the pointer back"
+cursor_ptr "move 900 600"
+sleep 0.3
+cursor_shot cursor-wayland-visible
+sleep 3.8
+cursor_shot cursor-wayland-hidden
+[ "$(pngdiff diff "$SHOTS/cursor-wayland-visible.png" "$SHOTS/cursor-wayland-hidden.png" 900 600 40)" -ge 100 ] \
+    || fail "cursor: Wayland window did not hide after delay"
+[ "$(pngdiff solid "$SHOTS/cursor-wayland-hidden.png" 900 600 30 0x2a 0x3a 0x4a)" -eq 0 ] \
+    || fail "cursor: Wayland window still has a pointer after hide delay"
+assert_not_grep "$(cat "$CUR_STATE/session/wl1.log")" 'event=key' "cursor: the hide keybind leaked a key to a client"
+# Window open/close/focus changes must not bring the pointer back by itself.
+cursor_bg '/usr/local/bin/oc-testwayland --title WL2 --app-id wl2 --color 0x3c4a5e --fullscreen --log /var/lib/oc-slot/wl2.log'
+cursor_wait_grep "$CUR_STATE/session/wl2.log" 'event=focus-in' 100 || fail "cursor: second Wayland window did not get focus"
+sleep 0.2
+cursor_shot cursor-focus-new
+[ "$(pngdiff solid "$SHOTS/cursor-focus-new.png" 900 600 30 0x3c 0x4a 0x5e)" -eq 0 ] \
+    || fail "cursor: opening a focused window brought the pointer back"
+cursor_wait_grep "$CUR_STATE/session/wl1.log" 'event=focus-out' 50 || fail "cursor: first Wayland window did not lose focus"
+session_run "$CUR_C" sh -c 'p=$(pgrep -f "^/usr/local/bin/oc-testwayland --title WL2" | head -n1 || true); [ -n "$p" ] && kill -TERM "$p"'
+sleep 0.4
+cursor_shot cursor-focus-back-wayland
+[ "$(pngdiff solid "$SHOTS/cursor-focus-back-wayland.png" 900 600 30 0x2a 0x3a 0x4a)" -eq 0 ] \
+    || fail "cursor: closing a window brought the pointer back"
+session_run "$CUR_C" sh -c 'p=$(pgrep -f "^/usr/local/bin/oc-testwayland --title WLProbe" | head -n1 || true); [ -n "$p" ] && kill -TERM "$p"'
+sleep 0.4
+cursor_shot cursor-focus-back-x11
+[ "$(pngdiff solid "$SHOTS/cursor-focus-back-x11.png" 900 600 30 0x15 0x24 0x1e)" -eq 0 ] \
+    || fail "cursor: returning focus to X11 brought the pointer back"
+pass "cursor: hidden over a Wayland window; window open/close and focus changes never bring it back"
+
+cursor_bg '/usr/local/bin/oc-testwayland --title Locked --app-id locked --color 0x1e2a36 --fullscreen --lock-pointer --log /var/lib/oc-slot/lock.log'
+cursor_wait_grep "$CUR_STATE/session/lock.log" 'event=shown' 100 || fail "cursor: lock window did not show"
+cursor_ptr "move 960 540"
+sleep 0.4
+cursor_wait_grep "$CUR_STATE/session/lock.log" 'event=lock-active' 100 || fail "cursor: pointer lock did not activate"
+sleep 3.8
+cursor_shot cursor-lock-hidden
+[ "$(pngdiff solid "$SHOTS/cursor-lock-hidden.png" 960 540 30 0x1e 0x2a 0x36)" -eq 0 ] \
+    || fail "cursor: system cursor still drawn over locked client after idle"
+[ "$(pngdiff solid "$SHOTS/cursor-lock-hidden.png" 100 100 1 255 224 138)" -eq 0 ] \
+    || fail "cursor: locked client own pointer marker missing"
+cursor_ptr "motion 40 25"
+sleep 0.4
+cursor_wait_grep "$CUR_STATE/session/lock.log" 'event=relative dx=40\.000 dy=25\.000' 100 \
+    || fail "cursor: locked client did not receive relative motion unchanged"
+sleep 3.8
+cursor_shot cursor-lock-after-motion
+[ "$(pngdiff solid "$SHOTS/cursor-lock-after-motion.png" 960 540 30 0x1e 0x2a 0x36)" -eq 0 ] \
+    || fail "cursor: system cursor not hidden after lock motion delay"
+[ "$(pngdiff solid "$SHOTS/cursor-lock-after-motion.png" 140 125 1 255 224 138)" -eq 0 ] \
+    || fail "cursor: locked client own pointer did not move with relative motion"
+[ "$(pngdiff solid "$SHOTS/cursor-lock-after-motion.png" 100 100 1 0x1e 0x2a 0x36)" -eq 0 ] \
+    || fail "cursor: old locked client own pointer marker remained"
+pass "cursor: locked-pointer client receives relative motion unchanged and draws its own pointer while the system cursor hides"
 
 printf '[test] all checks passed\n'

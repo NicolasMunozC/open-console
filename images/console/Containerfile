@@ -8,7 +8,7 @@
 #   podman build -t localhost/open-console:dev -f images/console/Containerfile .
 
 FROM docker.io/library/archlinux:latest AS tools
-RUN pacman -Sy --noconfirm --needed gcc linux-api-headers pkgconf wayland wayland-protocols && pacman -Scc --noconfirm
+RUN pacman -Sy --noconfirm --needed gcc linux-api-headers pkgconf wayland wayland-protocols libxkbcommon && pacman -Scc --noconfirm
 COPY images/console/oc-devtag.c images/console/reaper.c images/console/oc-socket-bind.c \
     images/console/oc-pid.c images/console/oc-log-cap.c images/console/oc-game-watch.c \
     images/console/vkbd-hold.c images/console/virtual-keyboard-unstable-v1.xml /src/
@@ -20,8 +20,10 @@ RUN gcc -O2 -Wall -Wextra -shared -fPIC -o /out-oc-devtag.so /src/oc-devtag.c -l
     && gcc -O2 -Wall -Wextra -o /out-oc-game-watch /src/oc-game-watch.c \
     && wayland-scanner client-header /src/virtual-keyboard-unstable-v1.xml /src/virtual-keyboard-unstable-v1-client-protocol.h \
     && wayland-scanner private-code /src/virtual-keyboard-unstable-v1.xml /src/virtual-keyboard-private.c \
+    && wayland-scanner client-header /usr/share/wayland-protocols/staging/ext-idle-notify/ext-idle-notify-v1.xml /src/ext-idle-notify-v1-client-protocol.h \
+    && wayland-scanner private-code /usr/share/wayland-protocols/staging/ext-idle-notify/ext-idle-notify-v1.xml /src/ext-idle-notify-private.c \
     && gcc -O2 -Wall -Wextra -o /out-oc-vkbd-hold /src/vkbd-hold.c /src/virtual-keyboard-private.c \
-        $(pkg-config --cflags --libs wayland-client)
+        /src/ext-idle-notify-private.c $(pkg-config --cflags --libs wayland-client xkbcommon)
 
 # Page build stage: pinned dependencies from the committed lockfile only.
 FROM docker.io/library/node:24-bookworm-slim AS page

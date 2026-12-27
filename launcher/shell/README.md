@@ -18,10 +18,11 @@ WebKitGTK. `Cargo.lock` is committed and the image builds it with
   opaque: the window background and WebKit's own background are set to the
   page's dark `#0d1412`, and the page paints an opaque background, so nothing
   behind ever shows through (spike `docs/spikes/07-covered-windows.md`).
-- Sets the Wayland app_id `open-console-launcher`, hides the mouse pointer
-  (blank GDK cursor + page CSS), disables devtools, navigation, new windows,
-  downloads, drag-and-drop and the WebKit context menu, and denies every
-  permission request.
+- Sets the Wayland app_id `open-console-launcher`, leaves pointer visibility to
+  the session compositor (the console hides the cursor when idle and shows it
+  on mouse motion), disables devtools, navigation, new windows, downloads,
+  drag-and-drop and the WebKit context menu, and denies every permission
+  request.
 - Commands and events exactly as `launcher/page/README.md` documents:
   `launcher_ready`, `launcher_send {action, arg}`, events `launcher:state` and
   `launcher:input`. The capability allows only `core:event:allow-listen` and

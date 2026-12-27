@@ -2,6 +2,9 @@
 <labwc_config>
   <keyboard>
     <default />
+    <keybind key="F24">
+      <action name="HideCursor" />
+    </keybind>
   </keyboard>
   <windowRules>
     <windowRule identifier="open-console-launcher">

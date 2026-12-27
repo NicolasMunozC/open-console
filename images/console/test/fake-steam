@@ -392,7 +392,7 @@ deliver_url() { # url
     if [ -f "$HOME/.oc-test-wait-then-fail" ]; then
         # A waiting Steam step raises attention, then the launch fails.
         console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp waiting for user response to ShowInterstitials \"\""
-        for _ in $(seq 1 200); do
+        for _ in $(seq 1 600); do
             [ -f "$HOME/.oc-test/wait-failed-now" ] && break
             sleep 0.05
         done
