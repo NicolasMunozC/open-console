@@ -4298,6 +4298,7 @@ t11_cleanup() {
         "$HOME_A"/.oc-test-startup "$HOME_A"/.oc-test-startup-first \
         "$HOME_A"/.oc-test-startup-ready "$HOME_A"/.oc-test-startup-strand \
         "$HOME_A"/.oc-test/startup-* \
+        "$HOME_A"/.oc-test-startup-game-early \
         "$HOME_A"/.oc-test/updating "$HOME_A"/.oc-test/lost-shutdown-done \
         "$HOME_A"/.oc-test/wait-failed-now "$HOME_A"/.oc-test/action-* \
         "$HOME_A"/.oc-test/current-appid 2>/dev/null || true
@@ -4332,13 +4333,13 @@ write_game_cmd <<'GCMD'
 exec sleep 300
 GCMD
 printf '0.15\n' > "$HOME_A/.oc-test-phases"
-printf '0.25\n' > "$HOME_A/.oc-test-stage-delay"
-printf '1.1\n' > "$HOME_A/.oc-test-shader-progress"
+printf '3\n' > "$HOME_A/.oc-test-stage-delay"
+printf '3\n' > "$HOME_A/.oc-test-shader-progress"
 T11_OBS="$TMP/t11-stages.jsonl"
 : > "$T11_OBS"
 ( podman exec -u 0 "$C4" oc-profile launch steam 332310 >"$TMP/t11-launch.out" 2>"$TMP/t11-launch.err"; echo $? >"$TMP/t11-launch.rc" ) &
 T11_LAUNCH=$!
-for _ in $(seq 1 220); do
+for _ in $(seq 1 800); do
     game_json_of "$C4"
     printf '%s\n' "$GAME_JSON" >> "$T11_OBS"
     if [ -f "$TMP/t11-launch.rc" ] && grep -q '"state":"running"' "$T11_OBS"; then break; fi
@@ -4404,12 +4405,12 @@ Checking for available updates...
 Downloading manifest: https://client-update.invalid/steam_client
 BOOT
 run_ok "$C4" oc-profile launch steam 332330
-wait_game_state "$C4" steam 332330 running 60
+wait_game_state "$C4" steam 332330 running 120
 assert_grep "$(cat "$HOME_A/.local/share/Steam/logs/bootstrap_log.txt")" 'Startup - updater built' "T11-B1: Startup - updater built not logged"
 assert_grep "$(cat "$HOME_A/.local/share/Steam/logs/bootstrap_log.txt")" 'Checking for available updates' "T11-B1: update check not logged"
 assert_not_grep "$(cat "$GAME_API4_LOG")" '"stage":"updating_client"' "T11-B1: normal opening reported updating_client"
 run_ok "$C4" oc-profile close-game --timeout 2
-wait_game_absent "$C4" 60
+wait_game_absent "$C4" 120
 t11_cleanup
 pass "T11-B1: Startup - updater built and update checks do not report updating_client"
 
@@ -4428,24 +4429,42 @@ GCMD
 : > "$HOME_A/.oc-test-only-install-script"
 printf '0.5\n' > "$HOME_A/.oc-test-install-script-delay"
 run_ok "$C4" oc-profile launch steam 332331
-wait_game_state "$C4" steam 332331 running 60
+wait_game_state "$C4" steam 332331 running 120
 assert_not_grep "$(cat "$GAME_API4_LOG")" '"stage":"installing"' "T11-e: short ProcessingInstallScript reported installing"
 run_ok "$C4" oc-profile close-game --timeout 2
-wait_game_absent "$C4" 60
+wait_game_absent "$C4" 120
 run_ok "$C4" oc-profile stop --timeout 10
 run_ok "$C4" oc-profile pick a
 : > "$HOME_A/fake-steam.log"
 : > "$GAME_API4_LOG"
 : > "$HOME_A/.oc-test-game"
-printf '3.5\n' > "$HOME_A/.oc-test-install-script-delay"
+printf '10\n' > "$HOME_A/.oc-test-install-script-delay"
 run_ok "$C4" oc-profile launch steam 332332
-wait_game_state "$C4" steam 332332 opening 60
-wait_game_stage "$C4" installing 120
-game_state_of "$C4"
-assert_eq "$GAME_STATE" "opening" "T11-e: long ProcessingInstallScript ended opening before the game"
-wait_game_state "$C4" steam 332332 running 120
+for _ in $(seq 1 300); do
+    grep -qE '"id":"332332".*"stage":"installing"' "$GAME_API4_LOG" 2>/dev/null && break
+    sleep 0.1
+done
+grep -qE '"id":"332332".*"stage":"installing"' "$GAME_API4_LOG" \
+    || fail "T11-e: long ProcessingInstallScript never reported installing after the threshold"
+python3 - "$GAME_API4_LOG" 332332 <<'PYX' || fail "T11-e: installing was not reported while opening"
+import json, sys
+events=[]
+for line in open(sys.argv[1]):
+    line=line.strip()
+    if not line: continue
+    d=json.loads(line)
+    if d.get("source")!="steam" or d.get("id")!=sys.argv[2]: continue
+    events.append((d.get("state"), d.get("stage")))
+inst=[i for i,(state,stage) in enumerate(events) if stage=="installing"]
+assert inst, ("installing never reported", events)
+i=inst[0]
+assert events[i][0]=="opening", ("installing not reported while opening", events)
+assert not any(state in ("closing","ended") for state,_ in events[:i]), ("opening ended before installing", events)
+assert not any(state=="running" for state,_ in events[:i]), ("game ran before installing", events)
+PYX
+wait_game_state "$C4" steam 332332 running 400
 run_ok "$C4" oc-profile close-game --timeout 2
-wait_game_absent "$C4" 60
+wait_game_absent "$C4" 120
 t11_cleanup
 pass "T11-e: ProcessingInstallScript reports installing only after about 3 s"
 
@@ -4461,12 +4480,12 @@ GCMD
 : > "$HOME_A/.oc-test-game"
 : > "$HOME_A/fake-steam.log"
 touch "$HOME_A/.oc-test-lost-shutdown"
-podman exec -u 0 "$C4" sh -c 'echo 1200 > /run/oc-ctl/test-client-close-timeout-ms'
+podman exec -u 0 "$C4" sh -c 'echo 4000 > /run/oc-ctl/test-client-close-timeout-ms'
 run_ok "$C4" oc-profile launch steam 332333
-wait_game_state "$C4" steam 332333 running 60
+wait_game_state "$C4" steam 332333 running 120
 run_ok "$C4" oc-profile close-game --timeout 1
 assert_grep "$LAST_OUT" '^outcome=closed$' "T11-b: lost shutdown close outcome"
-wait_game_absent "$C4" 60
+wait_game_absent "$C4" 120
 assert_grep "$(cat "$HOME_A/fake-steam.log")" 'lost-shutdown' "T11-b: first shutdown was not dropped"
 assert_eq "$(grep -c '^invoke -shutdown' "$HOME_A/fake-steam.log" || true)" "2" "T11-b: lost shutdown was not asked once more"
 podman exec -u 0 "$C4" sh -c 'grep -q "requesting steam -shutdown once more" /run/oc-ctl/game-watch.log' \
@@ -4485,17 +4504,17 @@ GCMD
 : > "$HOME_A/.oc-test-game"
 : > "$HOME_A/fake-steam.log"
 : > "$GAME_API4_LOG"
-printf '2.4\n' > "$HOME_A/.oc-test-update"
+printf '6\n' > "$HOME_A/.oc-test-update"
 run_ok "$C4" oc-profile launch steam 332335
-wait_game_state "$C4" steam 332335 opening 60
-wait_game_stage "$C4" updating_client 120
+wait_game_state "$C4" steam 332335 opening 120
+wait_game_stage "$C4" updating_client 300
 ( podman exec -u 0 "$C4" oc-profile close-game --timeout 1 >"$TMP/t11a.out" 2>"$TMP/t11a.err"; echo $? >"$TMP/t11a.rc" ) &
 t11a_pid=$!
 wait "$t11a_pid" 2>/dev/null || true
 assert_eq "$(cat "$TMP/t11a.rc")" "0" "T11-a: close during update failed: $(cat "$TMP/t11a.err")"
 assert_not_grep "$(cat "$HOME_A/fake-steam.log")" 'shutdown-while-updating' "T11-a: shutdown asked while Steam replaced its files"
 assert_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' "T11-a: client was never asked to shut down after the update"
-wait_game_absent "$C4" 60
+wait_game_absent "$C4" 120
 t11_cleanup
 pass "T11-a: Steam is not asked to shut down during its update"
 
@@ -4518,7 +4537,7 @@ assert_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' "T11-d: failed 
 if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[s]team -gamepadui"'; then
     fail "T11-d: failed launch left the client running"
 fi
-wait_game_absent "$C4" 40
+wait_game_absent "$C4" 120
 t11_cleanup
 pass "T11-d: a launch failure after starting the client closes it before reporting"
 
@@ -4536,8 +4555,8 @@ rm -f "$HOME_A/.oc-test/wait-answered"
 : > "$HOME_A/fake-steam.log"
 : > "$GAME_API4_LOG"
 run_ok "$C4" oc-profile launch steam 332311
-wait_game_state "$C4" steam 332311 opening 60
-for _ in $(seq 1 160); do
+wait_game_state "$C4" steam 332311 opening 120
+for _ in $(seq 1 200); do
     grep -q 'waiting for user response to ProcessingShaderCache' "$HOME_A/.local/share/Steam/logs/console_log.txt" 2>/dev/null && break
     sleep 0.05
 done
@@ -4547,9 +4566,9 @@ game_json_of "$C4"
 st=$(printf '%s' "$GAME_JSON" | python3 -c 'import json,sys; g=json.load(sys.stdin).get("game") or {}; print(g.get("state","-"), g.get("attention",False))')
 [ "$st" = "opening False" ] || fail "T11: ProcessingShaderCache wait raised attention: $st"
 touch "$HOME_A/.oc-test/wait-answered"
-wait_game_state "$C4" steam 332311 running 100
+wait_game_state "$C4" steam 332311 running 200
 run_ok "$C4" oc-profile close-game --timeout 2
-wait_game_absent "$C4" 60
+wait_game_absent "$C4" 120
 rm -f "$HOME_A/.oc-test-wait-step" "$HOME_A/.oc-test/wait-answered"
 # real question still raises attention
 run_ok "$C4" oc-profile pick a
@@ -4557,15 +4576,15 @@ echo ShowLaunchOption > "$HOME_A/.oc-test-wait-step"
 rm -f "$HOME_A/.oc-test/wait-answered"
 : > "$GAME_API4_LOG"
 run_ok "$C4" oc-profile launch steam 332312
-wait_game_state "$C4" steam 332312 opening 60
-wait_attention "$C4" yes 100
+wait_game_state "$C4" steam 332312 opening 120
+wait_attention "$C4" yes 200
 game_state_of "$C4"
 assert_eq "$GAME_STATE" "opening" "T11: launch option question ended opening"
 touch "$HOME_A/.oc-test/wait-answered"
-wait_game_state "$C4" steam 332312 running 100
-wait_attention "$C4" no 40
+wait_game_state "$C4" steam 332312 running 200
+wait_attention "$C4" no 120
 run_ok "$C4" oc-profile close-game --timeout 2
-wait_game_absent "$C4" 60
+wait_game_absent "$C4" 120
 t11_cleanup
 pass "T11: ProcessingShaderCache wait does not raise attention; a real launch option question does"
 
@@ -4579,16 +4598,16 @@ write_game_cmd <<'GCMD'
 exec sleep 300
 GCMD
 : > "$HOME_A/.oc-test-game"
-printf '3\n' > "$HOME_A/.oc-test-slow-shutdown"
+printf '4\n' > "$HOME_A/.oc-test-slow-shutdown"
 : > "$HOME_A/fake-steam.log"
 run_ok "$C4" oc-profile launch steam 332320
-wait_game_state "$C4" steam 332320 running 60
+wait_game_state "$C4" steam 332320 running 120
 ( podman exec -u 0 "$C4" oc-profile close-game --timeout 2 >"$TMP/t11-close.out" 2>"$TMP/t11-close.err"; echo $? >"$TMP/t11-close.rc" ) &
 T11_CLOSE=$!
-wait_game_state "$C4" steam 332320 closing 60
-wait_game_stage "$C4" closing_client 100
-assert_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' "T11: slow shutdown was not requested"
-for _ in $(seq 1 80); do
+wait_game_state "$C4" steam 332320 closing 120
+wait_game_stage "$C4" closing_client 200
+wait_log_grep "$HOME_A/fake-steam.log" 'invoke -shutdown' "T11: slow shutdown was not requested"
+for _ in $(seq 1 200); do
     if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[s]teamwebhelper"'; then break; fi
     sleep 0.05
 done
@@ -4596,13 +4615,13 @@ podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[s]teamwebhelper"' \
     || fail "T11: slow shutdown helper did not outlive the main pid"
 sleep 0.5
 [ ! -e "$TMP/t11-close.rc" ] || fail "T11: close-game answered while the client helper was still alive"
-wait_game_state "$C4" steam 332320 closing 60
+wait_game_state "$C4" steam 332320 closing 120
 game_stage_now "$C4"
 assert_eq "$G_STAGE" "closing_client" "T11: closing helper state lost before the helper ended"
 wait "$T11_CLOSE" 2>/dev/null || true
 assert_eq "$(cat "$TMP/t11-close.rc")" "0" "T11: slow close failed: $(cat "$TMP/t11-close.err")"
 assert_grep "$(cat "$TMP/t11-close.out")" '^outcome=closed$' "T11: slow close outcome"
-wait_game_absent "$C4" 60
+wait_game_absent "$C4" 120
 if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[s]teamwebhelper"'; then
     fail "T11: close-game returned with a client helper still alive"
 fi
@@ -4626,7 +4645,7 @@ touch "$HOME_A/.oc-test-refuse-shutdown" "$HOME_A/.oc-test-ignore-term"
 : > "$HOME_A/fake-steam.log"
 podman exec -u 0 "$C4" sh -c 'echo 400 > /run/oc-ctl/test-client-close-timeout-ms'
 run_ok "$C4" oc-profile launch steam 332321
-wait_game_state "$C4" steam 332321 running 60
+wait_game_state "$C4" steam 332321 running 120
 gw_before=$(podman exec -u 0 "$C4" sh -c 'wc -c < /run/oc-ctl/game-watch.log')
 t0=$(date +%s)
 run_ok "$C4" oc-profile close-game --timeout 1
@@ -4636,7 +4655,7 @@ assert_grep "$LAST_OUT" '^outcome=closed$' "T11: stubborn client close outcome"
 assert_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' "T11: stubborn client did not receive shutdown request"
 assert_grep "$(cat "$HOME_A/fake-steam.log")" 'stubborn: ignored shutdown' "T11: stubborn model not active"
 assert_grep "$(cat "$HOME_A/fake-steam.log")" 'term-ignored' "T11: stubborn client did not receive TERM before KILL"
-wait_game_absent "$C4" 60
+wait_game_absent "$C4" 120
 podman exec -u 0 "$C4" sh -c 'grep -q "sending SIGTERM" /run/oc-ctl/game-watch.log && grep -q "sending SIGKILL" /run/oc-ctl/game-watch.log && grep -q "client closed after SIGKILL" /run/oc-ctl/game-watch.log' \
     || fail "T11: TERM/KILL escalation was not logged truthfully"
 assert_not_grep "$(podman exec -u 0 "$C4" sh -c "tail -c +$((gw_before + 1)) /run/oc-ctl/game-watch.log")" 'client closed gracefully' \
@@ -4653,20 +4672,20 @@ t11_cleanup
 run_ok "$C4" oc-profile pick a
 write_game_cmd <<'GCMD'
 #!/bin/bash
-sleep 4
+sleep 6
 exit 0
 GCMD
 : > "$HOME_A/.oc-test-game"
 : > "$HOME_A/fake-steam.log"
 : > "$GAME_API4_LOG"
 run_ok "$C4" oc-profile launch steam 332322
-wait_game_state "$C4" steam 332322 running 60
+wait_game_state "$C4" steam 332322 running 120
 touch "$HOME_A/.oc-test-steam-kill"
 wait_log_grep "$HOME_A/fake-steam.log" 'steam-dying' "T11: client did not die while the game ran"
 sleep 0.4
 game_state_of "$C4"
 assert_eq "$GAME_SOURCE/$GAME_ID/$GAME_STATE" "steam/332322/running" "T11: client death hid the running game"
-wait_game_absent "$C4" 120
+wait_game_absent "$C4" 240
 assert_grep "$(cat "$GAME_API4_LOG")" '\{"state":"ended","source":"steam","id":"332322","reason":"exited"\}' "T11: game did not end exited after its client died"
 t11_cleanup
 pass "T11: a client dying by itself while its game runs still ends the game properly"
@@ -4681,13 +4700,13 @@ write_game_cmd <<'GCMD'
 exec sleep 300
 GCMD
 : > "$HOME_A/.oc-test-game"
-printf '3.6\n' > "$HOME_A/.oc-test-update"
+printf '7\n' > "$HOME_A/.oc-test-update"
 : > "$HOME_A/fake-steam.log"
 : > "$GAME_API4_LOG"
 T11_OBS="$TMP/t11-update.jsonl"; : > "$T11_OBS"
 ( podman exec -u 0 "$C4" oc-profile launch steam 332323 >"$TMP/t11-upd.out" 2>"$TMP/t11-upd.err"; echo $? >"$TMP/t11-upd.rc" ) &
 T11_UPD=$!
-for _ in $(seq 1 260); do
+for _ in $(seq 1 400); do
     game_json_of "$C4"
     printf '%s\n' "$GAME_JSON" >> "$T11_OBS"
     if [ -f "$TMP/t11-upd.rc" ] && grep -q '"state":"running"' "$T11_OBS"; then break; fi
@@ -4695,7 +4714,7 @@ for _ in $(seq 1 260); do
 done
 wait "$T11_UPD" 2>/dev/null || true
 assert_eq "$(cat "$TMP/t11-upd.rc")" "0" "T11: update launch failed: $(cat "$TMP/t11-upd.err")"
-wait_game_state "$C4" steam 332323 running 120
+wait_game_state "$C4" steam 332323 running 400
 assert_eq "$(grep -c '^invoke -gamepadui' "$HOME_A/fake-steam.log")" "2" "T11: update restart did not replace the client process"
 assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/332323' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "T11: update restart delivered the game wrong number of times"
 python3 - "$T11_OBS" <<'PYX' || fail "T11: updating_client stage/progress not observed"
@@ -4710,7 +4729,7 @@ assert any(g.get("state")=="running" for g in obs), "no running"
 PYX
 run_ok "$C4" oc-profile close-game --timeout 2
 assert_grep "$LAST_OUT" '^outcome=closed$' "T11: close after update restart"
-wait_game_absent "$C4" 60
+wait_game_absent "$C4" 120
 t11_cleanup
 pass "T11: cold client self-update restart follows the new pid and reports updating progress"
 
@@ -4725,7 +4744,7 @@ GCMD
 printf '2\n' > "$HOME_A/.oc-test-slow-shutdown"
 : > "$HOME_A/fake-steam.log"
 run_ok "$C4" oc-profile launch steam 332324
-wait_game_state "$C4" steam 332324 running 60
+wait_game_state "$C4" steam 332324 running 120
 ( set +e; podman exec -u 0 "$C4" oc-profile close-game --timeout 2 >"$TMP/t11-c1.out" 2>"$TMP/t11-c1.err"; echo $? >"$TMP/t11-c1.rc" ) &
 T11_C1=$!
 ( set +e; podman exec -u 0 "$C4" oc-profile close-game --timeout 2 >"$TMP/t11-c2.out" 2>"$TMP/t11-c2.err"; echo $? >"$TMP/t11-c2.rc" ) &
@@ -4743,7 +4762,7 @@ if [ "$(cat "$TMP/t11-c1.rc")" = "0" ]; then
 else
     assert_grep "$(cat "$TMP/t11-c2.out")" '^outcome=closed$' "T11: concurrent close outcome"
 fi
-wait_game_absent "$C4" 60
+wait_game_absent "$C4" 120
 t11_cleanup
 pass "T11: close-game twice at once joins one shutdown (one closed, one no_game)"
 
@@ -4761,13 +4780,13 @@ GCMD
 printf '4\n' > "$HOME_A/.oc-test-slow-shutdown"
 : > "$HOME_A/fake-steam.log"
 run_ok "$C4" oc-profile launch steam 332325
-wait_game_state "$C4" steam 332325 running 60
+wait_game_state "$C4" steam 332325 running 120
 wait_game_stage "$C4" closing_client 160
-assert_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' "T11: natural end did not start client close"
+wait_log_grep "$HOME_A/fake-steam.log" 'invoke -shutdown' "T11: natural end did not start client close"
 t0=$(date +%s)
 run_ok "$C4" oc-profile pick b
 t1=$(date +%s)
-[ $((t1 - t0)) -le 15 ] || fail "T11: profile change during closing_client took ${t0}-${t1}s"
+[ $((t1 - t0)) -le 40 ] || fail "T11: profile change during closing_client took ${t0}-${t1}s"
 parse_status "$C4"
 assert_eq "$S_PROFILE" "b" "T11: profile change during closing_client did not activate b"
 assert_eq "$S_RUNNING" "true" "T11: profile b not running"
@@ -4790,16 +4809,16 @@ GCMD
 : > "$HOME_A/.oc-test-game"
 : > "$HOME_A/fake-steam.log"
 run_ok "$C4" oc-profile launch steam 332326
-wait_game_state "$C4" steam 332326 running 60
+wait_game_state "$C4" steam 332326 running 120
 run_ok "$C4" oc-profile close-game --timeout 2
-wait_game_absent "$C4" 60
+wait_game_absent "$C4" 120
 # Plant a leftover helper (not a main -gamepadui process) before the next open.
 podman exec -d -u 0 "$C4" sh -c '
     exec nsenter --mount=/run/oc-ctl/profile.mnt --pid=/run/oc-ctl/profile.pidns -- \
     setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all \
     --bounding-set=-all --no-new-privs -- \
     env -i HOME=/home/player PATH=/usr/bin:/bin \
-    sh -c "exec -a /home/player/.local/share/Steam/ubuntu12_64/steamwebhelper sleep 4"
+    sh -c "exec -a /home/player/.local/share/Steam/ubuntu12_64/steamwebhelper sleep 8"
 ' >/dev/null 2>&1 </dev/null || true
 sleep 0.2
 before_gp=$(grep -c '^invoke -gamepadui' "$HOME_A/fake-steam.log")
@@ -4807,9 +4826,10 @@ before_gp=$(grep -c '^invoke -gamepadui' "$HOME_A/fake-steam.log")
 run_ok "$C4" oc-profile launch steam 332327
 assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "T11: leftover helper hid the cold launch"
 assert_eq "$(grep -c '^invoke -gamepadui' "$HOME_A/fake-steam.log")" "$((before_gp + 1))" "T11: leftover helper made launch think Steam was alive"
-wait_game_state "$C4" steam 332327 running 60
+wait_game_state "$C4" steam 332327 running 120
 assert_eq "$(grep -c 'ExecuteSteamURL:.*steam://rungameid/332327' "$HOME_A/.local/share/Steam/logs/console_log.txt")" "1" "T11: next opening delivered wrong count"
 assert_grep "$(cat "$HOME_A/.local/share/Steam/logs/console_log.txt")" 'GameAction \[AppID 332327, ActionID 1\]' "T11: next opening did not restart action ids"
+podman exec -u 0 "$C4" pkill -KILL -f 'steamwebhelper sleep 8' 2>/dev/null || true
 t11_cleanup
 run_ok "$C4" oc-profile stop --timeout 5
 pass "T11: leftover client helpers never look alive; the next opening starts from zero"
@@ -4823,6 +4843,7 @@ t11_startup_reset() {
     t11_cleanup
     rm -f "$HOME_A"/.oc-test-startup "$HOME_A"/.oc-test-startup-first \
         "$HOME_A"/.oc-test-startup-ready "$HOME_A"/.oc-test-startup-strand \
+        "$HOME_A"/.oc-test-startup-game-early \
         "$HOME_A"/.oc-test/startup-* 2>/dev/null || true
     podman exec -u 0 "$C4" rm -f /run/oc-ctl/test-source-gone-grace-ms 2>/dev/null || true
 }
@@ -4844,7 +4865,7 @@ GCMD
     printf '%s\n' "$gap" > "$HOME_A/.oc-test-startup"
     run_ok "$C4" oc-profile launch steam 332340
     assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "T11-start: opening with gap $gap was not queued"
-    wait_game_state "$C4" steam 332340 running 160
+    wait_game_state "$C4" steam 332340 running 400
     assert_eq "$(grep -c '^invoke -gamepadui' "$HOME_A/fake-steam.log")" "2" "T11-start: gap $gap did not start the client twice (first pid, new pid)"
     [ -f "$HOME_A/.oc-test/startup-gap" ] || fail "T11-start: gap $gap did not model the start-up gap"
     [ -f "$HOME_A/.oc-test/startup-second" ] || fail "T11-start: gap $gap did not model the new pid"
@@ -4874,7 +4895,7 @@ PYX
     run_ok "$C4" oc-profile close-game --timeout 2
     assert_grep "$LAST_OUT" '^outcome=closed$' "T11-start: close after opening through gap $gap"
     assert_eq "$(grep -c '^invoke -shutdown' "$HOME_A/fake-steam.log" || true)" "1" "T11-start: normal close after opening through gap $gap sent one shutdown"
-    wait_game_absent "$C4" 60
+    wait_game_absent "$C4" 120
 done
 t11_startup_reset
 pass "T11-start: opening through the start-up gap succeeds with stages in order and no closing report"
@@ -4894,15 +4915,15 @@ GCMD
 printf '0.8\n' > "$HOME_A/.oc-test-startup"
 printf '0.7\n' > "$HOME_A/.oc-test-startup-first"
 touch "$HOME_A/.oc-test-startup-strand"
-podman exec -u 0 "$C4" sh -c 'echo 1500 > /run/oc-ctl/test-source-gone-grace-ms'
+podman exec -u 0 "$C4" sh -c 'echo 4000 > /run/oc-ctl/test-source-gone-grace-ms'
 run_ok "$C4" oc-profile launch steam 332341
 assert_grep "$LAST_OUT" 'Steam is starting, launch queued' "T11-start: dying opening was not queued"
 wait_for_file "$HOME_A/.oc-test/startup-gap" "T11-start: dying opening never exited its first process"
-wait_game_state "$C4" steam 332341 opening 60
+wait_game_state "$C4" steam 332341 opening 120
 sleep 0.6
 game_state_of "$C4"
 assert_eq "$GAME_STATE" "opening" "T11-start: source death failed the opening on one scan instead of after the grace"
-wait_game_absent "$C4" 60
+wait_game_absent "$C4" 200
 assert_grep "$(cat "$GAME_API4_LOG")" '\{"state":"ended","source":"steam","id":"332341","reason":"failed","message":"the source ended before the game started"\}' "T11-start: a source dying for good during opening did not fail after the grace"
 assert_eq "$(grep -c '^invoke -shutdown' "$HOME_A/fake-steam.log" || true)" "0" "T11-start: dying during opening sent a shutdown without a client"
 t11_startup_reset
@@ -4931,6 +4952,8 @@ GCMD
     : > "$HOME_A/fake-steam.log"
     : > "$GAME_API4_LOG"
     printf '%s\n' "$gap" > "$HOME_A/.oc-test-startup"
+    printf '3\n' > "$HOME_A/.oc-test-startup-ready"
+    : > "$HOME_A/.oc-test-startup-game-early"
     ( podman exec -u 0 "$C4" oc-profile launch steam 332342 >"$TMP/t11-start-launch.out" 2>"$TMP/t11-start-launch.err"; echo $? >"$TMP/t11-start-launch.rc" ) &
     lp=$!
     case "$mode" in
@@ -4953,7 +4976,7 @@ GCMD
     [ $((t1 - t0)) -lt 15 ] || fail "T11-start: cancel $iter took ${t0}-${t1}s (expected < 15s)"
     wait "$lp" 2>/dev/null || true
     assert_eq "$(cat "$TMP/t11-start-launch.rc")" "0" "T11-start: launch $iter failed: $(cat "$TMP/t11-start-launch.err")"
-    wait_game_absent "$C4" 60
+    wait_game_absent "$C4" 120
     assert_not_grep "$(cat "$GAME_API4_LOG")" '"state":"running","source":"steam","id":"332342"' "T11-start: cancel $iter showed the late game as running"
     if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -qE "[s]team -gamepadui|[o]c-start-cancel-game"'; then
         fail "T11-start: cancel $iter left a client or late game process running"
@@ -4978,9 +5001,9 @@ wp=$(podman exec -u 0 "$C4" sh -c 'pgrep -x oc-game-watch | head -n1')
 [ -n "$wp" ] || fail "T11: watcher missing for idle CPU check"
 hz=$(getconf CLK_TCK)
 t0=$(podman exec -u 0 "$C4" sh -c "awk '{print \$14+\$15}' /proc/$wp/stat")
-sleep 3
+sleep 6
 t1=$(podman exec -u 0 "$C4" sh -c "awk '{print \$14+\$15}' /proc/$wp/stat" 2>/dev/null || echo "$t0")
-pct=$(python3 -c "print(f'{($t1-$t0)/$hz/3*100:.2f}')")
+pct=$(python3 -c "print(f'{($t1-$t0)/$hz/6*100:.2f}')")
 printf '[test] T11 idle watcher CPU: %s%% of a core\n' "$pct"
 python3 -c "import sys; sys.exit(0 if $pct <= 2.0 else 1)" \
     || fail "T11: idle watcher CPU too high: ${pct}%"

@@ -549,12 +549,18 @@ for arg in "$@"; do
                     wait "$sleep_pid" 2>/dev/null || true
                     sleep_pid=""
                 fi
+                # Test marker: a late game process that starts while the client
+                # is still starting (before it is ready to hear requests).
+                if [ -f "$HOME/.oc-test-startup-game-early" ] &&
+                    [ -n "$cmd_url" ] && [ -f "$HOME/.oc-test-game" ]; then
+                    start_game_process "${cmd_url##*/}"
+                fi
                 : > "$HOME/.oc-test/ready"
                 : > "$HOME/.oc-test/startup-ready"
                 ts_log console_log.txt "Client version: 1794536281"
                 console_log "Console Log Start"
                 console_log "ExecCommandLine: \"'/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'\""
-                if [ -n "$cmd_url" ]; then
+                if [ -n "$cmd_url" ] && [ ! -f "$HOME/.oc-test-startup-game-early" ]; then
                     printf 'commandline-url %s\n' "$cmd_url" >> "$LOG"
                     deliver_url "$cmd_url"
                 fi
