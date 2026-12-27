@@ -318,6 +318,11 @@ impl From<RuntimeError> for ApiError {
             RuntimeError::MissingImage { .. } => {
                 ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "image_missing", message)
             }
+            RuntimeError::ImageContractMismatch { .. } => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "image_contract_mismatch",
+                message,
+            ),
             RuntimeError::MissingHostGroup { .. } => ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "host_group_missing",

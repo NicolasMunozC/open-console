@@ -56,28 +56,54 @@ library. Saves remain per profile (S11) and the PC library is never modified
    and mounts, pressure-vessel variable dir), and runs
    `runtime/_v2-entry-point --verb=run -- proton run <game exe> <args>` outside
    Steam with `launch.sh`'s uid 1000/no_new_privs/empty-caps privileges and the
-   same profile namespaces. Wine's console host is disabled (as for Proton's
-   Steam wrapper, GUI games do not need it) so trivial console programs such as
-   `cmd.exe /c exit 0` run and exit instead of hanging. The runner is a named
-   kind so an emulator or native Linux runner can be added later without
-   changing the game identity or config shape; both are out of scope today.
+   same profile namespaces. Wine's console host is not disabled by default;
+   per-game `no_conhost` opts into `conhost.exe=d` for console programs such
+   as `cmd.exe /c ...` that hang under it, and the end of a game never depends
+   on that setting. The local log is capped by `oc-log-cap` at 1 MiB. The
+   source adapter backs only the runtime/proton pipeline (never a lingering
+   adapter shell), so a failed launch is not disguised as a helper. The runner
+   is a named kind so an emulator or native Linux runner can be added later
+   without changing the game identity or config shape; both are out of scope
+   today.
 5. **State and closing are source-neutral.** The watcher's `p` rule identifies
    the launched game's Windows processes in the profile's new sessions after the
    launch baseline (not Steam's prepared session, helpers, or unrelated profile
    processes), survives wrappers exiting or re-parenting, ignores Wine service
-   helpers (`winedevice.exe`, `services.exe`, `wineserver`, `conhost.exe`, ...)
-   for the running state, and ends when the game's own processes are gone. A
-   failure before the game runs reports the existing `failed` outcome with the
-   source-neutral message `the game could not be opened`. Closing asks once,
-   waits, then forces as L79. A user cover uses the existing
+   helpers identified only by full Windows/Proton paths (never bare names:
+   `winedevice.exe`, `rundll32.exe`, `conhost.exe`, ...) for the running state,
+   and ends when the game's own processes are gone. The configured executable
+   full path inside `/games/<id>` always counts even if it is named `start.exe`,
+   `explorer.exe` or `steam.exe`. Opening is tied to this launch's own
+   session/process tree, so a detached newer unrelated profile process cannot
+   hide a failure. A failure before the game runs reports the existing `failed`
+   outcome with the source-neutral message `the game could not be opened`.
+   Closing asks once, waits, then forces as L79. A user cover uses the existing
    `<data dir>/games/local/<id>/cover.*` resolution; a name alone is a complete
    tile (S13).
 6. **Saves import.** `ocd profile import-saves` for `local` takes an explicit
-   `--from <prefix dir>` and copies the PC's prefix into the same per-profile
-   location at `/local-games/<id>/compatdata` through the shared copy engine,
-   with the Steam guarantees (profile reservation, replace/backup, skipped
-   special files, PC read-only and PC-prefix-in-use check, marker/legacy rules).
-   `profile saves` lists configured local games with `pc_has_data = false`.
+   `--from <prefix dir>` that must contain a real `pfx` directory and copies
+   the PC's prefix into the same per-profile location at
+   `/local-games/<id>/compatdata` through the shared copy engine, with the
+   Steam guarantees (profile reservation, replace/backup, skipped special
+   files, PC read-only and PC-prefix-in-use check, marker/legacy rules, no
+   partial copy on failure, empty pick directory accepted without `--replace`).
+   Prefix-in-use is decided by real use (environment, cwd, executable or open
+   fds), never by a path in a command line. `profile saves` lists configured
+   local games with `pc_has_data = false`.
+
+7. **T9b availability and validation refinements.** Game folders are mounted
+   with quoted Podman `--mount` fields so `:`/`,` work; compatibility tools
+   with names that cannot be carried safely are skipped by setup; folders in
+   `/etc`, system/runtime directories or nested inside another game are
+   refused; invalid `[[games]]` entries are preserved raw, shown unavailable
+   with a reason and removable without locking out `ocd`; each console start
+   rechecks the canonical folder and skips bad games with warnings. The image
+   declares its contract (`OC_IMAGE_CONTRACT`, label `open-console.contract`)
+   and both image and daemon reject a mismatch with a clear rebuild message.
+   Game state is explicit and additive (`ready`/`unavailable` plus `reason`),
+   leaving a later pending/confirmation state possible without changing the
+   current contract; detection of Steam shortcuts and a pending state are not
+   implemented yet.
 
 ## Consequences
 

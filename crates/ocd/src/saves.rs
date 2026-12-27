@@ -236,6 +236,7 @@ impl PrefixIdentity {
         }
     }
 
+    /// True when an environment variable value really names this prefix.
     fn matches(&self, pid: u32, raw: &[u8]) -> bool {
         let trimmed = trim_trailing_slashes(raw);
         if trimmed == self.prefix_bytes.as_slice() || trimmed == self.pfx_bytes.as_slice() {
@@ -257,6 +258,30 @@ impl PrefixIdentity {
             }
         }
         false
+    }
+
+    /// True when a path is inside or equal to the prefix or its `pfx`.
+    fn contains_path(&self, path: &Path) -> bool {
+        let raw_prefix = Path::new(std::ffi::OsStr::from_bytes(&self.prefix_bytes));
+        let raw_pfx = Path::new(std::ffi::OsStr::from_bytes(&self.pfx_bytes));
+        if path == raw_prefix
+            || path.starts_with(raw_prefix)
+            || path == raw_pfx
+            || path.starts_with(raw_pfx)
+        {
+            return true;
+        }
+        let canon = fs::canonicalize(path).ok();
+        let Some(canon) = canon else {
+            return false;
+        };
+        self.prefix_canon
+            .as_ref()
+            .is_some_and(|prefix| canon == *prefix || canon.starts_with(prefix))
+            || self
+                .pfx_canon
+                .as_ref()
+                .is_some_and(|pfx| canon == *pfx || canon.starts_with(pfx))
     }
 }
 
@@ -293,10 +318,21 @@ fn prefix_in_use(prefix: &Path) -> bool {
                     }
                 }
             }
-            if let Ok(cmdline) = fs::read(proc_dir.join("cmdline")) {
-                for arg in cmdline.split(|byte| *byte == 0) {
-                    if !arg.is_empty() && identity.matches(pid, arg) {
+            // Real use of a prefix: working directory, executable or an open
+            // file descriptor under it. Command-line text alone never counts.
+            for link in ["cwd", "exe"] {
+                if let Ok(path) = fs::read_link(proc_dir.join(link)) {
+                    if identity.contains_path(&path) {
                         return true;
+                    }
+                }
+            }
+            if let Ok(fds) = fs::read_dir(proc_dir.join("fd")) {
+                for fd in fds.flatten() {
+                    if let Ok(path) = fs::read_link(fd.path()) {
+                        if identity.contains_path(&path) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -1328,6 +1364,38 @@ fn copy_dir_contents(
     Ok(())
 }
 
+struct ImportTempGuard {
+    path: Option<PathBuf>,
+    armed: bool,
+}
+
+impl ImportTempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path: Some(path),
+            armed: true,
+        }
+    }
+
+    fn set_path(&mut self, path: PathBuf) {
+        self.path = Some(path);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ImportTempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(path) = &self.path {
+                let _ = remove_entry_nofollow(path);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn import_prefix_at(
     data_dir: &Path,
@@ -1388,12 +1456,33 @@ fn import_prefix_at(
             ))
         }
     };
+    // An empty destination directory left by a profile pick is not a save;
+    // import into it without requiring --replace.
     if old_exists && !replace {
-        return Err(SavesError::AlreadyPresent {
-            profile: profile.to_string(),
-            source: source_name.to_string(),
-            id: game_id.to_string(),
-        });
+        let meta = fs::symlink_metadata(&final_path)
+            .map_err(|err| io_error(format!("cannot inspect '{}'", final_path.display()), err))?;
+        let is_empty_real_dir = !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && fs::read_dir(&final_path)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+        if is_empty_real_dir {
+            fs::remove_dir(&final_path).map_err(|err| {
+                io_error(
+                    format!(
+                        "cannot remove empty pick directory '{}'",
+                        final_path.display()
+                    ),
+                    err,
+                )
+            })?;
+        } else {
+            return Err(SavesError::AlreadyPresent {
+                profile: profile.to_string(),
+                source: source_name.to_string(),
+                id: game_id.to_string(),
+            });
+        }
     }
 
     let probe_dir = if dest_existed {
@@ -1435,13 +1524,14 @@ fn import_prefix_at(
         required,
         available,
     };
-    let temp = create_temp_dir(&dest_base, entry_name)?;
     if fail_after_entries == Some(0) {
         return Err(SavesError::InsufficientSpace {
             required,
             available,
         });
     }
+    let temp = create_temp_dir(&dest_base, entry_name)?;
+    let mut guard = ImportTempGuard::new(temp.clone());
     let mut stats = CopyStats {
         bytes: 0,
         files: 0,
@@ -1494,6 +1584,7 @@ fn import_prefix_at(
             )
         })?;
         let ready_temp = stage_temp_dir(&dest_base, entry_name, &temp)?;
+        guard.set_path(ready_temp.clone());
         let new_meta = fs::symlink_metadata(&ready_temp).map_err(|err| {
             io_error(
                 format!("cannot inspect staged import '{}'", ready_temp.display()),
@@ -1530,6 +1621,7 @@ fn import_prefix_at(
                 id: game_id.to_string(),
             });
         }
+        guard.disarm();
         match rename_exchange(&ready_temp, &final_path) {
             Ok(()) => {
                 // final now holds the new complete prefix; ready_temp holds the
@@ -1627,6 +1719,7 @@ fn import_prefix_at(
                 err,
             )
         })?;
+        guard.disarm();
         sync_dir(&dest_base)?;
     }
 
@@ -1701,6 +1794,23 @@ pub fn import_local_saves_prefix(
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(SavesError::InvalidPath(format!(
             "local game prefix is not a real directory: '{}'",
+            from.display()
+        )));
+    }
+    let pfx = from.join("pfx");
+    let pfx_meta = match fs::symlink_metadata(&pfx) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(SavesError::InvalidPath(format!(
+                "local game prefix '{}' does not contain a Proton 'pfx' directory",
+                from.display()
+            )))
+        }
+        Err(err) => return Err(io_error("cannot inspect local game pfx", err)),
+    };
+    if pfx_meta.file_type().is_symlink() || !pfx_meta.is_dir() {
+        return Err(SavesError::InvalidPath(format!(
+            "local game prefix '{}' pfx is not a real directory",
             from.display()
         )));
     }

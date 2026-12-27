@@ -15,6 +15,10 @@ pub struct GameSummary {
     pub id: String,
     pub name: String,
     pub fully_installed: bool,
+    /// Explicit availability state: `"ready"` or `"unavailable"`.
+    pub state: String,
+    /// Why the game is unavailable; `None` when ready.
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -177,6 +181,8 @@ mod tests {
             id: id.to_string(),
             name: format!("Game {source}:{id}"),
             fully_installed: true,
+            state: "ready".to_string(),
+            reason: None,
         }
     }
 

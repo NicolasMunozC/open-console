@@ -210,6 +210,8 @@ Cada fase cierra con un criterio que Nicolas puede probar en su PC.
 | 4. Biblioteca y robustez | Epic/GOG vía legendary, ROMs con emulador, juegos agregados a mano; arranque con el PC; sesión suspendida al desconectar | Todo arranca solo al prender el PC y se reconecta a una sesión suspendida |
 | 5. Publicación | PKGBUILD, docs de hardware probado, licencia | Se instala en otro PC Arch siguiendo el README |
 
+**Decisión del dueño (fase 3, app de escritorio, 2026-12-26): juegos instalados que no vienen de Steam.** Textual: «quizas los juegos que son tan manuales de configurar, podrian aparecer como que existen las instalaciones en el pc pero deben ser configurados y verificados en la app de escritorio antes de poder ejecutarse en las consolas como tal». El PC detecta los juegos instalados que no vienen de Steam (por ejemplo los accesos directos no-Steam de Steam, con su carpeta, ejecutable y Proton); la app los muestra como **pendientes**; la persona confirma los datos y los prueba una vez; solo entonces las consolas los listan y los abren. Consecuencia para el trabajo actual: el estado de un juego debe ser explícito y aditivo (listo, o no disponible con un motivo: B2, B4, B9); una consola solo lista juegos listos; nada de lo hecho ahora debe impedir añadir después el estado pendiente. La detección y ese estado pendiente **no se implementan todavía**.
+
 Después de la fase 5 (idea, sin fecha): diseños de la consola creados por la comunidad. Los mantenedores los revisan y aprueban, y cada persona elige el que quiere para su consola. El launcher se construye desde la fase 1 con la pantalla separada de la lógica para permitirlo.
 
 **Futuras features (ideas, sin fecha):**

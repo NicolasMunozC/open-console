@@ -3,7 +3,7 @@
 
 use crate::config::{
     data_dir_from_env, paths_overlap, resolved_home, user_home_from_env, validate_named, Config,
-    LocalGame,
+    LocalGame, Profile,
 };
 use crate::error::OcdError;
 use crate::store::update_config;
@@ -21,6 +21,7 @@ pub struct LocalGameInput {
     pub exe: String,
     pub args: Vec<String>,
     pub proton: Option<String>,
+    pub no_conhost: bool,
 }
 
 pub fn validate_game_id(id: &str) -> Result<(), String> {
@@ -55,6 +56,13 @@ fn path_has_nul(path: &Path) -> bool {
     path.as_os_str().as_bytes().contains(&0)
 }
 
+fn path_has_control(path: &Path) -> bool {
+    path.as_os_str()
+        .as_bytes()
+        .iter()
+        .any(|byte| *byte < 0x20 || *byte == 0x7f)
+}
+
 pub fn validate_proton_name(raw: &str) -> Result<(), String> {
     let echoed = crate::text::bounded_echo(raw, 64);
     let valid = !raw.is_empty()
@@ -64,6 +72,8 @@ pub fn validate_proton_name(raw: &str) -> Result<(), String> {
         && !raw.chars().any(char::is_control)
         && !raw.contains('/')
         && !raw.contains('\\')
+        && !raw.contains(':')
+        && !raw.contains(',')
         && !raw.contains('\0');
     if valid {
         Ok(())
@@ -78,6 +88,16 @@ fn validate_exe_syntax(id: &str, exe: &str) -> Result<(), String> {
     }
     if exe.contains('\0') {
         return Err(format!("game '{id}' exe must not contain NUL"));
+    }
+    if exe.chars().any(char::is_control) {
+        return Err(format!(
+            "game '{id}' exe must not contain control characters"
+        ));
+    }
+    if exe.contains('\\') {
+        return Err(format!(
+            "game '{id}' exe must use '/' as path separator (no '\\'): '{exe}'"
+        ));
     }
     let path = Path::new(exe);
     if path.is_absolute() {
@@ -119,6 +139,12 @@ pub fn validate_local_game_static(game: &LocalGame) -> Result<(), String> {
     if path_has_nul(&game.dir) {
         return Err(format!("game '{}' dir must not contain NUL", game.id));
     }
+    if path_has_control(&game.dir) {
+        return Err(format!(
+            "game '{}' dir must not contain control characters",
+            game.id
+        ));
+    }
     if !game.dir.is_absolute() {
         return Err(format!(
             "game '{}' dir must be absolute: '{}'",
@@ -149,6 +175,7 @@ pub fn validate_local_game_static(game: &LocalGame) -> Result<(), String> {
 }
 
 /// Host/profile/data/config/library path overlap rules for one game folder.
+#[allow(clippy::too_many_arguments)]
 pub fn validate_local_game_against_host(
     config: &Config,
     id: &str,
@@ -158,7 +185,64 @@ pub fn validate_local_game_against_host(
     library: Option<&Path>,
     config_dir: Option<&Path>,
 ) -> Result<(), String> {
+    let runtime_dir = crate::config::runtime_dir_from_env().ok();
+    validate_local_game_host_checks(
+        &config.profiles,
+        &config.games,
+        id,
+        dir,
+        user_home,
+        data_dir,
+        library,
+        config_dir,
+        runtime_dir.as_deref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn validate_local_game_host_checks(
+    profiles: &[Profile],
+    games: &[LocalGame],
+    id: &str,
+    dir: &Path,
+    user_home: Option<&Path>,
+    data_dir: Option<&Path>,
+    library: Option<&Path>,
+    config_dir: Option<&Path>,
+    runtime_dir: Option<&Path>,
+) -> Result<(), String> {
     let resolved = resolved_home(dir);
+    for root in [
+        "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/proc", "/sys", "/dev", "/run",
+    ] {
+        let system_root = Path::new(root);
+        if resolved == system_root || resolved.starts_with(system_root) {
+            return Err(format!(
+                "game '{id}' dir '{}' is inside the system directory '{root}'",
+                resolved.display()
+            ));
+        }
+    }
+    if let Some(runtime) = runtime_dir {
+        let runtime = resolved_home(runtime);
+        if paths_overlap(&resolved, &runtime) {
+            return Err(format!(
+                "game '{id}' dir '{}' overlaps the runtime directory '{}'",
+                resolved.display(),
+                runtime.display()
+            ));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        let xdg = PathBuf::from(xdg);
+        if xdg.is_absolute() && paths_overlap(&resolved, &resolved_home(&xdg)) {
+            return Err(format!(
+                "game '{id}' dir '{}' overlaps the runtime directory '{}'",
+                resolved.display(),
+                xdg.display()
+            ));
+        }
+    }
     if let Some(home) = user_home {
         let home = resolved_home(home);
         if resolved == home || home.starts_with(&resolved) {
@@ -169,7 +253,7 @@ pub fn validate_local_game_against_host(
             ));
         }
     }
-    for profile in &config.profiles {
+    for profile in profiles {
         let profile_home = resolved_home(&profile.home);
         if paths_overlap(&resolved, &profile_home) {
             return Err(format!(
@@ -210,6 +294,22 @@ pub fn validate_local_game_against_host(
             ));
         }
     }
+    for other in games {
+        if other.id == id {
+            continue;
+        }
+        let other_dir = resolved_home(&other.dir);
+        if resolved != other_dir
+            && (resolved.starts_with(&other_dir) || other_dir.starts_with(&resolved))
+        {
+            return Err(format!(
+                "game '{id}' dir '{}' overlaps game '{}' dir '{}'",
+                resolved.display(),
+                other.id,
+                other_dir.display()
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -233,13 +333,11 @@ pub fn compat_tools_dir_for_steamapps(configured: &Path) -> PathBuf {
     steam_root_from_steamapps(configured).join("compatibilitytools.d")
 }
 
-fn tool_dir_candidates(config: &Config, name: &str) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(library) = config.steamapps_path() {
-        candidates.push(library.join("common").join(name));
-        candidates.push(compat_tools_dir_for_steamapps(&library).join(name));
-    }
-    candidates
+fn tool_dir_candidates_for_library(library: &Path, name: &str) -> Vec<PathBuf> {
+    vec![
+        library.join("common").join(name),
+        compat_tools_dir_for_steamapps(library).join(name),
+    ]
 }
 
 fn tool_exists_at(dir: &Path) -> bool {
@@ -252,10 +350,15 @@ fn tool_exists_at(dir: &Path) -> bool {
 
 /// Directory of an installed Proton tool in the PC library or
 /// compatibilitytools.d, if present.
-pub fn find_proton_tool(config: &Config, name: &str) -> Option<PathBuf> {
-    tool_dir_candidates(config, name)
+pub fn find_proton_tool_at(library: &Path, name: &str) -> Option<PathBuf> {
+    tool_dir_candidates_for_library(library, name)
         .into_iter()
         .find(|candidate| tool_exists_at(candidate))
+}
+
+pub fn find_proton_tool(config: &Config, name: &str) -> Option<PathBuf> {
+    let library = config.steamapps_path().ok()?;
+    find_proton_tool_at(&library, name)
 }
 
 fn version_key(name: &str) -> Vec<u32> {
@@ -270,6 +373,10 @@ fn version_key(name: &str) -> Vec<u32> {
 /// tool in `compatibilitytools.d`.
 pub fn resolve_default_proton(config: &Config) -> Option<String> {
     let library = config.steamapps_path().ok()?;
+    resolve_default_proton_at(&library)
+}
+
+pub fn resolve_default_proton_at(library: &Path) -> Option<String> {
     let common = library.join("common");
     if tool_exists_at(&common.join("Proton - Experimental")) {
         return Some("Proton - Experimental".to_string());
@@ -289,7 +396,7 @@ pub fn resolve_default_proton(config: &Config) -> Option<String> {
     if let Some((_, name)) = library_protons.into_iter().max() {
         return Some(name);
     }
-    let compat = compat_tools_dir_for_steamapps(&library);
+    let compat = compat_tools_dir_for_steamapps(library);
     let mut names: Vec<String> = Vec::new();
     if let Ok(entries) = fs::read_dir(&compat) {
         for entry in entries.flatten() {
@@ -301,6 +408,172 @@ pub fn resolve_default_proton(config: &Config) -> Option<String> {
     }
     names.sort();
     names.into_iter().next()
+}
+
+fn local_game_profile_data_exists(data_dir: Option<&Path>, id: &str) -> bool {
+    let Some(data_dir) = data_dir else {
+        return false;
+    };
+    let profiles = data_dir.join("profiles");
+    let Ok(entries) = fs::read_dir(&profiles) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let layer = entry.path().join("lib-upper").join("local").join(id);
+        if fs::symlink_metadata(&layer).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return `Some(reason)` when a configured local game is not ready to mount
+/// or launch. Invalid entries are shown this way instead of failing config load.
+#[allow(clippy::too_many_arguments)]
+pub fn local_game_unavailable_reason_with(
+    game: &LocalGame,
+    profiles: &[Profile],
+    games: &[LocalGame],
+    user_home: Option<&Path>,
+    data_dir: Option<&Path>,
+    library: Option<&Path>,
+    config_dir: Option<&Path>,
+    runtime_dir: Option<&Path>,
+) -> Option<String> {
+    if let Err(reason) = validate_local_game_static(game) {
+        return Some(reason);
+    }
+    match fs::symlink_metadata(&game.dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Some(format!(
+                "game folder is a symlink (symlink changed): '{}'",
+                game.dir.display()
+            ));
+        }
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Some(format!(
+                "game folder is not a directory: '{}'",
+                game.dir.display()
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Some(format!(
+                "game folder does not exist: '{}'",
+                game.dir.display()
+            ));
+        }
+        Err(err) => {
+            return Some(format!(
+                "cannot access game folder '{}': {err}",
+                game.dir.display()
+            ));
+        }
+    }
+    let canonical = match fs::canonicalize(&game.dir) {
+        Ok(path) => path,
+        Err(err) => {
+            return Some(format!(
+                "cannot resolve game folder '{}': {err}",
+                game.dir.display()
+            ));
+        }
+    };
+    let stored = resolved_home(&game.dir);
+    if canonical != stored {
+        return Some(format!(
+            "game folder resolves differently than configured (symlink changed): '{}' -> '{}'",
+            game.dir.display(),
+            canonical.display()
+        ));
+    }
+    if let Err(reason) = validate_local_game_host_checks(
+        profiles,
+        games,
+        &game.id,
+        &canonical,
+        user_home,
+        data_dir,
+        library,
+        config_dir,
+        runtime_dir,
+    ) {
+        return Some(reason);
+    }
+    let candidate_exe = canonical.join(&game.exe);
+    match fs::metadata(&candidate_exe) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Some(format!(
+                "game exe is not a regular file: '{}'",
+                candidate_exe.display()
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Some(format!(
+                "game exe does not exist: '{}'",
+                candidate_exe.display()
+            ));
+        }
+        Err(err) => {
+            return Some(format!(
+                "cannot access game exe '{}': {err}",
+                candidate_exe.display()
+            ));
+        }
+    }
+    match fs::canonicalize(&candidate_exe) {
+        Ok(exe) if exe.starts_with(&canonical) && exe != canonical => {}
+        Ok(_) => {
+            return Some(format!(
+                "game exe is outside the game folder: '{}'",
+                candidate_exe.display()
+            ));
+        }
+        Err(err) => {
+            return Some(format!(
+                "cannot resolve game exe '{}': {err}",
+                candidate_exe.display()
+            ));
+        }
+    }
+    let Some(library) = library else {
+        return Some("Steam library path is unavailable".to_string());
+    };
+    match game.proton.as_deref() {
+        Some(name) => {
+            if find_proton_tool_at(library, name).is_none() {
+                return Some(format!(
+                    "Proton tool '{name}' not found in the Steam library or compatibilitytools.d"
+                ));
+            }
+        }
+        None => {
+            if resolve_default_proton_at(library).is_none() {
+                return Some(
+                    "no Proton tool found in the Steam library or compatibilitytools.d".to_string(),
+                );
+            }
+        }
+    }
+    None
+}
+
+pub fn local_game_unavailable_reason(config: &Config, game: &LocalGame) -> Option<String> {
+    let data_dir = data_dir_from_env().ok();
+    let library = config.steamapps_path().ok();
+    let config_dir = crate::config::config_dir_from_env().ok();
+    let runtime_dir = crate::config::runtime_dir_from_env().ok();
+    local_game_unavailable_reason_with(
+        game,
+        &config.profiles,
+        &config.games,
+        user_home_from_env().as_deref(),
+        data_dir.as_deref(),
+        library.as_deref(),
+        config_dir.as_deref(),
+        runtime_dir.as_deref(),
+    )
 }
 
 /// Validate a new hand-added game against the filesystem and candidate
@@ -333,6 +606,11 @@ pub fn validate_local_game_for_config(
     }
     if path_has_nul(raw_dir) {
         return Err(OcdError::failure("game dir must not contain NUL"));
+    }
+    if path_has_control(raw_dir) {
+        return Err(OcdError::failure(
+            "game dir must not contain control characters",
+        ));
     }
     let metadata = match fs::metadata(raw_dir) {
         Ok(metadata) if metadata.is_dir() => metadata,
@@ -376,6 +654,12 @@ pub fn validate_local_game_for_config(
     if config.games.iter().any(|game| game.id == input.id) {
         return Err(OcdError::failure(format!(
             "game '{}' already exists",
+            input.id
+        )));
+    }
+    if local_game_profile_data_exists(data_dir.as_deref(), &input.id) {
+        return Err(OcdError::failure(format!(
+            "game '{}' already has local profile data (old saves are kept); use a new game id",
             input.id
         )));
     }
@@ -444,6 +728,7 @@ pub fn validate_local_game_for_config(
         args: input.args.clone(),
         proton: Some(proton),
         runner: "proton".to_string(),
+        no_conhost: input.no_conhost,
     })
 }
 
@@ -464,16 +749,19 @@ pub fn add_local_game_in_config(
     Ok(game)
 }
 
-pub fn remove_local_game_from_config(config: &mut Config, id: &str) -> Result<LocalGame, OcdError> {
-    let index = config
-        .games
-        .iter()
-        .position(|game| game.id == id)
-        .ok_or_else(|| OcdError::failure(format!("game '{id}' does not exist")))?;
-    Ok(config.games.remove(index))
+pub fn remove_local_game_from_config(config: &mut Config, id: &str) -> Result<String, OcdError> {
+    if let Some(index) = config.games.iter().position(|game| game.id == id) {
+        config.games.remove(index);
+        return Ok(id.to_string());
+    }
+    if let Some(index) = config.invalid_games.iter().position(|game| game.id == id) {
+        config.invalid_games.remove(index);
+        return Ok(id.to_string());
+    }
+    Err(OcdError::failure(format!("game '{id}' does not exist")))
 }
 
-pub fn remove_local_game(config_path: &Path, id: &str) -> Result<LocalGame, OcdError> {
+pub fn remove_local_game(config_path: &Path, id: &str) -> Result<String, OcdError> {
     update_config(config_path, |config| {
         remove_local_game_from_config(config, id)
     })

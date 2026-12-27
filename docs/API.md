@@ -63,7 +63,7 @@ Every error response has the same shape:
 | 507 | `insufficient_space` |
 | 500 | `internal_error`, `config_write_failed`, `helper_setup_failed`, `helper_stray_state`, `helper_unexpected_exit`, `invalid_port_block`, `port_probe_failed`, `invalid_mount_path`, `subgid_invalid`, `io_error`, `user_lookup_failed`, `container_not_removed`, `stop_unconfirmed` |
 | 502 | `podman_failed`, `podman_unexpected_output`, `invalid_helper_status`, `console_not_ready`, `sunshine_unavailable`, `sunshine_auth_failed`, `sunshine_unexpected_response`, `sunshine_bad_response`, `pairing_not_confirmed`, `pairing_duplicate_cleanup_failed`, `sunshine_state_unavailable`, `sunshine_certificate_mismatch` |
-| 503 | `daemon_not_ready`, `podman_unavailable`, `library_unavailable`, `host_setup_missing`, `host_group_missing`, `image_missing`, `container_start_pending`, `socket_error`, `sunshine_credentials_unavailable`, `sunshine_certificate_unavailable` |
+| 503 | `daemon_not_ready`, `podman_unavailable`, `library_unavailable`, `host_setup_missing`, `host_group_missing`, `image_missing`, `image_contract_mismatch`, `container_start_pending`, `socket_error`, `sunshine_credentials_unavailable`, `sunshine_certificate_unavailable` |
 | 504 | `runtime_timeout`, `pairing_timeout` |
 
 Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `OrchestratorError`, `RegistryError`, `PairingError` or `RuntimeError` fails to compile until it has a code and status.
@@ -100,7 +100,7 @@ Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `Orche
  "session":{"state":"active","profile":"a","access":"play"}}
 ```
 
-- Game: `{"source":"steam","id":"332310","name":"LEGO Worlds","fully_installed":true}`. Games are identified by `source` + `id`; other sources fit later.
+- Game: `{"source":"steam","id":"332310","name":"LEGO Worlds","fully_installed":true,"state":"ready","reason":null}`. Games are identified by `source` + `id`; other sources fit later. `state` is explicit and additive: `"ready"` or `"unavailable"`, with a human-readable `reason` when unavailable (for example a local folder that is missing, swapped for a symlink, overlaps HOME/profile/data/config/library/runtime/system paths, or an invalid hand-edited `[[games]]` entry). Admin listings include unavailable entries; slot listings only include ready games. Detail objects carry the same `state`/`reason` fields.
 - Status: `{"ready":true,"rebuild_error":null,"version":"0.1.0","recheck_interval_ms":30000,"discovery":<discovery>}`. `discovery` is additive and admin-only (never present on a slot socket):
 
 ```json
@@ -126,7 +126,7 @@ Available while rebuilding: `200` with `ready:false` and a `rebuild_error` strin
 
 Admin only (not mounted on slot sockets: `404 not_found` there). Copies the PC's Steam Proton prefix `<library>/compatdata/<appid>` into profile `{id}`'s own `<data dir>/profiles/<id>/lib-upper/compatdata/<appid>`. A fresh profile (no layer, empty `lib-upper`, and missing or empty old `<id>/compatdata`/`<id>/shadercache`) gets the image's `<id>/.steamapps-v2` marker as an empty regular file with mode `0600` owned by the user, durably before `lib-upper` becomes non-empty. Requires the daemon to be ready.
 
-Request: `{"source":"steam","id":"332310","replace":false}` (`{"game":"332310"}` is accepted as an alias for `id`; `replace` defaults to `false`). `source` is `"steam"` (`id` a positive decimal Steam appid) or `"local"` (a configured local game id), else `400 invalid_game_id`/`400 invalid_game_source`. For `local` the body requires `"from":"/abs/pc/prefix/dir"` (the PC prefix directory to copy; absolute, no `..`, a real directory, read-only); `from` is rejected for Steam with `400 bad_request`. Local imports copy into `<data dir>/profiles/<id>/lib-upper/local/<game>/compatdata` (the directory Proton uses as `STEAM_COMPAT_DATA_PATH`, containing `pfx`), with the same marker, reservation, copy, replace, free-space and legacy-layer guarantees as Steam. A local game not in the config is `404 game_not_found`; a missing PC prefix is `404 saves_not_found`.
+Request: `{"source":"steam","id":"332310","replace":false}` (`{"game":"332310"}` is accepted as an alias for `id`; `replace` defaults to `false`). `source` is `"steam"` (`id` a positive decimal Steam appid) or `"local"` (a configured local game id), else `400 invalid_game_id`/`400 invalid_game_source`. For `local` the body requires `"from":"/abs/pc/prefix/dir"` (the PC prefix directory to copy; absolute, no `..`, a real directory containing a real `pfx` directory, read-only); `from` is rejected for Steam with `400 bad_request`, and a `--from` without `pfx` (or the `pfx` directory itself, or HOME) is refused before anything is written. Local imports copy into `<data dir>/profiles/<id>/lib-upper/local/<game>/compatdata` (the directory Proton uses as `STEAM_COMPAT_DATA_PATH`, containing `pfx`), with the same marker, reservation, copy, replace, free-space and legacy-layer guarantees as Steam. A failed import leaves no partial copy or temporary sibling behind. An empty `compatdata` directory left by a profile pick is not a save: import treats it as absent and succeeds without `--replace`. A local game not in the config is `404 game_not_found`; a missing PC prefix is `404 saves_not_found`.
 
 ```json
 // 200
@@ -163,7 +163,7 @@ Admin only (not on slot sockets). Lists the installed Steam games, the configure
 
 ### `POST /consoles/{n}/start`
 
-`200 {"console":1,"running":true}`. Rechecks the console port block before starting.
+`200 {"console":1,"running":true,"warnings":[]}`. Rechecks the console port block before starting. `warnings` lists local games skipped at start because they are no longer available (folder missing/symlink-swapped/overlapping, Proton tool missing, invalid hand-edited entry); a bad game never stops the console from starting. Before running, the image's `open-console.contract` label is inspected and must equal the daemon's contract (`3`); a missing or different label fails with `503 image_contract_mismatch` and a message saying to rebuild the image (and install matching `ocd` when the image is newer).
 
 ### `POST /consoles/{n}/stop`
 
@@ -208,6 +208,7 @@ Returns one game from the current library listing with its optional details. `so
 ```json
 // 200 (all detail fields are optional and absent when missing)
 {"source":"steam","id":"332310","name":"LEGO Worlds","fully_installed":true,
+ "state":"ready","reason":null,
  "description":"Construye y explora mundos de ladrillos...",
  "genres":["Adventure","Casual"],"developer":"TT Games",
  "images":{
@@ -229,7 +230,7 @@ Returns the resolved image bytes with the detected `Content-Type` (`image/jpeg`,
 
 ### `POST /consoles/{n}/launch`
 
-Request: `{"source":"steam","id":"332310"}` or `{"source":"local","id":"graveyard-keeper"}`. Requires an active profile. On success the session `game` becomes `opening`. A local game must be configured and its folder mounted in this console (mounts are fixed at console start); otherwise launch is refused with `409 game_not_available` (or `404 game_not_found` when not configured), and the message says to restart the console. A local start is tracked by the processes that launch started (`source` adapter rule), never a prepared Steam running beside it; a start failure before the game ran reports `failed` with `the game could not be opened`. Launching the same source/id again while it is `opening` or `running` keeps the existing behaviour (the launch request is sent again); while a running game is `closing`, any launch (same or different game) is refused with `409 game_running`, naming the open game; launching a different game while one is `opening`, `running` or `closing` is also `409 game_running`. After a cancelled opening the game is absent, so launching the same game again is a new opening. If the source refuses or fails before the game ever ran, the game is cleared and a `game_ended` event with reason `failed` and a short safe message is published.
+Request: `{"source":"steam","id":"332310"}` or `{"source":"local","id":"graveyard-keeper"}`. Requires an active profile. On success the session `game` becomes `opening`. A local game must be configured, ready and its folder mounted in this console (mounts are fixed at console start); otherwise launch is refused with `409 game_not_available` (or `404 game_not_found` when not configured), and the message says to restart the console. A local start is tracked by the processes that launch started (`source` adapter rule): the configured executable path inside `/games/<id>` or anything under that game folder, excluding Wine's own programs identified by full Windows/Proton paths (never bare names such as `start.exe`, and `rundll32.exe` does not keep a game running); never a prepared Steam or an unrelated newer profile process, and a failed opening is tied to this launch's own session/process tree. A start failure before the game ran reports `failed` with `the game could not be opened`. The optional per-game `no_conhost` setting adds `conhost.exe=d` only for that game; conhost is not disabled by default and ending a game never depends on it. Launching the same source/id again while it is `opening` or `running` keeps the existing behaviour (the launch request is sent again); while a running game is `closing`, any launch (same or different game) is refused with `409 game_running`, naming the open game; launching a different game while one is `opening`, `running` or `closing` is also `409 game_running`. After a cancelled opening the game is absent, so launching the same game again is a new opening. If the source refuses or fails before the game ever ran, the game is cleared and a `game_ended` event with reason `failed` and a short safe message is published.
 
 ```json
 // 200
@@ -376,7 +377,7 @@ Removes an idle console (admin only; used by `ocd console remove`). Refused with
 
 ### `POST /config/games`
 
-Adds a hand-added local game through the daemon (admin only; used by `ocd game add` when a daemon is running). Same strict validation as the CLI (id, name, absolute folder without `..`, executable relative inside the folder and a regular file, optional arguments, optional Proton tool or PC default; path overlap rules). Refused with `409 config_in_use` while a console operation is in flight only for removals/changes; additions are accepted. Refused with `409 config_in_use` on reload/removal while a running console has the game's folder mounted.
+Adds a hand-added local game through the daemon (admin only; used by `ocd game add` when a daemon is running). Same strict validation as the CLI (id, name, absolute folder without `..`, executable relative inside the folder with `/` separators and a regular file, optional arguments, optional `no_conhost`, optional Proton tool or PC default; refusals for `/etc`, system and runtime directories, nested folders inside another game, Proton tool names containing `:`/`,`, and reusing a game id that already has profile data/saves; path overlap rules). Refused with `409 config_in_use` while a console operation is in flight only for removals/changes; additions are accepted. Refused with `409 config_in_use` on reload/removal while a running console has the game's folder mounted.
 
 ```json
 // Request
@@ -390,7 +391,7 @@ Adds a hand-added local game through the daemon (admin only; used by `ocd game a
 
 ### `DELETE /config/games/{id}`
 
-Removes a local game from the config (admin only; used by `ocd game remove`). Never deletes game files, profile prefixes or saves. Refused with `409 config_in_use` while a running console has that game folder mounted; `404 game_not_found` when absent.
+Removes a local game from the config (admin only; used by `ocd game remove`). Also removes a raw hand-edited `[[games]]` entry that failed to parse, so a mistake can always be cleaned up without locking out `ocd` (`ocd game list` shows it as `unavailable` with its parse reason). Never deletes game files, profile prefixes or saves. Refused with `409 config_in_use` while a running console has that game folder mounted; `404 game_not_found` when absent.
 
 ```json
 // 200
@@ -432,7 +433,7 @@ On success `ocd` also asks the image to prepare the profile's sources in the bac
 
 ### `GET /games`
 
-`200 {"games":[<game>, ...]}`; safe messages on errors. Uses the same shared, cached single-flight scan and cached serialized body as the admin `/games` endpoint.
+`200 {"games":[<game>, ...]}` containing only ready games (`state:"ready"`); safe messages on errors. Uses the same shared, cached single-flight scan and cached serialized ready-only body as the admin `/games` endpoint, so a flood of slot list requests never re-filters or re-serializes hundreds of games.
 
 ### `GET /games/{source}/{id}` and `GET /games/{source}/{id}/images/{kind}`
 

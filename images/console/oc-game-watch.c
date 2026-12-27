@@ -619,24 +619,184 @@ static bool baseline_has_session(const struct track *baseline, int nbaseline,
     return false;
 }
 
-static bool token_basename_equals(const char *tok, size_t tlen, const char *want) {
-    size_t start = 0;
-    for (size_t i = 0; i < tlen; i++) {
-        if (tok[i] == '/' || tok[i] == '\\') start = i + 1;
-    }
-    size_t blen = tlen - start;
-    size_t wlen = strlen(want);
-    if (blen != wlen) return false;
-    for (size_t i = 0; i < wlen; i++) {
-        char a = tok[start + i], b = want[i];
-        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
-        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+static bool ascii_prefix_ci(const char *path, const char *prefix) {
+    size_t plen = strlen(prefix);
+    if (strlen(path) < plen) return false;
+    for (size_t i = 0; i < plen; i++) {
+        unsigned char a = (unsigned char)path[i];
+        unsigned char b = (unsigned char)prefix[i];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
         if (a != b) return false;
     }
     return true;
 }
 
-static bool cmd_has_win_token(const char *cmd, size_t len) {
+static bool ascii_eq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+/* Normalize one argv token that names a path into a Linux-style path.
+ * Z:\games\... becomes /games/...; C:\windows\... becomes c:/windows/...;
+ * relative tokens and bare program names are not paths. */
+static bool normalize_token_path(const char *tok, size_t tlen, char *out,
+                                 size_t out_sz) {
+    if (!tok || tlen == 0 || out_sz < 4) return false;
+    size_t o = 0;
+    size_t start = 0;
+    bool drive = tlen >= 3 &&
+                 ((tok[0] >= 'A' && tok[0] <= 'Z') ||
+                  (tok[0] >= 'a' && tok[0] <= 'z')) &&
+                 tok[1] == ':' && (tok[2] == '/' || tok[2] == '\\');
+    if (drive) {
+        if (tok[0] == 'Z' || tok[0] == 'z') {
+            out[o++] = '/';
+            start = 3;
+            if (start < tlen && (tok[start] == '/' || tok[start] == '\\')) start++;
+        } else {
+            char d = tok[0];
+            if (d >= 'A' && d <= 'Z') d = (char)(d - 'A' + 'a');
+            out[o++] = d;
+            out[o++] = ':';
+            out[o++] = '/';
+            start = 3;
+            if (start < tlen && (tok[start] == '/' || tok[start] == '\\')) start++;
+        }
+    } else if (tok[0] == '/') {
+        out[o++] = '/';
+        start = 1;
+    } else {
+        return false;
+    }
+    for (size_t i = start; i < tlen; i++) {
+        char c = tok[i];
+        if (c == '\\') c = '/';
+        if (c == '/' && o > 0 && out[o - 1] == '/') continue;
+        if (o + 1 >= out_sz) return false;
+        out[o++] = c;
+    }
+    out[o] = '\0';
+    return o > 1;
+}
+
+static bool path_is_windows_dir(const char *norm) {
+    if (norm[0] && norm[1] == ':' && norm[2] == '/') {
+        return ascii_prefix_ci(norm + 3, "windows/") ||
+               ascii_prefix_ci(norm + 3, "windows");
+    }
+    return false;
+}
+
+static bool path_is_wine_helper_path(const char *norm) {
+    if (path_is_windows_dir(norm)) return true;
+    if (strstr(norm, "/files/bin/") != NULL) return true;
+    if (strstr(norm, "/files/lib/wine/") != NULL) return true;
+    if (strstr(norm, "/files/lib64/wine/") != NULL) return true;
+    if (strncmp(norm, "/usr/lib/wine/", 14) == 0) return true;
+    return false;
+}
+
+static bool path_is_proton_runtime_path(const char *norm) {
+    if (strncmp(norm, "/compat-tools/", 14) == 0) return true;
+    if (strstr(norm, "/SteamLinuxRuntime") != NULL) return true;
+    if (strstr(norm, "/pressure-vessel") != NULL) return true;
+    if (strncmp(norm, "/usr/lib/pressure-vessel", 24) == 0) return true;
+    return false;
+}
+
+/* A token is path-like if it normalizes into an absolute path. */
+static bool cmd_for_each_path_token(const char *cmd, size_t len,
+                                    bool (*match)(const char *norm, void *ctx),
+                                    void *ctx) {
+    if (!cmd) return false;
+    size_t i = 0;
+    char norm[768];
+    while (i < len) {
+        size_t start = i;
+        while (i < len && cmd[i] != '\0') i++;
+        size_t tlen = i - start;
+        if (normalize_token_path(cmd + start, tlen, norm, sizeof norm) &&
+            match(norm, ctx)) {
+            return true;
+        }
+        i++;
+    }
+    return false;
+}
+
+static bool match_game_folder(const char *norm, void *ctx) {
+    const char *id = ctx;
+    char prefix[160];
+    int n = snprintf(prefix, sizeof prefix, "/games/%s/", id);
+    if (n <= 0 || (size_t)n >= sizeof prefix) return false;
+    size_t plen = (size_t)n;
+    if (strlen(norm) <= plen) return false;
+    return ascii_prefix_ci(norm, prefix);
+}
+
+static bool cmd_is_game_folder(const char *cmd, size_t len, const char *id) {
+    if (!cmd || !id || !*id) return false;
+    return cmd_for_each_path_token(cmd, len, match_game_folder, (void *)id);
+}
+
+static bool cmd_is_game_exe(const char *cmd, size_t len, const char *id,
+                            const char *exe) {
+    if (!cmd || !id || !exe || !*exe) return false;
+    char want[768];
+    int n = snprintf(want, sizeof want, "/games/%s/", id);
+    if (n <= 0 || (size_t)n >= sizeof want) return false;
+    size_t o = (size_t)n;
+    for (const char *p = exe; *p; p++) {
+        char c = *p;
+        if (c == '\\') c = '/';
+        if (c == '/' && o > 0 && want[o - 1] == '/') continue;
+        if (o + 1 >= sizeof want) return false;
+        want[o++] = c;
+    }
+    want[o] = '\0';
+    size_t i = 0;
+    char norm[768];
+    while (i < len) {
+        size_t start = i;
+        while (i < len && cmd[i] != '\0') i++;
+        size_t tlen = i - start;
+        if (normalize_token_path(cmd + start, tlen, norm, sizeof norm) &&
+            ascii_eq_ci(norm, want)) {
+            return true;
+        }
+        i++;
+    }
+    return false;
+}
+
+static bool match_wine_helper(const char *norm, void *ctx) {
+    (void)ctx;
+    return path_is_wine_helper_path(norm);
+}
+
+static bool cmd_is_wine_helper(const char *cmd, size_t len) {
+    return cmd_for_each_path_token(cmd, len, match_wine_helper, NULL);
+}
+
+static bool match_launch_runtime(const char *norm, void *ctx) {
+    (void)ctx;
+    if (path_is_wine_helper_path(norm)) return false;
+    return path_is_proton_runtime_path(norm);
+}
+
+static bool cmd_has_launch_runtime(const char *cmd, size_t len) {
+    if (!cmd || cmd_is_wine_helper(cmd, len)) return false;
+    return cmd_for_each_path_token(cmd, len, match_launch_runtime, NULL);
+}
+
+static bool cmd_has_windows_token(const char *cmd, size_t len) {
     if (!cmd) return false;
     size_t i = 0;
     while (i < len) {
@@ -653,48 +813,8 @@ static bool cmd_has_win_token(const char *cmd, size_t len) {
     return false;
 }
 
-/* Match a Windows game executable in one argv token (Z:\games\...\game.exe). */
-static bool cmd_has_win_basename(const char *cmd, size_t len, const char *want) {
-    if (!cmd || !want || !*want) return false;
-    size_t i = 0;
-    while (i < len) {
-        size_t start = i;
-        while (i < len && cmd[i] != '\0') i++;
-        size_t tlen = i - start;
-        bool has_bs = false;
-        for (size_t k = 0; k < tlen; k++)
-            if (cmd[start + k] == '\\') has_bs = true;
-        if (has_bs && token_basename_equals(cmd + start, tlen, want)) return true;
-        i++;
-    }
-    return false;
-}
-
-static bool is_wine_helper(const char *cmd, size_t len) {
-    static const char *const helpers[] = {
-        "wineserver", "services.exe", "winedevice.exe", "plugplay.exe",
-        "svchost.exe", "explorer.exe", "conhost.exe", "rpcss.exe",
-        "lsass.exe", "wininit.exe", "winlogon.exe", "start.exe",
-        "wineboot.exe", "steam.exe", "umu.exe", "winemenubuilder.exe",
-        "tabtip.exe", "spoolsv.exe", "dllhost.exe"
-    };
-    if (!cmd) return false;
-    size_t i = 0;
-    while (i < len) {
-        size_t start = i;
-        while (i < len && cmd[i] != '\0') i++;
-        size_t tlen = i - start;
-        for (size_t h = 0; h < sizeof helpers / sizeof helpers[0]; h++) {
-            if (token_basename_equals(cmd + start, tlen, helpers[h])) return true;
-        }
-        i++;
-    }
-    return false;
-}
-
-/* Read the relative executable from /run/oc-games-meta/<id> and return its
- * basename for matching the Windows game process. */
-static bool load_proton_exe(const char *id, char *out, size_t out_sz) {
+/* Read the full relative executable from /run/oc-games-meta/<id>. */
+static bool load_game_exe(const char *id, char *out, size_t out_sz) {
     out[0] = '\0';
     if (!id || !valid_id_token(id) || out_sz == 0) return false;
     char path[256];
@@ -726,14 +846,9 @@ static bool load_proton_exe(const char *id, char *out, size_t out_sz) {
         size_t vlen = pos - vstart;
         if (pos < used) pos++;
         if (klen == 3 && memcmp(buf + kstart, "exe", 3) == 0 && vlen > 0) {
-            size_t base = 0;
-            for (size_t i = 0; i < vlen; i++) {
-                if (buf[vstart + i] == '/' || buf[vstart + i] == '\\') base = i + 1;
-            }
-            size_t blen = vlen - base;
-            if (blen >= out_sz) blen = out_sz - 1;
-            memcpy(out, buf + vstart + base, blen);
-            out[blen] = '\0';
+            if (vlen >= out_sz) return false;
+            memcpy(out, buf + vstart, vlen);
+            out[vlen] = '\0';
             return out[0] != '\0';
         }
     }
@@ -1068,12 +1183,21 @@ static int compute_pids(struct proc_info *procs, int n, const struct rule_spec *
                         int ever_running, bool guard) {
     int out_n = 0;
     if (spec->proton) {
-        char exe[256];
-        bool have_exe = load_proton_exe(id, exe, sizeof exe);
-        struct track roots[MAX_ROOTS];
-        int nroots = 0;
-        if (have_exe) {
-            for (int i = 0; i < n && nroots < MAX_ROOTS; i++) {
+        char exe[512];
+        bool have_exe = load_game_exe(id, exe, sizeof exe);
+        unsigned long launch = *launch_sid;
+        if (launch == 0) {
+            for (int i = 0; i < n && launch == 0; i++) {
+                if (!procs[i].active_profile) continue;
+                if (in_track(baseline, nbaseline, procs[i].pid, procs[i].start))
+                    continue;
+                if (baseline_has_session(baseline, nbaseline, procs[i].session))
+                    continue;
+                if (cmd_is_source_adapter(procs[i].cmd, procs[i].cmd_len)) {
+                    if (procs[i].session != 0) launch = procs[i].session;
+                }
+            }
+            for (int i = 0; i < n && launch == 0; i++) {
                 if (!procs[i].active_profile) continue;
                 if (in_track(baseline, nbaseline, procs[i].pid, procs[i].start))
                     continue;
@@ -1083,15 +1207,38 @@ static int compute_pids(struct proc_info *procs, int n, const struct rule_spec *
                     continue;
                 if (cmd_is_source_adapter(procs[i].cmd, procs[i].cmd_len))
                     continue;
-                if (is_wine_helper(procs[i].cmd, procs[i].cmd_len)) continue;
-                if (cmd_has_win_basename(procs[i].cmd, procs[i].cmd_len, exe)) {
-                    roots[nroots].pid = procs[i].pid;
-                    roots[nroots].start = procs[i].start;
-                    roots[nroots].termed = 0;
-                    roots[nroots].session = procs[i].session;
-                    nroots++;
-                }
+                bool is_game = (have_exe &&
+                                cmd_is_game_exe(procs[i].cmd, procs[i].cmd_len, id, exe)) ||
+                               cmd_is_game_folder(procs[i].cmd, procs[i].cmd_len, id) ||
+                               cmd_has_launch_runtime(procs[i].cmd, procs[i].cmd_len);
+                if (is_game && procs[i].session != 0) launch = procs[i].session;
             }
+            *launch_sid = launch;
+        }
+        struct track roots[MAX_ROOTS];
+        int nroots = 0;
+        for (int i = 0; i < n && nroots < MAX_ROOTS; i++) {
+            if (!procs[i].active_profile) continue;
+            if (in_track(baseline, nbaseline, procs[i].pid, procs[i].start))
+                continue;
+            if (baseline_has_session(baseline, nbaseline, procs[i].session))
+                continue;
+            if (cmd_is_launch_helper(procs[i].cmd, procs[i].cmd_len))
+                continue;
+            if (cmd_is_source_adapter(procs[i].cmd, procs[i].cmd_len))
+                continue;
+            if (cmd_has_launch_runtime(procs[i].cmd, procs[i].cmd_len)) continue;
+            bool from_exe = have_exe &&
+                            cmd_is_game_exe(procs[i].cmd, procs[i].cmd_len, id, exe);
+            bool from_folder = cmd_is_game_folder(procs[i].cmd, procs[i].cmd_len, id);
+            if (!from_exe && !from_folder) continue;
+            if (cmd_is_wine_helper(procs[i].cmd, procs[i].cmd_len) && !from_exe)
+                continue;
+            roots[nroots].pid = procs[i].pid;
+            roots[nroots].start = procs[i].start;
+            roots[nroots].termed = 0;
+            roots[nroots].session = procs[i].session;
+            nroots++;
         }
         for (int i = 0; i < n && out_n < max_out; i++) {
             if (!procs[i].active_profile) continue;
@@ -1101,16 +1248,26 @@ static int compute_pids(struct proc_info *procs, int n, const struct rule_spec *
                 continue;
             if (cmd_is_launch_helper(procs[i].cmd, procs[i].cmd_len)) continue;
             if (cmd_is_source_adapter(procs[i].cmd, procs[i].cmd_len)) continue;
-            if (is_wine_helper(procs[i].cmd, procs[i].cmd_len)) continue;
+            if (cmd_has_launch_runtime(procs[i].cmd, procs[i].cmd_len)) continue;
+            bool from_exe = have_exe &&
+                            cmd_is_game_exe(procs[i].cmd, procs[i].cmd_len, id, exe);
+            bool from_folder = cmd_is_game_folder(procs[i].cmd, procs[i].cmd_len, id);
+            bool wine_own = cmd_is_wine_helper(procs[i].cmd, procs[i].cmd_len);
+            if (wine_own && !from_exe && !from_folder) continue;
+            bool same_launch = launch == 0 || procs[i].session == launch;
+            if (!same_launch && !from_exe && !from_folder) continue;
             bool was = in_track(prev, nprev, procs[i].pid, procs[i].start) ||
                        lineage_has_track(procs, n, i, prev, nprev);
+            bool from_root = lineage_has_root(procs, n, i, roots, nroots);
             bool included = false;
             if (guard) {
-                included = true;
+                included = from_exe || from_folder || ((was || from_root) && same_launch);
             } else if (!ever_running) {
-                included = was || lineage_has_root(procs, n, i, roots, nroots);
+                included = was || from_exe || from_folder || from_root;
             } else {
-                included = was || cmd_has_win_token(procs[i].cmd, procs[i].cmd_len);
+                included = from_exe || from_folder || from_root || was ||
+                           (same_launch &&
+                            cmd_has_windows_token(procs[i].cmd, procs[i].cmd_len));
             }
             if (!included) continue;
             out[out_n].pid = procs[i].pid;
@@ -1120,7 +1277,6 @@ static int compute_pids(struct proc_info *procs, int n, const struct rule_spec *
             out[out_n].termed = old >= 0 ? prev[old].termed : 0;
             out_n++;
         }
-        (void)launch_sid;
         (void)allow_new;
         sort_tracks(out, out_n);
         return out_n;
@@ -2135,14 +2291,24 @@ static void signal_tracks(const struct track *tracks, int n, int sig, long long 
 }
 
 static bool proton_launch_alive(struct proc_info *procs, int n,
-                                const struct track *baseline, int nbaseline) {
+                                const struct track *baseline, int nbaseline,
+                                const char *id, unsigned long launch_sid) {
+    char exe[512];
+    bool have_exe = load_game_exe(id, exe, sizeof exe);
     for (int i = 0; i < n; i++) {
         if (!procs[i].active_profile) continue;
         if (in_track(baseline, nbaseline, procs[i].pid, procs[i].start)) continue;
         if (baseline_has_session(baseline, nbaseline, procs[i].session)) continue;
         if (cmd_is_launch_helper(procs[i].cmd, procs[i].cmd_len)) continue;
         if (cmd_is_source_adapter(procs[i].cmd, procs[i].cmd_len)) continue;
-        return true;
+        if ((have_exe &&
+             cmd_is_game_exe(procs[i].cmd, procs[i].cmd_len, id, exe)) ||
+            cmd_is_game_folder(procs[i].cmd, procs[i].cmd_len, id)) {
+            return true;
+        }
+        if (launch_sid != 0 && procs[i].session != launch_sid) continue;
+        if (cmd_is_wine_helper(procs[i].cmd, procs[i].cmd_len)) continue;
+        if (cmd_has_launch_runtime(procs[i].cmd, procs[i].cmd_len)) return true;
     }
     return false;
 }
@@ -2200,7 +2366,8 @@ static void scan_once(void) {
                 dirty = false;
                 report_state_change();
             } else if (g_spec.proton) {
-                bool session_alive = proton_launch_alive(procs, n, g_baseline, g_nbaseline);
+                bool session_alive = proton_launch_alive(procs, n, g_baseline, g_nbaseline,
+                                                         g_id, g_launch_sid);
                 if (helper_present) {
                     if (!g_launch_seen) {
                         g_launch_seen = true;

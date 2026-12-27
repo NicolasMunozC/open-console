@@ -140,10 +140,20 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
     );
 
     let calls = fake.invocations();
-    assert_eq!(calls.len(), 4, "calls: {calls:?}");
+    assert_eq!(calls.len(), 5, "calls: {calls:?}");
     assert_eq!(
         calls[0],
         vec!["image", "exists", "localhost/open-console:dev"]
+    );
+    assert_eq!(
+        calls[1],
+        vec![
+            "image",
+            "inspect",
+            "--format",
+            "{{index .Config.Labels \"open-console.contract\"}}",
+            "localhost/open-console:dev"
+        ]
     );
     let state = data.join("consoles").join("1");
     let api_dir = runtime_dir.join("consoles").join("1");
@@ -218,6 +228,8 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         "-e".into(),
         "OC_SLOT_GID=2011".into(),
         "-e".into(),
+        "OC_CONTRACT=3".into(),
+        "-e".into(),
         "TZ=Test/Zone".into(),
         "-v".into(),
         format!("{}:/var/lib/oc-slot", state.display()),
@@ -231,9 +243,9 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         format!("{}:/run/oc-library:ro", library.display()),
         "-v".into(),
         format!("{}:/run/oc-api:ro", api_dir.display()),
-        "-v".into(),
+        "--mount".into(),
         format!(
-            "{}:/run/oc-compat-tools:ro",
+            "type=bind,\"source={}\",destination=/run/oc-compat-tools,ro",
             state.join("compat-tools-empty").display()
         ),
         "-v".into(),
@@ -247,10 +259,10 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         "/usr/lib32/libnvidia-test.so:/usr/lib32/libnvidia-test.so:ro".into(),
         "localhost/open-console:dev".into(),
     ];
-    assert_eq!(calls[1], expected_run);
-    assert_eq!(calls[2], vec!["container", "inspect", "open-console-1"]);
+    assert_eq!(calls[2], expected_run);
+    assert_eq!(calls[3], vec!["container", "inspect", "open-console-1"]);
     assert_eq!(
-        calls[3],
+        calls[4],
         vec![
             "exec",
             "-u",
@@ -1548,4 +1560,27 @@ fn cleanup_after_failed_start_refuses_unknown_container_states() {
             .trim(),
         "stopping"
     );
+}
+
+#[test]
+fn start_refuses_image_with_wrong_or_missing_contract_and_says_what_to_rebuild() {
+    for label in ["2", ""] {
+        let env = TestEnv::new();
+        let (config, fake, console, profiles) = fixture(&env);
+        fake.set("image.contract", label);
+        let rt = runtime(config);
+        let err = rt
+            .start(&console, &profiles)
+            .expect_err("contract mismatch");
+        let text = err.to_string();
+        assert!(text.contains("contract"), "{text}");
+        assert!(text.contains("rebuild"), "{text}");
+        assert!(
+            !fake
+                .invocations()
+                .iter()
+                .any(|c| c.first().map(String::as_str) == Some("run")),
+            "container must not start with a mismatched image"
+        );
+    }
 }

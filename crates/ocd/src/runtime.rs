@@ -159,6 +159,11 @@ pub enum RuntimeError {
     MissingImage {
         image: String,
     },
+    ImageContractMismatch {
+        image: String,
+        expected: String,
+        found: String,
+    },
     MissingHostGroup {
         console: u32,
         group: String,
@@ -296,6 +301,14 @@ impl fmt::Display for RuntimeError {
                 f,
                 "container image '{image}' not found; build it with: podman build -t {image} -f images/console/Containerfile ."
             ),
+            Self::ImageContractMismatch {
+                image,
+                expected,
+                found,
+            } => write!(
+                f,
+                "container image '{image}' has contract '{found}' but ocd expects contract '{expected}'; rebuild the image with: podman build -t {image} -f images/console/Containerfile . (and install matching ocd if the image is already current)"
+            ),
             Self::MissingHostGroup {
                 group,
                 path,
@@ -429,6 +442,7 @@ pub struct StartedConsole {
     pub instance: String,
     pub mounted_profiles: Vec<String>,
     pub mounted_games: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 /// Container lifecycle from Podman `State.Running` + `State.Status`.
@@ -795,32 +809,36 @@ impl PodmanRuntime {
             .iter()
             .map(|profile| profile.id.clone())
             .collect();
-        let existing_games: Vec<&LocalGame> = self
-            .config
-            .local_games
-            .iter()
-            .filter(|game| {
-                fs::canonicalize(&game.dir)
-                    .ok()
-                    .filter(|dir| dir.is_dir())
-                    .and_then(|dir| {
-                        fs::canonicalize(dir.join(&game.exe))
-                            .ok()
-                            .filter(|exe| exe.starts_with(&dir) && exe.is_file())
-                            .map(|_| dir)
-                    })
-                    .is_some()
-            })
-            .collect();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut existing_games: Vec<&LocalGame> = Vec::new();
+        for game in &self.config.local_games {
+            if let Some(reason) = crate::local_game::local_game_unavailable_reason_with(
+                game,
+                profiles,
+                &self.config.local_games,
+                Some(&self.config.user_home),
+                Some(&self.config.data_dir),
+                Some(&self.config.library_steamapps),
+                Some(&self.config.config_dir),
+                Some(&self.config.runtime_dir),
+            ) {
+                warnings.push(format!(
+                    "local game '{}' is unavailable and was skipped: {reason}",
+                    game.id
+                ));
+                continue;
+            }
+            existing_games.push(game);
+        }
         let mounted_games: Vec<String> =
             existing_games.iter().map(|game| game.id.clone()).collect();
         for game in &existing_games {
-            validate_mount_path(&game.dir)?;
+            validate_bind_source(&game.dir)?;
         }
         let compat_tools_host =
             crate::local_game::compat_tools_dir_for_steamapps(&self.config.library_steamapps);
         let compat_tools = if compat_tools_host.is_dir() {
-            validate_mount_path(&compat_tools_host)?;
+            validate_bind_source(&compat_tools_host)?;
             compat_tools_host
         } else {
             self.console_state_dir(console.index)
@@ -829,7 +847,7 @@ impl PodmanRuntime {
         let metadata_dir = self
             .console_state_dir(console.index)
             .join("local-games-meta");
-        validate_mount_path(&compat_tools)?;
+        validate_bind_source(&compat_tools)?;
         validate_mount_path(&metadata_dir)?;
         let instance = self
             .config
@@ -875,6 +893,33 @@ impl PodmanRuntime {
         if image_result.code != Some(0) {
             return Err(RuntimeError::MissingImage {
                 image: image.clone(),
+            });
+        }
+        let inspect_args = vec![
+            "image".to_string(),
+            "inspect".to_string(),
+            "--format".to_string(),
+            "{{index .Config.Labels \"open-console.contract\"}}".to_string(),
+            image.clone(),
+        ];
+        let inspect_result = self.run_podman(&inspect_args)?;
+        if inspect_result.code != Some(0) {
+            return Err(RuntimeError::PodmanFailed {
+                command: display_command(&self.config.podman, &inspect_args),
+                code: inspect_result.code,
+                stderr: inspect_result.stderr,
+            });
+        }
+        let found_contract = inspect_result.stdout.trim().to_string();
+        if found_contract != CONTAINER_CONTRACT_VERSION {
+            return Err(RuntimeError::ImageContractMismatch {
+                image: image.clone(),
+                expected: CONTAINER_CONTRACT_VERSION.to_string(),
+                found: if found_contract.is_empty() {
+                    "missing".to_string()
+                } else {
+                    found_contract
+                },
             });
         }
 
@@ -929,6 +974,7 @@ impl PodmanRuntime {
                         instance,
                         mounted_profiles,
                         mounted_games,
+                        warnings,
                     });
                 }
             }
@@ -1819,6 +1865,8 @@ impl PodmanRuntime {
             format!("OC_SLOT_TAG=oc-console-{}", console.index),
             "-e".into(),
             format!("OC_SLOT_GID={container_gid}"),
+            "-e".into(),
+            format!("OC_CONTRACT={CONTAINER_CONTRACT_VERSION}"),
         ]);
         // Slot local time: pass the host's IANA zone name only (no host
         // timezone file is mounted); the image ships tzdata.
@@ -1861,20 +1909,16 @@ impl PodmanRuntime {
             "{}:/run/oc-api:ro",
             self.console_api_dir(console.index).display()
         ));
-        args.push("-v".into());
-        args.push(format!(
-            "{}:/run/oc-compat-tools:ro",
-            compat_tools.display()
-        ));
+        push_bind_mount(&mut args, compat_tools, "/run/oc-compat-tools", true);
         args.push("-v".into());
         args.push(format!("{}:/run/oc-games-meta:ro", metadata_dir.display()));
         for game in games {
-            args.push("-v".into());
-            args.push(format!(
-                "{}:/run/oc-games/{}:ro",
-                game.dir.display(),
-                game.id
-            ));
+            push_bind_mount(
+                &mut args,
+                &game.dir,
+                &format!("/run/oc-games/{}", game.id),
+                true,
+            );
         }
         args.push("-v".into());
         args.push(format!(
@@ -1971,6 +2015,7 @@ impl PodmanRuntime {
             push_pair("runner", &game.runner);
             push_pair("proton", game.proton.as_deref().unwrap_or("-"));
             push_pair("exe", &game.exe);
+            push_pair("no_conhost", if game.no_conhost { "1" } else { "0" });
             for arg in &game.args {
                 push_pair("arg", arg);
             }
@@ -2220,6 +2265,36 @@ fn validate_mount_path(path: &Path) -> Result<(), RuntimeError> {
         });
     }
     Ok(())
+}
+
+fn validate_bind_source(path: &Path) -> Result<(), RuntimeError> {
+    let text = path.to_string_lossy();
+    if text.contains('\0') {
+        return Err(RuntimeError::InvalidMountPath {
+            path: path.to_path_buf(),
+        });
+    }
+    if text.chars().any(|c| c == '\n' || c == '\r') {
+        return Err(RuntimeError::InvalidMountPath {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+fn csv_mount_field(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+fn push_bind_mount(args: &mut Vec<String>, source: &Path, destination: &str, read_only: bool) {
+    let mut spec = String::from("type=bind,");
+    spec.push_str(&csv_mount_field(&format!("source={}", source.display())));
+    spec.push_str(&format!(",destination={destination}"));
+    if read_only {
+        spec.push_str(",ro");
+    }
+    args.push("--mount".into());
+    args.push(spec);
 }
 
 fn ensure_private_dir(path: &Path) -> Result<(), RuntimeError> {

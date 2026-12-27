@@ -24,6 +24,12 @@ die() { printf '[slot-root] %s\n' "$*" >&2; exit 1; }
 : "${OC_NAME:?OC_NAME is required}"
 : "${OC_SLOT_TAG:?OC_SLOT_TAG is required}"
 : "${OC_SLOT_GID:?OC_SLOT_GID is required}"
+image_contract="${OC_IMAGE_CONTRACT:-missing}"
+ocd_contract="${OC_CONTRACT:-missing}"
+if [ "$image_contract" = "missing" ] || [ "$ocd_contract" = "missing" ] ||
+    [ "$image_contract" != "$ocd_contract" ]; then
+    die "container contract mismatch: image '$image_contract', ocd '$ocd_contract'; rebuild the image with: podman build -t <image> -f images/console/Containerfile . (and install matching ocd if the image is newer)"
+fi
 
 case "$OC_CONSOLE" in ''|*[!0-9]*) die "OC_CONSOLE must be numeric" ;; esac
 case "$OC_PORT" in ''|*[!0-9]*) die "OC_PORT must be numeric" ;; esac

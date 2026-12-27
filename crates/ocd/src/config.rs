@@ -11,14 +11,26 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 
 /// The on-disk configuration. Unknown fields are rejected on load so a typo
 /// never silently drops a setting.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Config {
     pub profiles: Vec<Profile>,
     pub consoles: Vec<Console>,
     pub games: Vec<LocalGame>,
+    /// Raw `[[games]]` entries that failed to parse. Kept so a hand-edited
+    /// mistake is shown as unavailable and can still be removed without
+    /// locking out `ocd` or the console.
+    pub invalid_games: Vec<InvalidLocalGame>,
     pub library: LibraryConfig,
     pub discovery: DiscoveryConfig,
     pub prepare: PrepareConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct InvalidLocalGame {
+    pub id: String,
+    pub name: String,
+    pub reason: String,
+    pub raw: toml::Value,
 }
 
 #[derive(Serialize)]
@@ -28,7 +40,7 @@ struct ConfigOnDisk<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     consoles: &'a Vec<Console>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    games: &'a Vec<LocalGame>,
+    games: &'a Vec<toml::Value>,
     #[serde(skip_serializing_if = "LibraryConfig::is_empty")]
     library: &'a LibraryConfig,
     #[serde(skip_serializing_if = "DetailsConfig::is_default")]
@@ -44,7 +56,7 @@ struct ConfigOnDisk<'a> {
 struct ConfigOnDiskOwned {
     profiles: Vec<Profile>,
     consoles: Vec<Console>,
-    games: Vec<LocalGame>,
+    games: Vec<toml::Value>,
     library: LibraryConfig,
     details: DetailsConfig,
     discovery: DiscoveryConfig,
@@ -53,10 +65,15 @@ struct ConfigOnDiskOwned {
 
 impl Serialize for Config {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut games = Vec::with_capacity(self.games.len() + self.invalid_games.len());
+        for game in &self.games {
+            games.push(toml::Value::try_from(game.clone()).map_err(serde::ser::Error::custom)?);
+        }
+        games.extend(self.invalid_games.iter().map(|game| game.raw.clone()));
         ConfigOnDisk {
             profiles: &self.profiles,
             consoles: &self.consoles,
-            games: &self.games,
+            games: &games,
             library: &self.library,
             details: &self.discovery.details,
             discovery: &self.discovery,
@@ -69,10 +86,38 @@ impl Serialize for Config {
 impl<'de> Deserialize<'de> for Config {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = ConfigOnDiskOwned::deserialize(deserializer)?;
+        let mut games = Vec::new();
+        let mut invalid_games = Vec::new();
+        for value in raw.games {
+            match value.clone().try_into::<LocalGame>() {
+                Ok(game) => games.push(game),
+                Err(err) => {
+                    let table = value.as_table();
+                    let id = table
+                        .and_then(|t| t.get("id"))
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or("-")
+                        .to_string();
+                    let name = table
+                        .and_then(|t| t.get("name"))
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or(&id)
+                        .to_string();
+                    let reason = format!("invalid game entry: {err}");
+                    invalid_games.push(InvalidLocalGame {
+                        id,
+                        name,
+                        reason,
+                        raw: value,
+                    });
+                }
+            }
+        }
         Ok(Config {
             profiles: raw.profiles,
             consoles: raw.consoles,
-            games: raw.games,
+            games,
+            invalid_games,
             library: raw.library,
             discovery: DiscoveryConfig {
                 enabled: raw.discovery.enabled,
@@ -434,6 +479,10 @@ fn is_default_game_runner(runner: &String) -> bool {
     runner == "proton"
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// A hand-added game that is not Steam's: a folder on the PC, an executable
 /// relative to it, optional arguments and the Proton runner to use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -454,6 +503,9 @@ pub struct LocalGame {
         skip_serializing_if = "is_default_game_runner"
     )]
     pub runner: String,
+    /// Opt-in workaround for games whose Proton launch hangs on conhost.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_conhost: bool,
 }
 
 impl Config {
@@ -474,13 +526,6 @@ impl Config {
                     "library steamapps must be absolute: '{}'",
                     path.display()
                 ));
-            }
-        }
-        let mut game_ids: HashSet<&str> = HashSet::new();
-        for game in &self.games {
-            crate::local_game::validate_local_game_static(game)?;
-            if !game_ids.insert(game.id.as_str()) {
-                return Err(format!("duplicate game id '{}'", game.id));
             }
         }
         let mut ids: HashSet<&str> = HashSet::new();
@@ -538,17 +583,6 @@ impl Config {
             library.as_deref(),
             config_dir.as_deref(),
         )?;
-        for game in &self.games {
-            crate::local_game::validate_local_game_against_host(
-                self,
-                &game.id,
-                &game.dir,
-                user_home.as_deref(),
-                data_dir.as_deref(),
-                library.as_deref(),
-                config_dir.as_deref(),
-            )?;
-        }
 
         let mut indexes: HashSet<u32> = HashSet::new();
         let mut ports: HashSet<u16> = HashSet::new();

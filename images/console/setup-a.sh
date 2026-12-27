@@ -281,7 +281,8 @@ for tool_path in /run/oc-compat-tools/*; do
     tool=${tool_path##*/}
     case "$tool" in
         ''|.|..|*/*|*:*|*,*|*$'\n'*)
-            fail "invalid compatibility tool directory name"
+            printf '[setup] skipping compatibility tool with unsupported name %s\n' "$tool" >&2
+            continue
             ;;
     esac
     safe_mkdir "$UPPER/compat-tools"

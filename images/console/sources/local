@@ -22,12 +22,14 @@ fi
 runner=""
 proton=""
 exe=""
+no_conhost=0
 args=()
 while IFS= read -r -d '' key && IFS= read -r -d '' value; do
     case "$key" in
         runner) runner=$value ;;
         proton) proton=$value ;;
         exe) exe=$value ;;
+        no_conhost) no_conhost=$value ;;
         arg) args+=("$value") ;;
     esac
 done < "$meta"
@@ -41,7 +43,10 @@ if [ -z "$proton" ] || [ "$proton" = "-" ]; then
     exit 1
 fi
 case "$proton" in
-    .|..|*/*|*\\*) printf 'invalid Proton tool %s\n' "$proton" >&2; exit 1 ;;
+    .|..|*/*|*\\*|*:*|*,*)
+        printf 'invalid Proton tool %s\n' "$proton" >&2
+        exit 1
+        ;;
 esac
 case "$exe" in
     ''|/*|..|../*|*/..|*/../*|*\\*) printf 'invalid game executable path\n' >&2; exit 1 ;;
@@ -112,12 +117,20 @@ export STEAM_COMPAT_INSTALL_PATH="/games/$game"
 export STEAM_COMPAT_TOOL_PATHS="$proton_dir:$runtime"
 export STEAM_COMPAT_MOUNTS="/games:/local-games:/library:/compat-tools"
 export PRESSURE_VESSEL_VARIABLE_DIR="${PRESSURE_VESSEL_VARIABLE_DIR:-$HOME/.local/share/open-console/pressure-vessel}"
-# Proton's built-in steam.exe wrapper leaves Wine's conhost running for
-# console programs (cmd.exe /c ... stays alive). GUI games do not need it;
-# disabling Wine's console host lets console programs run and exit normally.
-export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}conhost.exe=d"
+# Opt-in per-game workaround: some console programs hang under Wine's conhost;
+# GUI games should keep the default so normal conhost handling is unchanged.
+if [ "$no_conhost" = "1" ]; then
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}conhost.exe=d"
+fi
 
-"$entry" --verb=run -- "$proton_dir/proton" run "/games/$game/$exe" "${args[@]}" \
-    >>"$log" 2>&1 </dev/null &
+LOG_CAP=/usr/local/lib/oc-log-cap
+LOG_MAX_BYTES=1048576
+if [ -x "$LOG_CAP" ]; then
+    "$entry" --verb=run -- "$proton_dir/proton" run "/games/$game/$exe" "${args[@]}" \
+        </dev/null 2>&1 | "$LOG_CAP" "$log" "$LOG_MAX_BYTES" >/dev/null 2>&1 &
+else
+    "$entry" --verb=run -- "$proton_dir/proton" run "/games/$game/$exe" "${args[@]}" \
+        >>"$log" 2>&1 </dev/null &
+fi
 disown 2>/dev/null || true
 exit 0

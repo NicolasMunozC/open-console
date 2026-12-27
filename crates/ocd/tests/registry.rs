@@ -26,6 +26,7 @@ fn test_config(profiles: &[&str], consoles: &[u32]) -> Config {
             })
             .collect(),
         games: Vec::new(),
+        invalid_games: Vec::new(),
         library: Default::default(),
         discovery: Default::default(),
         prepare: Default::default(),

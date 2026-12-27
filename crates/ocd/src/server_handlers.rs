@@ -607,18 +607,17 @@ async fn admin_start(
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
     let console = parse_console(&n)?;
-    run_orchestrator(
+    let warnings = run_orchestrator(
         &ctx.daemon,
         console,
         false,
         RequestPriority::AdminLifecycle,
-        move |orch| {
-            orch.start_console(console)?;
-            Ok(())
-        },
+        move |orch| orch.start_console_with_warnings(console),
     )
     .await?;
-    Ok(Json(json!({"console": console, "running": true})))
+    Ok(Json(
+        json!({"console": console, "running": true, "warnings": warnings}),
+    ))
 }
 
 async fn admin_stop(
@@ -1010,12 +1009,20 @@ async fn slot_launch(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>,
 
 async fn games(State(ctx): State<Ctx>) -> Result<Response, ApiError> {
     ensure_ready(&ctx)?;
-    let body = ctx
-        .daemon
-        .games_cache
-        .get(ctx.daemon.orchestrator.clone())
-        .await
-        .map_err(|message| library_error(&ctx, message))?;
+    let body = if matches!(ctx.scope, EventScope::Slot(_)) {
+        ctx.daemon
+            .games_cache
+            .get_listing(ctx.daemon.orchestrator.clone())
+            .await
+            .map_err(|message| library_error(&ctx, message))?
+            .slot_body
+    } else {
+        ctx.daemon
+            .games_cache
+            .get(ctx.daemon.orchestrator.clone())
+            .await
+            .map_err(|message| library_error(&ctx, message))?
+    };
     let mut response = Response::new(Body::from(body));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -1141,6 +1148,14 @@ async fn game_detail(
         object.insert(
             "fully_installed".to_string(),
             Value::Bool(summary.fully_installed),
+        );
+        object.insert("state".to_string(), Value::String(summary.state.clone()));
+        object.insert(
+            "reason".to_string(),
+            match &summary.reason {
+                Some(reason) => Value::String(reason.clone()),
+                None => Value::Null,
+            },
         );
         if let Some(text) = lookup.text() {
             if let Some(description) = text.description.filter(|value| !value.is_empty()) {
@@ -1370,6 +1385,8 @@ struct AddGameRequest {
     args: Vec<String>,
     #[serde(default)]
     proton: Option<String>,
+    #[serde(default)]
+    no_conhost: bool,
 }
 
 async fn config_add_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, ApiError> {
@@ -1381,6 +1398,7 @@ async fn config_add_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Val
         exe: request.exe.clone(),
         args: request.args.clone(),
         proton: request.proton.clone(),
+        no_conhost: request.no_conhost,
     };
     let value = run_config_task(&ctx.daemon, move |daemon| {
         let path = daemon.config_path.clone();
@@ -1425,7 +1443,7 @@ async fn config_remove_game(
                     Ok(())
                 })
                 .map_err(ApiError::from)?;
-            Ok((json!({"removed": {"id": removed.id}}), applied))
+            Ok((json!({"removed": {"id": removed}}), applied))
         })
     })
     .await?;

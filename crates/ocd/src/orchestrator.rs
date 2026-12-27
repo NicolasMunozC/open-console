@@ -1142,6 +1142,13 @@ impl Orchestrator {
     }
 
     pub fn start_console(&self, console: u32) -> Result<(), OrchestratorError> {
+        self.start_console_with_warnings(console).map(|_| ())
+    }
+
+    pub fn start_console_with_warnings(
+        &self,
+        console: u32,
+    ) -> Result<Vec<String>, OrchestratorError> {
         let _op = self
             .rebuild_lock
             .read()
@@ -1205,6 +1212,7 @@ impl Orchestrator {
         }
         match self.runtime().start(&console_config, &config.profiles) {
             Ok(started) => {
+                let warnings = started.warnings.clone();
                 self.insert_running_entry(
                     console,
                     RunningConsole {
@@ -1219,7 +1227,7 @@ impl Orchestrator {
                         epoch: 0,
                     },
                 );
-                Ok(())
+                Ok(warnings)
             }
             Err(err) => {
                 match &err {

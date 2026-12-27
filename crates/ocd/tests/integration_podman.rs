@@ -258,6 +258,7 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
         ],
         consoles: vec![console],
         games: Vec::new(),
+        invalid_games: Vec::new(),
         library: LibraryConfig {
             steamapps: Some(library.clone()),
         },
@@ -812,6 +813,7 @@ fn real_podman_import_saves_then_pick_sees_imported_save_and_isolates_profiles()
         ],
         consoles: vec![console],
         games: Vec::new(),
+        invalid_games: Vec::new(),
         library: LibraryConfig {
             steamapps: Some(library.clone()),
         },

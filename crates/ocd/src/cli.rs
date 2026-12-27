@@ -348,13 +348,27 @@ fn run_game(args: &[String]) -> Result<(), OcdError> {
             let path = config_path_from_env()?;
             let config = load_config(&path)?;
             for game in &config.games {
-                println!(
+                let base = format!(
                     "{}\t{}\t{}\t{}\t{}",
                     game.id,
                     game.name,
                     game.dir.display(),
                     game.exe,
                     game.proton.as_deref().unwrap_or("-")
+                );
+                match crate::local_game::local_game_unavailable_reason(&config, game) {
+                    Some(reason) => {
+                        println!("{base}\tunavailable\t{}", reason.replace(['\n', '\r'], " "))
+                    }
+                    None => println!("{base}"),
+                }
+            }
+            for game in &config.invalid_games {
+                println!(
+                    "{}\t{}\t-\t-\t-\tunavailable\t{}",
+                    game.id,
+                    game.name,
+                    game.reason.replace(['\n', '\r'], " ")
                 );
             }
             Ok(())
@@ -371,7 +385,7 @@ fn run_game(args: &[String]) -> Result<(), OcdError> {
             }
             let path = config_path_from_env()?;
             let removed = remove_local_game(&path, id)?;
-            println!("removed game '{}'", removed.id);
+            println!("removed game '{}'", removed);
             Ok(())
         }
         None => Err(OcdError::usage("missing game subcommand")),
@@ -388,6 +402,7 @@ fn game_add(args: &[String]) -> Result<(), OcdError> {
     let mut exe: Option<String> = None;
     let mut proton: Option<String> = None;
     let mut game_args: Vec<String> = Vec::new();
+    let mut no_conhost = false;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -432,6 +447,13 @@ fn game_add(args: &[String]) -> Result<(), OcdError> {
                 game_args.push(value);
                 i += 2;
             }
+            "--no-conhost" => {
+                if no_conhost {
+                    return Err(OcdError::usage("option '--no-conhost' given twice"));
+                }
+                no_conhost = true;
+                i += 1;
+            }
             _ if arg.starts_with("--") => {
                 return Err(OcdError::usage(format!("unknown option '{arg}'")));
             }
@@ -454,6 +476,7 @@ fn game_add(args: &[String]) -> Result<(), OcdError> {
         exe,
         args: game_args,
         proton,
+        no_conhost,
     };
     let body = json!({
         "id": input.id,
@@ -462,6 +485,7 @@ fn game_add(args: &[String]) -> Result<(), OcdError> {
         "exe": input.exe,
         "args": input.args,
         "proton": input.proton,
+        "no_conhost": input.no_conhost,
     })
     .to_string();
     if admin_call_if_running("POST", "/config/games", Some(&body))?.is_some() {
@@ -528,6 +552,15 @@ fn parse_console_number(arguments: &[String], command: &str) -> Result<u32, OcdE
 fn console_lifecycle(args: &[String], action: &str) -> Result<(), OcdError> {
     let index = parse_console_number(args, action)?;
     let value = admin_call("POST", &format!("/consoles/{index}/{action}"), Some(""))?;
+    if action == "start" {
+        if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
+            for warning in warnings {
+                if let Some(warning) = warning.as_str() {
+                    eprintln!("ocd: warning: {warning}");
+                }
+            }
+        }
+    }
     match action {
         "start" => println!("started console {index}"),
         "stop" => println!("stopped console {index}"),

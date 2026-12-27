@@ -176,7 +176,7 @@ start_console() { # name state profiles library hostdev console_num port [api_di
         --userns=keep-id --user 0 --security-opt no-new-privileges \
         --cap-add SYS_ADMIN --init --network=none \
         -e OC_CONSOLE="$num" -e OC_PORT="$port" -e OC_NAME="Open Console $num" \
-        -e "OC_SLOT_TAG=oc-console-$num" -e "OC_SLOT_GID=$((2010 + num))" \
+        -e "OC_SLOT_TAG=oc-console-$num" -e "OC_SLOT_GID=$((2010 + num))" -e OC_CONTRACT=3 \
         -v "$state:/var/lib/oc-slot" \
         -v "$profiles:/run/oc-profiles" \
         -v "$HOME_A:/run/oc-profiles/a/home" \
@@ -408,6 +408,7 @@ mkdir -p "$HOME/.oc-test"
     printf 'INSTALL=%s\n' "${STEAM_COMPAT_INSTALL_PATH:-}"
     printf 'TOOLS=%s\n' "${STEAM_COMPAT_TOOL_PATHS:-}"
     printf 'PV=%s\n' "${PRESSURE_VESSEL_VARIABLE_DIR:-}"
+    printf 'WINEDLLOVERRIDES=%s\n' "${WINEDLLOVERRIDES-}"
 } >> "$log"
 [ "${1:-}" = "run" ] || { printf 'bad verb\n' >&2; exit 2; }
 shift
@@ -420,6 +421,11 @@ game=${game_dir##*/}
 cd "$game_dir" || exit 4
 if [ -f "$HOME/.oc-test/local-fail" ]; then
     printf 'simulated proton failure\n' >&2
+    exit 5
+fi
+if [ -f "$HOME/.oc-test/local-detach" ]; then
+    ( exec -a /home/player/.local/share/Steam/ubuntu12_64/steamwebhelper setsid sleep 60 ) &
+    sleep 0.3
     exit 5
 fi
 # Persistent Wine service helper in the same session: it must never keep the
@@ -744,7 +750,7 @@ start_w4_console() {
         --userns=keep-id --user 0 --security-opt no-new-privileges \
         --cap-add SYS_ADMIN --init --network=none \
         -e OC_CONSOLE=8 -e OC_PORT=29789 -e OC_NAME="Open Console 8" \
-        -e OC_SLOT_TAG=oc-console-8 -e OC_SLOT_GID=2018 \
+        -e OC_SLOT_TAG=oc-console-8 -e OC_SLOT_GID=2018 -e OC_CONTRACT=3 \
         -v "$W4_STATE:/var/lib/oc-slot" \
         -v "$W4_PROFILES:/run/oc-profiles" \
         -v "$W4_LIB:/run/oc-library:ro" \
@@ -2285,7 +2291,7 @@ podman run -d --name "$REAL_C" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
     --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=3 -e OC_PORT=29389 -e OC_NAME="Real Password Test" \
-    -e OC_SLOT_TAG=oc-console-3 -e OC_SLOT_GID=2013 -e WLR_RENDERER=pixman \
+    -e OC_SLOT_TAG=oc-console-3 -e OC_SLOT_GID=2013 -e OC_CONTRACT=3 -e WLR_RENDERER=pixman \
     -v "$REAL_STATE:/var/lib/oc-slot" \
     -v "$REAL_REALPROFILES:/run/oc-profiles" \
     -v "$LIB:/run/oc-library:ro" \
@@ -4397,7 +4403,7 @@ podman run -d --name "$E2E_C" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
     --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=7 -e OC_PORT=29589 -e OC_NAME="Sala de prueba" \
-    -e OC_SLOT_TAG=oc-console-7 -e OC_SLOT_GID=2017 -e WLR_RENDERER=pixman \
+    -e OC_SLOT_TAG=oc-console-7 -e OC_SLOT_GID=2017 -e OC_CONTRACT=3 -e WLR_RENDERER=pixman \
     -e TZ=Etc/GMT+5 \
     -v "$E2E_STATE:/var/lib/oc-slot" \
     -v "$E2E_PROFILES:/run/oc-profiles" \
@@ -4954,7 +4960,7 @@ podman run -d --name "$BK" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
     --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=5 -e OC_PORT=29489 -e OC_NAME="Broker 5" \
-    -e OC_SLOT_TAG=oc-console-5 -e OC_SLOT_GID=2015 \
+    -e OC_SLOT_TAG=oc-console-5 -e OC_SLOT_GID=2015 -e OC_CONTRACT=3 \
     -v "$BSTATE:/var/lib/oc-slot" \
     -v "$BPROF:/run/oc-profiles" \
     -v "$LIB:/run/oc-library:ro" \
@@ -5064,6 +5070,19 @@ printf 'fake windows game\n' > "$T9_GAMES/demo/Fake Game.exe"
 printf 'data\n' > "$T9_GAMES/demo/GameData.bin"
 printf '%s\0' runner proton proton GE-Proton11-14 exe "Fake Game.exe" arg --windowed \
     > "$LOCAL_META/demo"
+# T9b fixture games and one badly named compatibility tool that must be skipped.
+mkdir -p "$COMPAT_TOOLS/Bad:Tool"
+printf '%s\n' '"manifest"' '{' '"require_tool_appid" "4183110"' '}' \
+    > "$COMPAT_TOOLS/Bad:Tool/toolmanifest.vdf"
+mkdir -p "$T9_GAMES/startexe" "$T9_GAMES/helpers" "$T9_GAMES/conhost" "$T9_GAMES/biglog"
+: > "$T9_GAMES/startexe/start.exe"
+: > "$T9_GAMES/helpers/helper.exe"
+: > "$T9_GAMES/conhost/console.exe"
+: > "$T9_GAMES/biglog/big.exe"
+printf '%s\0' runner proton proton GE-Proton11-14 exe "start.exe" > "$LOCAL_META/startexe"
+printf '%s\0' runner proton proton GE-Proton11-14 exe "helper.exe" > "$LOCAL_META/helpers"
+printf '%s\0' runner proton proton GE-Proton11-14 exe "console.exe" no_conhost 1 > "$LOCAL_META/conhost"
+printf '%s\0' runner proton proton GE-Proton11-14 exe "big.exe" > "$LOCAL_META/biglog"
 T9_PC_BEFORE=$(cd "$T9_GAMES/demo" && find . -type f -exec sha256sum {} + | sort)
 
 t9_write_script() {
@@ -5102,6 +5121,8 @@ assert_grep "$(cat "$HOME_A/.oc-test/local-proton.log")" '^DATA=/local-games/dem
 assert_grep "$(cat "$HOME_A/.oc-test/local-proton.log")" '^MOUNTS=/games:/local-games:/library:/compat-tools$' "T9: missing pressure-vessel mounts"
 assert_grep "$(cat "$HOME_A/.oc-test/local-proton.log")" '^INSTALL=/games/demo$' "T9: wrong install path"
 assert_grep "$(cat "$HOME_A/.oc-test/local-proton.log")" '^args --windowed$' "T9: game arguments missing"
+assert_not_grep "$(cat "$HOME_A/.oc-test/local-proton.log")" 'conhost.exe=d' \
+    "T9b: conhost override must be opt-in, not default"
 assert_eq "$(grep -c 'invoke -gamepadui' "$HOME_A/fake-steam.log")" "$STEAM_BEFORE" "T9: local launch restarted prepared Steam"
 assert_grep "$(cat "$PROFILES/a/lib-upper/local/demo/game/GameFile.txt")" '^game wrote$' "T9: game folder write not in profile layer"
 assert_grep "$(cat "$PROFILES/a/lib-upper/local/demo/compatdata/pfx/save.dat")" '^prefix wrote$' "T9: prefix write not in profile layer"
@@ -5197,6 +5218,105 @@ assert_grep "$(cat "$T9_API_LOG")" 'the game could not be opened' \
     "T9: failed local start message missing"
 rm -f "$HOME_A/.oc-test/local-fail"
 pass "T9 failure to start is reported with the existing failed outcome"
+
+# --- T9b: independent-check blockers ---------------------------------------
+# B3: configured executable named like a Wine helper still counts and ends.
+t9_write_script <<'GCMD'
+#!/bin/bash
+sleep 2
+exit 0
+GCMD
+rm -f "$HOME_A/.oc-test/local-proton.log"
+run_ok "$C9" oc-profile launch local startexe
+assert_grep "$LAST_OUT" 'launch started by source local' "T9b B3: launch startexe"
+wait_game_state "$C9" local startexe running 120
+wait_game_absent "$C9" 120
+pass "T9b B3: configured start.exe is the game, not a Wine helper, and ends cleanly"
+
+# B3/B7: a full-path Windows helper (rundll32.exe) must not keep the game open.
+t9_write_script <<'GCMD'
+#!/bin/bash
+( exec -a 'C:\windows\system32\rundll32.exe' sleep 30 ) &
+sleep 2
+exit 0
+GCMD
+rm -f "$HOME_A/.oc-test/local-proton.log"
+run_ok "$C9" oc-profile launch local helpers
+wait_game_state "$C9" local helpers running 120
+wait_game_absent "$C9" 120
+podman exec -u 0 "$C9" sh -c 'ps -eo args | grep -qF "C:\\windows\\system32\\rundll32.exe"' \
+    || fail "T9b B7: fake rundll32 helper did not outlive the game (invalid test)"
+pass "T9b B7: full-path rundll32.exe is a Wine helper and does not keep the game running"
+
+# B5: a detached unrelated profile process must not keep a failed opening alive.
+before_failed=$(grep -c '"reason":"failed"' "$T9_API_LOG" || true)
+touch "$HOME_A/.oc-test/local-detach"
+run_ok "$C9" oc-profile launch local demo
+wait_game_absent "$C9" 120
+for _ in $(seq 1 100); do
+    now_failed=$(grep -c '"reason":"failed"' "$T9_API_LOG" || true)
+    [ "$now_failed" -gt "$before_failed" ] && break
+    sleep 0.1
+done
+[ "$(grep -c '"reason":"failed"' "$T9_API_LOG" || true)" -gt "$before_failed" ] \
+    || fail "T9b B5: failed opening was hidden by an unrelated profile process"
+rm -f "$HOME_A/.oc-test/local-detach"
+pass "T9b B5: opening failure ignores a newer detached unrelated profile process"
+
+# B6: --no-conhost is per game and applies conhost.exe=d only to that game.
+t9_write_script <<'GCMD'
+#!/bin/bash
+sleep 2
+exit 0
+GCMD
+rm -f "$HOME_A/.oc-test/local-proton.log"
+run_ok "$C9" oc-profile launch local conhost
+wait_game_state "$C9" local conhost running 120
+assert_grep "$(cat "$HOME_A/.oc-test/local-proton.log")" '^WINEDLLOVERRIDES=.*conhost.exe=d' \
+    "T9b B6: no_conhost game did not disable conhost"
+wait_game_absent "$C9" 120
+pass "T9b B6: conhost override is opt-in per game"
+
+# B11: the local game log is capped by oc-log-cap.
+t9_write_script <<'GCMD'
+#!/bin/bash
+head -c 3000000 /dev/zero | tr '\0' x
+sleep 2
+exit 0
+GCMD
+rm -f "$HOME_A/.local/state/open-console/local-biglog.log"
+run_ok "$C9" oc-profile launch local biglog
+wait_game_state "$C9" local biglog running 120
+wait_game_absent "$C9" 120
+biglog_size=$(stat -c %s "$HOME_A/.local/state/open-console/local-biglog.log" 2>/dev/null || echo 0)
+[ "$biglog_size" -gt 0 ] && [ "$biglog_size" -le 1048576 ] \
+    || fail "T9b B11: local game log was not capped (size $biglog_size)"
+pass "T9b B11: local game log stays capped (size $biglog_size)"
+
+# B10: image contract is explicit in both directions.
+for contract_env in "OC_CONTRACT=2" "NONE"; do
+    if [ "$contract_env" = "NONE" ]; then
+        if out=$(podman run --rm -e OC_CONSOLE=1 -e OC_PORT=28989 -e OC_NAME=x \
+            -e OC_SLOT_TAG=oc-console-1 -e OC_SLOT_GID=2011 "$TEST_IMAGE" 2>&1); then
+            rc=0
+        else
+            rc=$?
+        fi
+    else
+        if out=$(podman run --rm -e OC_CONSOLE=1 -e OC_PORT=28989 -e OC_NAME=x \
+            -e OC_SLOT_TAG=oc-console-1 -e OC_SLOT_GID=2011 -e "$contract_env" "$TEST_IMAGE" 2>&1); then
+            rc=0
+        else
+            rc=$?
+        fi
+    fi
+    [ "$rc" -ne 0 ] || fail "T9b B10: mismatched contract ($contract_env) still started"
+    printf '%s\n' "$out" | grep -q 'contract mismatch' \
+        || fail "T9b B10: mismatched contract ($contract_env) message unclear: $out"
+    printf '%s\n' "$out" | grep -q 'rebuild the image' \
+        || fail "T9b B10: mismatched contract ($contract_env) did not say to rebuild: $out"
+done
+pass "T9b B10: image contract mismatch in either direction says what to rebuild"
 
 run_ok "$C9" oc-profile stop --timeout 5
 if podman exec -u 0 "$C9" sh -c 'ps -eo args | grep -q "[w]inedevice.exe"'; then

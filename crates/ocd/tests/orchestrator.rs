@@ -90,6 +90,7 @@ fn fixture(env: &TestEnv, command_timeout: Duration) -> Fixture {
         profiles,
         consoles,
         games: Vec::new(),
+        invalid_games: Vec::new(),
         library: LibraryConfig {
             steamapps: Some(library.clone()),
         },
@@ -906,6 +907,7 @@ fn registry_unknown_state_is_fail_closed_for_library_and_releasable() {
             },
         ],
         games: Vec::new(),
+        invalid_games: Vec::new(),
         library: LibraryConfig::default(),
         discovery: Default::default(),
         prepare: Default::default(),

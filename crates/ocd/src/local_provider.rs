@@ -26,27 +26,59 @@ impl GameProvider for LocalProvider {
     }
 
     fn list(&self, config: &Config) -> Result<Vec<GameSummary>, String> {
-        Ok(config
+        let mut games: Vec<GameSummary> = config
             .games
             .iter()
-            .map(|game| GameSummary {
+            .map(|game| {
+                let reason = crate::local_game::local_game_unavailable_reason(config, game);
+                GameSummary {
+                    source: "local".to_string(),
+                    id: game.id.clone(),
+                    name: game.name.clone(),
+                    fully_installed: true,
+                    state: if reason.is_some() {
+                        "unavailable".to_string()
+                    } else {
+                        "ready".to_string()
+                    },
+                    reason,
+                }
+            })
+            .collect();
+        for game in &config.invalid_games {
+            games.push(GameSummary {
                 source: "local".to_string(),
                 id: game.id.clone(),
                 name: game.name.clone(),
-                fully_installed: true,
-            })
-            .collect())
+                fully_installed: false,
+                state: "unavailable".to_string(),
+                reason: Some(game.reason.clone()),
+            });
+        }
+        Ok(games)
     }
 
     fn library_key(&self, config: &Config) -> Option<String> {
         Some(format!(
-            "local:{}",
-            serde_json::to_string(&config.games).unwrap_or_default()
+            "local:{}:{}",
+            serde_json::to_string(&config.games).unwrap_or_default(),
+            serde_json::to_string(&config.invalid_games).unwrap_or_default()
         ))
     }
 
     fn watch_paths(&self, config: &Config) -> Vec<PathBuf> {
-        config.games.iter().map(|game| game.dir.clone()).collect()
+        let mut paths: Vec<PathBuf> = config.games.iter().map(|game| game.dir.clone()).collect();
+        for game in &config.invalid_games {
+            if let Some(dir) = game
+                .raw
+                .get("dir")
+                .and_then(toml::Value::as_str)
+                .filter(|raw| !raw.is_empty())
+            {
+                paths.push(PathBuf::from(dir));
+            }
+        }
+        paths
     }
 
     fn image(&self, _config: &Config, _id: &str, _kind: ImageKind) -> Option<Vec<u8>> {

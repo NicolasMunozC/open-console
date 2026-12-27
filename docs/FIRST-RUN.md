@@ -578,8 +578,20 @@ Steam Linux Runtime, for example `require_tool_appid` 4183110 =
 `SteamLinuxRuntime_4` in the PC library). Omit `--proton` to let `ocd` pick a
 sensible default from what the PC has (`Proton - Experimental`, then the
 highest library Proton, then compatibilitytools.d). Optional `--arg <value>`
-flags repeat. Uses `ocd game remove graveyard-keeper` to unregister it; that
+flags repeat. Add `--no-conhost` only for a game whose console program hangs
+under Wine's conhost (for example `cmd.exe /c ...`); it adds
+`conhost.exe=d` to `WINEDLLOVERRIDES` for that game only, GUI games should
+leave it off. Uses `ocd game remove graveyard-keeper` to unregister it; that
 never deletes the game folder, profile prefixes or saves.
+
+Folders in `/etc`, system or XDG runtime directories, or nested inside another
+game folder are refused; a game folder may contain `:` or `,` (it is mounted
+with a quoted Podman `--mount`), and reusing an id that still has profile
+saves is refused so old saves are never mixed with a different folder. A
+hand-edited `[[games]]` mistake is shown as `unavailable` with its reason in
+`ocd game list` (and the games API) and can still be removed; it never blocks
+`ocd` or console start. Each console start rechecks the folder and skips a
+bad game with a warning while the other games stay available.
 
 Game-folder mounts are fixed when a console starts: if console 1 was already
 running before the game was added, restart it so the console can open it:
@@ -608,11 +620,17 @@ ocd profile saves a
 
 `--from` is the PC prefix directory (the one containing `pfx`) of the
 non-Steam shortcut; on this PC the Graveyard Keeper shortcut prefix is
-`2860818578` (identified by its registry/save data). The import has the same
-guarantees as for Steam: the profile is reserved, existing data is refused
-unless `--replace` (old data moved aside, never deleted), special files are
-skipped with warnings, insufficient space is refused before writing, and the
-profile gets the `.steamapps-v2` marker. Local games are run by the named
+`2860818578` (identified by its registry/save data). `--from` must contain a
+real `pfx` directory; a directory without `pfx`, the `pfx` itself, or HOME is
+refused without writing. The import has the same guarantees as for Steam: the
+profile is reserved, existing data is refused unless `--replace` (old data
+moved aside, never deleted), special files are skipped with warnings,
+insufficient space is refused before writing, a failed copy leaves no partial
+copy, an empty `compatdata` left by a pick is treated as absent, and the
+profile gets the `.steamapps-v2` marker. A game on the PC only blocks the
+import when it is really using the prefix (environment, working directory,
+executable or open files), not when a path is merely present in a command
+line. Local games are run by the named
 runner kind `proton`; emulator and native Linux runners stay out of scope for
 now.
 

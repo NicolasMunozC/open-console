@@ -723,7 +723,7 @@ fn game_add_validates_strictly_and_keeps_config_byte_identical() {
 }
 
 #[test]
-fn hand_edited_config_rejects_bad_local_game_paths_on_load() {
+fn hand_edited_bad_local_game_paths_show_invalid_without_locking_out() {
     let env = TestEnv::new();
     add_steam_library(&env);
     fs::create_dir_all(env.config_dir()).unwrap();
@@ -738,14 +738,20 @@ fn hand_edited_config_rejects_bad_local_game_paths_on_load() {
         ),
         (
             "[[games]]\nid = \"g\"\nname = \"G\"\ndir = \"/tmp/x\"\nexe = \"../game.exe\"\n",
-            "must not contain '..'",
+            "unavailable",
         ),
     ] {
         fs::write(env.config_path(), body).unwrap();
         let out = env.ocd(&["game", "list"]);
-        assert_eq!(out.status.code(), Some(1), "body {body}: {}", stderr(&out));
-        assert!(stderr(&out).contains(expected), "{}", stderr(&out));
+        assert_eq!(out.status.code(), Some(0), "body {body}: {}", stderr(&out));
+        assert!(
+            stdout(&out).contains(expected),
+            "body {body}: {}",
+            stdout(&out)
+        );
         assert_eq!(fs::read_to_string(env.config_path()).unwrap(), body);
+        let out = env.ocd(&["profile", "list"]);
+        assert_eq!(out.status.code(), Some(0), "body {body}: {}", stderr(&out));
     }
 }
 
@@ -838,13 +844,13 @@ fn console_mounts_local_game_and_removal_waits_until_stopped() {
         .find(|call| call.first().map(String::as_str) == Some("run"))
         .expect("podman run");
     let canonical_dir = fs::canonicalize(&dir).unwrap();
+    let game_mount = format!(
+        "type=bind,\"source={}\",destination=/run/oc-games/graveyard-keeper,ro",
+        canonical_dir.display()
+    );
     assert!(
-        run.windows(2).any(|w| w[0] == "-v"
-            && w[1]
-                == format!(
-                    "{}:/run/oc-games/graveyard-keeper:ro",
-                    canonical_dir.display()
-                )),
+        run.windows(2)
+            .any(|w| w[0] == "--mount" && w[1] == game_mount),
         "{run:?}"
     );
     assert!(
@@ -852,9 +858,17 @@ fn console_mounts_local_game_and_removal_waits_until_stopped() {
             .any(|w| w[0] == "-v" && w[1].ends_with(":/run/oc-games-meta:ro")),
         "{run:?}"
     );
+    let compat_tools = daemon
+        .world
+        .home
+        .join(".local/share/Steam/compatibilitytools.d");
+    let compat_mount = format!(
+        "type=bind,\"source={}\",destination=/run/oc-compat-tools,ro",
+        compat_tools.display()
+    );
     assert!(
         run.windows(2)
-            .any(|w| w[0] == "-v" && w[1].ends_with(":/run/oc-compat-tools:ro")),
+            .any(|w| w[0] == "--mount" && w[1] == compat_mount),
         "{run:?}"
     );
     assert!(
@@ -1033,4 +1047,471 @@ fn local_import_saves_copies_pc_prefix_once_with_explicit_from() {
     let out = daemon.cli(&["profile", "import-saves", "a", "local", "graveyard-keeper"]);
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(stderr(&out).contains("--from"), "{}", stderr(&out));
+}
+
+#[test]
+fn local_import_cli_ignores_unrelated_process_arguments_and_requires_pfx() {
+    let daemon = Daemon::new();
+    let dir = make_game_dir(&daemon.world.home.join("Juegos"), "Graveyard Keeper.exe");
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "graveyard-keeper",
+        "--name",
+        "Graveyard Keeper",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "Graveyard Keeper.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let pc = daemon.world.temp.path().join("pc-prefix");
+    let save_dir = pc.join("pfx/drive_c/users/steamuser/Saved Games/gk");
+    fs::create_dir_all(&save_dir).unwrap();
+    fs::write(save_dir.join("save.dat"), b"pc save\n").unwrap();
+
+    // A process that merely has the path in its arguments must not block import.
+    let mut sleeper = daemon
+        .world
+        .command("sleep")
+        .arg("30")
+        .arg(&pc)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn unrelated process");
+    let out = daemon.cli(&[
+        "profile",
+        "import-saves",
+        "a",
+        "local",
+        "graveyard-keeper",
+        "--from",
+        arg(&pc),
+    ]);
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("imported local:graveyard-keeper into profile 'a'"),
+        "{}",
+        stdout(&out)
+    );
+
+    // A process really using that prefix still blocks the import.
+    let mut real = daemon
+        .world
+        .command("sh")
+        .arg("-c")
+        .arg(format!(
+            "WINEPREFIX='{}' exec sleep 30",
+            pc.join("pfx").display()
+        ))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn prefix user");
+    let out = daemon.cli(&[
+        "profile",
+        "import-saves",
+        "b",
+        "local",
+        "graveyard-keeper",
+        "--from",
+        arg(&pc),
+    ]);
+    let _ = real.kill();
+    let _ = real.wait();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("running on the PC"),
+        "{}",
+        stderr(&out)
+    );
+
+    // --from must actually be a prefix directory containing pfx.
+    let junk = daemon.world.temp.path().join("junk");
+    fs::create_dir_all(&junk).unwrap();
+    let out = daemon.cli(&[
+        "profile",
+        "import-saves",
+        "a",
+        "local",
+        "graveyard-keeper",
+        "--from",
+        arg(&junk),
+        "--replace",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let out = daemon.cli(&[
+        "profile",
+        "import-saves",
+        "a",
+        "local",
+        "graveyard-keeper",
+        "--from",
+        arg(&pc.join("pfx")),
+        "--replace",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let out = daemon.cli(&[
+        "profile",
+        "import-saves",
+        "a",
+        "local",
+        "graveyard-keeper",
+        "--from",
+        arg(&daemon.world.home),
+        "--replace",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(!daemon.data_dir.join("profiles/a/private-key").exists());
+
+    // An empty compatdata directory left by a pick is not an existing save.
+    let dest = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/graveyard-keeper/compatdata");
+    fs::remove_dir_all(&dest).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+    let out = daemon.cli(&[
+        "profile",
+        "import-saves",
+        "a",
+        "local",
+        "graveyard-keeper",
+        "--from",
+        arg(&pc),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(dest
+        .join("pfx/drive_c/users/steamuser/Saved Games/gk/save.dat")
+        .is_file());
+}
+
+#[test]
+fn game_folder_with_colon_and_comma_is_available_and_safely_mounted() {
+    let daemon = Daemon::new();
+    let dir = daemon.world.home.join("Juegos/Game: Test, v1.4");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("Game.exe"), b"exe\n").unwrap();
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "cc",
+        "--name",
+        "CC",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "Game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    daemon.fake.clear_log();
+    let response = daemon.admin("POST", "/consoles/1/start", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let run = daemon
+        .fake
+        .invocations()
+        .into_iter()
+        .find(|c| c.first().map(String::as_str) == Some("run"))
+        .expect("run");
+    assert!(run.contains(&"--mount".to_string()), "{run:?}");
+    let canonical = fs::canonicalize(&dir).unwrap();
+    let mount_arg = run.iter().find(|a| {
+        a.starts_with("type=bind,")
+            && a.contains(&format!("\"source={}\"", canonical.display()))
+            && a.contains("destination=/run/oc-games/cc")
+    });
+    assert!(
+        mount_arg.is_some(),
+        "safe quoted bind mount missing: {run:?}"
+    );
+    let response = daemon.admin("GET", "/games", None);
+    let list = response.json();
+    let game = list["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["source"] == "local" && g["id"] == "cc")
+        .expect("cc listed");
+    assert_eq!(game["state"], "ready");
+}
+
+#[test]
+fn bad_game_is_skipped_at_start_with_warning_and_shown_unavailable() {
+    let daemon = Daemon::new();
+    let good = daemon.world.home.join("Juegos/Good");
+    fs::create_dir_all(&good).unwrap();
+    fs::write(good.join("good.exe"), b"exe\n").unwrap();
+    let bad = daemon.world.home.join("Juegos/Bad");
+    fs::create_dir_all(&bad).unwrap();
+    fs::write(bad.join("bad.exe"), b"exe\n").unwrap();
+    for (id, dir, exe) in [("good", &good, "good.exe"), ("bad", &bad, "bad.exe")] {
+        let out = daemon.cli(&[
+            "game",
+            "add",
+            id,
+            "--name",
+            id,
+            "--dir",
+            arg(dir),
+            "--exe",
+            exe,
+            "--proton",
+            "GE-Proton11-14",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    }
+    fs::remove_dir_all(&bad).unwrap();
+    let outside = daemon.world.home.join("Documents");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("bad.exe"), b"secret\n").unwrap();
+    std::os::unix::fs::symlink(&outside, &bad).unwrap();
+    daemon.fake.clear_log();
+    let response = daemon.admin("POST", "/consoles/1/start", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let run = daemon
+        .fake
+        .invocations()
+        .into_iter()
+        .find(|c| c.first().map(String::as_str) == Some("run"))
+        .expect("run");
+    assert!(
+        run.windows(2)
+            .any(|w| w[0] == "--label" && w[1] == "open-console.games=good"),
+        "{run:?}"
+    );
+    assert!(
+        !run.iter().any(|a| a.contains("/run/oc-games/bad")),
+        "{run:?}"
+    );
+    let response = daemon.admin("GET", "/games", None);
+    let list = response.json();
+    let games = list["games"].as_array().unwrap();
+    let bad_entry = games
+        .iter()
+        .find(|g| g["source"] == "local" && g["id"] == "bad")
+        .expect("bad listed");
+    assert_eq!(bad_entry["state"], "unavailable");
+    assert!(
+        bad_entry["reason"].as_str().unwrap().contains("symlink"),
+        "{bad_entry}"
+    );
+    let good_entry = games
+        .iter()
+        .find(|g| g["source"] == "local" && g["id"] == "good")
+        .expect("good listed");
+    assert_eq!(good_entry["state"], "ready");
+}
+
+#[test]
+fn bad_games_config_entry_does_not_lock_out_and_can_be_removed() {
+    let env = TestEnv::new();
+    add_steam_library(&env);
+    fs::create_dir_all(env.config_dir()).unwrap();
+    let body = "[[games]]\nid = \"x\"\nname = \"X\"\ndir = \"/nope\"\nexe = \"e\"\nwat = 1\n\
+                [[games]]\nid = \"y\"\nname = \"Y\"\ndir = \"/nope\"\nexe = \"../e\"\n";
+    fs::write(env.config_path(), body).unwrap();
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = env.ocd(&["game", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let listed = stdout(&out);
+    assert!(listed.contains("x\tX\t"), "{listed}");
+    assert!(listed.contains("unavailable"), "{listed}");
+    assert!(
+        listed.contains("unknown field")
+            || listed.contains("wat")
+            || listed.contains("does not exist"),
+        "{listed}"
+    );
+    let out = env.ocd(&["game", "remove", "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = fs::read_to_string(env.config_path()).unwrap();
+    assert!(!config.contains("id = \"x\""), "{config}");
+    assert!(config.contains("id = \"y\""), "{config}");
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+fn game_add_refuses_system_runtime_nested_and_reused_layer_ids() {
+    let daemon = Daemon::new();
+    let out = daemon.cli(&[
+        "game", "add", "etc", "--name", "Etc", "--dir", "/etc", "--exe", "hostname",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("/etc") || stderr(&out).contains("system"),
+        "{}",
+        stderr(&out)
+    );
+
+    let rt = daemon.world.runtime_dir();
+    fs::write(rt.join("g.exe"), b"x\n").unwrap();
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "rt",
+        "--name",
+        "RT",
+        "--dir",
+        arg(&rt),
+        "--exe",
+        "g.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("runtime"), "{}", stderr(&out));
+
+    let parent = daemon.world.home.join("Juegos/Nested");
+    let child = parent.join("child");
+    fs::create_dir_all(&child).unwrap();
+    fs::write(parent.join("game.exe"), b"x\n").unwrap();
+    fs::write(child.join("game.exe"), b"x\n").unwrap();
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "inner",
+        "--name",
+        "Inner",
+        "--dir",
+        arg(&child),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "outer",
+        "--name",
+        "Outer",
+        "--dir",
+        arg(&parent),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("overlaps game 'inner'"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Removing and re-adding an id with another folder must not reuse old profile data.
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "reuse",
+        "--name",
+        "Reuse",
+        "--dir",
+        arg(&child),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let save = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/reuse/compatdata/pfx/save.dat");
+    fs::create_dir_all(save.parent().unwrap()).unwrap();
+    fs::write(&save, b"old save\n").unwrap();
+    let out = daemon.cli(&["game", "remove", "reuse"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let other = daemon.world.home.join("Juegos/OtherFolder");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("game.exe"), b"x\n").unwrap();
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "reuse",
+        "--name",
+        "Reuse",
+        "--dir",
+        arg(&other),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("profile data") || err.contains("saves"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&save).unwrap(), b"old save\n");
+}
+
+#[test]
+fn no_conhost_is_optional_per_game_and_defaults_off() {
+    let env = TestEnv::new();
+    add_steam_library(&env);
+    let dir = env.home.join("Juegos/ConsoleGame");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("game.exe"), b"x\n").unwrap();
+    let out = env.ocd(&[
+        "game",
+        "add",
+        "console",
+        "--name",
+        "Console",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--no-conhost",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = fs::read_to_string(env.config_path()).unwrap();
+    assert!(text.contains("no_conhost = true"), "{text}");
+    let out = env.ocd(&[
+        "game",
+        "add",
+        "pad",
+        "--name",
+        "Pad",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = fs::read_to_string(env.config_path()).unwrap();
+    let pad = text.split("id = \"pad\"").nth(1).unwrap();
+    assert!(!pad.contains("no_conhost"), "{text}");
 }
