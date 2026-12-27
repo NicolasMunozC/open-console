@@ -137,7 +137,9 @@ If it fails:
 
 The unit uses `KillMode=process` on purpose: stopping or restarting the daemon
 must not take running consoles down (the container's `conmon` process lives in
-the service's cgroup). You will check that in step f.
+the service's cgroup). `TimeoutStopSec=15` therefore bounds only `ocd`'s own
+shutdown, not a console stop or a client's 60 s graceful close. You will check
+that in step f.
 
 ### Updating an existing install
 

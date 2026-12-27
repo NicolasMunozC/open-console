@@ -51,10 +51,23 @@
 #define CLIENT_HOOK_FILE CTL "/test-client-close-timeout-ms"
 #define API_SOCK "/run/oc-api/ocd.sock"
 /* Bound from the steam -shutdown request until escalation (T11). Tests may
- * shorten it with the root-only file /run/oc-ctl/test-client-close-timeout-ms. */
+ * shorten it with the root-only file /run/oc-ctl/test-client-close-timeout-ms.
+ * Layering: 60 s graceful + 6 s TERM/KILL escalation < oc-profile stop default
+ * 70 s < lock wait 80 s < root stop outer 90 s < ocd limits. Keep these in
+ * step with images/console/oc-profile and root-entrypoint.sh. */
 #define CLIENT_CLOSE_TIMEOUT_SECS 60
 #define CLIENT_REQUEST_TIMEOUT_SECS 5
 #define CLIENT_TERM_GRACE_MS 1000
+#define CLIENT_KILL_WAIT_MS 5000
+/* Wait for an in-flight close-game (10 s game wait + 66 s client close) to
+ * release the shared close lock before giving up. */
+#define CLIENT_CLOSE_LOCK_WAIT_MS 80000
+/* If the first -shutdown is lost (client alive, no sign of closing), ask once
+ * more within the same close. */
+#define CLIENT_RESEND_AFTER_MS 5000
+/* ProcessingInstallScript runs on every opening; report installing only when
+ * it actually lasts. */
+#define INSTALL_SCRIPT_STAGE_DELAY_MS 3000
 #define MAX_PROCS 4096
 #define PROC_HASH 8192
 #define MAX_TRACKED 2048
@@ -158,6 +171,7 @@ static char g_last_token[128] = "";
 static int g_stage = ST_NONE;
 static int g_progress = -1;
 static bool g_opening_cancelled = 0;
+static bool g_client_updating = 0;
 static bool g_client_stop_started = 0;
 static pid_t g_client_stop_pid = -1;
 static long long g_client_stop_retry_at = 0;
@@ -1542,6 +1556,7 @@ static void write_state_file(void) {
             g_attention_rule[0] ? g_attention_rule : "-", g_attention ? 1 : 0);
     fprintf(f, "seen_alive %d\nlaunch_seen %d\nclose_timeout %d\nclose_deadline %lld\n",
             g_source_seen ? 1 : 0, g_launch_seen ? 1 : 0, g_close_timeout, g_close_deadline);
+    if (g_client_updating) fprintf(f, "client_updating 1\n");
     for (int i = 0; i < g_nacks; i++) fprintf(f, "ack %s\n", g_acks[i]);
     for (int i = 0; i < g_nbaseline; i++)
         fprintf(f, "b %d %llu %lu\n", (int)g_baseline[i].pid, g_baseline[i].start,
@@ -1783,6 +1798,7 @@ struct att_state {
     bool pending;
     bool attention;
     long long deadline;
+    long long install_deadline;
 };
 
 /* Apply one console_log line to the action tracking state. Action ids only
@@ -1821,24 +1837,30 @@ static bool is_shader_cache_step(const char *line) {
     return after == '\0' || after == ' ' || after == '"' || after == '\t';
 }
 
-static int stage_for_task(const char *line) {
+static bool task_name_for_line(const char *line, char *task, size_t task_sz) {
     const char *p = strstr(line, "LaunchApp changed task to ");
-    if (!p) return ST_NONE;
+    if (!p) return false;
     p += strlen("LaunchApp changed task to ");
-    char task[64];
     size_t n = 0;
-    while (*p && *p != ' ' && *p != '"' && *p != '\t' && n + 1 < sizeof task)
+    while (*p && *p != ' ' && *p != '"' && *p != '\t' && n + 1 < task_sz)
         task[n++] = *p++;
     task[n] = '\0';
+    return n > 0;
+}
+
+static int stage_for_task(const char *line) {
+    char task[64];
+    if (!task_name_for_line(line, task, sizeof task)) return ST_NONE;
     if (strcmp(task, "SynchronizingCloud") == 0 ||
         strcmp(task, "SynchronizingStats") == 0)
         return ST_SYNCING;
-    if (strcmp(task, "DownloadingDepots") == 0 ||
-        strcmp(task, "ProcessingInstallScript") == 0)
+    if (strcmp(task, "DownloadingDepots") == 0)
         return ST_INSTALLING;
     if (strcmp(task, "ProcessingShaderCache") == 0)
         return ST_PREPARING_GRAPHICS;
-    if (strcmp(task, "Failed") == 0) return ST_NONE;
+    if (strcmp(task, "Failed") == 0 ||
+        strcmp(task, "ProcessingInstallScript") == 0)
+        return ST_NONE;
     if (task[0] != '\0') return ST_LAUNCHING;
     return ST_NONE;
 }
@@ -1855,6 +1877,7 @@ static bool process_action_line(const char *line, const char *appid,
         st->max_action = 0;
         st->action_ended = false;
         st->pending = false;
+        st->install_deadline = 0;
         if (live && st->attention) {
             st->attention = false;
             att_emit("A0\n");
@@ -1868,6 +1891,7 @@ static bool process_action_line(const char *line, const char *appid,
     }
     if (line_executes_url(line, appid)) {
         st->action_ended = false;
+        st->install_deadline = 0;
         if (live) att_emit("T:launching\n");
         return false;
     }
@@ -1879,6 +1903,7 @@ static bool process_action_line(const char *line, const char *appid,
         st->max_action = action;
         st->action_ended = false;
         st->pending = false;
+        st->install_deadline = 0;
         if (live && st->attention) {
             st->attention = false;
             att_emit("A0\n");
@@ -1889,9 +1914,18 @@ static bool process_action_line(const char *line, const char *appid,
     if (strstr(line, "LaunchApp failed with ") ||
         strstr(line, "changed task to Failed")) {
         st->action_ended = true;
+        st->install_deadline = 0;
         if (live) att_emit("F\n");
         return live;
     }
+    char task[64] = {0};
+    bool has_task = task_name_for_line(line, task, sizeof task);
+    if (has_task && strcmp(task, "ProcessingInstallScript") == 0) {
+        if (live && st->install_deadline == 0)
+            st->install_deadline = now_ms() + INSTALL_SCRIPT_STAGE_DELAY_MS;
+        return false;
+    }
+    if (has_task) st->install_deadline = 0;
     int task_stage = stage_for_task(line);
     if (live && task_stage != ST_NONE)
         att_emit("T:%s\n", stage_name(task_stage));
@@ -1903,6 +1937,7 @@ static bool process_action_line(const char *line, const char *appid,
     } else if (strstr(line, "LaunchApp continues with user response") ||
                strstr(line, "changed task to Completed")) {
         st->pending = false;
+        st->install_deadline = 0;
         if (live && st->attention) {
             st->attention = false;
             att_emit("A0\n");
@@ -1926,6 +1961,7 @@ static void baseline_action_state(int fd, off_t size, const char *appid,
     st->action_ended = false;
     st->pending = false;
     st->deadline = 0;
+    st->install_deadline = 0;
     *tail_len = 0;
     if (size <= 0) return;
     off_t start = size > 1048576 ? size - 1048576 : 0;
@@ -2047,11 +2083,17 @@ static void handle_bootstrap_line(const char *line, void *ctx) {
         }
         return;
     }
+    /* Real Steam writes `Startup - updater built` on every normal start;
+     * only an actual pending update/download/install means updating_client. */
     if (strstr(line, "Startup - updater built") ||
-        strstr(line, "Found pending update") ||
+        strstr(line, "Update complete, launching Steam...")) {
+        att_emit("T:starting_client\n");
+        return;
+    }
+    if (strstr(line, "Found pending update") ||
+        strstr(line, "Downloading update") ||
         strstr(line, "Installing update...") ||
-        strstr(line, "Extracting package...") ||
-        strstr(line, "Update complete, launching Steam..."))
+        strstr(line, "Extracting package..."))
         att_emit("T:updating_client\n");
 }
 
@@ -2317,6 +2359,10 @@ static void att_child_loop(const char *appid, int delay_ms) {
         att_log_read(&boot, handle_bootstrap_line, NULL);
         att_log_read(&login, handle_login_line, NULL);
         att_log_read(&shader, handle_shader_line, &lctx);
+        if (cr.st.install_deadline > 0 && now_ms() >= cr.st.install_deadline) {
+            cr.st.install_deadline = 0;
+            att_emit("T:installing\n");
+        }
         if (cr.st.pending && now_ms() >= cr.st.deadline) {
             cr.st.pending = false;
             if (!cr.st.attention) {
@@ -2332,11 +2378,22 @@ static void att_child_loop(const char *appid, int delay_ms) {
 static void set_stage_now(int st, int progress) {
     if (st == ST_NONE) progress = -1;
     if (progress < 0 || progress > 100) progress = -1;
-    if (g_stage == st && g_progress == progress) return;
+    bool updating = g_client_updating;
+    if (st == ST_UPDATING_CLIENT) updating = true;
+    else if (st != ST_CLOSING_GAME && st != ST_CLOSING_CLIENT) updating = false;
+    if (g_stage == st && g_progress == progress && updating == g_client_updating)
+        return;
     g_stage = st;
     g_progress = progress;
+    g_client_updating = updating;
     write_state_file();
     report_state_change();
+}
+
+static void set_client_updating_flag(bool updating) {
+    if (g_client_updating == updating) return;
+    g_client_updating = updating;
+    write_state_file();
 }
 
 static void att_handle_event(const char *line, bool *failed) {
@@ -2355,12 +2412,20 @@ static void att_handle_event(const char *line, bool *failed) {
         return;
     }
     if (strcmp(line, "C") == 0) {
+        if (g_state == GS_CLOSING) {
+            set_client_updating_flag(false);
+            return;
+        }
         if (g_stage == ST_NONE || g_stage == ST_STARTING_CLIENT ||
             g_stage == ST_UPDATING_CLIENT || g_stage == ST_SIGNING_IN)
             set_stage_now(ST_SIGNING_IN, -1);
         return;
     }
     if (strcmp(line, "L") == 0) {
+        if (g_state == GS_CLOSING) {
+            set_client_updating_flag(false);
+            return;
+        }
         if (g_stage == ST_NONE || g_stage == ST_STARTING_CLIENT ||
             g_stage == ST_UPDATING_CLIENT || g_stage == ST_SIGNING_IN)
             set_stage_now(ST_LAUNCHING, -1);
@@ -2368,7 +2433,12 @@ static void att_handle_event(const char *line, bool *failed) {
     }
     if (strncmp(line, "T:", 2) == 0) {
         int st = stage_parse(line + 2);
-        if (st != ST_NONE) set_stage_now(st, -1);
+        if (st == ST_NONE) return;
+        if (g_state == GS_CLOSING) {
+            set_client_updating_flag(st == ST_UPDATING_CLIENT);
+            return;
+        }
+        set_stage_now(st, -1);
         return;
     }
     if (strncmp(line, "P:", 2) == 0) {
@@ -2387,6 +2457,10 @@ static void att_handle_event(const char *line, bool *failed) {
         if (endp == colon + 1) return;
         if (v < 0) v = 0;
         if (v > 100) v = 100;
+        if (g_state == GS_CLOSING) {
+            set_client_updating_flag(st == ST_UPDATING_CLIENT);
+            return;
+        }
         set_stage_now(st, (int)v);
         return;
     }
@@ -2586,27 +2660,44 @@ static bool read_active_name(char *name, size_t name_sz) {
     return true;
 }
 
+enum client_marker_state {
+    CM_PENDING = 1,
+    CM_SENT = 2,
+    CM_RESENT = 3
+};
+
 static bool read_client_marker(pid_t init_pid, unsigned long long init_start,
-                               long long *deadline_out, bool *sent_out) {
+                               long long *deadline_out, int *state_out,
+                               long long *sent_out) {
     char buf[256];
     if (!read_file(CLIENT_MARKER_FILE, buf, sizeof buf)) return false;
     long init = 0;
     unsigned long long istart = 0;
-    long long deadline = 0;
+    long long deadline = 0, sent_ms = 0;
     char state[16] = {0};
-    if (sscanf(buf, "%ld %llu %lld %15s", &init, &istart, &deadline, state) < 4)
-        return false;
+    int got = sscanf(buf, "%ld %llu %lld %15s %lld", &init, &istart,
+                     &deadline, state, &sent_ms);
+    if (got < 4) return false;
     if (init != (long)init_pid || istart != init_start) return false;
+    int st = 0;
+    if (strcmp(state, "pending") == 0) st = CM_PENDING;
+    else if (strcmp(state, "sent") == 0) st = CM_SENT;
+    else if (strcmp(state, "resent") == 0) st = CM_RESENT;
+    else return false;
     if (deadline_out) *deadline_out = deadline;
-    if (sent_out) *sent_out = strcmp(state, "sent") == 0;
+    if (state_out) *state_out = st;
+    if (sent_out) *sent_out = sent_ms;
     return true;
 }
 
 static bool write_client_marker(pid_t init_pid, unsigned long long init_start,
-                                long long deadline, bool sent) {
-    char text[160];
-    snprintf(text, sizeof text, "%d %llu %lld %s\n", (int)init_pid, init_start,
-             deadline, sent ? "sent" : "pending");
+                                long long deadline, int state,
+                                long long sent_ms) {
+    const char *name = state == CM_RESENT ? "resent"
+                     : state == CM_SENT ? "sent" : "pending";
+    char text[192];
+    snprintf(text, sizeof text, "%d %llu %lld %s %lld\n", (int)init_pid,
+             init_start, deadline, name, sent_ms);
     return write_atomic(CLIENT_MARKER_FILE, text);
 }
 
@@ -2645,6 +2736,28 @@ static bool lines_track_game_live_file(const char *path) {
 static bool game_tracked_processes_live(void) {
     return lines_track_game_live_file(STATE_FILE) ||
            lines_track_game_live_file(GUARD_FILE);
+}
+
+/* True while the source client is seen replacing its own files (updated by
+ * the watcher and kept through the closing stage until the update ends). */
+static bool game_state_client_updating(void) {
+    char buf[4096];
+    if (!read_file(STATE_FILE, buf, sizeof buf)) return false;
+    bool flag = false, stage = false;
+    char *save = NULL;
+    char *line = strtok_r(buf, "\n", &save);
+    while (line) {
+        char key[32] = {0}, value[64] = {0};
+        if (sscanf(line, "%31s %63s", key, value) == 2) {
+            if (strcmp(key, "client_updating") == 0 && strcmp(value, "1") == 0)
+                flag = true;
+            else if (strcmp(key, "stage") == 0 &&
+                     strcmp(value, "updating_client") == 0)
+                stage = true;
+        }
+        line = strtok_r(NULL, "\n", &save);
+    }
+    return flag || stage;
 }
 
 static int client_default_timeout_ms(void) {
@@ -2744,11 +2857,17 @@ static void shutdown_child_cleanup(pid_t *sd_pid) {
     *sd_pid = -1;
 }
 
+static long long client_resend_delay_ms(int timeout_ms) {
+    long long delay = CLIENT_RESEND_AFTER_MS;
+    long long scaled = timeout_ms / 4;
+    if (scaled < 200) scaled = 200;
+    if (scaled < delay) delay = scaled;
+    return delay;
+}
+
 static int client_stop_run(int explicit_timeout_ms, bool forced) {
     int timeout_ms = explicit_timeout_ms > 0 ? explicit_timeout_ms
                                              : client_default_timeout_ms();
-    long long start_ms = now_ms();
-    long long own_deadline = start_ms + timeout_ms;
     pid_t init_pid = 0;
     unsigned long long init_start = 0;
     if (!read_active(&init_pid, &init_start)) {
@@ -2764,8 +2883,13 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
         fflush(stderr);
         return 1;
     }
+    /* Joining an in-flight close-game may wait for its game wait plus the
+     * full client close; an explicit timeout stays forced. */
+    long long lock_wait_ms = explicit_timeout_ms > 0 ? (long long)timeout_ms
+                                                     : CLIENT_CLOSE_LOCK_WAIT_MS;
+    long long lock_deadline = now_ms() + lock_wait_ms;
     bool got_lock = false;
-    while (now_ms() < own_deadline) {
+    while (now_ms() < lock_deadline) {
         if (!active_same(init_pid, init_start)) {
             close(lockfd);
             return 0;
@@ -2790,11 +2914,14 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
     struct cstop_ctx ctx;
     memset(&ctx, 0, sizeof ctx);
     long long marker_deadline = 0;
-    bool marker_sent = false;
+    int marker_state = 0;
+    long long sent_ms = 0;
     bool have_marker = read_client_marker(init_pid, init_start, &marker_deadline,
-                                          &marker_sent);
-    if (have_marker && marker_deadline > 0 && marker_deadline < own_deadline)
-        own_deadline = marker_deadline;
+                                          &marker_state, &sent_ms);
+    long long close_deadline = now_ms() + timeout_ms;
+    if (have_marker && marker_deadline > 0 &&
+        marker_deadline < close_deadline)
+        close_deadline = marker_deadline;
     int rc = 0;
     pid_t sd_pid = -1;
     int nclient = cscan_client(&ctx);
@@ -2812,7 +2939,7 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
                 rc = 0;
                 goto done;
             }
-            if (now_ms() >= own_deadline) {
+            if (now_ms() >= close_deadline) {
                 fprintf(stderr, "[oc-client-stop] game processes still live; not starting shutdown\n");
                 fflush(stderr);
                 rc = 1;
@@ -2821,25 +2948,67 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
             msleep(50);
         }
     }
-    if (!(have_marker && marker_sent)) {
-        long long bound = own_deadline - now_ms();
-        if (bound < 0) bound = 0;
-        write_client_marker(init_pid, init_start, own_deadline, false);
-        fprintf(stderr, "[oc-client-stop] requesting steam -shutdown (bound %lldms)\n",
-                bound);
-        fflush(stderr);
-        sd_pid = spawn_shutdown_request(profile_name);
-        if (sd_pid > 0) {
-            write_client_marker(init_pid, init_start, own_deadline, true);
-            marker_sent = true;
-            have_marker = true;
-        } else {
-            fprintf(stderr, "[oc-client-stop] could not start steam -shutdown\n");
+    bool marker_sent = have_marker && marker_state >= CM_SENT;
+    if (!marker_sent) {
+        write_client_marker(init_pid, init_start, close_deadline, CM_PENDING, 0);
+        /* Do not ask Steam to shut down while it is replacing its own files;
+         * wait for the update to finish inside the same close bound. */
+        bool logged_update = false;
+        while (active_same(init_pid, init_start) &&
+               game_state_client_updating()) {
+            if (now_ms() >= close_deadline) break;
+            if (!logged_update) {
+                fprintf(stderr, "[oc-client-stop] client update in progress; waiting before shutdown\n");
+                fflush(stderr);
+                logged_update = true;
+            }
+            msleep(100);
+        }
+        if (!active_same(init_pid, init_start)) {
+            rc = 0;
+            goto done;
+        }
+        nclient = cscan_client(&ctx);
+        if (nclient == 0) {
+            fprintf(stderr, "[oc-client-stop] no client processes running\n");
+            fflush(stderr);
+            rc = 0;
+            goto done;
+        }
+        if (now_ms() < close_deadline && !game_state_client_updating()) {
+            long long bound = close_deadline - now_ms();
+            if (bound < 0) bound = 0;
+            fprintf(stderr, "[oc-client-stop] requesting steam -shutdown (bound %lldms)\n",
+                    bound);
+            fflush(stderr);
+            sd_pid = spawn_shutdown_request(profile_name);
+            if (sd_pid > 0) {
+                sent_ms = now_ms();
+                marker_state = CM_SENT;
+                write_client_marker(init_pid, init_start, close_deadline,
+                                    marker_state, sent_ms);
+                marker_sent = true;
+                have_marker = true;
+            } else {
+                fprintf(stderr, "[oc-client-stop] could not start steam -shutdown\n");
+                fflush(stderr);
+            }
+        } else if (game_state_client_updating()) {
+            fprintf(stderr, "[oc-client-stop] client update still in progress at bound; not requesting shutdown\n");
             fflush(stderr);
         }
     } else {
         fprintf(stderr, "[oc-client-stop] joining client close already requested\n");
         fflush(stderr);
+    }
+    struct ctrack original[MAX_TRACKED];
+    int noriginal = ctx.ntr < MAX_TRACKED ? ctx.ntr : MAX_TRACKED;
+    memcpy(original, ctx.tr, (size_t)noriginal * sizeof *original);
+    long long resend_at = 0;
+    if (marker_state == CM_SENT) {
+        long long base = sent_ms > 0 ? sent_ms : now_ms();
+        resend_at = base + client_resend_delay_ms(timeout_ms);
+        if (resend_at < now_ms()) resend_at = now_ms();
     }
     bool escalated_term = false;
     bool escalated_kill = false;
@@ -2847,7 +3016,9 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
     long long kill_deadline = 0;
     for (;;) {
         if (!active_same(init_pid, init_start)) {
-            rc = 0;
+            if (escalated_kill) rc = 4;
+            else if (escalated_term) rc = 3;
+            else rc = 0;
             break;
         }
         int st = 0;
@@ -2863,7 +3034,28 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
             else rc = 0;
             break;
         }
-        if (!escalated_term && now >= own_deadline) {
+        if (marker_state == CM_SENT && !escalated_term && sd_pid <= 0 &&
+            resend_at > 0 && now >= resend_at && now < close_deadline) {
+            bool all_original_alive = noriginal > 0;
+            for (int i = 0; i < noriginal; i++) {
+                if (!ctrack_alive(&original[i])) {
+                    all_original_alive = false;
+                    break;
+                }
+            }
+            if (all_original_alive) {
+                long long base = sent_ms > 0 ? sent_ms : now;
+                fprintf(stderr, "[oc-client-stop] no sign of closing after %lldms; requesting steam -shutdown once more\n",
+                        now - base);
+                fflush(stderr);
+                sd_pid = spawn_shutdown_request(profile_name);
+                marker_state = CM_RESENT;
+                write_client_marker(init_pid, init_start, close_deadline,
+                                    marker_state, sent_ms);
+            }
+            resend_at = 0;
+        }
+        if (!escalated_term && now >= close_deadline) {
             fprintf(stderr, "[oc-client-stop] client still running after %dms; sending SIGTERM\n",
                     timeout_ms);
             fflush(stderr);
@@ -2882,7 +3074,7 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
                 kill(ctx.tr[i].pid, SIGKILL);
             }
             escalated_kill = true;
-            kill_deadline = now + 5000;
+            kill_deadline = now + CLIENT_KILL_WAIT_MS;
         } else if (escalated_term && !escalated_kill) {
             for (int i = 0; i < ctx.ntr; i++) {
                 if (ctx.tr[i].termed || !ctrack_alive(&ctx.tr[i])) continue;
@@ -3019,6 +3211,7 @@ static void reset_game(void) {
     g_stage = ST_NONE;
     g_progress = -1;
     g_opening_cancelled = 0;
+    g_client_updating = 0;
     g_end_reason[0] = '\0';
     g_end_message[0] = '\0';
     g_ack_outcome[0] = '\0';
@@ -3064,7 +3257,10 @@ static void start_client_closing_phase(void) {
     g_stage = ST_CLOSING_CLIENT;
     g_progress = -1;
     g_attention = 0;
-    att_stop();
+    /* Keep the source log reader alive while closing: if the client was
+     * updating its files, its update-complete line must still clear the
+     * client-updating flag so the shared close asks Steam to shut down only
+     * after the update ended. */
     write_state_file();
     report_state_change();
     maybe_start_client_stop();
@@ -3121,7 +3317,7 @@ static void load_state_file(void) {
     char stage_text[32] = {0}, end_reason[32] = {0}, end_message[256] = {0};
     char ack_outcome[32] = {0};
     int progress = -1, cancelled_opening = 0;
-    int attention = 0, state_num = 0, have = 0;
+    int attention = 0, state_num = 0, have = 0, client_updating = 0;
     int ever = 0, seen_alive = 0, launch_seen = 0, close_timeout = 10;
     long long close_deadline = 0;
     unsigned long launch_sid = 0;
@@ -3199,6 +3395,8 @@ static void load_state_file(void) {
                 snprintf(ack_outcome, sizeof ack_outcome, "%s", value);
         } else if (strcmp(key, "cancelled_opening") == 0) {
             cancelled_opening = atoi(value) ? 1 : 0;
+        } else if (strcmp(key, "client_updating") == 0) {
+            client_updating = atoi(value) ? 1 : 0;
         } else if (strcmp(key, "attention") == 0) {
             attention = atoi(value) ? 1 : 0;
         } else if (strcmp(key, "attention_rule") == 0) {
@@ -3229,6 +3427,8 @@ static void load_state_file(void) {
     if (end_message[0]) strcpy(g_end_message, end_message);
     if (ack_outcome[0]) strcpy(g_ack_outcome, ack_outcome);
     g_opening_cancelled = cancelled_opening ? true : false;
+    g_client_updating = client_updating ? true : false;
+    if (g_stage == ST_UPDATING_CLIENT) g_client_updating = true;
     if (attention_rule[0]) strcpy(g_attention_rule, attention_rule);
     g_attention = (attention && g_state == GS_OPENING) ? 1 : 0;
     g_ever_running = ever;
@@ -3496,7 +3696,6 @@ static void handle_request(const char *line) {
             g_stage = ST_CLOSING_GAME;
             g_progress = -1;
             g_attention = 0;
-            att_stop();
             set_pending_end("exited", NULL, "closed");
             g_close_timeout = timeout;
             g_close_deadline = now_ms() + (long long)g_close_timeout * 1000;

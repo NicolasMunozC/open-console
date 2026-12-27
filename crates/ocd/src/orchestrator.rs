@@ -10,8 +10,7 @@ use crate::registry::{
     RegistrySnapshot, SessionRegistry, SessionState,
 };
 use crate::runtime::{
-    ConsoleStatus, ContainerLifecycle, PodmanRuntime, RuntimeError,
-    DEFAULT_CLOSE_GAME_TIMEOUT_SECS, DEFAULT_PROFILE_STOP_TIMEOUT_SECS,
+    ConsoleStatus, ContainerLifecycle, PodmanRuntime, RuntimeError, DEFAULT_CLOSE_GAME_TIMEOUT_SECS,
 };
 use crate::saves::{self, ImportReport, SavesError, SavesListing};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1585,10 +1584,7 @@ impl Orchestrator {
         self.ensure_library_baseline(console);
         let previous_game = self.begin_closing_game(console);
         self.notify_state_observer();
-        match self
-            .runtime()
-            .exec_stop(console, &entry.instance, DEFAULT_PROFILE_STOP_TIMEOUT_SECS)
-        {
+        match self.runtime().exec_stop_default(console, &entry.instance) {
             Ok(()) => {
                 let start_ticket = switch_ticket.confirm_old_stopped()?;
                 match self.runtime().exec_pick(console, &entry.instance, profile) {
@@ -1651,10 +1647,7 @@ impl Orchestrator {
             self.restore_game_if_closing(console, previous_game);
             return Err(OrchestratorError::ConsoleNotRunning { console });
         };
-        match self
-            .runtime()
-            .exec_stop(console, &entry.instance, DEFAULT_PROFILE_STOP_TIMEOUT_SECS)
-        {
+        match self.runtime().exec_stop_default(console, &entry.instance) {
             Ok(()) => {
                 ticket.confirm_success()?;
                 self.remove_snapshot(console);
@@ -1899,10 +1892,15 @@ impl Orchestrator {
             // The client is already closing (usually because the game ended
             // by itself). Asking now is a player close too, but it must not
             // signal the source or game a second time: mark the request and
-            // wait for the image's ended report.
+            // wait for the image's ended report. Because that report can be
+            // lost, also consult the helper status once per interval and end
+            // within a few seconds of the truth.
+            const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+            const STATUS_POLL_TIMEOUT: Duration = Duration::from_secs(2);
             self.begin_closing_game(console);
             let timeout = self.runtime().config().close_game_command_timeout;
             let deadline = Instant::now() + timeout;
+            let mut next_poll = Instant::now() + STATUS_POLL_INTERVAL;
             let mut state = self.lock_state();
             loop {
                 let still_present = state
@@ -1912,19 +1910,49 @@ impl Orchestrator {
                 if !still_present {
                     break;
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
+                let now = Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
                 if remaining.is_zero() {
+                    drop(state);
                     return Err(OrchestratorError::Runtime(RuntimeError::Timeout {
                         command: format!("waiting for {} to finish closing", current.label()),
                         after: timeout,
                     }));
                 }
+                let wait_for = if now >= next_poll {
+                    Duration::ZERO
+                } else {
+                    (next_poll - now).min(remaining)
+                };
                 let (guard, _) = self
                     .game_changed
-                    .wait_timeout(state, remaining)
+                    .wait_timeout(state, wait_for)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 state = guard;
+                let still_present = state
+                    .games
+                    .get(&console)
+                    .is_some_and(|game| game.source == current.source && game.id == current.id);
+                if !still_present {
+                    break;
+                }
+                if Instant::now() >= next_poll && Instant::now() < deadline {
+                    drop(state);
+                    match self.runtime().status_with_timeout(
+                        console,
+                        &entry.instance,
+                        STATUS_POLL_TIMEOUT,
+                    ) {
+                        Ok(status) if status.game_state_known => {
+                            self.sync_game_from_helper(console, &status);
+                        }
+                        Ok(_) | Err(_) => {}
+                    }
+                    next_poll = Instant::now() + STATUS_POLL_INTERVAL;
+                    state = self.lock_state();
+                }
             }
+            drop(state);
             return Ok(GameCloseReport {
                 source: current.source,
                 id: current.id,

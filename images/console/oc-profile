@@ -31,7 +31,11 @@ SESSION_PIDNS=$CTL/session.pidns
 PROFILE_MNT=$CTL/profile.mnt
 PROFILE_PIDNS=$CTL/profile.pidns
 PID_HELPER=$LIB/oc-pid
-LOCK_WAIT=${OC_LOCK_WAIT:-30}
+# Layering: client close 60 s + 6 s TERM/KILL < STOP_TIMEOUT_DEFAULT (70 s) <
+# LOCK_WAIT (80 s) < root-entrypoint outer (90 s) < ocd limits. Keep in step
+# with images/console/oc-game-watch.c and root-entrypoint.sh.
+STOP_TIMEOUT_DEFAULT=70
+LOCK_WAIT=${OC_LOCK_WAIT:-80}
 
 log() { printf '[oc-profile] %s\n' "$*"; }
 die() { printf '[oc-profile] %s\n' "$*" >&2; exit "${2:-1}"; }
@@ -384,8 +388,8 @@ run_in_profile() { # timeout_s name script args...
             "$LIB/$script" "$@" </dev/null 9>&-
 }
 
-stop_profile() { # timeout seconds
-    local timeout=$1
+stop_profile() { # timeout seconds [forced=1 when --timeout was explicit]
+    local timeout=$1 forced=${2:-0}
     if [ -f "$CTL/pending" ]; then
         if [ -f "$CTL/active" ]; then
             # The pick completed and wrote active before it could remove pending.
@@ -417,8 +421,13 @@ stop_profile() { # timeout seconds
     local deadline=$(( $(date +%s) + timeout ))
     local graceful_rc=0
     if [ "$timeout" -gt 0 ]; then
+        local client_args=()
+        # Ordinary stop joins the shared close without forcing a short bound:
+        # the client keeps its own 60 s graceful deadline from the first
+        # shutdown request. An explicit --timeout stays forced.
+        [ "$forced" = 1 ] && client_args=(--timeout "$timeout")
         timeout --kill-after=1 $((timeout + 2)) \
-            /usr/local/bin/oc-game-watch --client-stop --forced --timeout "$timeout" \
+            /usr/local/bin/oc-game-watch --client-stop --forced "${client_args[@]}" \
             >>"$CTL/profile.log" 2>&1 || graceful_rc=$?
     else
         graceful_rc=124
@@ -614,7 +623,7 @@ pick() {
     [ -d "$P/home" ] && [ -d "$P/lib-upper" ] && [ -d "$P/lib-work" ] \
         || die "profile '$name' not mounted: missing home/, lib-upper/ or lib-work/ in the profile store" 3
     check_layer_before_cleanup "$name"
-    stop_profile 20
+    stop_profile "$STOP_TIMEOUT_DEFAULT" 0
     watch_clear_game
     assert_clean
     clean_profile_layer "$P"
@@ -663,10 +672,17 @@ launch() {
     local rc=0 out msg timeout=25
     out=$(run_in_profile "$timeout" "$name" launch.sh "$source" "$game" 2>&1) || rc=$?
     if [ "$rc" != 0 ]; then
-        if [ "$play_existing" = 0 ] && [ -n "$launch_token" ]; then
-            watch_next_token
-            write_watch_request "$WATCH_TOKEN" abort "$source" "$game" "$rule" 0 - || true
-            watch_wait_ack "$WATCH_TOKEN" 20 || true
+        if [ "$play_existing" = 0 ]; then
+            # A launch that failed or timed out after starting the client must
+            # close that client completely before the failure is reported.
+            timeout --kill-after=1 $((STOP_TIMEOUT_DEFAULT + 2)) \
+                /usr/local/bin/oc-game-watch --client-stop --forced \
+                >>"$CTL/profile.log" 2>&1 || true
+            if [ -n "$launch_token" ]; then
+                watch_next_token
+                write_watch_request "$WATCH_TOKEN" abort "$source" "$game" "$rule" 0 - || true
+                watch_wait_ack "$WATCH_TOKEN" 20 || true
+            fi
         fi
         if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
             msg="timed out after ${timeout}s"
@@ -816,12 +832,13 @@ parse_close() {
 }
 
 parse_stop() {
-    local timeout=20
+    local timeout=$STOP_TIMEOUT_DEFAULT forced=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --timeout)
                 [ $# -ge 2 ] || usage
                 timeout=$2
+                forced=1
                 shift 2
                 ;;
             *) usage ;;
@@ -835,6 +852,7 @@ parse_stop() {
     timeout=$((10#$stripped))
     [ "$timeout" -le 3600 ] || die "timeout out of range (0..3600 seconds)" 2
     STOP_TIMEOUT=$timeout
+    STOP_TIMEOUT_FORCED=$forced
 }
 
 case "${1:-}" in
@@ -848,7 +866,8 @@ PROFILE_NAME=""
 LAUNCH_SOURCE=""
 LAUNCH_GAME=""
 CLOSE_TIMEOUT=10
-STOP_TIMEOUT=20
+STOP_TIMEOUT=$STOP_TIMEOUT_DEFAULT
+STOP_TIMEOUT_FORCED=0
 case "$cmd" in
     pick)
         [ $# -eq 1 ] || usage
@@ -903,7 +922,7 @@ case "$cmd" in
         ;;
     stop)
         lock_ops
-        stop_profile "$STOP_TIMEOUT"
+        stop_profile "$STOP_TIMEOUT" "$STOP_TIMEOUT_FORCED"
         watch_clear_game
         ;;
     status)

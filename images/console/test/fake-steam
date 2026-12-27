@@ -336,9 +336,20 @@ deliver_url() { # url
     console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp changed task to CheckShaderDepotManifest with \"\""
     write_report
     stage_sleep
-    for step in DownloadingDepots ProcessingInstallScript; do
+    if [ -f "$HOME/.oc-test-only-install-script" ]; then
+        steps=ProcessingInstallScript
+    else
+        steps="DownloadingDepots ProcessingInstallScript"
+    fi
+    for step in $steps; do
         console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp changed task to $step with \"\""
-        stage_sleep
+        if [ "$step" = ProcessingInstallScript ] && [ -f "$HOME/.oc-test-install-script-delay" ]; then
+            isd=$(timeout 1 cat -- "$HOME/.oc-test-install-script-delay" 2>/dev/null || true)
+            case "$isd" in ''|*[!0-9.]*|*.*.*) isd=0 ;; esac
+            [ "$isd" = 0 ] || [ "$isd" = 0.0 ] || sleep "$isd"
+        else
+            stage_sleep
+        fi
     done
     if [ -f "$HOME/.oc-test-install-step" ]; then
         # Steam's install-script helper: same reaper argv plus Install=1 before
@@ -516,6 +527,8 @@ for arg in "$@"; do
                 udelay=$(timeout 1 cat -- "$HOME/.oc-test-update" 2>/dev/null || true)
                 case "$udelay" in ''|*[!0-9.]*|*.*.*) udelay=0.3 ;; esac
                 step=$(awk -v d="$udelay" 'BEGIN { printf "%.3f", d / 6 }')
+                : > "$HOME/.oc-test/updating"
+                printf '%s\n' "$$" > "$HOME/.oc-test/daemon.pid"
                 ts_log bootstrap_log.txt "Startup - updater built Dec 21 2026 22:00:29"
                 sleep "$step"
                 ts_log bootstrap_log.txt "Found pending update"
@@ -527,6 +540,7 @@ for arg in "$@"; do
                 ts_log bootstrap_log.txt "Installing update..."
                 ts_log bootstrap_log.txt "Extracting package..."
                 sleep "$step"
+                rm -f "$HOME/.oc-test/updating" 2>/dev/null || true
                 ts_log bootstrap_log.txt "Update complete, launching Steam..."
                 sleep "$step"
                 console_log "Update state: restarting Steam"
@@ -591,6 +605,12 @@ for arg in "$@"; do
                 ts_log console_log.txt "ExecCommandLine: \"'/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'\""
             else
             : > "$HOME/.oc-test/ready"
+            ts_log bootstrap_log.txt "Startup - updater built Dec 21 2026 22:00:29"
+            if [ -f "$HOME/.oc-test-bootstrap-extra" ]; then
+                while IFS= read -r bl || [ -n "$bl" ]; do
+                    [ -n "$bl" ] && ts_log bootstrap_log.txt "$bl"
+                done < "$HOME/.oc-test-bootstrap-extra"
+            fi
             console_log "Client version: 1794536281"
             if [ -f "$HOME/.oc-test-split-start" ]; then
                 # Deliberately split `Console Log Start` across the launch
@@ -634,6 +654,14 @@ for arg in "$@"; do
             ;;
         -shutdown)
             env_log
+            if [ -f "$HOME/.oc-test/updating" ]; then
+                printf 'shutdown-while-updating\n' >> "$LOG"
+            fi
+            if [ -f "$HOME/.oc-test-lost-shutdown" ] && [ ! -e "$HOME/.oc-test/lost-shutdown-done" ]; then
+                : > "$HOME/.oc-test/lost-shutdown-done"
+                printf 'lost-shutdown\n' >> "$LOG"
+                exit 0
+            fi
             if [ -f "$HOME/.oc-test-stubborn" ] || [ -f "$HOME/.oc-test-refuse-shutdown" ]; then
                 printf 'stubborn: ignored shutdown\n' >> "$LOG"
                 exit 0

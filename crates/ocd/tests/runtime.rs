@@ -6,7 +6,9 @@ use ocd::{
     RuntimeConfig, RuntimeError, DEFAULT_CLOSE_GAME_COMMAND_TIMEOUT_SECS,
     DEFAULT_CLOSE_GAME_TIMEOUT_SECS, DEFAULT_COMMAND_TIMEOUT_SECS,
     DEFAULT_CONTAINER_GONE_TIMEOUT_SECS, DEFAULT_CONTAINER_STOP_TIMEOUT_SECS,
-    IMAGE_CLIENT_CLOSE_TIMEOUT_SECS,
+    DEFAULT_PROFILE_STOP_TIMEOUT_SECS, IMAGE_CLIENT_CLOSE_TIMEOUT_SECS,
+    IMAGE_CLIENT_ESCALATION_SECS, IMAGE_LOCK_WAIT_SECS, IMAGE_PROFILE_STOP_DEFAULT_TIMEOUT_SECS,
+    IMAGE_ROOT_STOP_OUTER_TIMEOUT_SECS,
 };
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1470,7 +1472,7 @@ fn default_stop_timeouts_leave_clear_margins_for_graceful_shutdown() {
     assert!(defaults.config_dir.starts_with(env.temp.path()));
     assert!(defaults.runtime_dir.starts_with(env.temp.path()));
     assert_eq!(defaults.user_home, env.home);
-    assert_eq!(DEFAULT_CONTAINER_STOP_TIMEOUT_SECS, 45);
+    assert_eq!(DEFAULT_CONTAINER_STOP_TIMEOUT_SECS, 105);
     assert_eq!(
         defaults.container_stop_timeout_secs,
         DEFAULT_CONTAINER_STOP_TIMEOUT_SECS
@@ -1483,28 +1485,67 @@ fn default_stop_timeouts_leave_clear_margins_for_graceful_shutdown() {
         defaults.container_gone_timeout,
         Duration::from_secs(DEFAULT_CONTAINER_GONE_TIMEOUT_SECS)
     );
-    assert!(
-        defaults.command_timeout >= Duration::from_secs(DEFAULT_CONTAINER_STOP_TIMEOUT_SECS + 30),
-        "client command timeout must be clearly above the podman stop grace"
-    );
-    assert!(
-        defaults.container_gone_timeout
-            >= Duration::from_secs(DEFAULT_CONTAINER_STOP_TIMEOUT_SECS + 10),
-        "post-stop wait must be clearly above the podman stop grace"
-    );
     assert_eq!(DEFAULT_CLOSE_GAME_TIMEOUT_SECS, 10);
     assert_eq!(IMAGE_CLIENT_CLOSE_TIMEOUT_SECS, 60);
+    assert_eq!(IMAGE_CLIENT_ESCALATION_SECS, 6);
+    assert_eq!(IMAGE_PROFILE_STOP_DEFAULT_TIMEOUT_SECS, 70);
+    assert_eq!(IMAGE_LOCK_WAIT_SECS, 80);
+    assert_eq!(IMAGE_ROOT_STOP_OUTER_TIMEOUT_SECS, 90);
+    assert_eq!(DEFAULT_PROFILE_STOP_TIMEOUT_SECS, 100);
+    assert_eq!(DEFAULT_COMMAND_TIMEOUT_SECS, 115);
     assert_eq!(
         defaults.close_game_command_timeout,
         Duration::from_secs(DEFAULT_CLOSE_GAME_COMMAND_TIMEOUT_SECS)
     );
-    assert!(
-        defaults.close_game_command_timeout
-            > Duration::from_secs(
-                DEFAULT_CLOSE_GAME_TIMEOUT_SECS + IMAGE_CLIENT_CLOSE_TIMEOUT_SECS
-            ),
-        "close-game exec limit must fit a client saving to the cloud"
-    );
+    // Each outer layer must outlast the inner one:
+    const {
+        // image client close < oc-profile stop default < lock wait < root stop
+        // outer < ocd profile stop exec < podman stop -t < console stop command.
+        assert!(
+            IMAGE_CLIENT_CLOSE_TIMEOUT_SECS + IMAGE_CLIENT_ESCALATION_SECS
+                < IMAGE_PROFILE_STOP_DEFAULT_TIMEOUT_SECS,
+            "profile stop default must outlast the client close plus its escalation"
+        );
+        assert!(
+            IMAGE_PROFILE_STOP_DEFAULT_TIMEOUT_SECS < IMAGE_LOCK_WAIT_SECS,
+            "the helper lock wait must outlast a full profile stop"
+        );
+        assert!(
+            IMAGE_LOCK_WAIT_SECS < IMAGE_ROOT_STOP_OUTER_TIMEOUT_SECS,
+            "the root stop outer bound must outlast the helper lock wait"
+        );
+        assert!(
+            IMAGE_ROOT_STOP_OUTER_TIMEOUT_SECS < DEFAULT_PROFILE_STOP_TIMEOUT_SECS,
+            "ocd's profile stop/release/switch exec limit must outlast the image"
+        );
+        assert!(
+            IMAGE_ROOT_STOP_OUTER_TIMEOUT_SECS < DEFAULT_CONTAINER_STOP_TIMEOUT_SECS,
+            "podman stop -t must outlast the image's root stop outer bound"
+        );
+        assert!(
+            DEFAULT_CONTAINER_STOP_TIMEOUT_SECS < DEFAULT_COMMAND_TIMEOUT_SECS,
+            "the console stop command limit must outlast podman stop -t"
+        );
+        assert!(
+            DEFAULT_CLOSE_GAME_TIMEOUT_SECS
+                + IMAGE_CLIENT_CLOSE_TIMEOUT_SECS
+                + IMAGE_CLIENT_ESCALATION_SECS
+                < DEFAULT_CLOSE_GAME_COMMAND_TIMEOUT_SECS,
+            "close-game exec limit must fit the game wait, client close and escalation"
+        );
+        assert!(
+            DEFAULT_CLOSE_GAME_COMMAND_TIMEOUT_SECS < 100,
+            "launcher close-game budget is 100 s"
+        );
+        assert!(
+            DEFAULT_PROFILE_STOP_TIMEOUT_SECS < 120 && DEFAULT_COMMAND_TIMEOUT_SECS < 120,
+            "ocd release must answer within the launcher's 120 s budget"
+        );
+        assert!(
+            DEFAULT_COMMAND_TIMEOUT_SECS < 130,
+            "console stop and release stay below the launcher's 130 s budget"
+        );
+    };
 }
 
 #[test]
