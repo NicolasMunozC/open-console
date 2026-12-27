@@ -170,7 +170,7 @@ El riesgo mayor es correr varias instancias de Steam con cuentas distintas sobre
 | Steam Families: el mismo juego en dos sesiones necesita dos copias | Medio | Mostrarlo en la UI («copia en uso») en vez de fallar en silencio |
 | Anti-cheat (EAC, BattlEye) en contenedores y bajo Proton | Medio: algunos juegos online no corren en sandbox | Lista de compatibilidad; opción de lanzar fuera del sandbox solo en modo local |
 | 8 GB de VRAM para 2 o 3 juegos a la vez | Alto: el límite real es render y VRAM, no NVENC | Planificador con límite configurable y prioridad para la sesión local |
-| NVIDIA + labwc headless + CDI (y bibliotecas de 32 bits montadas desde el host) en drivers nuevos | Medio | Fijar versiones probadas; `ocd doctor` que valide el sistema |
+| NVIDIA + labwc headless + CDI (y bibliotecas de 32 bits montadas desde el host) en drivers nuevos | Medio | Fijar versiones probadas; `ocd doctor` que valide el sistema (ver «`ocd doctor`» abajo) |
 | Mandos que se filtran entre sesiones | Resuelto en fase 0 solo con un Sunshine cooperativo; requiere root una vez | Los dispositivos virtuales siempre aparecen en el `/dev/input` del host; una regla udev del instalador (`72-open-console-slot-input.rules`) y un grupo de sistema por slot los dejan solo para su slot e invisibles para el escritorio. Teclado y mouse van por XTest dentro del slot. Límite: cualquier proceso del slot con `/dev/uhid` puede crear dispositivos sin etiqueta o con etiqueta falsificada; pendiente de diseño de la fase 1 |
 | Un segundo dispositivo se empareja con un slot ya usado | Bajo: rompe R12 | Regla: 1 dispositivo = 1 sandbox. Cada slot tiene su propio estado de emparejamiento y la app de escritorio solo ofrece emparejar slots vacíos; un dispositivo nuevo siempre recibe un slot nuevo. El rechazo se hace por la API de emparejamiento (sin probar; pendiente de la fase 1) |
 | Perfil reservado que queda «trabado» si una sesión muere | Medio: el jugador no puede entrar | La reserva se libera cuando la sesión se cierra: por desconexión con vencimiento de la suspensión, por inactividad, o forzada desde la app de escritorio, que gestiona todo |
@@ -181,6 +181,8 @@ El riesgo mayor es correr varias instancias de Steam con cuentas distintas sobre
 **Límite de NVENC.** NVIDIA subió el límite de sesiones simultáneas en GeForce a 8 desde 2024 ([Tom's Hardware](https://www.tomshardware.com/news/nvidia-increases-concurrent-nvenc-sessions-on-consumer-gpus)); el cuello de botella será la GPU renderizando varios juegos, no el encoder.
 
 **Steam Families.** Hasta 6 miembros; cada uno juega con su cuenta, partidas y logros; juegos distintos a la vez sí, el mismo juego a la vez requiere tantas copias como jugadores. Un baneo por trampas afecta a la familia.
+
+**`ocd doctor`.** Decisión del dueño (fase 1, L110): empieza al final de la fase 1, antes de la siguiente, primero como comando y más adelante en la app de escritorio. Revisa lo que hoy deja una consola sin funcionar: el driver del PC frente al CDI y las bibliotecas de 32 bits, archivos CDI viejos en `/etc/cdi`, que `ocd` y la imagen hablen el mismo contrato, los permisos de los mandos, el firewall y el descubrimiento, la codificación de video y el espacio en disco. Cada fallo dice qué está mal y cómo arreglarlo.
 
 ## Decisiones
 
@@ -262,4 +264,4 @@ Antes de la primera línea de código, el repositorio debe tener estos documento
 1. Un issue por entregable, con criterio de aceptación y la fase.
 2. Un agente por issue, en su propia rama; las pruebas con GPU las corre Nicolas en su PC.
 3. Los spikes de la fase 0 producen un informe en `docs/spikes/` y un ADR, no código de producción.
-4. `ocd doctor` crece en cada fase y es la prueba de humo que valida el hardware.
+4. `ocd doctor` crece en cada fase y es la prueba de humo que valida el hardware: revisa el driver del PC frente al CDI y las 32 bits, archivos CDI viejos en `/etc/cdi`, el contrato entre `ocd` y la imagen, permisos de mandos, firewall y descubrimiento, codificación de video y espacio en disco, y cada fallo dice qué está mal y cómo arreglarlo (ver arriba).
