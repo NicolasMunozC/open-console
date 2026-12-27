@@ -505,3 +505,90 @@ async fn profile_change_real_failure_shows_release_failed_error() {
     assert!(state.error.as_ref().unwrap().retry);
     launcher.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t11_slow_player_close_keeps_closing_and_releases_profile_without_retry() {
+    let temp = TempDir::new();
+    let server = FakeServer::start(temp.path()).await;
+    server.add_profile("a", "Perfil A", "free");
+    server.set_session_active(Some("a"));
+    server.set_games(vec![("steam", "1", "Game One", true)]);
+    let mut timeouts = fast_timeouts();
+    timeouts.close_ms = 1_000;
+    timeouts.mutation_ms = 1_000;
+    let mut config = LauncherConfig::for_test(server.path.clone());
+    config.timeouts = timeouts;
+    let launcher = Launcher::spawn(config);
+    wait_for(&launcher, 1500, |s| {
+        s.screen == Screen::Games && s.games.len() == 1
+    })
+    .await;
+    assert!(launcher.action(Action::Launch {
+        key: key("steam", "1")
+    }));
+    server.set_game_state("steam", "1", Some("Game One"), "running");
+    wait_for(&launcher, 1500, |s| {
+        s.screen == Screen::Playing && s.game.as_ref().map(|g| g.state) == Some(GamePhase::Running)
+    })
+    .await;
+    assert!(launcher.action(Action::OpenMenu));
+    wait_for(&launcher, 1500, |s| s.screen == Screen::Menu).await;
+
+    server.set_close_event_before_response(180);
+    assert!(launcher.action(Action::LeaveProfile));
+    wait_for(&launcher, 1500, |s| s.screen == Screen::ClosingGame).await;
+    let state = wait_for(&launcher, 1500, |s| s.screen == Screen::Profiles).await;
+    assert!(state.error.is_none(), "unexpected error: {:?}", state.error);
+    assert!(state.profile.is_none());
+    assert_eq!(server.release_during_close(), 0);
+    let releases = server
+        .requests()
+        .iter()
+        .filter(|r| r.method == "DELETE" && r.path == "/session/profile")
+        .count();
+    assert_eq!(releases, 1, "profile release was attempted more than once");
+    launcher.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t11_dropped_close_connection_shows_close_error_promptly() {
+    let temp = TempDir::new();
+    let server = FakeServer::start(temp.path()).await;
+    server.add_profile("a", "Perfil A", "free");
+    server.set_session_active(Some("a"));
+    server.set_games(vec![("steam", "1", "Game One", true)]);
+    let mut timeouts = fast_timeouts();
+    timeouts.close_ms = 5_000;
+    let mut config = LauncherConfig::for_test(server.path.clone());
+    config.timeouts = timeouts;
+    let launcher = Launcher::spawn(config);
+    wait_for(&launcher, 1500, |s| {
+        s.screen == Screen::Games && s.games.len() == 1
+    })
+    .await;
+    assert!(launcher.action(Action::Launch {
+        key: key("steam", "1")
+    }));
+    server.set_game_state("steam", "1", Some("Game One"), "running");
+    wait_for(&launcher, 1500, |s| {
+        s.screen == Screen::Playing && s.game.as_ref().map(|g| g.state) == Some(GamePhase::Running)
+    })
+    .await;
+    assert!(launcher.action(Action::OpenMenu));
+    wait_for(&launcher, 1500, |s| s.screen == Screen::Menu).await;
+    server.raw_override(
+        "/session/close-game",
+        0,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}".to_vec(),
+    );
+    let start = Instant::now();
+    assert!(launcher.action(Action::CloseGame));
+    let state = wait_for(&launcher, 1000, |s| {
+        s.screen == Screen::Error
+            && s.error.as_ref().map(|e| e.code) == Some(ErrorCode::CloseFailed)
+    })
+    .await;
+    assert!(state.error.as_ref().unwrap().retry);
+    assert!(start.elapsed() < Duration::from_millis(800));
+    launcher.shutdown().await;
+}

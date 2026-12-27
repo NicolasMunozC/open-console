@@ -356,3 +356,65 @@ async fn events_snapshot_updates_malformed_frame_and_restart() {
     let games = client.fetch_games().await.expect("HTTP after restart");
     assert_eq!(games.len(), 1);
 }
+
+#[test]
+#[allow(clippy::assertions_on_constants)]
+fn t11_close_request_outlasts_ocds_close_limit() {
+    assert!(oc_launcher::client::DEFAULT_CLOSE_TIMEOUT_MS > 90_000);
+    assert!(oc_launcher::client::DEFAULT_RELEASE_TIMEOUT_MS > 120_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_and_release_timeouts_are_configured_and_dropped_connection_fails_promptly() {
+    let temp = TempDir::new();
+    let server = FakeServer::start(temp.path()).await;
+    server.add_profile("a", "Perfil A", "free");
+
+    // A slow close request uses the configured close limit and times out
+    // there, not earlier.
+    let mut timeouts = short_timeouts();
+    timeouts.get_ms = 80;
+    timeouts.image_ms = 80;
+    timeouts.close_ms = 80;
+    let client = SlotClient::with_timeouts(server.path.clone(), timeouts.clone());
+    server.raw_override(
+        "/session/close-game",
+        300,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+    );
+    let start = Instant::now();
+    let err = client.close_game().await.unwrap_err();
+    assert_eq!(err.kind, FailureKind::Timeout);
+    assert!(start.elapsed() < Duration::from_millis(250));
+    server.clear_raw_override("/session/close-game");
+
+    // A dropped connection fails promptly even with a long configured limit.
+    let mut long = short_timeouts();
+    long.close_ms = 5_000;
+    let client_long = SlotClient::with_timeouts(server.path.clone(), long.clone());
+    server.raw_override(
+        "/session/close-game",
+        0,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}".to_vec(),
+    );
+    let start = Instant::now();
+    let err = client_long.close_game().await.unwrap_err();
+    assert_eq!(err.kind, FailureKind::Malformed);
+    assert!(start.elapsed() < Duration::from_millis(500));
+    server.clear_raw_override("/session/close-game");
+
+    // Profile release/change uses its own configured limit.
+    let mut release = short_timeouts();
+    release.mutation_ms = 80;
+    let client_release = SlotClient::with_timeouts(server.path.clone(), release);
+    server.raw_override(
+        "/session/profile",
+        300,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+    );
+    let start = Instant::now();
+    let err = client_release.leave_profile().await.unwrap_err();
+    assert_eq!(err.kind, FailureKind::Timeout);
+    assert!(start.elapsed() < Duration::from_millis(250));
+    server.clear_raw_override("/session/profile");
+}

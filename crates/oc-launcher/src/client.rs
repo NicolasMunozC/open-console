@@ -17,7 +17,14 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 10_000;
-pub const DEFAULT_CLOSE_TIMEOUT_MS: u64 = 30_000;
+/// A close-game request may wait for the game's own bounded stop (10 s), then
+/// for the source's client to close within its 60 s bound, plus ocd's 20 s
+/// margin: ocd's close-game limit is 90 s, so wait 100 s.
+pub const DEFAULT_CLOSE_TIMEOUT_MS: u64 = 100_000;
+/// Profile release/change may first have to close the source's client; ocd's
+/// bound for that call is being raised in parallel to about 120 s, so wait
+/// 130 s to leave room above it.
+pub const DEFAULT_RELEASE_TIMEOUT_MS: u64 = 130_000;
 pub const DEFAULT_IMAGE_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_WS_CONNECT_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_BACKOFF_BASE_MS: u64 = 250;
@@ -97,6 +104,14 @@ impl SlotClient {
         Self { socket, timeouts }
     }
 
+    fn profile_change_timeout_ms(&self) -> u64 {
+        if self.timeouts.mutation_ms == DEFAULT_REQUEST_TIMEOUT_MS {
+            DEFAULT_RELEASE_TIMEOUT_MS
+        } else {
+            self.timeouts.mutation_ms
+        }
+    }
+
     pub async fn pick_profile(&self, profile: &str) -> Result<(), ApiFailure> {
         let body = serde_json::to_vec(&json!({"profile": profile}))
             .map_err(|_| ApiFailure::malformed())?;
@@ -106,7 +121,7 @@ impl SlotClient {
                 SESSION_PROFILE_PATH,
                 Some(&body),
                 &[],
-                self.timeouts.mutation_ms,
+                self.profile_change_timeout_ms(),
                 MAX_JSON_BODY,
             )
             .await?;
@@ -120,7 +135,7 @@ impl SlotClient {
                 SESSION_PROFILE_PATH,
                 None,
                 &[],
-                self.timeouts.mutation_ms,
+                self.profile_change_timeout_ms(),
                 MAX_JSON_BODY,
             )
             .await?;
@@ -605,5 +620,31 @@ impl EventFeed {
                 Some(Ok(_)) => continue,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_change_timeout_defaults_above_ocds_limit_and_keeps_overrides() {
+        let default = SlotClient::new(PathBuf::from("/tmp/oc-test.sock"));
+        assert_eq!(
+            default.profile_change_timeout_ms(),
+            DEFAULT_RELEASE_TIMEOUT_MS
+        );
+        const {
+            assert!(DEFAULT_RELEASE_TIMEOUT_MS > 120_000);
+            assert!(DEFAULT_CLOSE_TIMEOUT_MS > 90_000);
+        }
+        let fast = SlotClient::with_timeouts(
+            PathBuf::from("/tmp/oc-test.sock"),
+            ClientTimeouts {
+                mutation_ms: 50,
+                ..ClientTimeouts::default()
+            },
+        );
+        assert_eq!(fast.profile_change_timeout_ms(), 50);
     }
 }

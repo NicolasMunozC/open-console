@@ -184,8 +184,11 @@ text. Effects are API calls, games/details fetches and window intents.
   `failed`) and snapshots without a game exit
   `playing`/`menu`/`opening_game`/`closing_game` and bring the launcher to the
   front (`WindowIntent::GameEnded`), including over windows the source leaves
-  open. `failed` while opening/playing shows
-  `game_failed`; `failed` during a requested close is just closed. Menu,
+  open. `failed` while opening, playing or closing without a player close
+  request shows `game_failed` (even when the failed opening closed the
+  client first, or the snapshot without the game arrives before/after the
+  ended event, or a reconnect falls in between); `failed` during a requested
+  close or cancel is just closed, and a natural exit never errors. Menu,
   Error and closing screens always keep the launcher in front from the action
   that enters them (`WindowIntent::MenuOpened` too), even while ocd still
   reports the game running.
@@ -217,6 +220,10 @@ text. Effects are API calls, games/details fetches and window intents.
   (and any `game_*end*`/`game_*exit*` event carrying the same fields); other
   unknown event types are ignored. `POST /session/close-game` is sent with an
   empty JSON object; launching while a game is open maps `409 game_running`.
+  The close request waits 100 s (above ocd's 90 s close-game limit) and
+  profile pick/release wait 130 s (above ocd's profile release/change limit),
+  while events keep updating the closing screen and a dropped connection still
+  fails promptly.
 - `GET /games`, `GET /games/{source}/{id}` (description/genres/developer/
   images presence only; the server's image URLs are never followed),
   `GET /games/{source}/{id}/images/{cover|wide|logo}` with ETag/If-None-Match.

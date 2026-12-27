@@ -172,6 +172,7 @@ pub struct Flow {
     pad_connected: bool,
     leave_after_game: bool,
     cancel_requested: bool,
+    player_close_requested: bool,
     game_ref: Option<ActiveGame>,
     failed_candidate: Option<ActiveGame>,
     next_token: u64,
@@ -198,6 +199,7 @@ impl Flow {
             pad_connected: false,
             leave_after_game: false,
             cancel_requested: false,
+            player_close_requested: false,
             game_ref: None,
             failed_candidate: None,
             next_token: 1,
@@ -246,6 +248,19 @@ impl Flow {
         self.session_game.is_some() || self.game_ref.is_some()
     }
 
+    fn requested_close(&self) -> bool {
+        self.player_close_requested
+            || self.leave_after_game
+            || self.cancel_requested
+            || matches!(
+                &self.pending_op,
+                Some(PendingOp {
+                    kind: PendingKind::CloseGame { .. },
+                    ..
+                })
+            )
+    }
+
     fn clean_profiles(profiles: Vec<WireProfile>) -> Vec<WireProfile> {
         profiles
             .into_iter()
@@ -288,12 +303,16 @@ impl Flow {
         });
 
         if fresh {
-            // Fresh snapshot after start/reconnect: rebuild everything.
+            // Fresh snapshot after start/reconnect: rebuild everything except
+            // a failure candidate remembered across the reconnect (it only
+            // becomes an error if the matching failed ended event arrives).
             self.pending_op = None;
             self.cancel_requested = false;
             self.leave_after_game = false;
             self.error = None;
-            self.failed_candidate = None;
+            if self.session_game.is_none() {
+                self.player_close_requested = false;
+            }
             self.clear_games();
             self.game_ref = None;
             self.screen = Screen::Loading;
@@ -415,7 +434,9 @@ impl Flow {
                     );
                     if !launch_in_flight {
                         if let Some(r) = self.game_ref.take() {
-                            self.failed_candidate = Some(r);
+                            if !self.requested_close() {
+                                self.failed_candidate = Some(r);
+                            }
                         }
                         self.pending_op = None;
                         self.cancel_requested = false;
@@ -432,7 +453,9 @@ impl Flow {
                 },
                 None => {
                     if let Some(r) = self.game_ref.take() {
-                        self.failed_candidate = Some(r);
+                        if !self.requested_close() {
+                            self.failed_candidate = Some(r);
+                        }
                     }
                     self.pending_op = None;
                     self.cancel_requested = false;
@@ -461,7 +484,11 @@ impl Flow {
                         })
                     );
                     if !launch_in_flight && !close_in_flight {
-                        self.game_ref = None;
+                        if let Some(r) = self.game_ref.take() {
+                            if !self.requested_close() {
+                                self.failed_candidate = Some(r);
+                            }
+                        }
                         self.pending_op = None;
                         self.cancel_requested = false;
                         emit.push(Effect::Window(WindowIntent::GameEnded));
@@ -552,6 +579,7 @@ impl Flow {
     }
 
     fn after_game_gone(&mut self, emit: &mut Vec<Effect>) {
+        self.player_close_requested = false;
         if self.leave_after_game {
             self.leave_after_game = false;
             if self.active_profile().is_some() {
@@ -610,15 +638,23 @@ impl Flow {
                     | Screen::ClosingGame
                     | Screen::ClosingProfile
             );
+            let close_requested = self.requested_close();
             self.pending_op = None;
             self.cancel_requested = false;
             self.leave_after_game = false;
             self.games_loading_token = None;
             self.detail_tokens.clear();
+            if close_requested {
+                self.failed_candidate = None;
+            } else if let Some(r) = self.game_ref.clone() {
+                // Keep the candidate across a reconnect so a late failed end
+                // still becomes GameFailed even if the fresh snapshot already
+                // dropped the game.
+                self.failed_candidate = Some(r);
+            }
             if was_waiting {
                 self.screen = Screen::Loading;
                 self.game_ref = None;
-                self.failed_candidate = None;
             }
             let _ = emit;
         }
@@ -913,12 +949,14 @@ impl Flow {
                     .map(|g| (g.source.clone(), g.id.clone()))
             });
         let matches_current = matches!(&current, Some((s, i)) if s == source && i == id);
+        let close_requested = self.requested_close();
 
         if !matches_current {
             if let Some(candidate) = self.failed_candidate.clone() {
                 if candidate.source == source && candidate.id == id {
                     self.failed_candidate = None;
                     if reason == GameEndReason::Failed
+                        && !close_requested
                         && self.screen == Screen::Games
                         && self.error.is_none()
                     {
@@ -935,15 +973,6 @@ impl Flow {
             return;
         }
 
-        let was_closing = self.screen == Screen::ClosingGame
-            || self.cancel_requested
-            || matches!(
-                &self.pending_op,
-                Some(PendingOp {
-                    kind: PendingKind::CloseGame { .. },
-                    ..
-                })
-            );
         let key = self
             .game_ref
             .as_ref()
@@ -983,7 +1012,7 @@ impl Flow {
         self.cancel_requested = false;
         self.failed_candidate = None;
 
-        if reason == GameEndReason::Failed && !was_closing && !self.leave_after_game {
+        if reason == GameEndReason::Failed && !close_requested {
             self.game_ref = None;
             emit.push(Effect::Window(WindowIntent::GameEnded));
             if self.screen == Screen::Error {
@@ -1232,6 +1261,7 @@ impl Flow {
     fn start_pick(&mut self, profile: String, emit: &mut Vec<Effect>) {
         self.error = None;
         self.failed_candidate = None;
+        self.player_close_requested = false;
         self.screen = Screen::OpeningProfile;
         let token = self.token();
         self.pending_op = Some(PendingOp {
@@ -1272,6 +1302,7 @@ impl Flow {
     }
 
     fn send_close_op(&mut self, emit: &mut Vec<Effect>) {
+        self.player_close_requested = true;
         self.screen = Screen::ClosingGame;
         let token = self.token();
         self.pending_op = Some(PendingOp {
@@ -1290,6 +1321,7 @@ impl Flow {
         };
         self.error = None;
         self.failed_candidate = None;
+        self.player_close_requested = false;
         self.cancel_requested = false;
         self.leave_after_game = false;
         self.game_ref = Some(ActiveGame {
@@ -1330,6 +1362,7 @@ impl Flow {
                 // The launch request is still in flight; close only after its
                 // result (ocd allows one operation at a time per console).
                 self.cancel_requested = true;
+                self.player_close_requested = true;
                 self.screen = Screen::ClosingGame;
             }
             Some(PendingOp {
