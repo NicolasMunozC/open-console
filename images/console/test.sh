@@ -4297,13 +4297,16 @@ t11_cleanup() {
         "$HOME_A"/.oc-test-launch-fail-after-start \
         "$HOME_A"/.oc-test-startup "$HOME_A"/.oc-test-startup-first \
         "$HOME_A"/.oc-test-startup-ready "$HOME_A"/.oc-test-startup-strand \
+        "$HOME_A"/.oc-test-startup-hold "$HOME_A"/.oc-test-startup-slowlog \
         "$HOME_A"/.oc-test/startup-* \
         "$HOME_A"/.oc-test-startup-game-early \
+        "$HOME_A"/.oc-test-close-delay "$HOME_A"/.oc-test/close-* \
         "$HOME_A"/.oc-test/updating "$HOME_A"/.oc-test/lost-shutdown-done \
         "$HOME_A"/.oc-test/wait-failed-now "$HOME_A"/.oc-test/action-* \
         "$HOME_A"/.oc-test/current-appid 2>/dev/null || true
     podman exec -u 0 "$C4" rm -f /run/oc-ctl/test-client-close-timeout-ms \
-        /run/oc-ctl/test-source-gone-grace-ms 2>/dev/null || true
+        /run/oc-ctl/test-source-gone-grace-ms \
+        /run/oc-ctl/test-update-gone-grace-ms 2>/dev/null || true
 }
 write_game_cmd() { # body
     cat > "$HOME_A/.oc-test-game-cmd"
@@ -4843,6 +4846,7 @@ t11_startup_reset() {
     t11_cleanup
     rm -f "$HOME_A"/.oc-test-startup "$HOME_A"/.oc-test-startup-first \
         "$HOME_A"/.oc-test-startup-ready "$HOME_A"/.oc-test-startup-strand \
+        "$HOME_A"/.oc-test-startup-hold "$HOME_A"/.oc-test-startup-slowlog \
         "$HOME_A"/.oc-test-startup-game-early \
         "$HOME_A"/.oc-test/startup-* 2>/dev/null || true
     podman exec -u 0 "$C4" rm -f /run/oc-ctl/test-source-gone-grace-ms 2>/dev/null || true
@@ -4991,6 +4995,223 @@ GCMD
 done
 t11_startup_reset
 pass "T11-start: cancelling an opening at 0.3 s, in and after the gap closes quickly (<15 s) with one close and nothing left (5 times)"
+# T11-verify-update-begin
+# B1: Steam killed during its self-update has no client process at all; the
+# longer update absence grace is finite, the opening fails, nothing is left and
+# the next opening works.
+t11_startup_reset
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+printf '12\n' > "$HOME_A/.oc-test-update"
+podman exec -u 0 "$C4" sh -c 'echo 2000 > /run/oc-ctl/test-update-gone-grace-ms'
+run_ok "$C4" oc-profile launch steam 332350
+wait_game_stage "$C4" updating_client 200
+t0=$(date +%s)
+podman exec -u 0 "$C4" pkill -KILL -f 'steam -gamepadui'
+wait_game_absent "$C4" 120
+t1=$(date +%s)
+printf '[test] T11: self-update death opening ended in %ss\n' "$((t1 - t0))"
+assert_grep "$(cat "$GAME_API4_LOG")" '\{"state":"ended","source":"steam","id":"332350","reason":"failed","message":"the source ended before the game started"\}' "T11: Steam dying during its self-update did not fail the opening after the update grace"
+if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[s]team -gamepadui"'; then
+    fail "T11: Steam dying during its self-update left a client process running"
+fi
+rm -f "$HOME_A/.oc-test-update"
+t11_startup_reset
+: > "$HOME_A/.oc-test-game"
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 332351
+wait_game_state "$C4" steam 332351 running 200
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 120
+t11_startup_reset
+pass "T11: Steam dying during its self-update ends the opening"
+
+# B1 cancel: cancelling an opening after the client died during its update
+# closes in a bounded time, leaves nothing and the next opening works.
+t11_startup_reset
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/fake-steam.log"
+printf '12\n' > "$HOME_A/.oc-test-update"
+podman exec -u 0 "$C4" sh -c 'echo 2000 > /run/oc-ctl/test-update-gone-grace-ms; echo 8000 > /run/oc-ctl/test-client-close-timeout-ms'
+run_ok "$C4" oc-profile launch steam 332352
+wait_game_stage "$C4" updating_client 200
+podman exec -u 0 "$C4" pkill -KILL -f 'steam -gamepadui'
+t0=$(date +%s)
+run_ok "$C4" oc-profile close-game --timeout 2
+t1=$(date +%s)
+assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "T11: cancelling after a self-update death did not report cancel_requested"
+printf '[test] T11: cancel after self-update death: %ss\n' "$((t1 - t0))"
+[ $((t1 - t0)) -le 10 ] || fail "T11: cancelling after a self-update death took ${t0}-${t1}s (expected <= 10s)"
+wait_game_absent "$C4" 120
+if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[s]team -gamepadui"'; then
+    fail "T11: cancelling after a self-update death left a client process running"
+fi
+rm -f "$HOME_A/.oc-test-update"
+t11_startup_reset
+: > "$HOME_A/.oc-test-game"
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 332353
+wait_game_state "$C4" steam 332353 running 200
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 120
+t11_startup_reset
+pass "T11: cancelling after a Steam self-update death closes quickly and leaves nothing"
+# T11-verify-update-end
+
+# T11-verify-close-begin
+# A3: once the client is listening, at most one repeat after 5 s without any
+# sign of closing (at most 2 requests total). A client that never answers
+# (45 s to close in the field) is shortened with the close-timeout hook.
+t11_startup_reset
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/.oc-test-game"
+touch "$HOME_A/.oc-test-refuse-shutdown"
+: > "$HOME_A/fake-steam.log"
+podman exec -u 0 "$C4" sh -c 'echo 6000 > /run/oc-ctl/test-client-close-timeout-ms'
+run_ok "$C4" oc-profile launch steam 332354
+wait_game_state "$C4" steam 332354 running 200
+run_ok "$C4" oc-profile close-game --timeout 1
+assert_grep "$LAST_OUT" '^outcome=closed$' "T11: silent client close outcome"
+wait_game_absent "$C4" 120
+nsh=$(grep -c '^invoke -shutdown' "$HOME_A/fake-steam.log" || true)
+printf '[test] T11: silent listening client shutdown requests: %s\n' "$nsh"
+assert_eq "$nsh" "2" "T11: a listening client that showed no sign of closing got more than one repeat"
+assert_grep "$(cat "$HOME_A/fake-steam.log")" 'stubborn: ignored shutdown' "T11: silent client model not active"
+podman exec -u 0 "$C4" sh -c 'grep -q "requesting steam -shutdown once more" /run/oc-ctl/game-watch.log' \
+    || fail "T11: the single repeat for a silent listening client was not logged"
+t11_startup_reset
+pass "T11: once listening, at most one shutdown repeat is sent"
+
+# A normal slow close (6 s here; 4-7 s in real Steam) writes Steam's own
+# accepted-shutdown log line and gets exactly one request.
+t11_startup_reset
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/.oc-test-game"
+printf '6\n' > "$HOME_A/.oc-test-close-delay"
+: > "$HOME_A/fake-steam.log"
+run_ok "$C4" oc-profile launch steam 332355
+wait_game_state "$C4" steam 332355 running 200
+run_ok "$C4" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "T11: normal slow close outcome"
+wait_game_absent "$C4" 120
+nsh=$(grep -c '^invoke -shutdown' "$HOME_A/fake-steam.log" || true)
+printf '[test] T11: normal close shutdown requests: %s\n' "$nsh"
+assert_eq "$nsh" "1" "T11: a normal close that accepted the shutdown sent more than one request"
+t11_startup_reset
+pass "T11: a normal close signs its accepted shutdown and gets one request"
+# T11-verify-close-end
+
+# T11-verify-handover-begin
+# A3 hand-over signal: real Steam writes Shutdown during the first-process
+# hand-over, before the second Startup; cancelling in that window must keep
+# the 1 s repeats (the hand-over Shutdown is not "the client heard us"), five
+# times each, under 15 s and leaving nothing.
+for iter in 1 2 3 4 5; do
+    t11_startup_reset
+    run_ok "$C4" oc-profile stop --timeout 10
+    run_ok "$C4" oc-profile pick a
+    write_game_cmd <<'GCMD'
+#!/bin/bash
+exec -a oc-start-handover-game sleep 300
+GCMD
+    : > "$HOME_A/.oc-test-game"
+    : > "$HOME_A/fake-steam.log"
+    : > "$GAME_API4_LOG"
+    printf '0.8\n' > "$HOME_A/.oc-test-startup"
+    printf '1.5\n' > "$HOME_A/.oc-test-startup-ready"
+    touch "$HOME_A/.oc-test-startup-hold" "$HOME_A/.oc-test-startup-slowlog"
+    ( podman exec -u 0 "$C4" oc-profile launch steam 332360 >"$TMP/t11-ho-launch.out" 2>"$TMP/t11-ho-launch.err"; echo $? >"$TMP/t11-ho-launch.rc" ) &
+    lp=$!
+    wait_for_file "$HOME_A/.oc-test/startup-handover" "T11 hand-over: Shutdown was never logged"
+    [ ! -e "$HOME_A/.oc-test/startup-second" ] || fail "T11 hand-over: second Startup escaped the hold"
+    t0=$(date +%s)
+    ( podman exec -u 0 "$C4" oc-profile close-game --timeout 2 >"$TMP/t11-ho-close.out" 2>"$TMP/t11-ho-close.err"; echo $? >"$TMP/t11-ho-close.rc" ) &
+    cp=$!
+    sleep 0.3
+    rm -f "$HOME_A/.oc-test-startup-hold"
+    wait "$cp" 2>/dev/null || true
+    t1=$(date +%s)
+    assert_eq "$(cat "$TMP/t11-ho-close.rc")" "0" "T11 hand-over: close failed: $(cat "$TMP/t11-ho-close.err")"
+    assert_grep "$(cat "$TMP/t11-ho-close.out")" '^outcome=cancel_requested$' "T11 hand-over: did not report cancel_requested"
+    [ $((t1 - t0)) -lt 15 ] || fail "T11 hand-over: cancel between Shutdown and Startup took ${t0}-${t1}s (expected <15s)"
+    wait "$lp" 2>/dev/null || true
+    assert_eq "$(cat "$TMP/t11-ho-launch.rc")" "0" "T11 hand-over: launch failed: $(cat "$TMP/t11-ho-launch.err")"
+    wait_game_absent "$C4" 120
+    assert_not_grep "$(cat "$GAME_API4_LOG")" '"state":"running","source":"steam","id":"332360"' "T11 hand-over: late game was shown as running"
+    if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -qE "[s]team -gamepadui|[o]c-start-handover-game"'; then
+        fail "T11 hand-over: cancel between Shutdown and Startup left a process running"
+    fi
+done
+t11_startup_reset
+pass "T11: cancelling between the hand-over Shutdown and the second Startup repeats and closes in <15 s (5 times)"
+
+for iter in 1 2 3 4 5; do
+    t11_startup_reset
+    run_ok "$C4" oc-profile stop --timeout 10
+    run_ok "$C4" oc-profile pick a
+    write_game_cmd <<'GCMD'
+#!/bin/bash
+exec -a oc-start-handover-game sleep 300
+GCMD
+    : > "$HOME_A/.oc-test-game"
+    : > "$HOME_A/fake-steam.log"
+    : > "$GAME_API4_LOG"
+    printf '0.8\n' > "$HOME_A/.oc-test-startup"
+    printf '1.5\n' > "$HOME_A/.oc-test-startup-ready"
+    touch "$HOME_A/.oc-test-startup-slowlog"
+    ( podman exec -u 0 "$C4" oc-profile launch steam 332361 >"$TMP/t11-ho-launch.out" 2>"$TMP/t11-ho-launch.err"; echo $? >"$TMP/t11-ho-launch.rc" ) &
+    lp=$!
+    wait_for_file "$HOME_A/.oc-test/startup-second" "T11 hand-over: second Startup was never logged"
+    [ -e "$HOME_A/.oc-test/startup-handover" ] || fail "T11 hand-over: hand-over Shutdown missing before second Startup"
+    sleep 0.05
+    t0=$(date +%s)
+    run_ok "$C4" oc-profile close-game --timeout 2
+    t1=$(date +%s)
+    assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "T11 hand-over: just-after cancel did not report cancel_requested"
+    [ $((t1 - t0)) -lt 15 ] || fail "T11 hand-over: cancel just after Startup took ${t0}-${t1}s (expected <15s)"
+    wait "$lp" 2>/dev/null || true
+    assert_eq "$(cat "$TMP/t11-ho-launch.rc")" "0" "T11 hand-over: launch failed: $(cat "$TMP/t11-ho-launch.err")"
+    wait_game_absent "$C4" 120
+    assert_not_grep "$(cat "$GAME_API4_LOG")" '"state":"running","source":"steam","id":"332361"' "T11 hand-over: late game was shown as running"
+    if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -qE "[s]team -gamepadui|[o]c-start-handover-game"'; then
+        fail "T11 hand-over: cancel just after Startup left a process running"
+    fi
+done
+t11_startup_reset
+pass "T11: cancelling just after the second Startup repeats and closes in <15 s (5 times)"
+# T11-verify-handover-end
+
 # T11-start-end
 
 

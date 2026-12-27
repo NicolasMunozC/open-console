@@ -539,8 +539,9 @@ for arg in "$@"; do
                     trap fake_cleanup TERM
                 fi
                 printf '%s\n' "$$" > "$HOME/.oc-test/startup-second.pid"
-                : > "$HOME/.oc-test/startup-second"
                 ts_log bootstrap_log.txt "Startup - updater built Dec 21 2026 22:00:29"
+                ts_log bootstrap_log.txt "Startup - Steam Client launched with: '/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'"
+                : > "$HOME/.oc-test/startup-second"
                 rd=$(timeout 1 cat -- "$HOME/.oc-test-startup-ready" 2>/dev/null || true)
                 case "$rd" in ''|*[!0-9.]*|*.*.*) rd=0.4 ;; esac
                 if [ "$rd" != 0 ] && [ "$rd" != 0.0 ]; then
@@ -569,6 +570,10 @@ for arg in "$@"; do
                     sleep_pid=$!
                     wait "$sleep_pid" 2>/dev/null || true
                     sleep_pid=""
+                    if [ -f "$HOME/.oc-test/close-now" ]; then
+                        rm -f "$HOME/.oc-test/close-now" 2>/dev/null || true
+                        exit 0
+                    fi
                     if [ -f "$HOME/.oc-test-steam-kill" ]; then
                         printf 'steam-dying\n' >> "$LOG"
                         exit 9
@@ -588,8 +593,10 @@ for arg in "$@"; do
                 printf '%s\n' "$$" > "$HOME/.oc-test/startup-first.pid"
                 rm -f -- "$HOME/.oc-test/ready" "$HOME/.oc-test/startup-second" \
                     "$HOME/.oc-test/startup-gap" "$HOME/.oc-test/startup-ready" \
-                    "$HOME/.oc-test/startup-second.pid" 2>/dev/null || true
+                    "$HOME/.oc-test/startup-second.pid" \
+                    "$HOME/.oc-test/startup-handover" 2>/dev/null || true
                 ts_log bootstrap_log.txt "Startup - updater built Dec 21 2026 22:00:29"
+                ts_log bootstrap_log.txt "Startup - Steam Client launched with: '/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'"
                 if [ -n "$cmd_url" ]; then
                     printf '%s\n' "$cmd_url" > "$HOME/.oc-test/startup-url"
                 else
@@ -601,6 +608,7 @@ for arg in "$@"; do
 #!/bin/bash
 gap=$1
 sleep "$gap"
+while [ -f "$HOME/.oc-test-startup-hold" ]; do sleep 0.05; done
 if [ -f "$HOME/.oc-test/startup-url" ]; then
     url=$(cat "$HOME/.oc-test/startup-url")
     exec env OC_FAKE_STARTUP_PHASE=1 "$HOME/.oc-test/startup-steam" -gamepadui "$url" >>"$HOME/.oc-test/daemon-new.log" 2>&1 </dev/null
@@ -612,6 +620,15 @@ LAUNCH
                         >>"$HOME/.oc-test/daemon-new.log" 2>&1 </dev/null &
                 fi
                 sleep "$first"
+                ts_log bootstrap_log.txt "Verification complete"
+                if [ -f "$HOME/.oc-test-startup-slowlog" ]; then
+                    slow_ts=$(date '+%Y-%m-%d %H:%M:%S')
+                    { yes "[$slow_ts] Verifying installation..." 2>/dev/null |
+                        head -c 131072 >> "$HOME/.local/share/Steam/logs/bootstrap_log.txt"; } || true
+                    printf '\n' >> "$HOME/.local/share/Steam/logs/bootstrap_log.txt"
+                fi
+                ts_log bootstrap_log.txt "Shutdown"
+                : > "$HOME/.oc-test/startup-handover"
                 : > "$HOME/.oc-test/startup-gap"
                 exit 0
             fi
@@ -700,6 +717,11 @@ LAUNCH
             else
             : > "$HOME/.oc-test/ready"
             ts_log bootstrap_log.txt "Startup - updater built Dec 21 2026 22:00:29"
+            ts_log bootstrap_log.txt "Startup - Steam Client launched with: '/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'"
+            ts_log bootstrap_log.txt "Verification complete"
+            ts_log bootstrap_log.txt "Shutdown"
+            ts_log bootstrap_log.txt "Startup - updater built Dec 21 2026 22:00:29"
+            ts_log bootstrap_log.txt "Verification complete"
             if [ -f "$HOME/.oc-test-bootstrap-extra" ]; then
                 while IFS= read -r bl || [ -n "$bl" ]; do
                     [ -n "$bl" ] && ts_log bootstrap_log.txt "$bl"
@@ -740,6 +762,10 @@ LAUNCH
                 sleep_pid=$!
                 wait "$sleep_pid" 2>/dev/null || true
                 sleep_pid=""
+                if [ -f "$HOME/.oc-test/close-now" ]; then
+                    rm -f "$HOME/.oc-test/close-now" 2>/dev/null || true
+                    exit 0
+                fi
                 if [ -f "$HOME/.oc-test-steam-kill" ]; then
                     printf 'steam-dying\n' >> "$LOG"
                     exit 9
@@ -765,6 +791,18 @@ LAUNCH
                 printf 'stubborn: ignored shutdown\n' >> "$LOG"
                 exit 0
             fi
+            if [ -f "$HOME/.oc-test-close-delay" ]; then
+                # Real Steam writes Shutdown in bootstrap_log when it accepts
+                # the request, then can take several seconds to exit.
+                ts_log bootstrap_log.txt "Shutdown"
+                cd_delay=$(timeout 1 cat -- "$HOME/.oc-test-close-delay" 2>/dev/null || true)
+                case "$cd_delay" in ''|*[!0-9.]*|*.*.*) cd_delay=4 ;; esac
+                rm -f "$HOME/.oc-test/close-now" 2>/dev/null || true
+                setsid bash -c 'sleep "$1"; : > "$2"' _ "$cd_delay" \
+                    "$HOME/.oc-test/close-now" >/dev/null 2>&1 </dev/null &
+                exit 0
+            fi
+            ts_log bootstrap_log.txt "Shutdown"
             if [ -f "$HOME/.oc-test-slow-shutdown" ]; then
                 sd=$(timeout 1 cat -- "$HOME/.oc-test-slow-shutdown" 2>/dev/null || true)
                 case "$sd" in ''|*[!0-9.]*|*.*.*) sd=2 ;; esac
