@@ -1,0 +1,5 @@
+# PulseAudio client process binaries whose playback streams are routed to the
+# uncaptured null sink (pipewire-pulse.conf.in). Exact basenames, one per line.
+# Add other sources here; rebuild the image.
+steamwebhelper
+steam

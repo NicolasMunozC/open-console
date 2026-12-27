@@ -101,7 +101,12 @@ supervise() {
 supervise pipewire pipewire
 for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break; sleep 0.1; done
 supervise wireplumber wireplumber
-supervise pipewire-pulse pipewire-pulse
+# Root-owned read-only pulse config: source-client playback isolation lives
+# there (silenced-binaries list + uncaptured null sink); -c bypasses configs
+# in the session/profile HOME.
+AUDIO_CONF=/usr/local/lib/oc-session/audio/pipewire-pulse.conf
+[ -f "$AUDIO_CONF" ] || { echo "[slot] missing audio config $AUDIO_CONF" >&2; exit 1; }
+supervise pipewire-pulse pipewire-pulse -c "$AUDIO_CONF"
 for _ in $(seq 50); do timeout 1 pactl info >/dev/null 2>&1 && break; sleep 0.2; done
 log "pipewire: $(timeout 1 pactl info 2>/dev/null | grep -E '^Server Name' || echo 'pulse not answering')"
 

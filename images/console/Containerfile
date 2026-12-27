@@ -109,6 +109,20 @@ COPY --chown=0:0 images/console/labwc /usr/local/lib/oc-session/labwc
 RUN chown -R root:root /usr/local/lib/oc-session/labwc \
     && chmod 0555 /usr/local/lib/oc-session/labwc \
     && chmod 0444 /usr/local/lib/oc-session/labwc/rc.xml
+# Session audio isolation: root-owned read-only pipewire-pulse config generated
+# from the silenced-binaries data list; loaded explicitly with `-c`.
+COPY --chown=0:0 images/console/audio /usr/local/lib/oc-session/audio
+RUN chown -R root:root /usr/local/lib/oc-session/audio \
+    && sh /usr/local/lib/oc-session/audio/build-config.sh \
+        /usr/local/lib/oc-session/audio/silenced-binaries \
+        /usr/local/lib/oc-session/audio/pipewire-pulse.conf.in \
+        /usr/local/lib/oc-session/audio/pipewire-pulse.conf \
+    && chmod 0555 /usr/local/lib/oc-session/audio \
+    && chmod 0444 /usr/local/lib/oc-session/audio/* \
+    && grep -q 'application.process.binary = "steamwebhelper"' \
+        /usr/local/lib/oc-session/audio/pipewire-pulse.conf \
+    && grep -q 'application.process.binary = "steam"' \
+        /usr/local/lib/oc-session/audio/pipewire-pulse.conf
 COPY images/console/root-entrypoint.sh /usr/local/bin/oc-slot-root
 COPY images/console/session.sh /usr/local/bin/oc-slot-session
 COPY images/console/input-broker.sh /usr/local/bin/oc-input-broker

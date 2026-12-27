@@ -5630,6 +5630,317 @@ pass "T6d stop of the real session with the launcher exits 0 (first frame ${FIRS
 
 
 
+# --- source client audio silence (S4/S8): root-owned pulse rule -----------
+# Startup playback of Steam's own clients must never reach the captured sink
+# (the stream) while games, child processes and the launcher stay audible.
+# Synthetic pacat clients run inside the real profile namespace; commands
+# execute the real product session's PipeWire/WirePlumber/pipewire-pulse and
+# a null sink standing in for Sunshine's captured stereo sink.
+AUDIO_STATE="$TMP/audio-state"
+AUDIO_PROFILES="$TMP/audio-profiles"
+AUDIO_LIB="$TMP/audio-library"
+AUDIO_C="${PREFIX}-audio"
+CONTAINERS+=("$AUDIO_C")
+mkdir -p "$AUDIO_STATE/session/.config/pipewire/pipewire-pulse.conf.d" \
+    "$AUDIO_STATE/session/.local/state/wireplumber" \
+    "$AUDIO_PROFILES/a/home/.audio-test/bin" \
+    "$AUDIO_PROFILES/a/home/.config/pipewire/pipewire-pulse.conf.d" \
+    "$AUDIO_PROFILES/a/lib-upper" "$AUDIO_PROFILES/a/lib-work" \
+    "$AUDIO_LIB/steamapps/common"
+: > "$AUDIO_PROFILES/a/.steamapps-v2"
+printf 'profile a\n' > "$AUDIO_PROFILES/a/home/IDENTITY"
+# Session/profile HOME must not override the image's root-owned config: a
+# HOME drop-in would otherwise silence every normal game stream.
+for cfg in "$AUDIO_STATE/session/.config/pipewire/pipewire-pulse.conf.d/99-bad.conf" \
+    "$AUDIO_PROFILES/a/home/.config/pipewire/pipewire-pulse.conf.d/99-bad.conf"; do
+    cat > "$cfg" <<'EOF'
+pulse.rules = [ { matches = [ { application.process.binary = "normalplayer" } ] actions = { update-props = { target.object = "oc-silenced" } } } ]
+EOF
+done
+# Seed WirePlumber's stream restore target as if it had remembered another
+# sink for Chromium; the rule must still win for steamwebhelper.
+cat > "$AUDIO_STATE/session/.local/state/wireplumber/stream-properties" <<'EOF'
+[stream-properties]
+Output/Audio:application.name:Chromium={"channelVolumes":[1.000000, 1.000000], "mute":false, "volume":1.000000, "target":"sink-sunshine-stereo"}
+EOF
+python3 - "$AUDIO_PROFILES/a/home/.audio-test/tone.raw" <<'PYX'
+import math, struct, sys
+rate, amp = 48000, 12000
+step = 2.0 * math.pi * 440.0 / rate
+with open(sys.argv[1], "wb") as f:
+    chunk = []
+    for i in range(rate * 8):
+        v = int(amp * math.sin(step * i))
+        chunk.append(struct.pack("<hh", v, v))
+        if len(chunk) >= 4096:
+            f.write(b"".join(chunk)); chunk = []
+    if chunk:
+        f.write(b"".join(chunk))
+PYX
+chmod -R a+rX "$AUDIO_PROFILES/a/home"
+podman run -d --name "$AUDIO_C" \
+    --userns=keep-id --user 0 --security-opt no-new-privileges \
+    --cap-add SYS_ADMIN --init --network=none \
+    -e OC_CONSOLE=9 -e OC_PORT=29889 -e OC_NAME="Audio 9" \
+    -e OC_SLOT_TAG=oc-console-9 -e OC_SLOT_GID=2019 -e OC_CONTRACT=3 -e WLR_RENDERER=pixman \
+    -e TZ=Etc/GMT+5 \
+    -v "$AUDIO_STATE:/var/lib/oc-slot" \
+    -v "$AUDIO_PROFILES:/run/oc-profiles" \
+    -v "$AUDIO_LIB/steamapps:/run/oc-library:ro" \
+    -v "$HOSTDEV:/run/oc-host-dev:ro" \
+    "$E2E_IMAGE" >/dev/null
+wait_session "$AUDIO_C"
+audio_profile_run() { # container args...
+    local c=$1; shift
+    podman exec -u 0 "$c" nsenter --mount=/run/oc-ctl/profile.mnt \
+        --pid=/run/oc-ctl/profile.pidns -- \
+        setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all \
+        --bounding-set=-all --no-new-privs -- \
+        env -i HOME=/home/player USER=player LOGNAME=player PATH=/usr/local/bin:/usr/bin:/bin \
+        LANG=en_US.UTF-8 XDG_RUNTIME_DIR=/tmp/xdg-player WAYLAND_DISPLAY=wayland-0 DISPLAY=:0 \
+        PULSE_SERVER=unix:/tmp/xdg-player/pulse/native "$@"
+}
+audio_launch_client() { # binary client-name stream-name
+    local bin=$1 cname=$2 sname=$3
+    podman exec -d -u 0 "$AUDIO_C" sh -c "exec nsenter --mount=/run/oc-ctl/profile.mnt \
+        --pid=/run/oc-ctl/profile.pidns -- \
+        setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all \
+        --bounding-set=-all --no-new-privs -- \
+        env -i HOME=/home/player USER=player LOGNAME=player PATH=/usr/local/bin:/usr/bin:/bin \
+        LANG=en_US.UTF-8 XDG_RUNTIME_DIR=/tmp/xdg-player WAYLAND_DISPLAY=wayland-0 DISPLAY=:0 \
+        PULSE_SERVER=unix:/tmp/xdg-player/pulse/native \
+        timeout 8 /home/player/.audio-test/bin/$bin --raw --client-name=$cname --stream-name=$sname \
+        --format=s16le --rate=48000 --channels=2 /home/player/.audio-test/tone.raw \
+        >/dev/null 2>&1" >/dev/null
+}
+audio_stop_clients() {
+    audio_profile_run "$AUDIO_C" sh -c 'pkill -f "^(timeout 8 )?/home/player/.audio-test/bin/" >/dev/null 2>&1 || true' \
+        >/dev/null 2>&1 || true
+    sleep 0.25
+}
+audio_record() { # out.raw seconds
+    local out=$1 secs=${2:-1.2}
+    session_run "$AUDIO_C" timeout "$secs" pacat --record --raw --format=s16le \
+        --rate=48000 --channels=2 --latency-msec=20 --device="$AUDIO_MON" \
+        > "$out" 2>/dev/null || true
+}
+audio_peak() { # raw file -> max abs sample
+    python3 - "$1" <<'PYX'
+import struct, sys
+b = open(sys.argv[1], "rb").read()
+if len(b) < 2:
+    print(0); raise SystemExit
+if len(b) % 2:
+    b = b[:-1]
+s = struct.unpack("<%dh" % (len(b) // 2), b)
+print(max(abs(x) for x in s))
+PYX
+}
+audio_stream_sink() { # binary -> sink name or '-'
+    session_run "$AUDIO_C" sh -c 'pactl list sink-inputs' > "$TMP/audio-inputs.txt"
+    session_run "$AUDIO_C" sh -c 'pactl list short sinks' > "$TMP/audio-sinks.txt"
+    python3 - "$TMP/audio-inputs.txt" "$TMP/audio-sinks.txt" "$1" <<'PYX'
+import re, sys
+txt = open(sys.argv[1]).read().replace("\r", "")
+sinks = {}
+for line in open(sys.argv[2]):
+    p = line.split()
+    if len(p) >= 2:
+        sinks[p[0]] = p[1]
+target = sys.argv[3]
+for block in re.split(r"Sink Input #", txt)[1:]:
+    m = re.search(r"application\.process\.binary = (.*)", block)
+    if not m or m.group(1).strip().strip('"') != target:
+        continue
+    s = re.search(r"\n\s*Sink: (\d+)", block)
+    if s:
+        print(sinks.get(s.group(1), "-"))
+        raise SystemExit
+print("-")
+PYX
+}
+audio_wait_sink() { # binary
+    local i s
+    for i in $(seq 1 30); do
+        s=$(audio_stream_sink "$1")
+        if [ "$s" != "-" ]; then printf '%s' "$s"; return 0; fi
+        sleep 0.1
+    done
+    printf '%s' "-"
+}
+
+# Copy synthetic pulse clients into the profile HOME (copies, so libpulse
+# reports the copied file basename as application.process.binary).
+podman exec -u 0 "$AUDIO_C" sh -euc '
+    d=/run/oc-profiles/a/home/.audio-test/bin
+    cp /usr/bin/pacat "$d/steamwebhelper"
+    cp /usr/bin/pacat "$d/steam"
+    cp /usr/bin/pacat "$d/normalplayer"
+    cp /usr/bin/pacat "$d/chromiumgame"
+    chown 1000:1000 "$d"/*
+    chmod 0755 "$d"/*
+'
+run_ok "$AUDIO_C" oc-profile pick a
+# The uncaptured target sink must not be the default even before Sunshine
+# creates its capture sink.
+a_idle_default=$(session_run "$AUDIO_C" sh -c 'pactl get-default-sink' | tr -d '\r\n')
+[ "$a_idle_default" != "oc-silenced" ] || fail "uncaptured silence sink became the default sink"
+# Stand in for Sunshine's captured virtual sink (created before capture in a
+# phone session). It must be the default and must not be replaced by the
+# uncaptured null sink.
+audio_stub_mod=$(session_run "$AUDIO_C" sh -c 'pactl load-module module-null-sink sink_name=sink-sunshine-stereo sink_properties=device.description=Sunshine priority.session=1000' | tr -d '\r\n')
+[ -n "$audio_stub_mod" ] || fail "could not create sink-sunshine-stereo stand-in"
+AUDIO_DEFAULT=""
+for _ in $(seq 1 100); do
+    AUDIO_DEFAULT=$(session_run "$AUDIO_C" sh -c 'pactl get-default-sink' | tr -d '\r\n' || true)
+    [ "$AUDIO_DEFAULT" = "sink-sunshine-stereo" ] && break
+    sleep 0.1
+done
+assert_eq "$AUDIO_DEFAULT" "sink-sunshine-stereo" "audio stand-in sink is not the default"
+AUDIO_MON="$AUDIO_DEFAULT.monitor"
+audio_record "$TMP/audio-base.raw" 1.0
+a_base_peak=$(audio_peak "$TMP/audio-base.raw")
+[ "$a_base_peak" -lt 200 ] || fail "captured monitor baseline is not silent (peak $a_base_peak)"
+
+# 1) Steam client binary with application.name Chromium: silent (also with a
+# seeded WirePlumber restore target).
+audio_launch_client steamwebhelper Chromium Playback
+sleep 0.5
+audio_record "$TMP/audio-muted1.raw" 1.2
+a_peak=$(audio_peak "$TMP/audio-muted1.raw")
+[ "$a_peak" -lt 200 ] || fail "steamwebhelper playback audible in captured monitor (peak $a_peak; sink $(audio_wait_sink steamwebhelper))"
+a_sink=$(audio_wait_sink steamwebhelper)
+assert_eq "$a_sink" "oc-silenced" "steamwebhelper stream not routed to uncaptured sink"
+audio_stop_clients
+
+# 2) steam binary: silent.
+audio_launch_client steam Steam Playback
+sleep 0.5
+audio_record "$TMP/audio-muted2.raw" 1.2
+a_peak=$(audio_peak "$TMP/audio-muted2.raw")
+[ "$a_peak" -lt 200 ] || fail "steam playback audible in captured monitor (peak $a_peak)"
+a_sink=$(audio_wait_sink steam)
+assert_eq "$a_sink" "oc-silenced" "steam stream not routed to uncaptured sink"
+audio_stop_clients
+pass "source clients (steamwebhelper Chromium, steam) silent on uncaptured sink"
+
+# 3) A normal binary and Chromium application.name with a normal binary stay
+# audible on the default captured sink.
+audio_launch_client normalplayer GameAudio Playback
+sleep 0.5
+a_sink=$(audio_wait_sink normalplayer)
+assert_eq "$a_sink" "$AUDIO_DEFAULT" "normal client not on default sink"
+audio_record "$TMP/audio-normal.raw" 1.2
+a_peak=$(audio_peak "$TMP/audio-normal.raw")
+[ "$a_peak" -ge 1000 ] || fail "normal client silent in captured monitor (peak $a_peak)"
+audio_stop_clients
+audio_launch_client chromiumgame Chromium Playback
+sleep 0.5
+a_sink=$(audio_wait_sink chromiumgame)
+assert_eq "$a_sink" "$AUDIO_DEFAULT" "Chromium-named game not on default sink"
+audio_record "$TMP/audio-chromium.raw" 1.2
+a_peak=$(audio_peak "$TMP/audio-chromium.raw")
+[ "$a_peak" -ge 1000 ] || fail "Chromium application.name with normal binary silent (peak $a_peak)"
+audio_stop_clients
+pass "games/child processes audible on the default sink (normal binary and Chromium application.name)"
+
+# 4) Two muted streams at once, then a muted plus an audible stream.
+audio_launch_client steamwebhelper Chromium Playback
+audio_launch_client steam Steam Playback
+sleep 0.5
+assert_eq "$(audio_wait_sink steamwebhelper)" "oc-silenced" "concurrent steamwebhelper not muted"
+assert_eq "$(audio_wait_sink steam)" "oc-silenced" "concurrent steam not muted"
+audio_record "$TMP/audio-two-muted.raw" 1.2
+a_peak=$(audio_peak "$TMP/audio-two-muted.raw")
+[ "$a_peak" -lt 200 ] || fail "two muted streams audible at once (peak $a_peak)"
+audio_stop_clients
+audio_launch_client steamwebhelper Chromium Playback
+audio_launch_client normalplayer GameAudio Playback
+sleep 0.5
+assert_eq "$(audio_wait_sink steamwebhelper)" "oc-silenced" "mixed muted client not muted"
+assert_eq "$(audio_wait_sink normalplayer)" "$AUDIO_DEFAULT" "mixed audible client not on default sink"
+audio_record "$TMP/audio-mixed.raw" 1.2
+a_peak=$(audio_peak "$TMP/audio-mixed.raw")
+[ "$a_peak" -ge 1000 ] || fail "audible stream silent beside a muted one (peak $a_peak)"
+audio_stop_clients
+pass "rule holds for two streams at once (two muted silent; muted + audible keeps signal)"
+
+# 5) Default sink unchanged; after a WirePlumber restart routing and default
+# still hold (with the seeded restore state reloaded).
+assert_eq "$(session_run "$AUDIO_C" sh -c 'pactl get-default-sink' | tr -d '\r\n')" "$AUDIO_DEFAULT" "default sink changed during playback"
+OLD_WP=$(session_run "$AUDIO_C" sh -c 'pgrep -x wireplumber | head -n1' | tr -d '\r\n')
+[ -n "$OLD_WP" ] || fail "wireplumber not running in session"
+session_run "$AUDIO_C" sh -c "kill -TERM $OLD_WP" || true
+NEW_WP=""
+for _ in $(seq 1 100); do
+    NEW_WP=$(session_run "$AUDIO_C" sh -c 'pgrep -x wireplumber | head -n1' 2>/dev/null | tr -d '\r\n' || true)
+    if [ -n "$NEW_WP" ] && [ "$NEW_WP" != "$OLD_WP" ]; then break; fi
+    sleep 0.1
+done
+[ -n "$NEW_WP" ] && [ "$NEW_WP" != "$OLD_WP" ] || fail "wireplumber did not restart"
+sleep 0.8
+assert_eq "$(session_run "$AUDIO_C" sh -c 'pactl get-default-sink' | tr -d '\r\n')" "$AUDIO_DEFAULT" "default sink changed after wireplumber restart"
+audio_launch_client steamwebhelper Chromium Playback
+sleep 0.5
+audio_record "$TMP/audio-after-wp.raw" 1.2
+a_peak=$(audio_peak "$TMP/audio-after-wp.raw")
+[ "$a_peak" -lt 200 ] || fail "steamwebhelper audible after wireplumber restart (peak $a_peak)"
+assert_eq "$(audio_wait_sink steamwebhelper)" "oc-silenced" "steamwebhelper not muted after wireplumber restart"
+audio_stop_clients
+audio_launch_client normalplayer GameAudio Playback
+sleep 0.5
+audio_record "$TMP/audio-after-wp-normal.raw" 1.2
+a_peak=$(audio_peak "$TMP/audio-after-wp-normal.raw")
+[ "$a_peak" -ge 1000 ] || fail "normal stream silent after wireplumber restart (peak $a_peak)"
+audio_stop_clients
+# Sunshine adding/removing another sink while a muted stream plays must not
+# move the stream or change the default.
+a_sur_mod=$(session_run "$AUDIO_C" sh -c 'pactl load-module module-null-sink sink_name=sink-sunshine-surround51 sink_properties=device.description=SunshineSurround priority.session=1000' | tr -d '\r\n')
+[ -n "$a_sur_mod" ] || fail "could not create Sunshine surround stand-in"
+audio_launch_client steamwebhelper Chromium Playback
+sleep 0.5
+assert_eq "$(audio_wait_sink steamwebhelper)" "oc-silenced" "steamwebhelper moved when Sunshine added a sink"
+audio_record "$TMP/audio-surround.raw" 1.2
+a_peak=$(audio_peak "$TMP/audio-surround.raw")
+[ "$a_peak" -lt 200 ] || fail "steamwebhelper audible with Sunshine surround sink (peak $a_peak)"
+session_run "$AUDIO_C" sh -c "pactl unload-module $a_sur_mod" || true
+audio_stop_clients
+sleep 0.3
+assert_eq "$(session_run "$AUDIO_C" sh -c 'pactl get-default-sink' | tr -d '\r\n')" "$AUDIO_DEFAULT" "default sink changed after Sunshine surround sink changes"
+# Removing Sunshine's stereo sink must fall back to the safe fallback sink,
+# never to oc-silenced; recreating it restores the captured sink as default.
+session_run "$AUDIO_C" sh -c "pactl unload-module $audio_stub_mod" || true
+sleep 0.5
+a_no_capture_default=$(session_run "$AUDIO_C" sh -c 'pactl get-default-sink' | tr -d '\r\n')
+[ "$a_no_capture_default" != "oc-silenced" ] || fail "oc-silenced became default after Sunshine stereo sink removal"
+audio_stub_mod=$(session_run "$AUDIO_C" sh -c 'pactl load-module module-null-sink sink_name=sink-sunshine-stereo sink_properties=device.description=Sunshine priority.session=1000' | tr -d '\r\n')
+[ -n "$audio_stub_mod" ] || fail "could not recreate sink-sunshine-stereo stand-in"
+for _ in $(seq 1 100); do
+    a_stereo_back=$(session_run "$AUDIO_C" sh -c 'pactl get-default-sink' | tr -d '\r\n' || true)
+    [ "$a_stereo_back" = "$AUDIO_DEFAULT" ] && break
+    sleep 0.1
+done
+assert_eq "$a_stereo_back" "$AUDIO_DEFAULT" "default sink not restored after Sunshine stereo sink recreated"
+pass "default sink unchanged and audio rule holds after WirePlumber restart and Sunshine sink changes"
+
+# Root-owned read-only audio config loaded explicitly with -c.
+a_cfg_meta=$(podman exec -u 0 "$AUDIO_C" stat -c '%u:%g %a' \
+    /usr/local/lib/oc-session/audio \
+    /usr/local/lib/oc-session/audio/pipewire-pulse.conf | tr '\n' ' ')
+assert_grep "$a_cfg_meta" '0:0 555 .*0:0 444' "audio config is not root-owned read-only: $a_cfg_meta"
+a_write_rc=0
+podman exec -u 1000 "$AUDIO_C" sh -c ': > /usr/local/lib/oc-session/audio/x' >/dev/null 2>&1 || a_write_rc=$?
+[ "$a_write_rc" != 0 ] || fail "uid 1000 could write the audio config directory"
+a_cfg=$(podman exec -u 0 "$AUDIO_C" cat /usr/local/lib/oc-session/audio/pipewire-pulse.conf)
+assert_grep "$a_cfg" 'application.process.binary = "steamwebhelper"' "generated audio config misses steamwebhelper"
+assert_grep "$a_cfg" 'application.process.binary = "steam"' "generated audio config misses steam"
+a_pp_cmd=$(podman exec -u 0 "$AUDIO_C" sh -c 'p=$(pgrep -x pipewire-pulse | head -n1); tr "\0" " " < /proc/$p/cmdline' 2>/dev/null || true)
+assert_grep "$a_pp_cmd" 'pipewire-pulse -c /usr/local/lib/oc-session/audio/pipewire-pulse.conf' \
+    "pipewire-pulse did not load the root-owned config with -c: $a_pp_cmd"
+pass "audio: root-owned read-only config loaded with -c (session/profile HOME configs ignored)"
+
+
+
 # --- pointer hiding (L96, S4/S12): compositor HideCursor + idle ------------
 # A separate throwaway real-session container proves the pointer is not drawn
 # at start or over the launcher/X11/Wayland windows, comes back on virtual

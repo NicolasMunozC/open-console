@@ -148,6 +148,49 @@ mouse moves. If `ext_idle_notifier_v1` is unavailable the helper fails visibly
 and the supervisor retries. The helper used 0.00% of a core in a 30 s sample
 (one consumed key press/release per idle period; no pointer polling).
 
+### Source client audio silence (S4/S8/S13)
+
+Steam's own background clients (`steamwebhelper`, `steam`) must never play
+through the captured stream, hidden or seen, from their first sample, while
+games of any source and their child processes stay audible. This is a static
+pipewire-pulse rule, not a watcher: no polling and no race.
+
+- `images/console/audio/silenced-binaries` is the single data list of exact
+  PulseAudio `application.process.binary` names (today `steamwebhelper` and
+  `steam`; add another source there and rebuild the image).
+- `images/console/audio/pipewire-pulse.conf.in` is PipeWire's session pulse
+  config plus two `pulse.cmd` null sinks and one `pulse.rules` entry whose
+  matches are generated from that list into `pipewire-pulse.conf` at image
+  build time by `audio/build-config.sh`. The rule sets
+  `target.object = "oc-silenced"`, `node.dont-move = "true"` and
+  `state.restore-target = "false"`. `oc-silenced` (description
+  `Open_Console_Silenced`, stereo, `priority.session=-1000`,
+  `wireplumber.is-fallback=true`) is the uncaptured target; `oc-fallback`
+  (`Open_Console_Fallback`, stereo, `priority.session=-500`) guarantees the
+  target sink is never chosen as the default when no Sunshine/real sink is
+  present, while staying below every Sunshine/real sink.
+- The image installs `/usr/local/lib/oc-session/audio` root-owned read-only
+  (directory `0555`, files `0444`) and `session.sh` starts
+  `pipewire-pulse -c /usr/local/lib/oc-session/audio/pipewire-pulse.conf`.
+  Like labwc's `-C`, `-c` ignores configs and drop-ins in the session or
+  profile HOME; the test plants a HOME drop-in that would silence a game and
+  checks the config is root-owned and not writable by uid 1000.
+- The match uses what the Pulse client reports, so it works across the
+  profile's PID namespace (the profile binds the session's pulse socket; the
+  test runs copied `pacat` clients in the profile namespace with
+  `PULSE_SERVER`). A profile process naming itself `steamwebhelper` only
+  silences itself; a game with `application.name = Chromium` and another
+  binary, or the launcher, matches nothing and stays on the default capture
+  sink. Sunshine captures the default sink monitor and does not capture
+  `oc-silenced`; the client still sees a working sink, so it neither stalls
+  nor loops. The two low priorities keep the default sink unchanged; the test
+  checks `oc-silenced` is not the default even before Sunshine's sink exists,
+  that the default is unchanged after streams, after a WirePlumber restart
+  (with a seeded restore target) and while Sunshine's stereo and surround
+  sinks are added and removed. Two streams at once (both muted, and muted plus audible) are
+  checked too: `test.sh` records the captured sink's monitor and asserts
+  silence versus signal.
+
 What holds for isolation: profile processes live in their own PID and mount
 namespaces, so they cannot see or signal the launcher and do not see
 `/run/oc-api` or the session HOME (verified in `test.sh`). Profiles share the
