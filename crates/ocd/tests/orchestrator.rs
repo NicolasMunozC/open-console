@@ -426,9 +426,9 @@ fn pick_failures_return_to_idle_only_when_cleanup_is_confirmed() {
 #[test]
 fn pick_timeout_drops_ticket_with_short_command_timeout() {
     let env = TestEnv::new();
-    let (orch, fake) = orchestrator(fixture(&env, Duration::from_millis(100)));
+    let (orch, fake) = orchestrator(fixture(&env, Duration::from_secs(2)));
     orch.start_console(1).expect("start");
-    fake.set("oc-profile.pick.sleep", "5");
+    fake.set("oc-profile.pick.sleep", "30");
     let err = orch.pick(1, "a", LibraryAccess::Play).expect_err("timeout");
     assert!(
         matches!(
@@ -1002,8 +1002,8 @@ fn operations_are_refused_until_rebuild_and_failed_rebuild_can_be_retried() {
     orch.start_console(1).expect("start after retry");
 
     let env2 = TestEnv::new();
-    let (orch2, fake2) = raw_orchestrator(fixture(&env2, Duration::from_millis(100)));
-    fake2.set("ps.sleep", "5");
+    let (orch2, fake2) = raw_orchestrator(fixture(&env2, Duration::from_secs(2)));
+    fake2.set("ps.sleep", "30");
     let err = orch2.rebuild().expect_err("ps timeout");
     assert!(
         matches!(
@@ -2300,8 +2300,8 @@ fn stopped_leftover_is_removed_by_start_or_stop_and_foreign_leftover_is_a_confli
 #[test]
 fn late_container_after_run_timeout_is_pending_and_stop_removes_it() {
     let env = TestEnv::new();
-    let (orch, fake) = orchestrator(fixture(&env, Duration::from_millis(100)));
-    fake.set("run.sleep", "5");
+    let (orch, fake) = orchestrator(fixture(&env, Duration::from_secs(2)));
+    fake.set("run.sleep", "30");
     let err = orch.start_console(1).expect_err("run timeout");
     let instance = match err {
         OrchestratorError::Runtime(RuntimeError::RunPending {
@@ -2487,8 +2487,8 @@ fn recovery_table_every_state_returns_to_idle_once_podman_works() {
     // pending (podman run timed out, no container appeared)
     {
         let env = TestEnv::new();
-        let (orch, fake) = orchestrator(fixture(&env, Duration::from_millis(100)));
-        fake.set("run.sleep", "5");
+        let (orch, fake) = orchestrator(fixture(&env, Duration::from_secs(2)));
+        fake.set("run.sleep", "30");
         orch.start_console(1).expect_err("run timeout");
         fake.clear("run.sleep");
         orch.stop_console(1).expect("pending stop");
