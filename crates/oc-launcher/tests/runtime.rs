@@ -105,6 +105,7 @@ async fn runtime_flow_actions_and_external_snapshots() {
             && s.game.as_ref().map(|g| g.state) == Some(GamePhase::Opening)
     })
     .await;
+    server.wait_launch_requested().await;
     server.set_game_state("steam", "1", Some("Game One"), "running");
     let state = wait_for(&launcher, 1500, |s| s.screen == Screen::Playing).await;
     assert_eq!(state.game.as_ref().unwrap().state, GamePhase::Running);
@@ -379,6 +380,7 @@ async fn pad_input_arrives_during_slow_http_and_grab_follows_front() {
         key: key("steam", "1")
     }));
     wait_for(&launcher, 1000, |s| s.screen == Screen::OpeningGame).await;
+    server.wait_launch_requested().await;
     let deadline = Instant::now() + Duration::from_millis(800);
     while !pad.0.lock().unwrap().grabbed.contains(&pad_path) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -443,6 +445,7 @@ async fn change_profile_waits_for_close_answer_and_retries_console_busy() {
     assert!(launcher.action(Action::Launch {
         key: key("steam", "1")
     }));
+    server.wait_launch_requested().await;
     server.set_game_state("steam", "1", Some("Game One"), "running");
     wait_for(&launcher, 1500, |s| {
         s.screen == Screen::Playing && s.game.as_ref().map(|g| g.state) == Some(GamePhase::Running)
@@ -526,6 +529,7 @@ async fn t11_slow_player_close_keeps_closing_and_releases_profile_without_retry(
     assert!(launcher.action(Action::Launch {
         key: key("steam", "1")
     }));
+    server.wait_launch_requested().await;
     server.set_game_state("steam", "1", Some("Game One"), "running");
     wait_for(&launcher, 1500, |s| {
         s.screen == Screen::Playing && s.game.as_ref().map(|g| g.state) == Some(GamePhase::Running)
@@ -569,6 +573,7 @@ async fn t11_dropped_close_connection_shows_close_error_promptly() {
     assert!(launcher.action(Action::Launch {
         key: key("steam", "1")
     }));
+    server.wait_launch_requested().await;
     server.set_game_state("steam", "1", Some("Game One"), "running");
     wait_for(&launcher, 1500, |s| {
         s.screen == Screen::Playing && s.game.as_ref().map(|g| g.state) == Some(GamePhase::Running)

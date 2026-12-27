@@ -184,26 +184,6 @@ async fn server_pick_games(launcher: &Launcher) {
     wait_for(launcher, 1500, |s| !s.games.is_empty()).await;
 }
 
-async fn wait_launch_requested(server: &FakeServer) {
-    let deadline = Instant::now() + Duration::from_millis(1000);
-    loop {
-        if server
-            .requests()
-            .iter()
-            .any(|r| r.method == "POST" && r.path == "/session/launch")
-        {
-            // Let the fake server finish handling the route and emit its
-            // snapshot before the test overrides the game state.
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("launch request was not sent");
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
 async fn base_server(temp: &TempDir) -> FakeServer {
     let server = FakeServer::start(temp.path()).await;
     server.add_profile("a", "Perfil A", "free");
@@ -223,7 +203,7 @@ async fn running_game_with_window(
         key: key("steam", "1")
     }));
     wait_for(launcher, 1500, |s| s.screen == Screen::OpeningGame).await;
-    wait_launch_requested(server).await;
+    server.wait_launch_requested().await;
     server.set_game_state("steam", "1", Some("Game One"), "running");
     tokio::time::sleep(Duration::from_millis(100)).await;
     // The game window appeared after the game was known to run: eligible.
@@ -352,7 +332,7 @@ async fn f3_f4_running_without_window_is_playing_waiting_with_menu_and_safe_canc
         key: key("steam", "1")
     }));
     wait_for(&launcher, 1500, |s| s.screen == Screen::OpeningGame).await;
-    wait_launch_requested(&server).await;
+    server.wait_launch_requested().await;
     // No game/source window ever took the front after running.
     server.set_game_state("steam", "1", Some("Game One"), "running");
     let state = wait_for(&launcher, 1500, |s| s.screen == Screen::Playing).await;
@@ -403,7 +383,7 @@ async fn f5_resume_after_game_window_closes_activates_only_remaining_window() {
         key: key("steam", "1")
     }));
     wait_for(&launcher, 1500, |s| s.screen == Screen::OpeningGame).await;
-    wait_launch_requested(&server).await;
+    server.wait_launch_requested().await;
     server.set_game_state("steam", "1", Some("Game One"), "running");
     tokio::time::sleep(Duration::from_millis(100)).await;
     // Game window appears after running: eligible, hides the launcher and
@@ -567,7 +547,7 @@ async fn z1_seen_and_focus_are_separate_and_pad_follows_seen() {
         key: key("steam", "1")
     }));
     wait_for(&launcher, 1500, |s| s.screen == Screen::OpeningGame).await;
-    wait_launch_requested(&server).await;
+    server.wait_launch_requested().await;
     let _ = drain(&mut commands);
 
     // Source window appears while opening (attention false): the launcher
@@ -745,7 +725,7 @@ async fn foreign_steam_window_never_takes_front_or_focus_from_a_local_game() {
         key: key("local", "g1")
     }));
     wait_for(&launcher, 1500, |s| s.screen == Screen::OpeningGame).await;
-    wait_launch_requested(&server).await;
+    server.wait_launch_requested().await;
     let _ = drain(&mut commands);
 
     // Steam's own client window maps while the local game opens: it never
@@ -825,7 +805,7 @@ async fn resume_replays_the_observed_steam_fight_and_three_menu_cycles() {
         key: key("steam", "1")
     }));
     wait_for(&launcher, 1500, |s| s.screen == Screen::OpeningGame).await;
-    wait_launch_requested(&server).await;
+    server.wait_launch_requested().await;
     // Steam's own client window maps while the game opens.
     top(&launcher, 26, "steam", true);
     tokio::time::sleep(Duration::from_millis(40)).await;

@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
@@ -115,6 +115,7 @@ struct Inner {
     image_max_inflight: usize,
     ws_connections: usize,
     launch_initial_state: String,
+    launches: usize,
     fail_close: bool,
     close_event_before_response_ms: u64,
     close_in_flight: bool,
@@ -153,6 +154,7 @@ impl FakeServer {
             image_max_inflight: 0,
             ws_connections: 0,
             launch_initial_state: "opening".into(),
+            launches: 0,
             fail_close: false,
             close_event_before_response_ms: 0,
             close_in_flight: false,
@@ -390,6 +392,20 @@ impl FakeServer {
 
     pub fn requests(&self) -> Vec<RequestRec> {
         self.inner.lock().unwrap().requests.clone()
+    }
+
+    /// Wait until the server has received and handled POST /session/launch,
+    /// so a test can then move the fake game to `running` without racing the
+    /// launch route (which would refuse it with `game_running`).
+    pub async fn wait_launch_requested(&self) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if self.inner.lock().unwrap().launches > 0 {
+                return;
+            }
+            assert!(Instant::now() < deadline, "launch request was not sent");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     pub fn clear_requests(&self) {
@@ -897,6 +913,7 @@ async fn route(
             let source = value.get("source").and_then(Value::as_str).unwrap_or("");
             let id = value.get("id").and_then(Value::as_str).unwrap_or("");
             let mut inner = inner.lock().unwrap();
+            inner.launches += 1;
             if inner.session_game.is_some() {
                 json_reply(
                     409,

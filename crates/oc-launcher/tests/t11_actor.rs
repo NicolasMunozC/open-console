@@ -162,19 +162,7 @@ async fn running_game_with_window(
         key: key("steam", "1")
     }));
     wait_for(launcher, 1500, |s| s.screen == Screen::OpeningGame).await;
-    let deadline = Instant::now() + Duration::from_millis(1000);
-    loop {
-        if server
-            .requests()
-            .iter()
-            .any(|r| r.method == "POST" && r.path == "/session/launch")
-        {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            break;
-        }
-        assert!(Instant::now() < deadline, "launch request was not sent");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    server.wait_launch_requested().await;
     server.set_game_state("steam", "1", Some("Game One"), "running");
     tokio::time::sleep(Duration::from_millis(100)).await;
     top(launcher, 2, "steam_app_1", true);
