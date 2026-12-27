@@ -5107,7 +5107,7 @@ wait_focus true 40
 spawn_testwin "$E2E_C" a "Sendero de Faroles" steam_app_100 game-main2
 wait_state 'screen=playing connection=ok profile=a game=running' 80
 wait_focus false 50
-GAME_BEFORE=$(cat "$E2E_PROFILES/a/home/game-main2.log")
+GAME_BEFORE=$(grep -E 'event=(shown|closing)' "$E2E_PROFILES/a/home/game-main2.log")
 OLD=$(launcher_pid "$E2E_C")
 RDY=$(grep -c 'page: ready' "$E2E_LOG")
 SHOW=$(grep -c 'window: show fullscreen' "$E2E_LOG")
@@ -5119,7 +5119,8 @@ sleep 0.4
 wait_state 'screen=playing connection=ok profile=a game=running' 60
 wait_log_count "$E2E_LOG" 'window: created hidden' $((HID_BEFORE + 1)) 40
 assert_eq "$(grep -c 'window: show fullscreen' "$E2E_LOG")" "$SHOW" "launcher mapped itself on restart over a running game window"
-assert_eq "$(cat "$E2E_PROFILES/a/home/game-main2.log")" "$GAME_BEFORE" "game window log changed after launcher restart"
+assert_eq "$(grep -E 'event=(shown|closing)' "$E2E_PROFILES/a/home/game-main2.log")" "$GAME_BEFORE" "game window was shown/closed again after launcher restart"
+assert_eq "$(grep -o 'event=\(focused\|unfocused\)' "$E2E_PROFILES/a/home/game-main2.log" | tail -n1)" "event=focused" "game window did not keep the seat focus after launcher restart"
 assert_eq "$(run_ok "$E2E_C" cat /run/oc-ctl/session.pid; printf '%s' "$LAST_OUT")" "$SESS_PID" "session pid changed after launcher kill with game running"
 pass "T6d launcher killed with a game in front restarts hidden; game and session continue"
 
@@ -5658,7 +5659,7 @@ podman run -d --name "$CUR_C" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
     --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=8 -e OC_PORT=29689 -e OC_NAME="Cursor" \
-    -e OC_SLOT_TAG=oc-console-8 -e OC_SLOT_GID=2018 -e WLR_RENDERER=pixman \
+    -e OC_SLOT_TAG=oc-console-8 -e OC_SLOT_GID=2018 -e OC_CONTRACT=3 -e WLR_RENDERER=pixman \
     -e TZ=Etc/GMT+5 \
     -v "$CUR_STATE:/var/lib/oc-slot" \
     -v "$CUR_PROFILES:/run/oc-profiles" \
