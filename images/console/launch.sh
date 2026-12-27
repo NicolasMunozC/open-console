@@ -435,6 +435,12 @@ if [ -z "$steam_pid" ]; then
             "$watcher_pid" "$watcher_start" "${SCAN_ID:--}" "$SCAN_OFF" > "$PENDING_FILE" \
             || die "cannot record pending launch state"
     fi
+    # Test-only marker: fail after the cold client exists, to prove oc-profile
+    # closes the client before reporting a launch failure.
+    if [ -f "$HOME/.oc-test-launch-fail-after-start" ] \
+        && [ ! -L "$HOME/.oc-test-launch-fail-after-start" ]; then
+        die "test launch failure after client start"
+    fi
     printf 'Steam is starting, launch queued\n'
     exit 0
 fi

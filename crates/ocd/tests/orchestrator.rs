@@ -314,16 +314,7 @@ fn pick_release_and_refusals_map_to_registry() {
         fake.invocations(),
         vec![
             vec!["container", "inspect", "open-console-1"],
-            vec![
-                "exec",
-                "-u",
-                "0",
-                "id-open-console-1",
-                "oc-profile",
-                "stop",
-                "--timeout",
-                "20"
-            ]
+            vec!["exec", "-u", "0", "id-open-console-1", "oc-profile", "stop"]
         ]
     );
 
@@ -471,16 +462,7 @@ fn switch_stops_old_then_picks_new_and_fails_closed_on_uncertainty() {
         fake.invocations(),
         vec![
             vec!["container", "inspect", "open-console-1"],
-            vec![
-                "exec",
-                "-u",
-                "0",
-                "id-open-console-1",
-                "oc-profile",
-                "stop",
-                "--timeout",
-                "20"
-            ],
+            vec!["exec", "-u", "0", "id-open-console-1", "oc-profile", "stop"],
             vec!["container", "inspect", "open-console-1"],
             vec![
                 "exec",

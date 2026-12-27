@@ -328,6 +328,13 @@ fn child_pids_of(root: u32) -> Vec<u32> {
     result
 }
 
+fn proc_start_time(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &stat[stat.rfind(')')? + 2..];
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    fields.get(19)?.parse().ok()
+}
+
 fn processes_in_groups(groups: &[u32]) -> Vec<u32> {
     let mut found = Vec::new();
     for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -401,7 +408,7 @@ struct TestDaemon {
     world: TestEnv,
     fake: FakePodman,
     child: Option<Child>,
-    orphan_cleanup: Vec<u32>,
+    orphan_cleanup: Vec<(u32, u64)>,
     group: PathBuf,
     library: PathBuf,
 }
@@ -664,19 +671,27 @@ impl TestDaemon {
     fn kill(&mut self) {
         if let Some(mut child) = self.child.take() {
             let pid = child.id();
-            let tracked = child_pids_of(pid);
+            let tracked: Vec<(u32, u64)> = child_pids_of(pid)
+                .into_iter()
+                .filter_map(|pid| proc_start_time(pid).map(|start| (pid, start)))
+                .collect();
             kill_process_tree(pid, libc::SIGKILL);
             let _ = child.kill();
             let _ = child.wait();
             for _ in 0..100 {
-                if tracked.iter().all(|p| TestDaemon::dead_pid(*p)) {
+                if tracked
+                    .iter()
+                    .all(|(pid, start)| proc_start_time(*pid) != Some(*start))
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            for p in &tracked {
-                unsafe {
-                    libc::kill(*p as i32, libc::SIGKILL);
+            for (pid, start) in tracked {
+                if proc_start_time(pid) == Some(start) {
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGKILL);
+                    }
                 }
             }
         }
@@ -686,7 +701,11 @@ impl TestDaemon {
     fn kill_daemon_only(&mut self) {
         if let Some(mut child) = self.child.take() {
             let pid = child.id();
-            self.orphan_cleanup.extend(child_pids_of(pid));
+            self.orphan_cleanup.extend(
+                child_pids_of(pid)
+                    .into_iter()
+                    .filter_map(|pid| proc_start_time(pid).map(|start| (pid, start))),
+            );
             unsafe {
                 libc::kill(pid as i32, libc::SIGKILL);
             }
@@ -695,11 +714,15 @@ impl TestDaemon {
     }
 
     fn cleanup_orphans(&mut self) {
-        let pids: Vec<u32> = std::mem::take(&mut self.orphan_cleanup);
-        for pid in pids {
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
-                libc::kill(-(pid as i32), libc::SIGKILL);
+        let pids: Vec<(u32, u64)> = std::mem::take(&mut self.orphan_cleanup);
+        for (pid, start) in pids {
+            // Only kill the exact process identity we captured: under load a
+            // pid can exit and be reused by another test's daemon or helper.
+            if proc_start_time(pid) == Some(start) {
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
             }
         }
     }
@@ -4233,6 +4256,63 @@ fn t11_player_close_during_natural_closing_waits_without_signalling_twice() {
             .count(),
         close_invocations_before
     );
+}
+
+#[test]
+fn t11_close_on_closing_ends_when_helper_status_shows_the_game_gone() {
+    let mut f = TestDaemon::new();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    f.pick(1, "a");
+    f.fake.status_file(
+        "open-console-1",
+        r#"{"profile":"a","running":true,"session_ready":true,"busy":false,"game_state_known":true,"game":{"source":"steam","id":"100","state":"closing","stage":"closing_client"}}"#,
+    );
+    let launched = f.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"steam","id":"100"}"#),
+    );
+    assert_eq!(launched.status, 200, "{}", launched.body);
+    let running = f.slot(
+        1,
+        "POST",
+        "/session/game-state",
+        Some(r#"{"state":"running","source":"steam","id":"100"}"#),
+    );
+    assert_eq!(running.status, 200, "{}", running.body);
+    let closing = f.slot(
+        1,
+        "POST",
+        "/session/game-state",
+        Some(r#"{"state":"closing","source":"steam","id":"100","stage":"closing_client"}"#),
+    );
+    assert_eq!(closing.status, 200, "{}", closing.body);
+
+    let socket = f.world.slot_socket(1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let closer = std::thread::spawn(move || {
+        let response = unix_request(&socket, "POST", "/session/close-game", None);
+        tx.send(response.map(|r| (r.status, r.body))).unwrap();
+    });
+    thread::sleep(Duration::from_millis(150));
+    // The image's ended report is lost; its status now shows the game gone.
+    f.fake.status_file(
+        "open-console-1",
+        r#"{"profile":"a","running":true,"session_ready":true,"busy":false,"game_state_known":true,"game":null}"#,
+    );
+    let outcome = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("close-game did not consult the helper status when the ended report was lost")
+        .expect("close request");
+    assert_eq!(outcome.0, 200, "{}", outcome.1);
+    closer.join().unwrap();
+    let body: Value = serde_json::from_str(&outcome.1).unwrap();
+    assert_eq!(body["outcome"], "closed");
+    assert!(f.session_state(1).get("game").is_none());
 }
 
 #[test]

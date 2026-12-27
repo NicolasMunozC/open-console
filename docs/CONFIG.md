@@ -227,7 +227,7 @@ The following test/development overrides are honored only in debug builds (`carg
 | `OCD_READ_TIMEOUT_MS` | Request read timeout in ms (default `5000`, minimum `20`) |
 | `OCD_MAX_CONNECTIONS` | Maximum concurrent connections per socket (default `64`) |
 | `OCD_EVENT_QUEUE_CAPACITY` | Bounded event queue per WebSocket client (default `16`) |
-| `OCD_CLOSE_GAME_TIMEOUT_MS` | Client-side `close-game` command/wait limit in ms (default `90000`, minimum `20`; above the image's 10 s game wait + 60 s client-close bound) |
+| `OCD_CLOSE_GAME_TIMEOUT_MS` | Client-side `close-game` command/wait limit in ms (default `90000`, minimum `20`; above the image's 10 s game wait + 60 s client-close bound + 6 s TERM/KILL escalation) |
 | `OCD_PODMAN`, `OCD_IMAGE` | Podman binary and image overrides |
 | `OCD_HOST_DEV`, `OCD_UHID`, `OCD_GPU_DEVICE` | Host device overrides (empty `OCD_UHID`/`OCD_GPU_DEVICE` disables) |
 | `OCD_GROUP_FILE`, `OCD_SUBGID_FILE`, `OCD_PASSWD_FILE`, `OCD_USER`, `OCD_ID_COMMAND` | Host identity resolution overrides |

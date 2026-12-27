@@ -137,16 +137,22 @@ session_pid1=""
 broker_supervisor=""
 watch_supervisor=""
 stop_requested=0
+# Layering: client close 60 s + 6 s TERM/KILL < oc-profile stop default 70 s <
+# ROOT_LOCK_WAIT 80 s < ROOT_STOP_OUTER_TIMEOUT_SECS 90 s < ocd limits. Keep in
+# step with images/console/oc-game-watch.c and oc-profile.
+ROOT_LOCK_WAIT=80
+ROOT_STOP_OUTER_TIMEOUT_SECS=90
 stop_console() {
     if [ "$stop_requested" = 1 ]; then return; fi
     stop_requested=1
     trap '' TERM INT
-    # Close the active profile and ask Steam to shut down first. Wait up to
-    # 15 s for a launch that holds the helper lock, under a 25 s (+2 s kill)
-    # outer bound; if the lock is still held or the helper fails, continue and
-    # end the console anyway.
-    OC_LOCK_WAIT=15 timeout --kill-after=2 25 \
-        /usr/local/bin/oc-profile stop --timeout 20 </dev/null >/dev/null 2>&1 || true
+    # Close the active profile and join any in-flight shared client close
+    # (close-game may hold the helper lock for its game wait plus the 60 s
+    # client bound) before stopping the session. No forced --timeout: the
+    # client keeps its own 60 s graceful deadline. If the lock is still held
+    # or the helper fails, continue and end the console anyway.
+    OC_LOCK_WAIT=$ROOT_LOCK_WAIT timeout --kill-after=2 $ROOT_STOP_OUTER_TIMEOUT_SECS \
+        /usr/local/bin/oc-profile stop </dev/null >/dev/null 2>&1 || true
     if [ -n "$session_pid1" ]; then kill -TERM "$session_pid1" 2>/dev/null || true; fi
     if [ -n "$session_outer" ]; then kill -TERM "$session_outer" 2>/dev/null || true; fi
     if [ -n "$broker_supervisor" ]; then kill -TERM "$broker_supervisor" 2>/dev/null || true; fi

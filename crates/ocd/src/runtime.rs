@@ -31,13 +31,30 @@ use std::time::{Duration, Instant};
 pub const CONTAINER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_CONTAINER_NAME_PREFIX: &str = "open-console-";
 pub const DEFAULT_IMAGE: &str = "localhost/open-console:dev";
-pub const DEFAULT_PROFILE_STOP_TIMEOUT_SECS: u64 = 20;
+/// Client-side limit for ordinary `oc-profile stop`/release/switch (without
+/// an explicit `--timeout`, which stays forced). Derived above the image's
+/// outer stop bound so ocd never cuts a graceful client close.
+pub const DEFAULT_PROFILE_STOP_TIMEOUT_SECS: u64 = 100;
 /// Time the image gives the game process to end after a close request before
 /// forcing it (passed to `oc-profile close-game --timeout`).
 pub const DEFAULT_CLOSE_GAME_TIMEOUT_SECS: u64 = 10;
 /// Upper bound the image puts on closing the source's client after the game
 /// ends (for example while Steam saves to the cloud), before killing it.
+/// Mirrors `CLIENT_CLOSE_TIMEOUT_SECS` in images/console/oc-game-watch.c.
 pub const IMAGE_CLIENT_CLOSE_TIMEOUT_SECS: u64 = 60;
+/// Image-side TERM grace (1 s) plus KILL confirmation wait (5 s) after the
+/// graceful client-close bound. Mirrors CLIENT_TERM_GRACE_MS and the KILL
+/// deadline in oc-game-watch.c.
+pub const IMAGE_CLIENT_ESCALATION_SECS: u64 = 6;
+/// Default outer `oc-profile stop` timeout when no `--timeout` is forced.
+/// Mirrors STOP_TIMEOUT_DEFAULT in images/console/oc-profile.
+pub const IMAGE_PROFILE_STOP_DEFAULT_TIMEOUT_SECS: u64 = 70;
+/// Default helper lock wait in `oc-profile` and the root entrypoint stop.
+/// Mirrors LOCK_WAIT / ROOT_LOCK_WAIT in images/console.
+pub const IMAGE_LOCK_WAIT_SECS: u64 = 80;
+/// Outer timeout the root entrypoint gives its `oc-profile stop` call.
+/// Mirrors ROOT_STOP_OUTER_TIMEOUT_SECS in images/console/root-entrypoint.sh.
+pub const IMAGE_ROOT_STOP_OUTER_TIMEOUT_SECS: u64 = 90;
 /// Margin for helper startup, process scanning and the kill after the image's
 /// client-close bound.
 pub const CLOSE_GAME_TIMEOUT_MARGIN_SECS: u64 = 20;
@@ -47,13 +64,16 @@ pub const CLOSE_GAME_TIMEOUT_MARGIN_SECS: u64 = 20;
 pub const DEFAULT_CLOSE_GAME_COMMAND_TIMEOUT_SECS: u64 = DEFAULT_CLOSE_GAME_TIMEOUT_SECS
     + IMAGE_CLIENT_CLOSE_TIMEOUT_SECS
     + CLOSE_GAME_TIMEOUT_MARGIN_SECS;
-/// Grace period given to `podman stop` so the image can stop Steam and the
-/// session gracefully (inside the container: `oc-profile stop --timeout 20`
-/// first, then the session).
-pub const DEFAULT_CONTAINER_STOP_TIMEOUT_SECS: u64 = 45;
+/// Grace period given to `podman stop` so the image can finish its own
+/// bounded stop (root-entrypoint outer bound 90 s) before SIGKILL.
+pub const DEFAULT_CONTAINER_STOP_TIMEOUT_SECS: u64 = 105;
 /// Client-side timeout for podman commands (well above the container stop
-/// grace so `podman stop` is not killed midway).
-pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 90;
+/// grace so `podman stop` is not killed midway; also the console stop command
+/// limit, kept below the launcher's 130 s release budget).
+pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 115;
+/// Inspect calls used by helper exec commands get at most this long, so the
+/// inspect + exec total stays inside the release budget.
+const INSPECT_COMMAND_TIMEOUT_SECS: u64 = 5;
 /// How long `ocd` waits for a stopped container to disappear after the
 /// `podman stop`/`rm` call returns.
 pub const DEFAULT_CONTAINER_GONE_TIMEOUT_SECS: u64 = 60;
@@ -1623,15 +1643,33 @@ impl PodmanRuntime {
         Ok(result.stdout)
     }
 
+    pub fn exec_stop_default(
+        &self,
+        console: u32,
+        expected_instance: &str,
+    ) -> Result<(), RuntimeError> {
+        // Ordinary profile stop (release/switch/pick): do not force a short
+        // `--timeout`; the image joins the shared client close and waits its
+        // own 60 s graceful bound. The exec limit outlasts the image's outer
+        // stop bound.
+        self.exec_profile_with_timeout(
+            console,
+            expected_instance,
+            &["stop".to_string()],
+            Duration::from_secs(DEFAULT_PROFILE_STOP_TIMEOUT_SECS),
+            ParentDeathPolicy::SurviveParent,
+        )?;
+        Ok(())
+    }
+
     pub fn exec_stop(
         &self,
         console: u32,
         expected_instance: &str,
         timeout_secs: u64,
     ) -> Result<(), RuntimeError> {
-        // Profile stop is the graceful Steam shutdown used by switch/release;
-        // like `podman stop`, it must survive daemon death and is bounded by
-        // the helper `--timeout` argument (never loops).
+        // Explicit forced stop timeout (tests/manual): keeps its value and
+        // survives daemon death like the ordinary stop.
         self.exec_profile_surviving(
             console,
             expected_instance,
@@ -1744,21 +1782,23 @@ impl PodmanRuntime {
         timeout: Duration,
         policy: ParentDeathPolicy,
     ) -> Result<CommandResult, RuntimeError> {
-        let info = match self.inspect_owned_with_timeout(console, expected_instance, timeout)? {
-            Some(info) => info,
-            None => {
-                let inspect_args = vec![
-                    "container".to_string(),
-                    "inspect".to_string(),
-                    self.container_name(console),
-                ];
-                return Err(RuntimeError::PodmanFailed {
-                    command: display_command(&self.config.podman, &inspect_args),
-                    code: Some(125),
-                    stderr: "no such container".to_string(),
-                });
-            }
-        };
+        let inspect_timeout = timeout.min(Duration::from_secs(INSPECT_COMMAND_TIMEOUT_SECS));
+        let info =
+            match self.inspect_owned_with_timeout(console, expected_instance, inspect_timeout)? {
+                Some(info) => info,
+                None => {
+                    let inspect_args = vec![
+                        "container".to_string(),
+                        "inspect".to_string(),
+                        self.container_name(console),
+                    ];
+                    return Err(RuntimeError::PodmanFailed {
+                        command: display_command(&self.config.podman, &inspect_args),
+                        code: Some(125),
+                        stderr: "no such container".to_string(),
+                    });
+                }
+            };
         let mut args = vec![
             "exec".to_string(),
             "-u".to_string(),
