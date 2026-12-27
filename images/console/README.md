@@ -788,7 +788,13 @@ menu, normal end, crash, launcher killed at profiles/opening_profile/games/
 opening_game/playing/menu (restart hidden over a live game), change profile
 (closes the game first), ocd socket restart/reconnect, error screen, SIGTERM
 clean exit, requested stop exit 0, and screenshots at 1920x1080 and 1280x720
-of profiles/games/opening/menu/error left in `/tmp/oc-slot-shots/`.
+of profiles/games/opening/menu/error left in `/tmp/oc-slot-shots/`. It also
+replays the resume defect from the real phone run: a fake Steam client window
+(`steam`) plus a game window that iconifies itself on focus loss
+(`oc-testwin --iconify-on-focus-loss`, focus stolen by the Steam window under
+the menu) across three open-menu -> resume cycles, asserting the game's center
+pixel and focus, its X `_NET_WM_STATE` without `HIDDEN`, and that the launcher
+log focuses the game and never the Steam client with bounded focus commands.
 
 ## What stays unproven until a human runs it
 

@@ -338,6 +338,18 @@ wait_log_grep() { # file pattern message
     fail "$3 (pattern /$2/ not in $1)"
 }
 
+wait_log_grep_after() { # file start-line pattern message [ticks]
+    local f=$1 from=$2 pat=$3 msg=$4 ticks=${5:-80} i out
+    for i in $(seq 1 "$ticks"); do
+        if [ -f "$f" ]; then
+            out=$(tail -n +"$from" "$f" 2>/dev/null || true)
+            if printf '%s\n' "$out" | grep -qE -- "$pat"; then return 0; fi
+        fi
+        sleep 0.1
+    done
+    fail "$msg (pattern /$pat/ after line $from not in $f)"
+}
+
 lib_snapshot() {
     (cd "$1" && find . -mindepth 0 -printf '%y %m %s %T@ %p -> %l\n' | LC_ALL=C sort \
         && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2)
@@ -5109,9 +5121,24 @@ shot_center_rgb() { # name
     session_run "$E2E_C" grim - > "$out" || fail "grim failed for $name"
     pixel_center "$out"
 }
-spawn_testwin() { # container profile title app-id role
-    local c=$1 prof=$2 title=$3 appid=$4 role=$5 i
-    podman exec -d -u 0 "$c" sh -c "exec nsenter --mount=/run/oc-ctl/profile.mnt --pid=/run/oc-ctl/profile.pidns -- setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- env -i HOME=/home/player USER=player LOGNAME=player PATH=/usr/local/bin:/usr/bin:/bin LANG=en_US.UTF-8 DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/tmp/xdg-player OC_PROFILE=$prof /usr/local/bin/oc-testwin --title '$title' --app-id '$appid' --log /home/player/$role.log" >/dev/null
+spawn_testwin() { # container profile title app-id role [--iconify-on-focus-loss] [--color 0xrrggbb]
+    local c=$1 prof=$2 title=$3 appid=$4 role=$5 i extra="" opt val
+    shift 5
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --iconify-on-focus-loss)
+                extra="$extra --iconify-on-focus-loss"; shift ;;
+            --focus-on-signal)
+                extra="$extra --focus-on-signal"; shift ;;
+            --color)
+                [ "$#" -ge 2 ] || fail "spawn_testwin: --color needs a value"
+                val=$2
+                case "$val" in 0x[0-9a-fA-F]*) ;; *) fail "spawn_testwin: bad color $val" ;; esac
+                extra="$extra --color $val"; shift 2 ;;
+            *) fail "spawn_testwin: unsupported option $1" ;;
+        esac
+    done
+    podman exec -d -u 0 "$c" sh -c "exec nsenter --mount=/run/oc-ctl/profile.mnt --pid=/run/oc-ctl/profile.pidns -- setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- env -i HOME=/home/player USER=player LOGNAME=player PATH=/usr/local/bin:/usr/bin:/bin LANG=en_US.UTF-8 DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/tmp/xdg-player OC_PROFILE=$prof /usr/local/bin/oc-testwin --title '$title' --app-id '$appid' --log /home/player/$role.log$extra" >/dev/null
     for i in $(seq 1 80); do
         [ -f "$E2E_PROFILES/$prof/home/$role.log" ] \
             && grep -q 'event=shown' "$E2E_PROFILES/$prof/home/$role.log" 2>/dev/null && return 0
@@ -5831,6 +5858,90 @@ sleep 0.3
 run_ok "$E2E_C" oc-profile stop --timeout 10
 wait_focus true 40
 pass "Z1 local game: its window gets focus and is shown; no Steam client starts while a local game runs, and the launcher returns when it closes"
+
+kill_testwin "$E2E_C" TERM
+sleep 0.3
+wait_state 'screen=games connection=ok profile=a game=-' 80
+wait_seen show 40
+wait_focus true 40
+
+# --- resume defect: same-source Steam client is never the game --------------
+# A fake Steam client window (`steam`) plus a game window that iconifies
+# itself on focus loss (Wine fullscreen behaviour): open menu -> resume three
+# times, checking the game is on screen, focused, unminimized in X and chosen
+# by the launcher.
+RLOG="$E2E_PROFILES/a/home"
+RSTEAM_LOG="$RLOG/resume-steam.log"
+RGAME_LOG="$RLOG/resume-game.log"
+: > "$RSTEAM_LOG"
+: > "$RGAME_LOG"
+api_set running_delay 0.5
+pad_key "$E2E_C" /dev/input/event90 304
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 80
+spawn_testwin "$E2E_C" a "Steam" steam resume-steam --color 0x884422
+wait_api_game_running "$E2E_CTL" 120
+wait_state 'screen=playing connection=ok profile=a game=running' 80
+spawn_testwin "$E2E_C" a "Juego Reanudar" steam_app_332310 resume-game --iconify-on-focus-loss --color 0x2266aa
+wait_log_grep "$RGAME_LOG" 'event=shown title=Juego Reanudar app_id=steam_app_332310' "resume: game window did not appear"
+wait_focus false 60
+sleep 0.3
+assert_eq "$(shot_center_rgb resume-before-menu)" "34 102 170" "resume: game window not on screen before menu"
+api_set running_delay 1
+for cycle in 1 2 3; do
+    L_FROM=$(( $(wc -l < "$(launcher_log)" 2>/dev/null || echo 0) + 1 ))
+    G_FROM=$(( $(wc -l < "$RGAME_LOG" 2>/dev/null || echo 0) + 1 ))
+    pad_chord "$E2E_C" /dev/input/event90
+    wait_state 'screen=menu connection=ok profile=a game=running' 60
+    wait_seen show 40
+    # The fake Steam client window activates under the menu and steals focus;
+    # the game minimizes itself on focus loss (Wine fullscreen behaviour).
+    podman exec -u 0 "$E2E_C" sh -c "pkill -TERM -f '^/usr/local/bin/oc-testwin .*--log /home/player/resume-steam.log' || true" >/dev/null 2>&1 || true
+    sleep 0.2
+    : > "$RSTEAM_LOG"
+    spawn_testwin "$E2E_C" a "Steam" steam resume-steam --color 0x884422 --focus-on-signal
+    sleep 0.1
+    podman exec -u 0 "$E2E_C" sh -c "pkill -USR2 -f '^/usr/local/bin/oc-testwin .*--log /home/player/resume-steam.log' || true" >/dev/null 2>&1 || true
+    wait_log_grep_after "$RGAME_LOG" "$G_FROM" 'event=iconified' "resume cycle $cycle: game did not iconify on focus loss"
+    assert_grep "$(last_visibility)" 'window: show fullscreen' "resume cycle $cycle: menu not seen"
+    pad_chord "$E2E_C" /dev/input/event90
+    wait_state 'screen=playing connection=ok profile=a game=running' 60
+    wait_seen hide 60
+    wait_log_grep_after "$RGAME_LOG" "$G_FROM" 'event=focused' "resume cycle $cycle: game window did not regain focus"
+    last_focus_event=""
+    for _ in $(seq 1 60); do
+        last_focus_event=$(tail -n +"$G_FROM" "$RGAME_LOG" | grep -oE 'event=(focused|unfocused)' | tail -n1 || true)
+        [ "$last_focus_event" = event=focused ] && break
+        sleep 0.1
+    done
+    assert_eq "$last_focus_event" "event=focused" "resume cycle $cycle: game window lost focus after resume"
+    sleep 0.3
+    RGB=$(shot_center_rgb "resume-cycle$cycle")
+    assert_eq "$RGB" "34 102 170" "resume cycle $cycle: game window not shown on screen (center pixel $RGB)"
+    ST_FROM=$(( $(wc -l < "$RGAME_LOG" 2>/dev/null || echo 0) + 1 ))
+    podman exec -u 0 "$E2E_C" sh -c "pkill -USR1 -f '^/usr/local/bin/oc-testwin .*--log /home/player/resume-game.log' || true" >/dev/null 2>&1 || true
+    st=""
+    for _ in $(seq 1 60); do
+        st=$(tail -n +"$ST_FROM" "$RGAME_LOG" 2>/dev/null | grep -E 'event=state atoms=' | tail -n1 || true)
+        [ -n "$st" ] && break
+        sleep 0.1
+    done
+    [ -n "$st" ] || fail "resume cycle $cycle: game window state was not logged"
+    assert_not_grep "$st" 'HIDDEN' "resume cycle $cycle: game window still minimized ($st)"
+    SEG=$(tail -n +"$L_FROM" "$(launcher_log)")
+    assert_grep "$SEG" 'window: show fullscreen' "resume cycle $cycle: menu did not show the launcher"
+    assert_grep "$SEG" 'window: hide' "resume cycle $cycle: resume did not hide the launcher"
+    assert_grep "$SEG" 'front focus id=[0-9]+ app_id="steam_app_332310"' "resume cycle $cycle: game window was not focused"
+    assert_not_grep "$SEG" 'front focus id=[0-9]+ app_id="steam"' "resume cycle $cycle: Steam client window was focused"
+    focus_cmds=$(printf '%s\n' "$SEG" | grep -c 'front focus id=' || true)
+    [ "$focus_cmds" -le 8 ] || fail "resume cycle $cycle: focus fight was not bounded ($focus_cmds commands)"
+    pass "resume cycle $cycle: game shown (center pixel $RGB), focused, unminimized and selected from the launcher log"
+done
+kill_testwin "$E2E_C" TERM
+sleep 0.3
+api_ctl "$E2E_CTL" '{"cmd":"end_game","reason":"exited"}' >/dev/null
+wait_state 'screen=games connection=ok profile=a game=-' 100
+wait_focus true 60
+pass "resume: three menu/resume cycles keep the game front and never pick the Steam client window"
 
 kill_testwin "$E2E_C" TERM
 sleep 0.3

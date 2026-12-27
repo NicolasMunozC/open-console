@@ -464,25 +464,28 @@ impl Actor {
             return;
         }
         let ready = matches!(event, WindowEvent::Ready);
-        let (kind, id, before_app, activated) = match &event {
+        let (kind, id, before_app, activated, minimized) = match &event {
             WindowEvent::Toplevel {
                 id,
                 app_id,
                 activated,
+                minimized,
             } => (
                 "toplevel",
                 Some(*id),
                 Some(clean_text(app_id, 256)),
                 Some(*activated),
+                Some(*minimized),
             ),
             WindowEvent::Closed { id } => (
                 "closed",
                 Some(*id),
                 self.policy.app_id_of(*id).map(str::to_string),
                 None,
+                None,
             ),
-            WindowEvent::Ready => ("ready", None, None, None),
-            WindowEvent::Disconnected => ("disconnected", None, None, None),
+            WindowEvent::Ready => ("ready", None, None, None, None),
+            WindowEvent::Disconnected => ("disconnected", None, None, None, None),
         };
         let mut commands = self.policy.handle(event);
         if ready {
@@ -498,9 +501,10 @@ impl Actor {
                     .or(before_app)
                     .unwrap_or_default();
                 log_window(&format!(
-                    "event toplevel id={id} app_id=\"{}\" mapped=true activated={} eligible={} reason={}",
+                    "event toplevel id={id} app_id=\"{}\" mapped=true activated={} minimized={} eligible={} reason={}",
                     clean_text(&app, 256),
                     activated.unwrap_or(false),
+                    minimized.unwrap_or(false),
                     self.policy.is_eligible(id),
                     self.policy.window_reason(id)
                 ));

@@ -70,6 +70,7 @@ fn top(launcher: &Launcher, id: u64, app_id: &str, activated: bool) {
         id,
         app_id: app_id.into(),
         activated,
+        minimized: false,
     }));
 }
 

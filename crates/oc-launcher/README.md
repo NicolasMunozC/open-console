@@ -274,7 +274,16 @@ text. Effects are API calls, games/details fetches and window intents.
 - `WindowPolicy` is pure. Only the first toplevel whose exact app_id is
   `open-console-launcher` is ours; a later window claiming the same app_id is
   an ordinary window, and every other toplevel is a game/source window
-  regardless of its class or steam-like name.
+  regardless of its class or steam-like name. `SOURCE_CLIENT_WINDOWS` names each
+  source's own client window (`steam` -> `steam`); those client windows are
+  never taken for the game, also when they belong to the current game's own
+  source: resume, playing eligibility, launcher-restart adoption and focus
+  behind the menu prefer the game's window (the one that was front before the
+  menu if still open, else the newest non-client window). A client window is
+  chosen only as a fallback when there is no other candidate and through the
+  existing exceptions: attention, `ShowSource`/«Ver qué está pasando», and
+  resume when it is the only window left (L89-L90). While `Opening`, the
+  source client window still keeps the seat focus as before.
 - Being seen and focus are separate (Z1/Z2). One front rule in
   `WindowPolicy::emit_sync`: the launcher is *seen* on every screen except (a)
   `Playing` with an eligible game window and (b) the source shown by request or
@@ -284,20 +293,34 @@ text. Effects are API calls, games/details fetches and window intents.
   or game window exists it keeps the seat focus, also while the launcher is on
   top; if the launcher gets focus by being mapped, the policy emits
   `Activate(window)` at once. With several windows focus goes to the newest
-  eligible game window, else the newest source window. The pad follows what is
-  seen, never the focus. Eligible windows appeared after the game was known to
-  run, or were explicitly chosen through resume/see, and stay chosen until
-  that window closes or the launcher is brought back. A window present before
-  is never brought forward by itself except through the source exception,
-  including when the first snapshot after Launch already says running.
-  Error, Menu and closing screens keep the launcher seen on top from the moment
-  the action is taken while windows behind keep focus. `Start` keeps the
-  restart behaviour during a running game: existing game windows keep focus
-  and the launcher stays hidden. `ResumeGame` chooses the newest open
-  non-launcher window; `ShowSource` shows it (hiding the launcher and keeping a
+  eligible game window, else the newest source window (behind the menu it goes
+  to the game window that was front before the menu while it is still open,
+  else the newest non-client window). The pad follows what is seen, never the
+  focus. Eligible windows appeared after the game was known to run, or were
+  explicitly chosen through resume/see, and stay chosen until that window
+  closes or the launcher is brought back. A window present before is never
+  brought forward by itself except through the source exception, including
+  when the first snapshot after Launch already says running. Error, Menu and
+  closing screens keep the launcher seen on top from the moment the action is
+  taken while windows behind keep focus. `Start` keeps the restart behaviour
+  during a running game: existing game windows keep focus and the launcher
+  stays hidden, while a source client window is never adopted as the game.
+  `ResumeGame` chooses the front-before-menu game window if still open, else the
+  newest game window, else a sole client fallback (L89-L90), and always asks to
+  activate/unminimize it even if the policy believes it is already active;
+  `ShowSource` shows the preferred window (hiding the launcher and keeping a
   previous chord dismissal for when it closes); `MenuOpened`, `GameEnded`,
   `LauncherFront` and launcher-owned screens clear chosen windows and show the
   launcher. `LauncherFront` dismisses attention until it changes.
+- Minimized state is tracked from the toplevel `state` events and activation
+  always requests `unset_minimized` before `activate` in `wayland.rs`, so a
+  Wine fullscreen game that minimized itself on focus loss is restored even
+  when the policy's active id already equals the wanted window. While the menu
+  is open, focus activations of the game window are bounded
+  (`MENU_FOCUS_BUDGET = 3`): if a game keeps minimizing itself after those
+  attempts, the policy stops chasing it until the player resumes, while the
+  menu stays seen and keeps the pad; an explicit resume resets the bound and
+  sends a fresh activate/unminimize.
 - Runtime wires the flow and policy together in one update per flow event, so
   the screen never follows windows and the policy recomputes one target from
   the new screen plus the event's intents. `WindowSettings { enabled, wayland }`
@@ -305,10 +328,11 @@ text. Effects are API calls, games/details fetches and window intents.
   display (`Launcher::window_event`). With window control unavailable a
   running game is still `playing` (waiting view, menu reachable).
 - `wayland.rs` only relays `zwlr_foreign_toplevel_manager_v1` v3
-  (`app_id`, `state`, `done`, `closed`) and calls `activate(seat)`. The
-  protocol thread uses a self-pipe so activation requests do not wait for the
-  next event. A hidden window is enumerated before `Start`, making restarts
-  safe.
+  (`app_id`, `state`, `done`, `closed`), tracks the `minimized` and `activated`
+  state flags, and on activation requests calls `unset_minimized` then
+  `activate(seat)` (the ordered `activation_plan` is unit-tested). The protocol
+  thread uses a self-pipe so activation requests do not wait for the next
+  event. A hidden window is enumerated before `Start`, making restarts safe.
 - Headless labwc/compositor behavior is not tested here (no Wayland display
   connection in tests); T6d proves the real window and focus path.
 

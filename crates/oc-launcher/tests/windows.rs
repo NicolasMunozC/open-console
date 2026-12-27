@@ -4,10 +4,21 @@ use std::collections::HashSet;
 const L: &str = LAUNCHER_APP_ID;
 
 fn top(policy: &mut WindowPolicy, id: u64, app_id: &str, activated: bool) -> Vec<WindowCommand> {
+    top_min(policy, id, app_id, activated, false)
+}
+
+fn top_min(
+    policy: &mut WindowPolicy,
+    id: u64,
+    app_id: &str,
+    activated: bool,
+    minimized: bool,
+) -> Vec<WindowCommand> {
     policy.handle(WindowEvent::Toplevel {
         id,
         app_id: app_id.into(),
         activated,
+        minimized,
     })
 }
 
@@ -1080,7 +1091,7 @@ fn source_steam_keeps_its_own_client_window_eligible_for_focus_and_attention() {
     assert_eq!(cmds, vec![WindowCommand::Activate(4)], "{cmds:?}");
     assert!(policy.is_eligible(3));
     assert!(policy.is_eligible(4));
-    assert_eq!(policy.window_reason(2), "not_eligible_playing");
+    assert_eq!(policy.window_reason(2), "source_client");
 }
 
 #[test]
@@ -1158,4 +1169,199 @@ fn local_game_launcher_window_gives_way_to_the_game_window() {
     assert!(policy.is_eligible(2));
     assert!(policy.is_eligible(3));
     assert_eq!(policy.front_window_id(), Some(3));
+}
+
+#[test]
+fn same_source_client_window_is_never_taken_for_the_game_and_resume_prefers_the_game() {
+    let mut policy = base_with_launcher();
+    let source = Some("steam");
+    let _ = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+    // Steam's own client window maps while the game opens and keeps the seat
+    // focus there, as before.
+    let cmds = top(&mut policy, 26, "steam", false);
+    assert!(cmds.contains(&WindowCommand::Activate(26)), "{cmds:?}");
+    let _ = policy.update_with_source(FrontScreen::Playing, false, source, &[]);
+    let cmds = top(&mut policy, 27, "steam_app_332310", true);
+    assert!(cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    assert!(policy.is_eligible(27));
+    assert!(!policy.is_eligible(26));
+    assert_eq!(policy.window_reason(26), "source_client");
+    // Steam activates itself later while playing: it never becomes the game.
+    let cmds = top(&mut policy, 26, "steam", true);
+    assert!(
+        !cmds.contains(&WindowCommand::Activate(26)),
+        "client window was focused over the game: {cmds:?}"
+    );
+    assert!(cmds.contains(&WindowCommand::Activate(27)), "{cmds:?}");
+    assert!(!policy.is_eligible(26));
+    assert_eq!(policy.front_window_id(), Some(27));
+
+    // Menu opened over the game; the Wine game minimizes itself on losing
+    // focus, then Steam activates.
+    let cmds = policy.intent(WindowIntent::MenuOpened);
+    assert!(cmds.contains(&WindowCommand::ShowLauncher), "{cmds:?}");
+    let cmds = top_min(&mut policy, 27, "steam_app_332310", false, true);
+    assert!(
+        cmds.contains(&WindowCommand::Activate(27)),
+        "a minimized game window was not activated/unminimized: {cmds:?}"
+    );
+    let cmds = top(&mut policy, 26, "steam", true);
+    assert!(
+        !cmds.contains(&WindowCommand::Activate(26)),
+        "Steam took focus behind the menu: {cmds:?}"
+    );
+    assert!(cmds.contains(&WindowCommand::Activate(27)), "{cmds:?}");
+    // Even when the policy still believes the minimized window is active, it
+    // must ask to activate it again so the compositor unminimizes it.
+    let cmds = top_min(&mut policy, 27, "steam_app_332310", true, true);
+    assert!(
+        cmds.contains(&WindowCommand::Activate(27)),
+        "already-active minimized game was not activated: {cmds:?}"
+    );
+    // Resume selects and unminimizes the game, not Steam.
+    let cmds = policy.intent(WindowIntent::ResumeGame);
+    assert!(cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    assert!(cmds.contains(&WindowCommand::Activate(27)), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::Activate(26)), "{cmds:?}");
+    assert!(policy.is_eligible(27));
+    assert!(!policy.is_eligible(26));
+    assert_eq!(policy.front_window_id(), Some(27));
+}
+
+#[test]
+fn resume_prefers_front_before_menu_then_newest_non_client_and_client_only_fallback() {
+    let mut policy = base_with_launcher();
+    let source = Some("steam");
+    let _ = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+    let _ = top(&mut policy, 26, "steam", true);
+    let _ = policy.update_with_source(FrontScreen::Playing, false, source, &[]);
+    let _ = top(&mut policy, 27, "steam_app_10", true);
+    let _ = top(&mut policy, 29, "steam_app_10_second", true);
+    assert_eq!(policy.front_window_id(), Some(29));
+
+    // The front before the menu stays the resume target while it is open,
+    // even if the client becomes newer/activated under the menu.
+    let _ = policy.intent(WindowIntent::MenuOpened);
+    let _ = top(&mut policy, 26, "steam", true);
+    let cmds = policy.intent(WindowIntent::ResumeGame);
+    assert!(cmds.contains(&WindowCommand::Activate(29)), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::Activate(26)), "{cmds:?}");
+
+    // Front-before-menu closed: resume chooses the newest remaining non-client.
+    let _ = policy.intent(WindowIntent::MenuOpened);
+    let _ = top(&mut policy, 26, "steam", true);
+    let _ = closed(&mut policy, 29);
+    let cmds = policy.intent(WindowIntent::ResumeGame);
+    assert!(cmds.contains(&WindowCommand::Activate(27)), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::Activate(26)), "{cmds:?}");
+    assert!(policy.is_eligible(27));
+
+    // Only the source client window remains: L89-L90 resume still shows it.
+    let _ = policy.intent(WindowIntent::MenuOpened);
+    let _ = closed(&mut policy, 27);
+    let cmds = policy.intent(WindowIntent::ResumeGame);
+    assert!(cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    assert!(cmds.contains(&WindowCommand::Activate(26)), "{cmds:?}");
+    assert_eq!(policy.front_window_id(), Some(26));
+}
+
+#[test]
+fn launcher_restart_adopts_the_game_not_a_later_activated_client_window() {
+    let mut policy = WindowPolicy::new();
+    let _ = top(&mut policy, 27, "steam_app_332310", true);
+    let _ = top(&mut policy, 26, "steam", true);
+    let _ = policy.intent(WindowIntent::Start);
+    let cmds = policy.update_with_source(FrontScreen::Playing, false, Some("steam"), &[]);
+    assert!(policy.is_eligible(27));
+    assert!(!policy.is_eligible(26));
+    assert_eq!(policy.window_reason(26), "source_client");
+    assert_eq!(policy.front_window_id(), Some(27));
+    assert!(!policy.launcher_should_be_front());
+    assert!(cmds.contains(&WindowCommand::Activate(27)), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::Activate(26)), "{cmds:?}");
+
+    // Restart with only the source client window: adoption is not an
+    // exception, so the launcher stays in front and waits.
+    let mut only = WindowPolicy::new();
+    let _ = top(&mut only, 26, "steam", true);
+    let _ = only.intent(WindowIntent::Start);
+    let cmds = only.update_with_source(FrontScreen::Playing, false, Some("steam"), &[]);
+    assert!(cmds.contains(&WindowCommand::ShowLauncher), "{cmds:?}");
+    assert!(!only.is_eligible(26));
+    assert_eq!(only.front_window_id(), None);
+    assert!(only.launcher_should_be_front());
+}
+
+#[test]
+fn menu_focus_is_bounded_and_stays_seen_when_the_game_minimizes_repeatedly() {
+    let mut policy = base_with_launcher();
+    let source = Some("steam");
+    let _ = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+    let _ = top(&mut policy, 26, "steam", true);
+    let _ = policy.update_with_source(FrontScreen::Playing, false, source, &[]);
+    let _ = top(&mut policy, 27, "steam_app_332310", true);
+    let _ = policy.intent(WindowIntent::MenuOpened);
+    assert!(policy.launcher_should_be_front());
+    assert!(policy.launcher_visible());
+    let mut activations = 0u32;
+    for i in 0..60 {
+        let cmds = top_min(&mut policy, 27, "steam_app_332310", i % 2 == 0, true);
+        assert!(!cmds.contains(&WindowCommand::Activate(26)), "{cmds:?}");
+        activations += cmds
+            .iter()
+            .filter(|c| **c == WindowCommand::Activate(27))
+            .count() as u32;
+        let cmds = top(&mut policy, 26, "steam", true);
+        assert!(!cmds.contains(&WindowCommand::Activate(26)), "{cmds:?}");
+        activations += cmds
+            .iter()
+            .filter(|c| **c == WindowCommand::Activate(27))
+            .count() as u32;
+        let cmds = top(&mut policy, 1, LAUNCHER_APP_ID, true);
+        assert!(!cmds.contains(&WindowCommand::Activate(26)), "{cmds:?}");
+        activations += cmds
+            .iter()
+            .filter(|c| **c == WindowCommand::Activate(27))
+            .count() as u32;
+        assert!(policy.launcher_should_be_front(), "menu lost the pad/front");
+        assert!(policy.launcher_visible());
+    }
+    assert!(
+        (1..=3).contains(&activations),
+        "menu focus commands were not bounded: {activations}"
+    );
+    // Explicit resume resets the bound and activates/unminimizes the game.
+    let cmds = policy.intent(WindowIntent::ResumeGame);
+    assert!(cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    assert!(cmds.contains(&WindowCommand::Activate(27)), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::Activate(26)), "{cmds:?}");
+}
+
+#[test]
+fn attention_and_show_source_prefer_the_game_window_and_use_the_client_when_alone() {
+    let mut policy = base_with_launcher();
+    let source = Some("steam");
+    let _ = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+    let _ = top(&mut policy, 26, "steam", true);
+    let _ = top(&mut policy, 27, "steam_app_332310", true);
+    let cmds = policy.update_with_source(FrontScreen::Opening, true, source, &[]);
+    assert!(cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    assert_eq!(policy.front_window_id(), Some(27));
+    let cmds = policy.intent(WindowIntent::ShowSource);
+    assert!(
+        cmds.is_empty() || cmds.contains(&WindowCommand::Activate(27)),
+        "{cmds:?}"
+    );
+    assert_eq!(policy.front_window_id(), Some(27));
+
+    let mut only = base_with_launcher();
+    let _ = only.update_with_source(FrontScreen::Opening, false, source, &[]);
+    let _ = top(&mut only, 26, "steam", true);
+    let cmds = only.update_with_source(FrontScreen::Opening, true, source, &[]);
+    assert!(cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    assert_eq!(only.front_window_id(), Some(26));
+    let _ = only.intent(WindowIntent::LauncherFront);
+    let cmds = only.intent(WindowIntent::ShowSource);
+    assert!(cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    assert_eq!(only.front_window_id(), Some(26));
 }

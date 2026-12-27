@@ -66,10 +66,15 @@ fn drain(rx: &mut broadcast::Receiver<WindowCommand>) -> Vec<WindowCommand> {
 }
 
 fn top(launcher: &Launcher, id: u64, app_id: &str, activated: bool) {
+    top_min(launcher, id, app_id, activated, false);
+}
+
+fn top_min(launcher: &Launcher, id: u64, app_id: &str, activated: bool, minimized: bool) {
     assert!(launcher.window_event(WindowEvent::Toplevel {
         id,
         app_id: app_id.into(),
         activated,
+        minimized,
     }));
 }
 
@@ -481,7 +486,7 @@ async fn f6_first_snapshot_running_never_brings_an_old_window_forward() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_window_opened_under_the_menu_never_takes_the_front_and_is_the_one_resumed() {
+async fn a_window_opened_under_the_menu_never_takes_the_front_and_front_before_menu_wins_resume() {
     let temp = TempDir::new();
     let server = base_server(&temp).await;
     let launcher = start_launcher(&server).await;
@@ -498,6 +503,10 @@ async fn a_window_opened_under_the_menu_never_takes_the_front_and_is_the_one_res
         !under_menu.contains(&WindowCommand::HideLauncher),
         "a window under the menu hid the launcher: {under_menu:?}"
     );
+    assert!(
+        !under_menu.contains(&WindowCommand::Activate(3)),
+        "a window under the menu took the front: {under_menu:?}"
+    );
     top(&launcher, 3, "late", false);
     top(&launcher, 1, LAUNCHER_APP_ID, true);
     assert!(launcher.action(Action::ResumeGame));
@@ -509,8 +518,28 @@ async fn a_window_opened_under_the_menu_never_takes_the_front_and_is_the_one_res
         "resume did not hide the launcher: {resumed:?}"
     );
     assert!(
+        resumed.contains(&WindowCommand::Activate(2)),
+        "resume did not focus the window that was front before the menu: {resumed:?}"
+    );
+    assert!(
+        !resumed.contains(&WindowCommand::Activate(3)),
+        "resume focused the window opened under the menu: {resumed:?}"
+    );
+    // Once the earlier game window is gone, resume picks the newest remaining
+    // non-client window.
+    assert!(launcher.action(Action::OpenMenu));
+    wait_for(&launcher, 1000, |s| s.screen == Screen::Menu).await;
+    let _ = drain(&mut commands);
+    close(&launcher, 2);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = drain(&mut commands);
+    assert!(launcher.action(Action::ResumeGame));
+    wait_for(&launcher, 1000, |s| s.screen == Screen::Playing).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let resumed = drain(&mut commands);
+    assert!(
         resumed.contains(&WindowCommand::Activate(3)),
-        "resume did not focus the newest window: {resumed:?}"
+        "resume did not focus the newest remaining non-client window: {resumed:?}"
     );
     launcher.shutdown().await;
 }
@@ -772,4 +801,129 @@ async fn foreign_steam_window_never_takes_front_or_focus_from_a_local_game() {
         "a command went to foreign Steam: {cmds:?}"
     );
     launcher.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_replays_the_observed_steam_fight_and_three_menu_cycles() {
+    let temp = TempDir::new();
+    let server = base_server(&temp).await;
+    let pad = TestPad::default();
+    let pad_path = PathBuf::from("/dev/input/event26");
+    pad.0.lock().unwrap().paths.push(pad_path.clone());
+    let launcher = Launcher::spawn_with_pad(config_for(&server), PadHub::new(pad.clone()));
+    let mut commands = launcher.window_commands();
+    wait_for(&launcher, 1500, |s| {
+        s.screen == Screen::Profiles && s.connection == ConnectionState::Ok
+    })
+    .await;
+    to_games(&launcher).await;
+    own(&launcher);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = drain(&mut commands);
+
+    assert!(launcher.action(Action::Launch {
+        key: key("steam", "1")
+    }));
+    wait_for(&launcher, 1500, |s| s.screen == Screen::OpeningGame).await;
+    wait_launch_requested(&server).await;
+    // Steam's own client window maps while the game opens.
+    top(&launcher, 26, "steam", true);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = drain(&mut commands);
+    server.set_game_state("steam", "1", Some("Game One"), "running");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The game window appears after running: eligible and front.
+    top(&launcher, 27, "steam_app_332310", false);
+    wait_for(&launcher, 1500, |s| s.screen == Screen::Playing).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let during = drain(&mut commands);
+    assert!(during.contains(&WindowCommand::HideLauncher), "{during:?}");
+    assert!(during.contains(&WindowCommand::Activate(27)), "{during:?}");
+
+    for cycle in 0..3 {
+        pad_menu(&pad, &pad_path);
+        wait_for(&launcher, 1000, |s| s.screen == Screen::Menu).await;
+        // The menu keeps the pad.
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while !pad.0.lock().unwrap().grabbed.contains(&pad_path) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            pad.0.lock().unwrap().grabbed.contains(&pad_path),
+            "menu did not keep the pad in cycle {cycle}"
+        );
+        let _ = drain(&mut commands);
+        // Replay the observed focus fight: launcher/Steam activation, game
+        // minimizing itself on focus loss, then Steam activating again.
+        let mut fight = Vec::new();
+        top(&launcher, 1, LAUNCHER_APP_ID, true);
+        token_delay().await;
+        fight.extend(drain(&mut commands));
+        for _ in 0..4 {
+            top_min(&launcher, 27, "steam_app_332310", false, true);
+            token_delay().await;
+            fight.extend(drain(&mut commands));
+            top(&launcher, 26, "steam", true);
+            token_delay().await;
+            fight.extend(drain(&mut commands));
+            top(&launcher, 1, LAUNCHER_APP_ID, false);
+            token_delay().await;
+            fight.extend(drain(&mut commands));
+            top(&launcher, 26, "steam", true);
+            token_delay().await;
+            fight.extend(drain(&mut commands));
+            top(&launcher, 27, "steam_app_332310", false);
+            token_delay().await;
+            fight.extend(drain(&mut commands));
+            top(&launcher, 26, "steam", true);
+            token_delay().await;
+            fight.extend(drain(&mut commands));
+            top(&launcher, 26, "steam", false);
+            token_delay().await;
+            fight.extend(drain(&mut commands));
+        }
+        assert!(
+            !fight.contains(&WindowCommand::Activate(26)),
+            "cycle {cycle}: Steam client was focused over the game: {fight:?}"
+        );
+        let game_activations = fight
+            .iter()
+            .filter(|c| **c == WindowCommand::Activate(27))
+            .count();
+        assert!(
+            game_activations <= 3,
+            "cycle {cycle}: focus fight was not bounded: {fight:?}"
+        );
+        assert!(
+            launcher.current_state().screen == Screen::Menu,
+            "cycle {cycle}: menu left the screen"
+        );
+
+        // Resume: launcher hides and focuses/unminimizes the game, never Steam.
+        pad_menu(&pad, &pad_path);
+        wait_for(&launcher, 1000, |s| s.screen == Screen::Playing).await;
+        token_delay().await;
+        let resumed = drain(&mut commands);
+        assert!(
+            resumed.contains(&WindowCommand::HideLauncher),
+            "{resumed:?}"
+        );
+        assert!(
+            resumed.contains(&WindowCommand::Activate(27)),
+            "{resumed:?}"
+        );
+        assert!(
+            !resumed.contains(&WindowCommand::Activate(26)),
+            "{resumed:?}"
+        );
+        // Keep the game active for the next cycle.
+        top(&launcher, 27, "steam_app_332310", true);
+        token_delay().await;
+        let _ = drain(&mut commands);
+    }
+    launcher.shutdown().await;
+}
+
+async fn token_delay() {
+    tokio::time::sleep(Duration::from_millis(40)).await;
 }

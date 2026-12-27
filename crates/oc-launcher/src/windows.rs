@@ -34,6 +34,10 @@ use std::collections::{HashMap, HashSet};
 
 pub const LAUNCHER_APP_ID: &str = "open-console-launcher";
 pub const MAX_APP_ID_BYTES: usize = 256;
+/// While the menu is open, focus activations of the game window are bounded
+/// so a game that minimizes itself every time it loses focus cannot fight the
+/// launcher or the source client forever. `ResumeGame` resets the bound.
+const MENU_FOCUS_BUDGET: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowIntent {
@@ -51,6 +55,7 @@ pub enum WindowEvent {
         id: u64,
         app_id: String,
         activated: bool,
+        minimized: bool,
     },
     Closed {
         id: u64,
@@ -109,6 +114,7 @@ pub enum FrontScreen {
 
 pub struct WindowPolicy {
     toplevels: HashMap<u64, String>,
+    minimized: HashSet<u64>,
     own: Option<u64>,
     active: Option<u64>,
     game_order: Vec<u64>,
@@ -127,6 +133,9 @@ pub struct WindowPolicy {
     source_request: bool,
     source_target: Option<u64>,
     eligible: HashSet<u64>,
+    menu_front: Option<u64>,
+    menu_focus_budget: u8,
+    force_focus: bool,
     visible: bool,
     focus_sent: Option<u64>,
 }
@@ -141,6 +150,7 @@ impl WindowPolicy {
     pub fn new() -> Self {
         Self {
             toplevels: HashMap::new(),
+            minimized: HashSet::new(),
             own: None,
             active: None,
             game_order: Vec::new(),
@@ -159,6 +169,9 @@ impl WindowPolicy {
             source_request: false,
             source_target: None,
             eligible: HashSet::new(),
+            menu_front: None,
+            menu_focus_budget: MENU_FOCUS_BUDGET,
+            force_focus: false,
             visible: false,
             focus_sent: None,
         }
@@ -197,8 +210,21 @@ impl WindowPolicy {
             .is_some_and(|app_id| self.window_is_foreign(app_id))
     }
 
+    /// A source's own client window (for example Steam's `steam` window), of
+    /// the current source or any other. It is never taken for the game.
+    fn is_client_window(&self, id: u64) -> bool {
+        self.toplevels
+            .get(&id)
+            .is_some_and(|app_id| client_window_source(app_id).is_some())
+    }
+
     fn non_launcher(&self, id: u64) -> bool {
         self.own != Some(id) && self.toplevels.contains_key(&id) && !self.is_foreign(id)
+    }
+
+    /// Non-launcher, non-foreign and not any source's client window.
+    fn is_game_window(&self, id: u64) -> bool {
+        self.non_launcher(id) && !self.is_client_window(id)
     }
 
     fn open_non_launcher(&self) -> Vec<u64> {
@@ -228,6 +254,17 @@ impl WindowPolicy {
         self.newest_open_matching(|_| true)
     }
 
+    fn newest_game_window(&self) -> Option<u64> {
+        self.newest_open_matching(|id| !self.is_client_window(id))
+    }
+
+    /// Prefer a game window; fall back to a source client window only when
+    /// there is no other candidate (attention/show-source exceptions).
+    fn preferred_window(&self) -> Option<u64> {
+        self.newest_game_window()
+            .or_else(|| self.newest_non_launcher())
+    }
+
     fn newest_eligible(&self) -> Option<u64> {
         self.newest_open_matching(|id| self.eligible.contains(&id))
     }
@@ -250,10 +287,10 @@ impl WindowPolicy {
             if let Some(id) = self.source_target {
                 return self.non_launcher(id).then_some(id);
             }
-            return self.newest_non_launcher();
+            return self.preferred_window();
         }
         if self.attention && !self.attention_dismissed {
-            return self.newest_non_launcher();
+            return self.preferred_window();
         }
         None
     }
@@ -277,6 +314,14 @@ impl WindowPolicy {
 
     /// The source/game window that must own the seat focus, if any.
     fn focus_window(&self) -> Option<u64> {
+        if self.screen == FrontScreen::Menu {
+            if let Some(id) = self.menu_front.filter(|id| self.is_game_window(*id)) {
+                return Some(id);
+            }
+            if let Some(id) = self.newest_game_window() {
+                return Some(id);
+            }
+        }
         if self.screen == FrontScreen::Playing {
             if let Some(id) = self.newest_eligible_by_appearance() {
                 return Some(id);
@@ -308,14 +353,27 @@ impl WindowPolicy {
                 }
             }
         }
-        let target = self.focus_target();
+        let mut target = self.focus_target();
+        if self.screen == FrontScreen::Menu && self.menu_focus_budget == 0 && target != self.own {
+            // The game keeps minimizing itself on focus loss: stop chasing it
+            // until the player explicitly resumes. The menu stays seen and
+            // keeps the pad regardless.
+            target = None;
+        }
+        let force = self.force_focus;
         self.focus_sent = target;
         if let Some(id) = target {
-            if self.active != Some(id) {
+            let minimized = self.minimized.contains(&id);
+            if self.active != Some(id) || minimized || force {
                 out.push(WindowCommand::Activate(id));
                 self.active = Some(id);
+                self.minimized.remove(&id);
+                if self.screen == FrontScreen::Menu && self.own != Some(id) {
+                    self.menu_focus_budget = self.menu_focus_budget.saturating_sub(1);
+                }
             }
         }
+        self.force_focus = false;
     }
 
     /// True while the launcher is seen and owns the pad, even before the
@@ -353,10 +411,13 @@ impl WindowPolicy {
                 FrontScreen::Playing => {
                     if first_session {
                         // Launcher restart during a running game: existing
-                        // game windows keep the front; a foreign source
-                        // client window is never adopted.
+                        // game windows keep the front; a source client
+                        // window (even the current source's own) is never
+                        // adopted as the game.
                         for id in self.open_non_launcher() {
-                            self.eligible.insert(id);
+                            if !self.is_client_window(id) {
+                                self.eligible.insert(id);
+                            }
                         }
                         if !self.started {
                             self.adopt_preexisting = true;
@@ -365,10 +426,10 @@ impl WindowPolicy {
                         if local_source {
                             // A local game has no source window: a window
                             // that appeared while opening is its game window
-                            // and must be shown and focused now; a foreign
-                            // source client window stays ineligible.
+                            // and must be shown and focused now; a source
+                            // client window stays ineligible.
                             for id in std::mem::take(&mut self.opening_new) {
-                                if self.non_launcher(id) {
+                                if self.is_game_window(id) {
                                     self.eligible.insert(id);
                                 }
                             }
@@ -391,6 +452,7 @@ impl WindowPolicy {
                     self.source_target = None;
                     self.attention_dismissed = false;
                     self.opening_new.clear();
+                    self.menu_focus_budget = MENU_FOCUS_BUDGET;
                 }
                 FrontScreen::Launcher
                 | FrontScreen::Menu
@@ -401,6 +463,7 @@ impl WindowPolicy {
                     self.source_request = false;
                     self.source_target = None;
                     self.opening_new.clear();
+                    self.menu_focus_budget = MENU_FOCUS_BUDGET;
                 }
             }
         }
@@ -431,12 +494,21 @@ impl WindowPolicy {
                 }
             }
             WindowIntent::MenuOpened => {
+                // Remember the game window that owned the front before the
+                // menu so resume returns to it while it is still open.
+                let front = self
+                    .front_window_id()
+                    .filter(|id| self.is_game_window(*id))
+                    .or_else(|| self.newest_game_window());
+                self.menu_front = front;
                 self.hold_hidden = false;
                 self.adopt_preexisting = false;
                 self.screen = FrontScreen::Menu;
                 self.eligible.clear();
                 self.source_request = false;
                 self.source_target = None;
+                self.menu_focus_budget = MENU_FOCUS_BUDGET;
+                self.force_focus = false;
             }
             WindowIntent::GameEnded => {
                 self.hold_hidden = false;
@@ -444,6 +516,9 @@ impl WindowPolicy {
                 self.eligible.clear();
                 self.source_request = false;
                 self.source_target = None;
+                self.menu_front = None;
+                self.menu_focus_budget = MENU_FOCUS_BUDGET;
+                self.force_focus = false;
                 self.attention = false;
                 self.attention_dismissed = false;
             }
@@ -454,17 +529,31 @@ impl WindowPolicy {
                 self.source_request = false;
                 self.source_target = None;
                 self.attention_dismissed = false;
-                if let Some(id) = self.newest_non_launcher() {
+                // Prefer the game window that was in front before the menu,
+                // then the newest non-client window. A source client window
+                // is only the fallback when it is the only candidate (L89-L90).
+                let target = self
+                    .menu_front
+                    .filter(|id| self.is_game_window(*id))
+                    .or_else(|| self.newest_game_window())
+                    .or_else(|| self.newest_non_launcher());
+                self.menu_front = None;
+                self.menu_focus_budget = MENU_FOCUS_BUDGET;
+                if let Some(id) = target {
                     self.eligible.insert(id);
+                    // Always ask the compositor to activate/unminimize it,
+                    // even if the policy believes it is already active.
+                    self.force_focus = true;
                 }
             }
             WindowIntent::ShowSource => {
                 self.hold_hidden = false;
                 self.adopt_preexisting = false;
-                // Explicitly show the newest source/game window. A previous
-                // chord dismissal is kept: once that window closes the
-                // launcher is seen again and must not give way by itself (Y1).
-                let newest = self.newest_non_launcher();
+                // Explicitly show the preferred (game) window; a source
+                // client window only when there is no other candidate. A
+                // previous chord dismissal is kept: once that window closes
+                // the launcher is seen again and must not give way by itself.
+                let newest = self.preferred_window();
                 if let Some(id) = newest {
                     self.eligible.insert(id);
                 }
@@ -477,6 +566,8 @@ impl WindowPolicy {
                 self.eligible.clear();
                 self.source_request = false;
                 self.source_target = None;
+                self.menu_focus_budget = MENU_FOCUS_BUDGET;
+                self.force_focus = false;
                 self.attention_dismissed = self.attention;
             }
         }
@@ -534,10 +625,14 @@ impl WindowPolicy {
                 if self.active == Some(id) {
                     self.active = None;
                 }
+                self.minimized.remove(&id);
                 self.game_order.retain(|x| *x != id);
                 self.appeared.retain(|x| *x != id);
                 self.eligible.remove(&id);
                 self.opening_new.remove(&id);
+                if self.menu_front == Some(id) {
+                    self.menu_front = None;
+                }
                 if self.source_target == Some(id) {
                     self.source_target = None;
                     self.source_request = false;
@@ -548,6 +643,7 @@ impl WindowPolicy {
                 id,
                 app_id,
                 activated,
+                minimized,
             } => {
                 let app_id = clean_text(&app_id, MAX_APP_ID_BYTES);
                 let app_is_launcher = is_launcher_app_id(&app_id);
@@ -585,10 +681,13 @@ impl WindowPolicy {
                     if self.screen == FrontScreen::Opening {
                         self.opening_new.insert(id);
                     }
-                    if self.adopt_preexisting
-                        || (self.started
-                            && self.session_known
-                            && self.screen == FrontScreen::Playing)
+                    let is_client = client_window_source(&app_id).is_some();
+                    if !is_client
+                        && !self.window_is_foreign(&app_id)
+                        && (self.adopt_preexisting
+                            || (self.started
+                                && self.session_known
+                                && self.screen == FrontScreen::Playing))
                     {
                         self.eligible.insert(id);
                     }
@@ -600,6 +699,11 @@ impl WindowPolicy {
                     }
                 }
                 self.toplevels.insert(id, app_id.clone());
+                if minimized {
+                    self.minimized.insert(id);
+                } else {
+                    self.minimized.remove(&id);
+                }
                 if !is_own && was_own && !app_is_launcher {
                     // Our toplevel changed its app_id away from ours.
                     self.own = None;
@@ -647,6 +751,15 @@ impl WindowPolicy {
         }
         if self.eligible.contains(&id) {
             return "eligible";
+        }
+        if self.is_client_window(id)
+            && self
+                .toplevels
+                .get(&id)
+                .and_then(|app_id| client_window_source(app_id))
+                == self.game_source.as_deref()
+        {
+            return "source_client";
         }
         if self.adopt_preexisting {
             return "preexisting_adopted";

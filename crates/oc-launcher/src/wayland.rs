@@ -91,6 +91,22 @@ struct WaylandState {
 struct PendingToplevel {
     app_id: String,
     activated: bool,
+    minimized: bool,
+}
+
+fn state_flags(st: &[u8]) -> (bool, bool) {
+    // Protocol enum state: maximized=0, minimized=1, activated=2,
+    // fullscreen=3; the wire array carries native u32 entries.
+    let mut activated = false;
+    let mut minimized = false;
+    for chunk in st.as_chunks::<4>().0 {
+        match u32::from_ne_bytes(*chunk) {
+            1 => minimized = true,
+            2 => activated = true,
+            _ => {}
+        }
+    }
+    (activated, minimized)
 }
 
 impl WaylandState {
@@ -197,15 +213,10 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WaylandState {
                 }
             }
             zwlr_foreign_toplevel_handle_v1::Event::State { state: st } => {
-                // Protocol enum state: maximized=0, minimized=1, activated=2,
-                // fullscreen=3; the wire array carries native u32 entries.
-                let activated = st
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .any(|chunk| u32::from_ne_bytes(*chunk) == 2);
+                let (activated, minimized) = state_flags(&st);
                 if let Some(p) = state.pending.get_mut(&proto) {
                     p.activated = activated;
+                    p.minimized = minimized;
                 }
             }
             zwlr_foreign_toplevel_handle_v1::Event::Done => {
@@ -216,6 +227,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WaylandState {
                         id,
                         app_id: p.app_id.clone(),
                         activated: p.activated,
+                        minimized: p.minimized,
                     });
                 }
             }
@@ -240,7 +252,12 @@ fn drain_commands(
         match commands.try_recv() {
             Ok(ProtocolCommand::Activate(id)) => {
                 if let (Some(handle), Some(seat)) = (state.handles.get(&id), state.seat.as_ref()) {
-                    handle.activate(seat);
+                    for request in activation_plan() {
+                        match request {
+                            ToplevelRequest::UnsetMinimized => handle.unset_minimized(),
+                            ToplevelRequest::Activate => handle.activate(seat),
+                        }
+                    }
                     let _ = conn.flush();
                 }
             }
@@ -340,4 +357,39 @@ fn run_wayland(
         }
     }
     let _ = events.send(WindowEvent::Disconnected);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToplevelRequest {
+    UnsetMinimized,
+    Activate,
+}
+
+/// Requests needed to bring a toplevel to the front even if the policy
+/// believes it is already active: unminimize first, then activate.
+pub(crate) fn activation_plan() -> &'static [ToplevelRequest] {
+    &[ToplevelRequest::UnsetMinimized, ToplevelRequest::Activate]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activating_a_toplevel_requests_unset_minimized_before_activate() {
+        assert_eq!(
+            activation_plan(),
+            &[ToplevelRequest::UnsetMinimized, ToplevelRequest::Activate]
+        );
+    }
+
+    #[test]
+    fn state_event_tracks_minimized_and_activated_bits() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1u32.to_ne_bytes());
+        bytes.extend_from_slice(&2u32.to_ne_bytes());
+        assert_eq!(state_flags(&bytes), (true, true));
+        assert_eq!(state_flags(&2u32.to_ne_bytes()), (true, false));
+        assert_eq!(state_flags(&[]), (false, false));
+    }
 }

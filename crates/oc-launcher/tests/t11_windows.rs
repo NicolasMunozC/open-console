@@ -7,6 +7,7 @@ fn top(policy: &mut WindowPolicy, id: u64, app_id: &str, activated: bool) -> Vec
         id,
         app_id: app_id.into(),
         activated,
+        minimized: false,
     })
 }
 
