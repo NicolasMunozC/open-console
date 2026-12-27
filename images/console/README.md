@@ -83,9 +83,12 @@ or launcher-restart adoption) and never gets the seat focus; with no other
 window the focus stays with the launcher. The rule is evaluated whenever a
 window is chosen, not only when it maps, so a late or changed `app_id` counts
 and a foreign first window never blocks the game's own window from becoming
-eligible; foreign windows are logged with reason `foreign_source`. With no
-current game, or when the game's source is the client's own source, behaviour
-is as before: Steam keeps the seat focus behind the launcher while it
+eligible. Every non-foreign window that appears while the game is playing is
+eligible and the newest wins, for a local game as for a Steam game (so a
+game's own launcher window gives way to the game window); a foreign window is
+never added to that choice. Foreign windows are logged with reason
+`foreign_source`. With no current game, or when the game's source is the
+client's own source, behaviour is as before: Steam keeps the seat focus behind the launcher while it
 prepares (it freezes without it), and when the local game ends the launcher
 returns seen, the prepared Steam gets the seat focus back and finishes
 loading, so a Steam game opened afterwards works.

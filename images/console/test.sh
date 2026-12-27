@@ -5217,7 +5217,7 @@ while time.time()<end:
 pad_key "$E2E_C" /dev/input/event90 304
 wait_state 'screen=games connection=ok profile=a game=-' 80
 run_ok "$E2E_C" oc-profile pick a
-spawn_testwin "$E2E_C" a "Steam" Steam t6f-games-src
+spawn_testwin "$E2E_C" a "Steam" steam t6f-games-src
 sleep 0.5
 assert_grep "$(cat "$E2E_PROFILES/a/home/t6f-games-src.log")" 'event=focused' "source window did not keep the seat focus on games"
 wait_focus false 40
@@ -5234,12 +5234,12 @@ wait_focus true 40
 api_set running_delay 20
 pad_key "$E2E_C" /dev/input/event90 304
 wait_state 'screen=opening_game connection=ok profile=a game=opening' 60
-spawn_testwin "$E2E_C" a "Steam" Steam t6f-opening-src
+spawn_testwin "$E2E_C" a "Steam" steam t6f-opening-src
 sleep 0.5
 wait_focus false 40
 wait_seen show 40
 wait_state 'screen=opening_game connection=ok profile=a game=opening' 10
-assert_grep "$(cat "$E2E_PROFILES/a/home/t6f-opening-src.log")" 'event=shown title=Steam app_id=Steam' "source window did not appear while opening"
+assert_grep "$(cat "$E2E_PROFILES/a/home/t6f-opening-src.log")" 'event=shown title=Steam app_id=steam' "source window did not appear while opening"
 assert_grep "$(cat "$E2E_PROFILES/a/home/t6f-opening-src.log")" 'event=focused' "source window did not keep the seat focus while opening"
 SRC_RGB=$(shot_center_rgb t6f-opening-src-on-top)
 [ "$SRC_RGB" != "21 36 30" ] || fail "source window covered the launcher while opening (center pixel $SRC_RGB)"
@@ -5318,7 +5318,7 @@ api_ctl "$E2E_CTL" '{"cmd":"end_game","reason":"exited"}' >/dev/null
 wait_state 'screen=games connection=ok profile=a game=-' 80
 wait_focus true 40
 sleep 0.3
-spawn_testwin "$E2E_C" a "Steam" Steam t6f-leftover-src
+spawn_testwin "$E2E_C" a "Steam" steam t6f-leftover-src
 sleep 0.4
 wait_focus false 40
 wait_seen show 40
@@ -5358,7 +5358,7 @@ wait_for_file "$ZFOC/.oc-test/ui-ready" "Z1: fake Steam UI never became ready (w
 wait_state 'screen=opening_game connection=ok profile=a game=opening' 80
 wait_seen show 40
 wait_focus false 40
-assert_grep "$(cat "$ZFOC/source-window.log")" 'event=shown title=Steam app_id=Steam' "Z1: Steam source window did not appear"
+assert_grep "$(cat "$ZFOC/source-window.log")" 'event=shown title=Steam app_id=steam' "Z1: Steam source window did not appear"
 assert_grep "$(cat "$ZFOC/source-window.log")" 'event=focused' "Z1: Steam window never got the seat focus while the launcher was seen"
 assert_grep "$(cat "$E2E_LOG")" 'window: event toplevel id=[0-9]+ app_id=' "Z1: launcher window event log missing"
 assert_grep "$(cat "$E2E_LOG")" 'window: front see=(true|false) ' "Z1: launcher front decision log missing"
@@ -5436,7 +5436,7 @@ assert_eq "$LLOCAL_RGB" "68 85 102" "Z1/local: local game window not shown in fr
 # Prepare Steam while the local game runs: it must not steal focus and its
 # UI must wait (not load and not stall) while the local game is in front.
 run_ok "$E2E_C" oc-profile prepare steam
-wait_log_grep "$ZFOC/source-window.log" 'event=shown title=Steam app_id=Steam' \
+wait_log_grep "$ZFOC/source-window.log" 'event=shown title=Steam app_id=steam' \
     "Z1/local: prepared Steam window did not appear"
 wait_for_file "$ZFOC/.oc-test/ui-loading" "Z1/local: prepared Steam UI loader did not start"
 sleep 1.3
@@ -5447,7 +5447,7 @@ assert_eq "$(grep -o 'event=\(focused\|unfocused\|closing\)' "$LOC_LOCAL" | tail
 assert_grep "$(last_visibility)" 'window: hide' "Z1/local: launcher covered the local game when Steam appeared"
 LRGB2=$(shot_center_rgb z1-local-game-front2)
 assert_eq "$LRGB2" "68 85 102" "Z1/local: prepared Steam covered the local game (center pixel $LRGB2)"
-assert_grep "$(cat "$E2E_LOG")" 'event toplevel id=[0-9]+ app_id="Steam" mapped=true.*eligible=false.*reason=not_eligible_playing' \
+assert_grep "$(cat "$E2E_LOG")" 'event toplevel id=[0-9]+ app_id="steam" mapped=true.*eligible=false.*reason=foreign_source' \
     "Z1/local: Steam window was not logged as ineligible while local game ran"
 
 # Close the local game: launcher returns seen over Steam and focus goes back
@@ -5482,12 +5482,22 @@ wait_state 'screen=games connection=ok profile=a game=-' 100
 # A Steam that was already prepared and ready before a local launch also
 # yields the focus and front to the local game and gets them back after it.
 rm -f "$LOC_LOCAL"
+LOC_LOG_LINES=$(wc -l < "$E2E_LOG")
 run_ok "$E2E_C" oc-profile launch local demo
 assert_grep "$LAST_OUT" 'launch started by source local' "Z1/local: second local launch did not start"
 wait_state 'screen=playing connection=ok profile=a game=running' 140
 wait_seen hide 60
 wait_focus false 60
 wait_log_grep "$LOC_LOCAL" 'event=focused' "Z1/local: local game did not take focus from a ready prepared Steam"
+# Steam's window was mapped while the local game opened: the launcher never
+# gave way to it and the local game window kept the seen front and focus.
+LOC_OPEN_LOG=$(tail -n +$((LOC_LOG_LINES + 1)) "$E2E_LOG")
+assert_not_grep "$LOC_OPEN_LOG" 'window: front (focus id=[0-9]+ app_id="steam"|see=false target_id=Some\([0-9]+\) app_id="steam")' \
+    "Z1/local: prepared Steam was shown or focused during the second local game"
+assert_grep "$LOC_OPEN_LOG" 'window: front see=false target_id=Some\([0-9]+\) app_id="local_game" reason=playing_eligible_window' \
+    "Z1/local: the local game window did not take the seen front over mapped Steam"
+assert_grep "$LOC_OPEN_LOG" 'window: front focus id=[0-9]+ app_id="local_game"' \
+    "Z1/local: the local game window did not keep the seat focus over mapped Steam"
 [ -e "$ZFOC/.oc-test/ui-ready" ] || fail "Z1/local: ready prepared Steam lost its ready state"
 [ ! -e "$ZFOC/.oc-test/ui-stalled" ] || fail "Z1/local: ready prepared Steam stalled behind local game"
 assert_eq "$(grep -o 'event=\(focused\|unfocused\|closing\)' "$LOC_LOCAL" | tail -n1)" "event=focused" \

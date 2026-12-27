@@ -391,7 +391,7 @@ async fn f5_resume_after_game_window_closes_activates_only_remaining_window() {
     to_games(&launcher).await;
     own(&launcher);
     // Older source window already present before Launch/Playing.
-    top(&launcher, 2, "Steam", false);
+    top(&launcher, 2, "steam", false);
     tokio::time::sleep(Duration::from_millis(50)).await;
     let _ = drain(&mut commands);
     assert!(launcher.action(Action::Launch {
@@ -445,7 +445,7 @@ async fn f6_first_snapshot_running_never_brings_an_old_window_forward() {
     let mut commands = launcher.window_commands();
     to_games(&launcher).await;
     own(&launcher);
-    top(&launcher, 2, "Steam", false);
+    top(&launcher, 2, "steam", false);
     tokio::time::sleep(Duration::from_millis(50)).await;
     let _ = drain(&mut commands);
     assert!(launcher.action(Action::Launch {
@@ -543,7 +543,7 @@ async fn z1_seen_and_focus_are_separate_and_pad_follows_seen() {
 
     // Source window appears while opening (attention false): the launcher
     // stays seen on top and keeps the pad, but the window gets the seat focus.
-    top(&launcher, 2, "Steam", false);
+    top(&launcher, 2, "steam", false);
     let mut got_focus = false;
     for _ in 0..80 {
         let cmds = drain(&mut commands);
@@ -645,7 +645,7 @@ async fn z1_seen_and_focus_are_separate_and_pad_follows_seen() {
     // Source window closing and reopening must not hide the launcher again
     // after the chord.
     close(&launcher, 2);
-    top(&launcher, 3, "Steam", true);
+    top(&launcher, 3, "steam", true);
     tokio::time::sleep(Duration::from_millis(80)).await;
     let after = drain(&mut commands);
     assert!(
@@ -674,7 +674,7 @@ async fn z1_seen_and_focus_are_separate_and_pad_follows_seen() {
     // Closing the shown window brings the launcher back; a new source window
     // does not hide it by itself after the chord.
     close(&launcher, 3);
-    top(&launcher, 4, "Steam", true);
+    top(&launcher, 4, "steam", true);
     tokio::time::sleep(Duration::from_millis(80)).await;
     let after = drain(&mut commands);
     assert!(

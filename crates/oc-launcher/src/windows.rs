@@ -585,13 +585,10 @@ impl WindowPolicy {
                     if self.screen == FrontScreen::Opening {
                         self.opening_new.insert(id);
                     }
-                    let local_playing = self.screen == FrontScreen::Playing
-                        && self.game_source.as_deref() == Some("local");
                     if self.adopt_preexisting
                         || (self.started
                             && self.session_known
-                            && self.screen == FrontScreen::Playing
-                            && (!local_playing || self.newest_eligible().is_none()))
+                            && self.screen == FrontScreen::Playing)
                     {
                         self.eligible.insert(id);
                     }

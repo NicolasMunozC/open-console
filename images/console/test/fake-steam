@@ -434,7 +434,7 @@ deliver_url() { # url
 }
 
 spawn_window() {
-    local title="Steam" appid="Steam"
+    local title="Steam" appid="steam"
     if [ -f "$HOME/.oc-test-window" ] && [ -x /usr/local/bin/oc-testwin ]; then
         setsid /usr/local/bin/oc-testwin --title "$title" --app-id "$appid" \
             --log "$HOME/source-window.log" >>"$HOME/.oc-test/window.log" 2>&1 </dev/null &
