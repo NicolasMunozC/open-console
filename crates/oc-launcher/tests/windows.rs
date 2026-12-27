@@ -788,3 +788,311 @@ fn local_game_ignores_a_steam_window_prepared_while_it_runs() {
         "{cmds:?}"
     );
 }
+
+#[test]
+fn foreign_steam_maps_during_opening_and_running_before_the_game_window() {
+    let mut policy = base_with_launcher();
+    let source = Some("local");
+    let _ = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+    // Steam's own client window maps while the local game opens.
+    let cmds = top(&mut policy, 2, "steam", false);
+    assert!(cmds.is_empty(), "{cmds:?}");
+    assert!(policy.launcher_should_be_front());
+    assert!(policy.launcher_visible());
+    assert!(!policy.is_eligible(2));
+    assert_eq!(policy.window_reason(2), "foreign_source");
+    assert_eq!(policy.front_window_id(), None);
+    // Steam asks for activation, and the game becomes known to run while
+    // Steam is already mapped.
+    let cmds = top(&mut policy, 2, "steam", true);
+    assert!(!cmds.contains(&WindowCommand::Activate(2)), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    let cmds = policy.update_with_source(FrontScreen::Playing, false, source, &[]);
+    assert!(!cmds.contains(&WindowCommand::Activate(2)), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    assert!(policy.launcher_should_be_front());
+    assert!(policy.launcher_visible());
+    // The game's own window maps: it takes the front and the focus; Steam
+    // stays ineligible.
+    let cmds = top(&mut policy, 3, "steam_app_0", false);
+    assert_eq!(
+        cmds,
+        vec![WindowCommand::HideLauncher, WindowCommand::Activate(3)],
+        "{cmds:?}"
+    );
+    assert_eq!(policy.front_window_id(), Some(3));
+    assert!(policy.is_eligible(3));
+    assert!(!policy.is_eligible(2));
+    assert_eq!(policy.window_reason(2), "foreign_source");
+}
+
+#[test]
+fn foreign_steam_maps_after_running_before_the_game_window() {
+    let mut policy = base_with_launcher();
+    let source = Some("local");
+    let _ = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+    let _ = policy.update_with_source(FrontScreen::Playing, false, source, &[]);
+    assert!(policy.launcher_should_be_front());
+    // Steam maps once the game is known to run, still before its window.
+    let cmds = top(&mut policy, 2, "steam", false);
+    assert!(cmds.is_empty(), "{cmds:?}");
+    let cmds = top(&mut policy, 2, "steam", true);
+    assert!(!cmds.contains(&WindowCommand::Activate(2)), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    assert!(policy.launcher_should_be_front());
+    assert!(policy.launcher_visible());
+    assert!(!policy.is_eligible(2));
+    // The game window still becomes eligible and takes the front.
+    let cmds = top(&mut policy, 3, "steam_app_0", false);
+    assert_eq!(
+        cmds,
+        vec![WindowCommand::HideLauncher, WindowCommand::Activate(3)],
+        "{cmds:?}"
+    );
+    assert_eq!(policy.front_window_id(), Some(3));
+    assert!(!policy.is_eligible(2));
+}
+
+#[test]
+fn foreign_steam_newer_during_opening_never_covers_the_local_game_window() {
+    let mut policy = base_with_launcher();
+    let source = Some("local");
+    let _ = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+    // The game's window maps first; it keeps the seat focus behind the
+    // launcher while opening.
+    let cmds = top(&mut policy, 3, "steam_app_0", false);
+    assert_eq!(cmds, vec![WindowCommand::Activate(3)], "{cmds:?}");
+    assert!(policy.launcher_should_be_front());
+    // Steam maps after the game's window, still during opening.
+    let cmds = top(&mut policy, 2, "steam", false);
+    assert!(cmds.is_empty(), "{cmds:?}");
+    assert!(!policy.is_eligible(2));
+    assert!(policy.launcher_should_be_front());
+    // Mapping the launcher gives the focus back to the game, not to Steam.
+    assert_eq!(
+        top(&mut policy, 1, L, true),
+        vec![WindowCommand::Activate(3)]
+    );
+    // Steam asking to be activated does not take the focus from the game.
+    let cmds = top(&mut policy, 2, "steam", true);
+    assert!(!cmds.contains(&WindowCommand::Activate(2)), "{cmds:?}");
+    assert_eq!(cmds, vec![WindowCommand::Activate(3)], "{cmds:?}");
+    // Running: the game window becomes eligible and takes the front; Steam
+    // never does.
+    let cmds = policy.update_with_source(FrontScreen::Playing, false, source, &[]);
+    assert!(cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::Activate(2)), "{cmds:?}");
+    assert_eq!(policy.front_window_id(), Some(3));
+    assert!(policy.is_eligible(3));
+    assert!(!policy.is_eligible(2));
+    assert_eq!(
+        top(&mut policy, 1, L, true),
+        vec![WindowCommand::Activate(3)]
+    );
+}
+
+#[test]
+fn only_foreign_steam_present_while_a_local_game_plays_keeps_launcher_seen_and_focused() {
+    let mut policy = base_with_launcher();
+    let source = Some("local");
+    let _ = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+    let _ = policy.update_with_source(FrontScreen::Playing, false, source, &[]);
+    let cmds = top(&mut policy, 2, "steam", true);
+    assert!(!cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::Activate(2)), "{cmds:?}");
+    assert!(policy.launcher_should_be_front());
+    assert!(policy.launcher_visible());
+    assert_eq!(policy.front_window_id(), None);
+    assert!(!policy.game_window_visible());
+    assert_eq!(policy.window_reason(2), "foreign_source");
+    // The launcher keeps the focus.
+    assert_eq!(top(&mut policy, 1, L, true), vec![]);
+    assert!(policy.view().launcher_in_front);
+    assert!(!policy.view().any_game_window);
+    assert!(!policy.is_eligible(2));
+    // Other intents never show or focus it either.
+    assert_eq!(policy.intent(WindowIntent::ShowSource), vec![]);
+    assert_eq!(policy.intent(WindowIntent::ResumeGame), vec![]);
+    assert!(policy.launcher_should_be_front());
+    assert_eq!(policy.front_window_id(), None);
+}
+
+#[test]
+fn launcher_restart_during_a_local_game_never_adopts_foreign_steam() {
+    let mut policy = WindowPolicy::new();
+    let _ = top(&mut policy, 3, "steam_app_0", true);
+    let _ = top(&mut policy, 2, "steam", true);
+    assert_eq!(policy.intent(WindowIntent::Start), vec![]);
+    let cmds = policy.update_with_source(FrontScreen::Playing, false, Some("local"), &[]);
+    assert!(cmds.contains(&WindowCommand::Activate(3)), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::Activate(2)), "{cmds:?}");
+    assert!(policy.game_window_visible());
+    assert!(policy.is_eligible(3));
+    assert!(!policy.is_eligible(2));
+    assert!(!policy.launcher_should_be_front());
+    assert_eq!(policy.front_window_id(), Some(3));
+
+    // Restart with only the foreign Steam window while a local game plays:
+    // the launcher is shown and keeps the focus.
+    let mut only_steam = WindowPolicy::new();
+    let _ = top(&mut only_steam, 2, "steam", true);
+    assert_eq!(only_steam.intent(WindowIntent::Start), vec![]);
+    let cmds = only_steam.update_with_source(FrontScreen::Playing, false, Some("local"), &[]);
+    assert!(cmds.contains(&WindowCommand::ShowLauncher), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::Activate(2)), "{cmds:?}");
+    assert!(only_steam.launcher_should_be_front());
+    assert_eq!(only_steam.front_window_id(), None);
+    assert_eq!(top(&mut only_steam, 1, L, true), vec![]);
+    assert!(only_steam.view().launcher_in_front);
+    assert!(!only_steam.is_eligible(2));
+}
+
+#[test]
+fn foreign_source_is_decided_when_choosing_even_when_the_app_id_arrives_late() {
+    let mut policy = base_with_launcher();
+    let source = Some("local");
+    let _ = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+    let _ = policy.update_with_source(FrontScreen::Playing, false, source, &[]);
+    // The window maps before its app_id is known.
+    let _ = top(&mut policy, 2, "", false);
+    // The app_id arrives as Steam's own client window: it is foreign from now
+    // on, the launcher comes back and keeps the focus.
+    let cmds = top(&mut policy, 2, "steam", false);
+    assert_eq!(
+        cmds,
+        vec![WindowCommand::ShowLauncher, WindowCommand::Activate(1)],
+        "{cmds:?}"
+    );
+    assert!(!policy.is_eligible(2));
+    assert_eq!(policy.window_reason(2), "foreign_source");
+    assert!(policy.launcher_should_be_front());
+    // The game's own window arriving later is not blocked by the foreign one.
+    let cmds = top(&mut policy, 3, "local_game", false);
+    assert_eq!(
+        cmds,
+        vec![WindowCommand::HideLauncher, WindowCommand::Activate(3)],
+        "{cmds:?}"
+    );
+    assert!(!policy.is_eligible(2));
+    assert_eq!(policy.front_window_id(), Some(3));
+}
+
+#[test]
+fn menu_and_resume_never_choose_a_foreign_steam_window() {
+    let mut policy = base_with_launcher();
+    let source = Some("local");
+    let _ = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+    let _ = policy.update_with_source(FrontScreen::Playing, false, source, &[]);
+    let _ = top(&mut policy, 3, "steam_app_0", true);
+    let _ = top(&mut policy, 2, "steam", true);
+    // Steam made itself newest; the game kept the focus.
+    let cmds = policy.intent(WindowIntent::MenuOpened);
+    assert!(!cmds.contains(&WindowCommand::Activate(2)), "{cmds:?}");
+    assert!(policy.launcher_should_be_front());
+    assert_eq!(
+        top(&mut policy, 1, L, true),
+        vec![WindowCommand::Activate(3)]
+    );
+    let cmds = policy.intent(WindowIntent::ResumeGame);
+    assert!(cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::Activate(2)), "{cmds:?}");
+    assert!(!policy.launcher_should_be_front());
+    assert!(policy.is_eligible(3));
+    assert!(!policy.is_eligible(2));
+    assert_eq!(policy.front_window_id(), Some(3));
+}
+
+#[test]
+fn show_source_and_attention_with_only_a_foreign_window_keep_the_launcher() {
+    let mut policy = base_with_launcher();
+    let source = Some("local");
+    let _ = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+    let _ = policy.update_with_source(FrontScreen::Playing, false, source, &[]);
+    let _ = top(&mut policy, 2, "steam", true);
+    let cmds = policy.intent(WindowIntent::ShowSource);
+    assert!(!cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::Activate(2)), "{cmds:?}");
+    assert!(policy.launcher_should_be_front());
+    assert!(policy.launcher_visible());
+    assert_eq!(policy.front_window_id(), None);
+    assert!(!policy.is_eligible(2));
+    // Attention cannot show it either.
+    let cmds = policy.update_with_source(FrontScreen::Opening, true, source, &[]);
+    assert!(!cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
+    assert!(!cmds.contains(&WindowCommand::Activate(2)), "{cmds:?}");
+    assert!(policy.launcher_should_be_front());
+    assert_eq!(policy.front_window_id(), None);
+}
+
+#[test]
+fn after_the_local_game_ends_steam_regains_the_seat_focus() {
+    for end_source in [None, Some("local")] {
+        let mut policy = base_with_launcher();
+        let source = Some("local");
+        let _ = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+        let _ = top(&mut policy, 2, "steam", false);
+        let _ = policy.update_with_source(FrontScreen::Playing, false, source, &[]);
+        let cmds = top(&mut policy, 3, "steam_app_0", false);
+        assert_eq!(
+            cmds,
+            vec![WindowCommand::HideLauncher, WindowCommand::Activate(3)],
+            "{cmds:?}"
+        );
+        // The game window closes: with only the foreign Steam window left the
+        // launcher returns and keeps the focus.
+        let cmds = closed(&mut policy, 3);
+        assert!(cmds.contains(&WindowCommand::ShowLauncher), "{cmds:?}");
+        assert!(!cmds.contains(&WindowCommand::Activate(2)), "{cmds:?}");
+        assert!(policy.launcher_should_be_front());
+        // The session reports the game ended: Steam gets the seat focus back.
+        let cmds = policy.update_with_source(FrontScreen::Launcher, false, end_source, &[]);
+        assert!(cmds.contains(&WindowCommand::Activate(2)), "{cmds:?}");
+        assert!(policy.launcher_should_be_front());
+    }
+}
+
+#[test]
+fn source_steam_keeps_its_own_client_window_eligible_for_focus_and_attention() {
+    let mut policy = base_with_launcher();
+    let source = Some("steam");
+    let _ = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+    // Steam's own client window (app_id exactly `steam`) keeps the seat focus
+    // behind the launcher while it prepares.
+    let cmds = top(&mut policy, 2, "steam", false);
+    assert_eq!(cmds, vec![WindowCommand::Activate(2)], "{cmds:?}");
+    assert!(policy.launcher_should_be_front());
+    assert!(policy.launcher_visible());
+    // Attention shows Steam and gives it the front.
+    let cmds = policy.update_with_source(FrontScreen::Opening, true, source, &[]);
+    assert_eq!(cmds, vec![WindowCommand::HideLauncher], "{cmds:?}");
+    assert!(!policy.launcher_visible());
+    let cmds = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+    assert!(cmds.contains(&WindowCommand::ShowLauncher), "{cmds:?}");
+    // Running: the game window becomes eligible; warning windows of the Steam
+    // game are newer windows and take the front like today.
+    let _ = policy.update_with_source(FrontScreen::Playing, false, source, &[]);
+    let cmds = top(&mut policy, 3, "steam_app_1", false);
+    assert_eq!(
+        cmds,
+        vec![WindowCommand::HideLauncher, WindowCommand::Activate(3)],
+        "{cmds:?}"
+    );
+    let cmds = top(&mut policy, 4, "steam_app_1_warning", false);
+    assert_eq!(cmds, vec![WindowCommand::Activate(4)], "{cmds:?}");
+    assert!(policy.is_eligible(3));
+    assert!(policy.is_eligible(4));
+    assert_eq!(policy.window_reason(2), "not_eligible_playing");
+}
+
+#[test]
+fn no_current_game_keeps_the_old_policy_for_a_steam_window() {
+    let mut policy = base_with_launcher();
+    let _ = policy.update(FrontScreen::Opening, false, &[]);
+    let cmds = top(&mut policy, 2, "steam", false);
+    assert_eq!(cmds, vec![WindowCommand::Activate(2)], "{cmds:?}");
+    assert!(policy.launcher_should_be_front());
+    let cmds = policy.update(FrontScreen::Opening, true, &[]);
+    assert_eq!(cmds, vec![WindowCommand::HideLauncher], "{cmds:?}");
+    assert_eq!(policy.front_window_id(), Some(2));
+    assert_eq!(policy.window_reason(2), "screen_opening");
+}

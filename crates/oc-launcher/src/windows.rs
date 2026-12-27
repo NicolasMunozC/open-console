@@ -1,8 +1,20 @@
 //! Window policy and thin Wayland foreign-toplevel client.
 //!
-//! The policy is pure: events in, commands and a view out. Only the
-//! launcher's own `app_id` is special; every other toplevel is a game/source
-//! window, never decided by its name.
+//! The policy is pure: events in, commands and a view out. The launcher's
+//! own `app_id` is special, and each source declares its own client windows
+//! as a small data table of exact `app_id` matches (`SOURCE_CLIENT_WINDOWS`,
+//! one entry today: source `steam` -> `steam`); every other toplevel is a
+//! game/source window, never decided by its name.
+//!
+//! A window that is the client of a source OTHER than the current game's
+//! source is foreign while a game of another source exists in the session
+//! (`opening`, `playing`, `menu`, `closing`): it is never eligible, never
+//! shown (not by attention, resume, show-source or launcher-restart adoption)
+//! and never gets the seat focus; with no other window the focus is the
+//! launcher's. The rule is evaluated whenever a window is chosen, not only
+//! when it maps, so a late or changed `app_id` counts. With no current game,
+//! or when the game's source is the client's own source, behaviour is
+//! unchanged.
 //!
 //! Two separate things (Z1/Z2):
 //! - Seen: the launcher is always on top (labwc `ToggleAlwaysOnTop` rule) and
@@ -64,6 +76,18 @@ pub struct WindowView {
 
 pub fn is_launcher_app_id(app_id: &str) -> bool {
     app_id == LAUNCHER_APP_ID
+}
+
+/// Client windows each source owns: `(source, exact app_id)`. Other sources
+/// add their own rows here; the policy never special-cases a source by name.
+const SOURCE_CLIENT_WINDOWS: &[(&str, &str)] = &[("steam", "steam")];
+
+/// The source whose own client window has this exact `app_id`, if any.
+fn client_window_source(app_id: &str) -> Option<&'static str> {
+    SOURCE_CLIENT_WINDOWS
+        .iter()
+        .find(|(_, client)| *client == app_id)
+        .map(|(source, _)| *source)
 }
 
 /// The flow screen as seen by the one front rule.
@@ -140,8 +164,41 @@ impl WindowPolicy {
         }
     }
 
+    /// A game of another source exists in the session on these screens.
+    fn foreign_rule_applies(&self) -> bool {
+        self.game_source.is_some()
+            && matches!(
+                self.screen,
+                FrontScreen::Opening
+                    | FrontScreen::Playing
+                    | FrontScreen::Menu
+                    | FrontScreen::Closing
+            )
+    }
+
+    /// Whether this `app_id` is another source's own client window while the
+    /// session has a game of a different source.
+    fn window_is_foreign(&self, app_id: &str) -> bool {
+        if !self.foreign_rule_applies() {
+            return false;
+        }
+        let Some(current) = self.game_source.as_deref() else {
+            return false;
+        };
+        match client_window_source(app_id) {
+            Some(owner) => owner != current,
+            None => false,
+        }
+    }
+
+    fn is_foreign(&self, id: u64) -> bool {
+        self.toplevels
+            .get(&id)
+            .is_some_and(|app_id| self.window_is_foreign(app_id))
+    }
+
     fn non_launcher(&self, id: u64) -> bool {
-        self.own != Some(id) && self.toplevels.contains_key(&id)
+        self.own != Some(id) && self.toplevels.contains_key(&id) && !self.is_foreign(id)
     }
 
     fn open_non_launcher(&self) -> Vec<u64> {
@@ -183,14 +240,6 @@ impl WindowPolicy {
             .copied()
             .find(|id| self.non_launcher(*id) && self.eligible.contains(id))
             .or_else(|| self.newest_eligible())
-    }
-
-    fn newest_non_launcher_by_appearance(&self) -> Option<u64> {
-        self.appeared
-            .iter()
-            .rev()
-            .copied()
-            .find(|id| self.non_launcher(*id))
     }
 
     /// Exception (b): the source window shown by an explicit request or
@@ -290,23 +339,24 @@ impl WindowPolicy {
         self.hold_hidden = false;
         let previous_screen = self.screen;
         let local_source = source == Some("local");
+        if source.map(str::to_string) != self.game_source {
+            if source.is_none() || self.game_source.is_some() {
+                self.opening_new.clear();
+            }
+            self.game_source = source.map(str::to_string);
+        }
         if screen != self.screen {
+            // Set the screen first so the foreign rule of the new screen is
+            // the one that decides adoption and promotion below.
+            self.screen = screen;
             match screen {
                 FrontScreen::Playing => {
                     if first_session {
                         // Launcher restart during a running game: existing
-                        // game windows keep the front. A local game has no
-                        // source window to distinguish, so only the newest
-                        // window (normally the game, not a prepared Steam
-                        // that started earlier) is adopted.
-                        if local_source {
-                            if let Some(id) = self.newest_non_launcher_by_appearance() {
-                                self.eligible.insert(id);
-                            }
-                        } else {
-                            for id in self.open_non_launcher() {
-                                self.eligible.insert(id);
-                            }
+                        // game windows keep the front; a foreign source
+                        // client window is never adopted.
+                        for id in self.open_non_launcher() {
+                            self.eligible.insert(id);
                         }
                         if !self.started {
                             self.adopt_preexisting = true;
@@ -315,9 +365,8 @@ impl WindowPolicy {
                         if local_source {
                             // A local game has no source window: a window
                             // that appeared while opening is its game window
-                            // and must be shown and focused now (Steam's
-                            // source window appears during opening too and
-                            // stays ineligible).
+                            // and must be shown and focused now; a foreign
+                            // source client window stays ineligible.
                             for id in std::mem::take(&mut self.opening_new) {
                                 if self.non_launcher(id) {
                                     self.eligible.insert(id);
@@ -354,13 +403,6 @@ impl WindowPolicy {
                     self.opening_new.clear();
                 }
             }
-            self.screen = screen;
-        }
-        if source.map(str::to_string) != self.game_source {
-            if source.is_none() || self.game_source.is_some() {
-                self.opening_new.clear();
-            }
-            self.game_source = source.map(str::to_string);
         }
         if attention != self.attention {
             self.attention = attention;
@@ -553,7 +595,10 @@ impl WindowPolicy {
                     {
                         self.eligible.insert(id);
                     }
-                    if self.source_request && self.source_target.is_none() {
+                    if self.source_request
+                        && self.source_target.is_none()
+                        && !self.window_is_foreign(&app_id)
+                    {
                         self.source_target = Some(id);
                     }
                 }
@@ -589,7 +634,7 @@ impl WindowPolicy {
     }
 
     pub fn is_eligible(&self, id: u64) -> bool {
-        self.eligible.contains(&id)
+        self.eligible.contains(&id) && !self.is_foreign(id)
     }
 
     /// Why a window is (not) eligible to take the seen front on `playing`.
@@ -599,6 +644,9 @@ impl WindowPolicy {
         }
         if !self.toplevels.contains_key(&id) {
             return "closed";
+        }
+        if self.is_foreign(id) {
+            return "foreign_source";
         }
         if self.eligible.contains(&id) {
             return "eligible";
@@ -674,7 +722,10 @@ impl WindowPolicy {
 
     pub fn view(&self) -> WindowView {
         let launcher_in_front = self.own.is_some() && self.active == self.own;
-        let any_game_window = self.toplevels.keys().any(|id| self.own != Some(*id));
+        let any_game_window = self
+            .toplevels
+            .keys()
+            .any(|id| self.own != Some(*id) && !self.is_foreign(*id));
         let last_game = self
             .game_order
             .iter()

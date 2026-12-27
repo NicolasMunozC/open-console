@@ -72,13 +72,23 @@ window, else the newest source window. The pad follows what is seen, never the
 seat focus. Moonlight keyboard input goes to the focused window behind the
 launcher while the launcher is seen (Wayland has one seat focus and Steam
 needs it); the pad never reaches a window behind the launcher, and mouse
-clicks land on the launcher surface that is on top. A local game has no source
-window: a window that appeared while its opening was shown, or the first one
-that appears while it is playing, becomes eligible, is shown and takes the
-seat focus; later windows while it runs (such as a Steam prepared in the same
-profile) stay ineligible and cannot take the focus from it. When the local
-game ends the launcher returns seen, the prepared Steam gets the seat focus
-back and finishes loading, so a Steam game opened afterwards works.
+clicks land on the launcher surface that is on top. Each source declares its
+own client windows as a small data table of exact `app_id` matches (one row
+today: source `steam` -> `app_id` exactly `steam`; Steam games are
+`steam_app_<id>`, Proton local games may be `steam_app_0` or anything else).
+While a game of another source exists in the session (opening, playing, menu,
+closing), a window that is the client of a different source is foreign: it is
+never eligible, never shown (not by attention, resume, «Ver qué está pasando»
+or launcher-restart adoption) and never gets the seat focus; with no other
+window the focus stays with the launcher. The rule is evaluated whenever a
+window is chosen, not only when it maps, so a late or changed `app_id` counts
+and a foreign first window never blocks the game's own window from becoming
+eligible; foreign windows are logged with reason `foreign_source`. With no
+current game, or when the game's source is the client's own source, behaviour
+is as before: Steam keeps the seat focus behind the launcher while it
+prepares (it freezes without it), and when the local game ends the launcher
+returns seen, the prepared Steam gets the seat focus back and finishes
+loading, so a Steam game opened afterwards works.
 
 Both are supervised with `oc-supervise.sh` (own process group, 0.3 s initial
 backoff doubling to 5 s) and bounded logs (`logs/vkbd.log`, `logs/launcher.log`

@@ -698,3 +698,78 @@ async fn z1_seen_and_focus_are_separate_and_pad_follows_seen() {
     assert!(pad.0.lock().unwrap().grabbed.contains(&pad_path));
     launcher.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn foreign_steam_window_never_takes_front_or_focus_from_a_local_game() {
+    let temp = TempDir::new();
+    let server = FakeServer::start(temp.path()).await;
+    server.add_profile("a", "Perfil A", "free");
+    server.set_games(vec![("local", "g1", "Local Game", true)]);
+    let launcher = start_launcher(&server).await;
+    let mut commands = launcher.window_commands();
+    to_games(&launcher).await;
+    own(&launcher);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = drain(&mut commands);
+
+    assert!(launcher.action(Action::Launch {
+        key: key("local", "g1")
+    }));
+    wait_for(&launcher, 1500, |s| s.screen == Screen::OpeningGame).await;
+    wait_launch_requested(&server).await;
+    let _ = drain(&mut commands);
+
+    // Steam's own client window maps while the local game opens: it never
+    // hides the launcher and never gets the focus.
+    top(&launcher, 2, "steam", false);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let cmds = drain(&mut commands);
+    assert!(
+        !cmds.contains(&WindowCommand::HideLauncher),
+        "foreign Steam hid the launcher while opening: {cmds:?}"
+    );
+    assert!(
+        !cmds.contains(&WindowCommand::Activate(2)),
+        "foreign Steam took focus while opening: {cmds:?}"
+    );
+
+    // The game is known to run before its window appears; Steam asks for
+    // activation. The launcher stays seen and keeps the focus.
+    server.set_game_state("local", "g1", Some("Local Game"), "running");
+    wait_for(&launcher, 1500, |s| s.screen == Screen::Playing).await;
+    let _ = drain(&mut commands);
+    top(&launcher, 2, "steam", true);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let cmds = drain(&mut commands);
+    assert!(
+        !cmds.contains(&WindowCommand::HideLauncher),
+        "foreign Steam hid the launcher while playing: {cmds:?}"
+    );
+    assert!(
+        !cmds.contains(&WindowCommand::Activate(2)),
+        "foreign Steam took the seat focus while playing: {cmds:?}"
+    );
+    assert!(
+        cmds.contains(&WindowCommand::Activate(1)),
+        "focus did not stay on the launcher: {cmds:?}"
+    );
+
+    // The local game's own window appears: it hides the launcher and takes
+    // the front and the focus; Steam never does.
+    top(&launcher, 3, "steam_app_0", false);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let cmds = drain(&mut commands);
+    assert!(
+        cmds.contains(&WindowCommand::HideLauncher),
+        "the local game window did not hide the launcher: {cmds:?}"
+    );
+    assert!(
+        cmds.contains(&WindowCommand::Activate(3)),
+        "the local game window did not get the focus: {cmds:?}"
+    );
+    assert!(
+        !cmds.contains(&WindowCommand::Activate(2)),
+        "a command went to foreign Steam: {cmds:?}"
+    );
+    launcher.shutdown().await;
+}
