@@ -157,6 +157,17 @@ console_log() {
     mkdir -p "$HOME/.local/share/Steam/logs"
     printf '%s\n' "$*" >> "$CONSOLE_LOG"
 }
+ts_log() { # file message
+    mkdir -p "$HOME/.local/share/Steam/logs"
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$2" \
+        >> "$HOME/.local/share/Steam/logs/$1"
+}
+stage_sleep() {
+    local d
+    d=$(timeout 1 cat -- "$HOME/.oc-test-stage-delay" 2>/dev/null || true)
+    case "$d" in ''|*[!0-9.]*|*.*.*) return 0 ;; esac
+    [ "$d" = 0 ] || [ "$d" = 0.0 ] || sleep "$d"
+}
 write_wrapper() {
     local wrapper="$HOME/.oc-test/steam-launch-wrapper"
     mkdir -p "$HOME/.oc-test"
@@ -303,6 +314,8 @@ deliver_url() { # url
         printf 'art\n' >> "$CONSOLE_LOG"
         rm -f "$HOME/.oc-test/split-start-pending" 2>/dev/null || true
     fi
+    mkdir -p "$HOME/.oc-test"
+    printf '%s\n' "$appid" > "$HOME/.oc-test/current-appid"
     seqfile="$HOME/.oc-test/action-$appid"
     action_id=1
     if [ -f "$seqfile" ]; then
@@ -313,9 +326,8 @@ deliver_url() { # url
     fi
     printf '%s\n' "$action_id" > "$seqfile"
     other_app=999999
-    if [ -f "$HOME/.oc-test-old-failed" ]; then
+    if [ -f "$HOME/.oc-test-old-failed" ] && [ "$action_id" -gt 1 ]; then
         old_id=$((action_id - 1))
-        [ "$old_id" -ge 1 ] || old_id=1
         console_log "GameAction [AppID $other_app, ActionID 99] : LaunchApp failed with AppError_13 with \"/library/steamapps/common/Other/old.so\""
         console_log "GameAction [AppID $appid, ActionID $old_id] : LaunchApp failed with AppError_13 with \"/library/steamapps/common/OldGame/old.so\""
         console_log "GameAction [AppID $appid, ActionID $old_id] : LaunchApp changed task to Failed with \"\""
@@ -323,8 +335,10 @@ deliver_url() { # url
     console_log "ExecuteSteamURL: \"steam://rungameid/$appid\""
     console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp changed task to CheckShaderDepotManifest with \"\""
     write_report
+    stage_sleep
     for step in DownloadingDepots ProcessingInstallScript; do
         console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp changed task to $step with \"\""
+        stage_sleep
     done
     if [ -f "$HOME/.oc-test-install-step" ]; then
         # Steam's install-script helper: same reaper argv plus Install=1 before
@@ -384,6 +398,7 @@ deliver_url() { # url
         fi
     fi
     console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp changed task to SynchronizingCloud with \"\""
+    stage_sleep
     if [ -f "$HOME/.oc-test-fail-launch" ]; then
         console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp failed with AppError_13 with \"/library/steamapps/common/Proton - Experimental/files/lib/i386-linux-gnu/gstreamer-1.0/libgstdav1d.so\""
         console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp changed task to Failed with \"\""
@@ -400,12 +415,33 @@ deliver_url() { # url
         console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp changed task to Failed with \"\""
         return 0
     fi
+    if [ -f "$HOME/.oc-test-shader-progress" ] || [ -f "$HOME/.oc-test-stage-delay" ]; then
+        console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp changed task to SynchronizingStats with \"\""
+        stage_sleep
+    fi
+    if [ -f "$HOME/.oc-test-shader-progress" ]; then
+        local sd
+        sd=$(timeout 1 cat -- "$HOME/.oc-test-shader-progress" 2>/dev/null || true)
+        case "$sd" in ''|*[!0-9.]*|*.*.*) sd=0.4 ;; esac
+        console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp changed task to ProcessingShaderCache with \"\""
+        ts_log shader_log.txt "Still replaying $appid (0%, 0/20)."
+        sleep "$sd"
+        ts_log shader_log.txt "Still replaying $appid (50%, 10/20)."
+        sleep "$sd"
+        ts_log shader_log.txt "Still replaying $appid (100%, 20/20)."
+        ts_log shader_log.txt "Done with replay, merging validation whitelist in /library/steamapps/shadercache/$appid/fozpipelinesv6."
+        stage_sleep
+    fi
     if [ -f "$HOME/.oc-test-auto-steps" ]; then
         for step in ShowInterstitials CreatingProcess; do
             console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp waiting for user response to $step \"\""
             sleep 0.2
             console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp continues with user response \"OK\""
         done
+    fi
+    if [ -f "$HOME/.oc-test-stage-delay" ]; then
+        console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp changed task to CreatingProcess with \"\""
+        stage_sleep
     fi
     if [ -f "$HOME/.oc-test-slow-step" ]; then
         step=$(timeout 1 cat -- "$HOME/.oc-test-slow-step" 2>/dev/null || true)
@@ -441,6 +477,25 @@ spawn_window() {
         printf '%s\n' "$!" > "$HOME/.oc-test/window.pid"
     fi
 }
+if [ "${1:-}" = "--late-install" ]; then
+    appid=${2:-}
+    [ -n "$appid" ] || exit 2
+    for _ in $(seq 1 2400); do
+        [ -f "$HOME/.oc-test-install-release" ] && break
+        sleep 0.05
+    done
+    if [ -f "$HOME/.oc-test/install-helper.pid" ]; then
+        ip=$(cat "$HOME/.oc-test/install-helper.pid" 2>/dev/null || true)
+        if [ -n "$ip" ]; then
+            kill -TERM -- "-$ip" "$ip" 2>/dev/null || true
+            sleep 0.1
+            kill -KILL -- "-$ip" "$ip" 2>/dev/null || true
+        fi
+    fi
+    start_game_process "$appid"
+    exit 0
+fi
+
 sleep_pid=""
 fake_cleanup() {
     if [ -n "${sleep_pid:-}" ]; then kill "$sleep_pid" 2>/dev/null || true; fi
@@ -460,7 +515,20 @@ for arg in "$@"; do
                 : > "$HOME/.oc-test/update-started"
                 udelay=$(timeout 1 cat -- "$HOME/.oc-test-update" 2>/dev/null || true)
                 case "$udelay" in ''|*[!0-9.]*|*.*.*) udelay=0.3 ;; esac
-                sleep "$udelay"
+                step=$(awk -v d="$udelay" 'BEGIN { printf "%.3f", d / 6 }')
+                ts_log bootstrap_log.txt "Startup - updater built Dec 21 2026 22:00:29"
+                sleep "$step"
+                ts_log bootstrap_log.txt "Found pending update"
+                sleep "$step"
+                ts_log bootstrap_log.txt "Downloading update (1,234 of 2,468 KB)..."
+                sleep "$step"
+                ts_log bootstrap_log.txt "Downloading update (2,468 of 2,468 KB)..."
+                sleep "$step"
+                ts_log bootstrap_log.txt "Installing update..."
+                ts_log bootstrap_log.txt "Extracting package..."
+                sleep "$step"
+                ts_log bootstrap_log.txt "Update complete, launching Steam..."
+                sleep "$step"
                 console_log "Update state: restarting Steam"
                 OC_FAKE_UPDATED=1 setsid "$0" -gamepadui $cmd_url \
                     >>"$HOME/.oc-test/daemon-new.log" 2>&1 </dev/null &
@@ -474,7 +542,11 @@ for arg in "$@"; do
             mkdir -p "$HOME/.steam"
             rm -f -- "$HOME/.steam/steam.pipe" 2>/dev/null || true
             mkfifo "$HOME/.steam/steam.pipe" 2>/dev/null || true
-            trap fake_cleanup TERM
+            if [ -f "$HOME/.oc-test-ignore-term" ]; then
+                trap 'printf "term-ignored\n" >> "$LOG"' TERM
+            else
+                trap fake_cleanup TERM
+            fi
             if [ -f "$HOME/.oc-test-steam-exit" ]; then
                 sleep 0.4 &
                 sleep_pid=$!
@@ -498,6 +570,27 @@ for arg in "$@"; do
             rm -f "$HOME/.oc-test/ui-ready" "$HOME/.oc-test/ui-stalled"\
                 "$HOME/.oc-test/ui-loading" "$HOME/source-window.log" 2>/dev/null || true
             : > "$HOME/.oc-test/ready"
+            if [ -f "$HOME/.oc-test-phases" ]; then
+                pd=$(timeout 1 cat -- "$HOME/.oc-test-phases" 2>/dev/null || true)
+                case "$pd" in ''|*[!0-9.]*|*.*.*) pd=0.25 ;; esac
+                ts_log bootstrap_log.txt "Startup - updater built Dec 21 2026 22:00:29"
+                sleep "$pd"
+                ts_log bootstrap_log.txt "Verifying installation..."
+                sleep "$pd"
+                ts_log console_log.txt "Client version: 1794536281"
+                sleep "$pd"
+                ts_log console_log.txt "Console Log Start"
+                sleep "$pd"
+                ts_log steamui_login.txt "Client version: 1794536281"
+                ts_log steamui_login.txt "[ None ] Starting login"
+                sleep "$pd"
+                ts_log steamui_login.txt "[ WaitingForNetwork ] SetLoginState: WaitingForNetwork - OK"
+                sleep "$pd"
+                ts_log steamui_login.txt "[ WaitingForNetwork ] SetLoginState: Success - OK"
+                sleep "$pd"
+                ts_log console_log.txt "ExecCommandLine: \"'/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'\""
+            else
+            : > "$HOME/.oc-test/ready"
             console_log "Client version: 1794536281"
             if [ -f "$HOME/.oc-test-split-start" ]; then
                 # Deliberately split `Console Log Start` across the launch
@@ -516,6 +609,7 @@ for arg in "$@"; do
             fi
             spawn_window
             console_log "ExecCommandLine: \"'/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'\""
+            fi
             if [ -f "$HOME/.oc-test-focus-ui" ]; then
                 ui_focus_loader >/dev/null 2>&1 </dev/null &
             fi
@@ -540,9 +634,26 @@ for arg in "$@"; do
             ;;
         -shutdown)
             env_log
-            if [ -f "$HOME/.oc-test-stubborn" ]; then
+            if [ -f "$HOME/.oc-test-stubborn" ] || [ -f "$HOME/.oc-test-refuse-shutdown" ]; then
                 printf 'stubborn: ignored shutdown\n' >> "$LOG"
                 exit 0
+            fi
+            if [ -f "$HOME/.oc-test-slow-shutdown" ]; then
+                sd=$(timeout 1 cat -- "$HOME/.oc-test-slow-shutdown" 2>/dev/null || true)
+                case "$sd" in ''|*[!0-9.]*|*.*.*) sd=2 ;; esac
+                setsid bash -c 'exec -a /home/player/.local/share/Steam/ubuntu12_64/steamwebhelper sleep "$1"' \
+                    _ "$sd" >>"$LOG" 2>&1 </dev/null &
+                printf 'shutdown-helper %s\n' "$sd" >> "$LOG"
+            fi
+            if [ -f "$HOME/.oc-test-install-step" ] && \
+                [ ! -f "$HOME/.oc-test-install-release" ] && \
+                [ -f "$HOME/.oc-test/current-appid" ]; then
+                saved_appid=$(cat "$HOME/.oc-test/current-appid" 2>/dev/null || true)
+                if [ -n "$saved_appid" ]; then
+                    cp -f -- "$0" "$HOME/.oc-test/late-install" 2>/dev/null || true
+                    setsid bash "$HOME/.oc-test/late-install" --late-install "$saved_appid" \
+                        >>"$LOG" 2>&1 </dev/null &
+                fi
             fi
             if [ -f "$HOME/.oc-test/daemon.pid" ]; then
                 dpid=$(cat "$HOME/.oc-test/daemon.pid" 2>/dev/null || true)

@@ -23,11 +23,14 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sched.h>
+#include <sys/file.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -43,7 +46,15 @@
 #define ACK_FILE CTL "/game-ack"
 #define STATE_FILE CTL "/game-state"
 #define GUARD_FILE CTL "/game-guard"
+#define CLIENT_LOCK_FILE CTL "/client-stop.lock"
+#define CLIENT_MARKER_FILE CTL "/client-shutdown.requested"
+#define CLIENT_HOOK_FILE CTL "/test-client-close-timeout-ms"
 #define API_SOCK "/run/oc-api/ocd.sock"
+/* Bound from the steam -shutdown request until escalation (T11). Tests may
+ * shorten it with the root-only file /run/oc-ctl/test-client-close-timeout-ms. */
+#define CLIENT_CLOSE_TIMEOUT_SECS 60
+#define CLIENT_REQUEST_TIMEOUT_SECS 5
+#define CLIENT_TERM_GRACE_MS 1000
 #define MAX_PROCS 4096
 #define PROC_HASH 8192
 #define MAX_TRACKED 2048
@@ -54,6 +65,19 @@
 #define MAX_CMD 8192
 
 enum game_state { GS_OPENING = 1, GS_RUNNING, GS_CLOSING };
+
+enum game_stage {
+    ST_NONE = 0,
+    ST_STARTING_CLIENT,
+    ST_UPDATING_CLIENT,
+    ST_SIGNING_IN,
+    ST_SYNCING,
+    ST_INSTALLING,
+    ST_PREPARING_GRAPHICS,
+    ST_LAUNCHING,
+    ST_CLOSING_GAME,
+    ST_CLOSING_CLIENT
+};
 
 struct track {
     pid_t pid;
@@ -131,6 +155,24 @@ static int g_ntracked = 0;
 static struct track g_baseline[MAX_BASELINE];
 static int g_nbaseline = 0;
 static char g_last_token[128] = "";
+static int g_stage = ST_NONE;
+static int g_progress = -1;
+static bool g_opening_cancelled = 0;
+static bool g_client_stop_started = 0;
+static pid_t g_client_stop_pid = -1;
+static long long g_client_stop_retry_at = 0;
+static char g_end_reason[32] = "";
+static char g_end_message[256] = "";
+static char g_ack_outcome[32] = "closed";
+static bool g_last_report_valid = 0;
+static int g_last_state = 0;
+static int g_last_stage = ST_NONE;
+static int g_last_progress = -1;
+static int g_last_attention = 0;
+static long long g_last_report_ms = 0;
+static bool g_report_pending = 0;
+static char g_att_buf[4096];
+static size_t g_att_buf_len = 0;
 
 struct guard {
     bool active;
@@ -161,6 +203,16 @@ static struct proc_info *g_procs_cur = NULL;
 static int g_nprocs_cur = 0;
 static int g_proc_index[PROC_HASH];
 static pid_t g_profile_init_pid = 0;
+
+static void write_state_file(void);
+static void report_state_change(void);
+static void spawn_client_stop(void);
+static void poll_client_stop(void);
+static void maybe_start_client_stop(void);
+static void opening_failed(const char *reason, const char *message);
+static void abort_client_stop(void);
+static int client_stop_run(int explicit_timeout_ms, bool forced);
+static void reset_game(void);
 
 static void on_signal(int sig) {
     (void)sig;
@@ -1441,6 +1493,31 @@ static const char *state_name(enum game_state state) {
     }
 }
 
+static const char *stage_name(int stage) {
+    switch (stage) {
+        case ST_STARTING_CLIENT: return "starting_client";
+        case ST_UPDATING_CLIENT: return "updating_client";
+        case ST_SIGNING_IN: return "signing_in";
+        case ST_SYNCING: return "syncing";
+        case ST_INSTALLING: return "installing";
+        case ST_PREPARING_GRAPHICS: return "preparing_graphics";
+        case ST_LAUNCHING: return "launching";
+        case ST_CLOSING_GAME: return "closing_game";
+        case ST_CLOSING_CLIENT: return "closing_client";
+        default: return "none";
+    }
+}
+
+static int stage_parse(const char *name) {
+    for (int i = ST_STARTING_CLIENT; i <= ST_CLOSING_CLIENT; i++) {
+        if (strcmp(name, stage_name(i)) == 0) return i;
+    }
+    return ST_NONE;
+}
+
+static bool source_has_client(void) {
+    return strcmp(g_attention_rule, "steam-log") == 0;
+}
 
 static void write_state_file(void) {
     if (!g_have_game) {
@@ -1453,6 +1530,14 @@ static void write_state_file(void) {
     fprintf(f, "source %s\nid %s\nstate %s\never %d\nrule %s\nlaunch_sid %lu\n",
             g_source, g_id, state_name(g_state), g_ever_running, g_rule,
             g_launch_sid);
+    if (g_stage != ST_NONE) {
+        fprintf(f, "stage %s\n", stage_name(g_stage));
+        if (g_progress >= 0) fprintf(f, "progress %d\n", g_progress);
+    }
+    if (g_end_reason[0]) fprintf(f, "end_reason %s\n", g_end_reason);
+    if (g_end_message[0]) fprintf(f, "end_message %s\n", g_end_message);
+    if (g_ack_outcome[0]) fprintf(f, "ack_outcome %s\n", g_ack_outcome);
+    if (g_opening_cancelled) fprintf(f, "cancelled_opening 1\n");
     fprintf(f, "attention_rule %s\nattention %d\n",
             g_attention_rule[0] ? g_attention_rule : "-", g_attention ? 1 : 0);
     fprintf(f, "seen_alive %d\nlaunch_seen %d\nclose_timeout %d\nclose_deadline %lld\n",
@@ -1537,19 +1622,71 @@ static void report_json(const char *body) {
     close(fd);
 }
 
+static void send_state_report(void) {
+    if (!g_have_game) return;
+    char body[768];
+    char extra[256] = "";
+    if (g_attention && g_state == GS_OPENING) {
+        strncat(extra, ",\"attention\":true", sizeof extra - strlen(extra) - 1);
+    }
+    if (g_stage != ST_NONE) {
+        char part[128];
+        snprintf(part, sizeof part, ",\"stage\":\"%s\"", stage_name(g_stage));
+        strncat(extra, part, sizeof extra - strlen(extra) - 1);
+        if (g_progress >= 0) {
+            snprintf(part, sizeof part, ",\"progress\":%d", g_progress);
+            strncat(extra, part, sizeof extra - strlen(extra) - 1);
+        }
+    }
+    snprintf(body, sizeof body,
+             "{\"state\":\"%s\",\"source\":\"%s\",\"id\":\"%s\"%s}",
+             state_name(g_state), g_source, g_id, extra);
+    long long now = now_ms();
+    g_last_report_valid = true;
+    g_last_state = g_state;
+    g_last_stage = g_stage;
+    g_last_progress = g_progress;
+    g_last_attention = (g_attention && g_state == GS_OPENING) ? 1 : 0;
+    g_last_report_ms = now;
+    g_report_pending = false;
+    report_json(body);
+}
+
+static bool report_differs_only_progress(void) {
+    return g_last_report_valid && g_last_state == (int)g_state &&
+           g_last_stage == g_stage &&
+           g_last_attention == ((g_attention && g_state == GS_OPENING) ? 1 : 0);
+}
+
 static void report_state_change(void) {
     if (!g_have_game) return;
-    char body[512];
-    if (g_attention && g_state == GS_OPENING) {
-        snprintf(body, sizeof body,
-                 "{\"state\":\"%s\",\"source\":\"%s\",\"id\":\"%s\",\"attention\":true}",
-                 state_name(g_state), g_source, g_id);
-    } else {
-        snprintf(body, sizeof body,
-                 "{\"state\":\"%s\",\"source\":\"%s\",\"id\":\"%s\"}",
-                 state_name(g_state), g_source, g_id);
+    if (!g_last_report_valid) {
+        send_state_report();
+        return;
     }
-    report_json(body);
+    int cur_att = (g_attention && g_state == GS_OPENING) ? 1 : 0;
+    if (g_last_state == (int)g_state && g_last_stage == g_stage &&
+        g_last_progress == g_progress && g_last_attention == cur_att) {
+        g_report_pending = false;
+        return;
+    }
+    if (report_differs_only_progress() && now_ms() - g_last_report_ms < 1000) {
+        g_report_pending = true;
+        return;
+    }
+    send_state_report();
+}
+
+static void flush_pending_report(void) {
+    if (!g_have_game || !g_report_pending) return;
+    if (now_ms() - g_last_report_ms < 1000) return;
+    int cur_att = (g_attention && g_state == GS_OPENING) ? 1 : 0;
+    if (g_last_report_valid && g_last_state == (int)g_state && g_last_stage == g_stage &&
+        g_last_progress == g_progress && g_last_attention == cur_att) {
+        g_report_pending = false;
+        return;
+    }
+    send_state_report();
 }
 
 static void report_ended(const char *reason, const char *message) {
@@ -1654,6 +1791,64 @@ struct att_state {
  * before this launch's watcher only update the baseline; only live lines may
  * raise attention or report a failure (L79). Returns true when this was the
  * current launch's failure line. */
+static void att_emit(const char *fmt, ...) {
+    char buf[128];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    size_t len = (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(1, buf + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        off += (size_t)w;
+    }
+}
+
+static bool is_shader_cache_step(const char *line) {
+    const char *p = strstr(line, "LaunchApp waiting for user response to ");
+    if (!p) return false;
+    p += strlen("LaunchApp waiting for user response to ");
+    const char *want = "ProcessingShaderCache";
+    size_t wlen = strlen(want);
+    if (strncmp(p, want, wlen) != 0) return false;
+    char after = p[wlen];
+    return after == '\0' || after == ' ' || after == '"' || after == '\t';
+}
+
+static int stage_for_task(const char *line) {
+    const char *p = strstr(line, "LaunchApp changed task to ");
+    if (!p) return ST_NONE;
+    p += strlen("LaunchApp changed task to ");
+    char task[64];
+    size_t n = 0;
+    while (*p && *p != ' ' && *p != '"' && *p != '\t' && n + 1 < sizeof task)
+        task[n++] = *p++;
+    task[n] = '\0';
+    if (strcmp(task, "SynchronizingCloud") == 0 ||
+        strcmp(task, "SynchronizingStats") == 0)
+        return ST_SYNCING;
+    if (strcmp(task, "DownloadingDepots") == 0 ||
+        strcmp(task, "ProcessingInstallScript") == 0)
+        return ST_INSTALLING;
+    if (strcmp(task, "ProcessingShaderCache") == 0)
+        return ST_PREPARING_GRAPHICS;
+    if (strcmp(task, "Failed") == 0) return ST_NONE;
+    if (task[0] != '\0') return ST_LAUNCHING;
+    return ST_NONE;
+}
+
+/* Apply one console_log line to the action tracking state. Action ids only
+ * mean something within one Steam run: a Console Log Start line begins a new
+ * numbering, in the baseline and while following live (X1). Lines written
+ * before this launch's watcher only update the baseline; only live lines may
+ * raise attention, change stages or report a failure (L79). Returns true when
+ * this was the current launch's failure line. */
 static bool process_action_line(const char *line, const char *appid,
                                 struct att_state *st, bool live, int delay_ms) {
     if (strstr(line, "Console Log Start")) {
@@ -1662,12 +1857,18 @@ static bool process_action_line(const char *line, const char *appid,
         st->pending = false;
         if (live && st->attention) {
             st->attention = false;
-            (void)!write(1, "0\n", 2);
+            att_emit("A0\n");
         }
+        if (live) att_emit("C\n");
+        return false;
+    }
+    if (strstr(line, "Client version:")) {
+        if (live) att_emit("C\n");
         return false;
     }
     if (line_executes_url(line, appid)) {
         st->action_ended = false;
+        if (live) att_emit("T:launching\n");
         return false;
     }
     int action = 0;
@@ -1680,7 +1881,7 @@ static bool process_action_line(const char *line, const char *appid,
         st->pending = false;
         if (live && st->attention) {
             st->attention = false;
-            (void)!write(1, "0\n", 2);
+            att_emit("A0\n");
         }
     }
     /* A LaunchApp failed line for the current action and this appid is
@@ -1688,11 +1889,14 @@ static bool process_action_line(const char *line, const char *appid,
     if (strstr(line, "LaunchApp failed with ") ||
         strstr(line, "changed task to Failed")) {
         st->action_ended = true;
-        if (live) (void)!write(1, "F\n", 2);
+        if (live) att_emit("F\n");
         return live;
     }
+    int task_stage = stage_for_task(line);
+    if (live && task_stage != ST_NONE)
+        att_emit("T:%s\n", stage_name(task_stage));
     if (strstr(line, "LaunchApp waiting for user response to ")) {
-        if (live) {
+        if (live && !is_shader_cache_step(line)) {
             st->pending = true;
             st->deadline = now_ms() + delay_ms;
         }
@@ -1701,7 +1905,7 @@ static bool process_action_line(const char *line, const char *appid,
         st->pending = false;
         if (live && st->attention) {
             st->attention = false;
-            (void)!write(1, "0\n", 2);
+            att_emit("A0\n");
         }
         if (strstr(line, "changed task to Completed")) st->action_ended = true;
     }
@@ -1765,6 +1969,255 @@ static void baseline_action_state(int fd, off_t size, const char *appid,
     }
 }
 
+/* Incremental, bounded readers for the source's stage logs (T11). Each file
+ * is opened non-blocking, never follows symlinks or FIFOs, starts after its
+ * size at the client's start so older runs never count, and follows rotation
+ * and truncation like console_log.txt. */
+struct att_log {
+    const char *path;
+    int fd;
+    bool exists_at_start;
+    dev_t dev;
+    ino_t ino;
+    off_t init_size;
+    off_t offset;
+    bool started;
+    bool skip_partial;
+    char line[4096];
+    size_t line_len;
+};
+
+struct att_log_ctx {
+    const char *appid;
+    bool shader_active;
+};
+
+static void att_log_snapshot(struct att_log *lg, const char *path) {
+    memset(lg, 0, sizeof *lg);
+    lg->path = path;
+    lg->fd = -1;
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+        lg->exists_at_start = true;
+        lg->dev = st.st_dev;
+        lg->ino = st.st_ino;
+        lg->init_size = st.st_size;
+    }
+}
+
+static bool parse_ui_number(const char **pp, long long *out) {
+    const char *p = *pp;
+    long long v = 0;
+    bool any = false;
+    while (*p) {
+        if (*p >= '0' && *p <= '9') {
+            any = true;
+            if (v < 100000000000LL) v = v * 10 + (*p - '0');
+            p++;
+        } else if (*p == ',') {
+            p++;
+        } else {
+            break;
+        }
+    }
+    if (!any) return false;
+    *pp = p;
+    *out = v;
+    return true;
+}
+
+static void handle_bootstrap_line(const char *line, void *ctx) {
+    (void)ctx;
+    const char *dl = strstr(line, "Downloading update (");
+    if (dl) {
+        const char *p = dl + strlen("Downloading update (");
+        long long have = 0, total = 0;
+        if (parse_ui_number(&p, &have)) {
+            while (*p == ' ') p++;
+            if (strncmp(p, "of", 2) == 0) {
+                p += 2;
+                while (*p == ' ') p++;
+                if (parse_ui_number(&p, &total) && total > 0) {
+                    long long pct = have * 100 / total;
+                    if (pct < 0) pct = 0;
+                    if (pct > 100) pct = 100;
+                    att_emit("P:updating_client:%lld\n", pct);
+                }
+            }
+        }
+        return;
+    }
+    if (strstr(line, "Startup - updater built") ||
+        strstr(line, "Found pending update") ||
+        strstr(line, "Installing update...") ||
+        strstr(line, "Extracting package...") ||
+        strstr(line, "Update complete, launching Steam..."))
+        att_emit("T:updating_client\n");
+}
+
+static void handle_login_line(const char *line, void *ctx) {
+    (void)ctx;
+    if (strstr(line, "SetLoginState: Success - OK")) att_emit("L\n");
+}
+
+static void handle_shader_line(const char *line, void *ctx) {
+    struct att_log_ctx *c = ctx;
+    const char *p = strstr(line, "Still replaying ");
+    if (p) {
+        p += strlen("Still replaying ");
+        size_t alen = strlen(c->appid);
+        if (strncmp(p, c->appid, alen) != 0) return;
+        char after = p[alen];
+        if (!(after == ' ' || after == '(')) return;
+        p += alen;
+        const char *lp = strchr(p, '(');
+        if (!lp) return;
+        lp++;
+        long long pct = 0;
+        if (!parse_ui_number(&lp, &pct)) return;
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        c->shader_active = true;
+        att_emit("P:preparing_graphics:%lld\n", pct);
+        return;
+    }
+    if (c->shader_active && strstr(line, "Done with replay")) {
+        c->shader_active = false;
+        att_emit("T:launching\n");
+    }
+}
+
+typedef void (*att_line_fn)(const char *, void *);
+
+/* Read new bytes from one stage log; returns true when bytes were read. */
+static bool att_log_read(struct att_log *lg, att_line_fn on_line, void *ctx) {
+    if (lg->fd < 0) {
+        struct stat pst;
+        if (lstat(lg->path, &pst) != 0 || !S_ISREG(pst.st_mode)) return false;
+        int fd = open(lg->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) return false;
+        struct stat fst;
+        if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+            close(fd);
+            return false;
+        }
+        lg->fd = fd;
+        lg->dev = fst.st_dev;
+        lg->ino = fst.st_ino;
+        lg->line_len = 0;
+        if (!lg->started) {
+            lg->started = true;
+            if (lg->exists_at_start && fst.st_dev == lg->dev &&
+                fst.st_ino == lg->ino && fst.st_size >= lg->init_size) {
+                lg->offset = lg->init_size;
+                if (lg->init_size > 0) {
+                    char c = 0;
+                    if (pread(fd, &c, 1, lg->init_size - 1) == 1 &&
+                        c != '\n' && c != '\r')
+                        lg->skip_partial = true;
+                }
+            } else {
+                lg->offset = 0;
+                lg->skip_partial = false;
+            }
+        } else {
+            lg->offset = 0;
+            lg->skip_partial = false;
+        }
+    } else {
+        struct stat pst;
+        if (lstat(lg->path, &pst) != 0 || !S_ISREG(pst.st_mode) ||
+            pst.st_dev != lg->dev || pst.st_ino != lg->ino) {
+            close(lg->fd);
+            lg->fd = -1;
+            return false;
+        }
+        struct stat fst;
+        if (fstat(lg->fd, &fst) != 0) {
+            close(lg->fd);
+            lg->fd = -1;
+            return false;
+        }
+        if (fst.st_size < lg->offset) {
+            lg->offset = 0;
+            lg->line_len = 0;
+            lg->skip_partial = false;
+        }
+    }
+    if (lseek(lg->fd, lg->offset, SEEK_SET) < 0) {
+        close(lg->fd);
+        lg->fd = -1;
+        return false;
+    }
+    char buf[4096];
+    ssize_t n = read(lg->fd, buf, sizeof buf);
+    if (n <= 0) return false;
+    lg->offset += n;
+    for (ssize_t i = 0; i < n; i++) {
+        char ch = buf[i];
+        if (lg->skip_partial) {
+            if (ch == '\n' || ch == '\r') lg->skip_partial = false;
+            continue;
+        }
+        if (ch == '\n' || ch == '\r') {
+            if (lg->line_len > 0) {
+                lg->line[lg->line_len] = '\0';
+                lg->line_len = 0;
+                on_line(lg->line, ctx);
+            }
+        } else if (lg->line_len + 1 < sizeof lg->line) {
+            lg->line[lg->line_len++] = ch;
+        }
+    }
+    return true;
+}
+
+struct console_reader {
+    struct att_log log;
+    struct att_state st;
+    bool first_open;
+    bool next_old;
+};
+
+static void console_open_initial(struct console_reader *cr, const char *appid,
+                                 int delay_ms) {
+    struct att_log *lg = &cr->log;
+    struct stat pst;
+    if (lstat(lg->path, &pst) != 0 || !S_ISREG(pst.st_mode)) return;
+    int fd = open(lg->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return;
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+        close(fd);
+        return;
+    }
+    lg->fd = fd;
+    lg->dev = fst.st_dev;
+    lg->ino = fst.st_ino;
+    lg->started = true;
+    lg->line_len = 0;
+    if (lg->exists_at_start && fst.st_dev == lg->dev && fst.st_ino == lg->ino &&
+        fst.st_size >= lg->init_size) {
+        size_t tail_len = 0;
+        baseline_action_state(fd, lg->init_size, appid, &cr->st,
+                              lg->line, &tail_len);
+        lg->line_len = tail_len;
+        lg->skip_partial = false;
+        cr->first_open = false;
+        lg->offset = lg->init_size;
+        cr->st.pending = false;
+        /* A partial old line carried into the live reader is processed as an
+         * old line (not live) when its newline arrives. */
+        cr->next_old = tail_len > 0;
+        (void)delay_ms;
+    } else {
+        lg->offset = 0;
+        lg->skip_partial = false;
+        cr->first_open = false;
+        cr->next_old = false;
+    }
+}
+
 static void att_child_loop(const char *appid, int delay_ms) {
     signal(SIGTERM, SIG_DFL);
     signal(SIGINT, SIG_DFL);
@@ -1775,105 +2228,100 @@ static void att_child_loop(const char *appid, int delay_ms) {
     close(nsfd);
     setgroups(0, NULL);
     if (setgid(1000) != 0 || setuid(1000) != 0) _exit(1);
-    const char *path = "/home/player/.local/share/Steam/logs/console_log.txt";
-    int fd = -1;
-    long long offset = 0;
-    bool first = true;
-    struct att_state st;
-    memset(&st, 0, sizeof st);
-    char line[4096];
-    size_t line_len = 0;
-    bool carry_old = false;
+    const char *base = "/home/player/.local/share/Steam/logs/";
+    char paths[4][256];
+    snprintf(paths[0], sizeof paths[0], "%sconsole_log.txt", base);
+    snprintf(paths[1], sizeof paths[1], "%sbootstrap_log.txt", base);
+    snprintf(paths[2], sizeof paths[2], "%ssteamui_login.txt", base);
+    snprintf(paths[3], sizeof paths[3], "%sshader_log.txt", base);
+    struct console_reader cr;
+    memset(&cr, 0, sizeof cr);
+    cr.first_open = true;
+    att_log_snapshot(&cr.log, paths[0]);
+    struct att_log boot, login, shader;
+    att_log_snapshot(&boot, paths[1]);
+    att_log_snapshot(&login, paths[2]);
+    att_log_snapshot(&shader, paths[3]);
+    struct att_log_ctx lctx = { .appid = appid, .shader_active = false };
+    att_emit("R\n");
     while (getppid() != 1) {
-        if (fd < 0) {
-            fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-            if (fd < 0) {
-                msleep(50);
-                continue;
-            }
-            struct stat st_fs;
-            if (fstat(fd, &st_fs) != 0 || !S_ISREG(st_fs.st_mode)) {
-                close(fd);
-                fd = -1;
-                msleep(50);
-                continue;
-            }
-            if (first) {
-                size_t tail_len = 0;
-                baseline_action_state(fd, st_fs.st_size, appid, &st,
-                                      line, &tail_len);
-                line_len = tail_len;
-                carry_old = tail_len > 0;
-                offset = st_fs.st_size;
-                first = false;
-            } else {
-                offset = 0;
-                line_len = 0;
-                carry_old = false;
-            }
-        }
-        struct stat st_fs;
-        if (fstat(fd, &st_fs) != 0) {
-            close(fd);
-            fd = -1;
-            continue;
-        }
-        /* Follow rotation: the log path must still be this same regular
-         * file. Never follow a symlink or block on a FIFO; start the new
-         * inode from its beginning. */
-        struct stat pst;
-        if (lstat(path, &pst) != 0 || !S_ISREG(pst.st_mode) ||
-            pst.st_dev != st_fs.st_dev || pst.st_ino != st_fs.st_ino) {
-            close(fd);
-            fd = -1;
-            msleep(20);
-            continue;
-        }
-        if (st_fs.st_size < offset) {
-            offset = 0;
-            line_len = 0;
-            carry_old = false;
-        }
-        if (lseek(fd, offset, SEEK_SET) < 0) {
-            close(fd);
-            fd = -1;
-            continue;
-        }
-        char buf[4096];
-        ssize_t n = read(fd, buf, sizeof buf);
-        if (n > 0) {
-            offset += n;
-            for (ssize_t i = 0; i < n; i++) {
-                char c = buf[i];
-                if (c == '\n' || c == '\r') {
-                    if (line_len > 0) {
-                        line[line_len] = '\0';
-                        line_len = 0;
-                        bool live = !carry_old;
-                        carry_old = false;
-                        if (process_action_line(line, appid, &st, live, delay_ms)) {
-                            close(fd);
-                            _exit(0);
-                        }
+        if (cr.first_open) console_open_initial(&cr, appid, delay_ms);
+        struct att_log *lg = &cr.log;
+        if (lg->fd < 0 && !cr.first_open) {
+            struct stat pst;
+            if (lstat(lg->path, &pst) == 0 && S_ISREG(pst.st_mode)) {
+                int fd = open(lg->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC |
+                              O_NOFOLLOW);
+                if (fd >= 0) {
+                    struct stat fst;
+                    if (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode)) {
+                        lg->fd = fd;
+                        lg->dev = fst.st_dev;
+                        lg->ino = fst.st_ino;
+                        lg->offset = 0;
+                        lg->line_len = 0;
+                        lg->skip_partial = false;
+                        cr.next_old = false;
+                    } else {
+                        close(fd);
                     }
-                } else if (line_len + 1 < sizeof line) {
-                    line[line_len++] = c;
                 }
             }
-        } else if (n == 0) {
-            msleep(50);
-        } else {
-            if (errno != EAGAIN && errno != EINTR) {
-                close(fd);
-                fd = -1;
-                msleep(50);
+        }
+        if (lg->fd >= 0) {
+            struct stat st_fs;
+            if (fstat(lg->fd, &st_fs) != 0) {
+                close(lg->fd);
+                lg->fd = -1;
+            } else {
+                struct stat pst;
+                if (lstat(lg->path, &pst) != 0 || !S_ISREG(pst.st_mode) ||
+                    pst.st_dev != st_fs.st_dev || pst.st_ino != st_fs.st_ino) {
+                    close(lg->fd);
+                    lg->fd = -1;
+                } else {
+                    if (st_fs.st_size < lg->offset) {
+                        lg->offset = 0;
+                        lg->line_len = 0;
+                        cr.next_old = false;
+                    }
+                    if (lseek(lg->fd, lg->offset, SEEK_SET) >= 0) {
+                        char buf[4096];
+                        ssize_t n = read(lg->fd, buf, sizeof buf);
+                        if (n > 0) {
+                            lg->offset += n;
+                            for (ssize_t i = 0; i < n; i++) {
+                                char c = buf[i];
+                                if (c == '\n' || c == '\r') {
+                                    if (lg->line_len > 0) {
+                                        lg->line[lg->line_len] = '\0';
+                                        lg->line_len = 0;
+                                        bool live = !cr.next_old;
+                                        cr.next_old = false;
+                                        if (process_action_line(lg->line, appid,
+                                                                &cr.st, live,
+                                                                delay_ms)) {
+                                            close(lg->fd);
+                                            _exit(0);
+                                        }
+                                    }
+                                } else if (lg->line_len + 1 < sizeof lg->line) {
+                                    lg->line[lg->line_len++] = c;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        if (st.pending && now_ms() >= st.deadline) {
-            st.pending = false;
-            if (!st.attention) {
-                st.attention = true;
-                (void)!write(1, "1\n", 2);
+        att_log_read(&boot, handle_bootstrap_line, NULL);
+        att_log_read(&login, handle_login_line, NULL);
+        att_log_read(&shader, handle_shader_line, &lctx);
+        if (cr.st.pending && now_ms() >= cr.st.deadline) {
+            cr.st.pending = false;
+            if (!cr.st.attention) {
+                cr.st.attention = true;
+                att_emit("A1\n");
             }
         }
         msleep(50);
@@ -1881,7 +2329,68 @@ static void att_child_loop(const char *appid, int delay_ms) {
     _exit(0);
 }
 
-static void end_game(const char *reason, const char *message);
+static void set_stage_now(int st, int progress) {
+    if (st == ST_NONE) progress = -1;
+    if (progress < 0 || progress > 100) progress = -1;
+    if (g_stage == st && g_progress == progress) return;
+    g_stage = st;
+    g_progress = progress;
+    write_state_file();
+    report_state_change();
+}
+
+static void att_handle_event(const char *line, bool *failed) {
+    if (strcmp(line, "A1") == 0 || strcmp(line, "A0") == 0) {
+        int next = line[1] == '1' ? 1 : 0;
+        if (next != g_attention) {
+            g_attention = next;
+            if (g_state != GS_OPENING) g_attention = 0;
+            write_state_file();
+            report_state_change();
+        }
+        return;
+    }
+    if (strcmp(line, "F") == 0) {
+        *failed = true;
+        return;
+    }
+    if (strcmp(line, "C") == 0) {
+        if (g_stage == ST_NONE || g_stage == ST_STARTING_CLIENT ||
+            g_stage == ST_UPDATING_CLIENT || g_stage == ST_SIGNING_IN)
+            set_stage_now(ST_SIGNING_IN, -1);
+        return;
+    }
+    if (strcmp(line, "L") == 0) {
+        if (g_stage == ST_NONE || g_stage == ST_STARTING_CLIENT ||
+            g_stage == ST_UPDATING_CLIENT || g_stage == ST_SIGNING_IN)
+            set_stage_now(ST_LAUNCHING, -1);
+        return;
+    }
+    if (strncmp(line, "T:", 2) == 0) {
+        int st = stage_parse(line + 2);
+        if (st != ST_NONE) set_stage_now(st, -1);
+        return;
+    }
+    if (strncmp(line, "P:", 2) == 0) {
+        const char *p = line + 2;
+        const char *colon = strchr(p, ':');
+        if (!colon) return;
+        char name[32];
+        size_t n = (size_t)(colon - p);
+        if (n >= sizeof name) return;
+        memcpy(name, p, n);
+        name[n] = '\0';
+        int st = stage_parse(name);
+        if (st == ST_NONE) return;
+        char *endp = NULL;
+        long v = strtol(colon + 1, &endp, 10);
+        if (endp == colon + 1) return;
+        if (v < 0) v = 0;
+        if (v > 100) v = 100;
+        set_stage_now(st, (int)v);
+        return;
+    }
+}
 
 static void att_start(void) {
     if (g_att_pid > 0 || g_att_fd >= 0) return;
@@ -1908,38 +2417,583 @@ static void att_start(void) {
     }
     g_att_pid = pid;
     g_att_fd = pfd[0];
+    g_att_buf_len = 0;
+    /* Wait briefly for the reader to snapshot the starting log sizes before
+     * the launch ack lets launch.sh start the client. */
+    long long deadline = now_ms() + 1500;
+    while (now_ms() < deadline) {
+        struct pollfd p = { .fd = g_att_fd, .events = POLLIN };
+        int pr = poll(&p, 1, 50);
+        if (pr > 0) {
+            ssize_t n = read(g_att_fd, g_att_buf + g_att_buf_len,
+                             sizeof g_att_buf - g_att_buf_len - 1);
+            if (n <= 0) break;
+            g_att_buf_len += (size_t)n;
+            g_att_buf[g_att_buf_len] = '\0';
+            char *ready = strstr(g_att_buf, "R\n");
+            if (ready) {
+                size_t consumed = (size_t)(ready - g_att_buf) + 2;
+                size_t rest = g_att_buf_len - consumed;
+                if (rest > 0) memmove(g_att_buf, g_att_buf + consumed, rest);
+                g_att_buf_len = rest;
+                g_att_buf[g_att_buf_len] = '\0';
+                break;
+            }
+        } else if (pr < 0 && errno != EINTR) {
+            break;
+        }
+    }
 }
 
 static void att_poll(void) {
     if (g_att_fd < 0) return;
-    char buf[64];
-    ssize_t n;
-    int next = g_attention;
-    bool got = false, failed = false;
-    while ((n = read(g_att_fd, buf, sizeof buf)) > 0) {
-        for (ssize_t i = 0; i < n; i++) {
-            if (buf[i] == 'F') {
-                failed = true;
-            } else if (buf[i] == '1') {
-                next = 1;
-                got = true;
-            } else if (buf[i] == '0') {
-                next = 0;
-                got = true;
-            }
-        }
+    for (;;) {
+        if (g_att_buf_len + 1 >= sizeof g_att_buf) g_att_buf_len = 0;
+        ssize_t n = read(g_att_fd, g_att_buf + g_att_buf_len,
+                         sizeof g_att_buf - g_att_buf_len - 1);
+        if (n <= 0) break;
+        g_att_buf_len += (size_t)n;
+        g_att_buf[g_att_buf_len] = '\0';
     }
+    bool failed = false;
+    char *start = g_att_buf;
+    for (;;) {
+        char *nl = strchr(start, '\n');
+        if (!nl) break;
+        *nl = '\0';
+        char *line = start;
+        size_t len = strlen(line);
+        if (len > 0 && line[len - 1] == '\r') line[len - 1] = '\0';
+        if (line[0] && line[0] != 'R') att_handle_event(line, &failed);
+        start = nl + 1;
+    }
+    size_t remain = (size_t)(g_att_buf + g_att_buf_len - start);
+    if (remain > 0 && start != g_att_buf) memmove(g_att_buf, start, remain);
+    g_att_buf_len = remain;
+    g_att_buf[g_att_buf_len] = '\0';
     if (failed) {
         if (g_have_game && g_state == GS_OPENING)
-            end_game("failed", "the game could not be opened");
+            opening_failed("failed", "the game could not be opened");
+    }
+}
+
+struct ctrack {
+    pid_t pid;
+    unsigned long long start;
+    int termed;
+};
+
+struct cstop_ctx {
+    struct ctrack tr[MAX_TRACKED];
+    int ntr;
+};
+
+static bool token_basename_is(const char *tok, size_t tlen, const char *want,
+                              bool prefix) {
+    const char *base = tok;
+    size_t blen = tlen;
+    for (size_t k = 0; k < tlen; k++) {
+        if (tok[k] == '/') {
+            base = tok + k + 1;
+            blen = tlen - k - 1;
+        }
+    }
+    size_t wlen = strlen(want);
+    if (prefix) return blen >= wlen && memcmp(base, want, wlen) == 0;
+    return blen == wlen && memcmp(base, want, wlen) == 0;
+}
+
+static bool proc_client_shape(const struct proc_info *p) {
+    if (!p->cmd || p->cmd_len == 0) return false;
+    size_t i = 0;
+    while (i < p->cmd_len) {
+        size_t start = i;
+        while (i < p->cmd_len && p->cmd[i] != '\0') i++;
+        size_t tlen = i - start;
+        const char *tok = p->cmd + start;
+        if (tlen == 11 && memcmp(tok, "-gamepadui", 11) == 0) return true;
+        if (token_basename_is(tok, tlen, "steam", false)) return true;
+        if (token_basename_is(tok, tlen, "steamwebhelper", true)) return true;
+        if (token_basename_is(tok, tlen, "steamerrorreporter", true)) return true;
+        if (token_basename_is(tok, tlen, "steam-runtime", true)) return true;
+        if (token_basename_is(tok, tlen, "gameoverlayui", false)) return true;
+        if (token_basename_is(tok, tlen, "fossilize_replay", false)) return true;
+        if (i < p->cmd_len) i++;
+    }
+    return false;
+}
+
+static bool ctrack_alive(const struct ctrack *t) {
+    char state = 0, comm[32] = {0};
+    pid_t ppid = 0;
+    unsigned long long start = 0;
+    if (!parse_stat(t->pid, &state, &ppid, &start, comm, sizeof comm, NULL))
+        return false;
+    return start == t->start;
+}
+
+static int ctx_find(struct cstop_ctx *ctx, pid_t pid, unsigned long long start) {
+    for (int i = 0; i < ctx->ntr; i++) {
+        if (ctx->tr[i].pid == pid && ctx->tr[i].start == start) return i;
+    }
+    return -1;
+}
+
+static int cscan_client(struct cstop_ctx *ctx) {
+    struct proc_info *procs = NULL;
+    int n = collect_processes(&procs);
+    struct cstop_ctx next;
+    memset(&next, 0, sizeof next);
+    for (int i = 0; i < ctx->ntr && next.ntr < MAX_TRACKED; i++) {
+        if (!ctrack_alive(&ctx->tr[i])) continue;
+        int idx = next.ntr++;
+        next.tr[idx] = ctx->tr[i];
+    }
+    for (int pass = 0; pass < 4; pass++) {
+        bool added = false;
+        for (int i = 0; i < n && next.ntr < MAX_TRACKED; i++) {
+            if (!procs[i].active_profile) continue;
+            if (ctx_find(&next, procs[i].pid, procs[i].start) >= 0) continue;
+            if (!proc_client_shape(&procs[i])) continue;
+            int idx = next.ntr++;
+            next.tr[idx].pid = procs[i].pid;
+            next.tr[idx].start = procs[i].start;
+            next.tr[idx].termed = 0;
+            added = true;
+        }
+        if (!added) break;
+    }
+    *ctx = next;
+    free_processes(procs, n);
+    return ctx->ntr;
+}
+
+static bool active_same(pid_t init_pid, unsigned long long init_start) {
+    pid_t ip = 0;
+    unsigned long long is = 0;
+    if (!read_active(&ip, &is)) return false;
+    return ip == init_pid && is == init_start;
+}
+
+static bool read_active_name(char *name, size_t name_sz) {
+    char buf[512];
+    if (!read_file(ACTIVE_FILE, buf, sizeof buf)) return false;
+    char n[64] = {0};
+    long init = 0;
+    unsigned long long istart = 0;
+    if (sscanf(buf, "%63s %ld %llu", n, &init, &istart) < 3) return false;
+    if (name && name_sz > 0) snprintf(name, name_sz, "%s", n);
+    return true;
+}
+
+static bool read_client_marker(pid_t init_pid, unsigned long long init_start,
+                               long long *deadline_out, bool *sent_out) {
+    char buf[256];
+    if (!read_file(CLIENT_MARKER_FILE, buf, sizeof buf)) return false;
+    long init = 0;
+    unsigned long long istart = 0;
+    long long deadline = 0;
+    char state[16] = {0};
+    if (sscanf(buf, "%ld %llu %lld %15s", &init, &istart, &deadline, state) < 4)
+        return false;
+    if (init != (long)init_pid || istart != init_start) return false;
+    if (deadline_out) *deadline_out = deadline;
+    if (sent_out) *sent_out = strcmp(state, "sent") == 0;
+    return true;
+}
+
+static bool write_client_marker(pid_t init_pid, unsigned long long init_start,
+                                long long deadline, bool sent) {
+    char text[160];
+    snprintf(text, sizeof text, "%d %llu %lld %s\n", (int)init_pid, init_start,
+             deadline, sent ? "sent" : "pending");
+    return write_atomic(CLIENT_MARKER_FILE, text);
+}
+
+static bool lines_track_game_live_file(const char *path) {
+    size_t max = 1024 * 1024;
+    char *buf = malloc(max);
+    if (!buf) return false;
+    bool live = false;
+    if (read_file(path, buf, max)) {
+        char *save = NULL;
+        char *line = strtok_r(buf, "\n", &save);
+        while (line) {
+            if (line[0] == 't' && line[1] == ' ') {
+                int pid = 0;
+                unsigned long long start = 0;
+                if (sscanf(line + 2, "%d %llu", &pid, &start) >= 2 &&
+                    pid > 1 && start > 0) {
+                    char st = 0, comm[32] = {0};
+                    pid_t ppid = 0;
+                    unsigned long long cur = 0;
+                    if (parse_stat(pid, &st, &ppid, &cur, comm, sizeof comm,
+                                   NULL) &&
+                        cur == start) {
+                        live = true;
+                        break;
+                    }
+                }
+            }
+            line = strtok_r(NULL, "\n", &save);
+        }
+    }
+    free(buf);
+    return live;
+}
+
+static bool game_tracked_processes_live(void) {
+    return lines_track_game_live_file(STATE_FILE) ||
+           lines_track_game_live_file(GUARD_FILE);
+}
+
+static int client_default_timeout_ms(void) {
+    char buf[32];
+    if (read_file(CLIENT_HOOK_FILE, buf, sizeof buf)) {
+        long v = strtol(buf, NULL, 10);
+        if (v > 0 && v <= 600000) return (int)v;
+    }
+    return CLIENT_CLOSE_TIMEOUT_SECS * 1000;
+}
+
+/* Run steam -shutdown inside the profile namespaces as uid 1000. Returns the
+ * root-side helper process group id, or -1. */
+static pid_t spawn_shutdown_request(const char *profile_name) {
+    char groups[512] = "--groups=2010";
+    if (read_file(CTL "/groups", groups, sizeof groups)) {
+        char *nl = strpbrk(groups, "\r\n");
+        if (nl) *nl = '\0';
+        if (strncmp(groups, "--groups=", 9) != 0) snprintf(groups, sizeof groups, "--groups=2010");
+    }
+    char profenv[128];
+    snprintf(profenv, sizeof profenv, "OC_PROFILE=%s",
+             profile_name && profile_name[0] ? profile_name : "player");
+    pid_t pid = fork();
+    if (pid != 0) return pid;
+    setsid();
+    int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (devnull >= 0) {
+        dup2(devnull, 0);
+        dup2(devnull, 1);
+        dup2(devnull, 2);
+        if (devnull > 2) close(devnull);
+    }
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGPIPE, SIG_DFL);
+    char tbuf[16];
+    snprintf(tbuf, sizeof tbuf, "%d", CLIENT_REQUEST_TIMEOUT_SECS);
+    char *argv[64];
+    int ac = 0;
+    argv[ac++] = "timeout";
+    argv[ac++] = tbuf;
+    argv[ac++] = "nsenter";
+    argv[ac++] = "--mount=/run/oc-ctl/profile.mnt";
+    argv[ac++] = "--pid=/run/oc-ctl/profile.pidns";
+    argv[ac++] = "--";
+    argv[ac++] = "setpriv";
+    argv[ac++] = "--reuid=1000";
+    argv[ac++] = "--regid=1000";
+    argv[ac++] = groups;
+    argv[ac++] = "--inh-caps=-all";
+    argv[ac++] = "--bounding-set=-all";
+    argv[ac++] = "--no-new-privs";
+    argv[ac++] = "--";
+    argv[ac++] = "env";
+    argv[ac++] = "-i";
+    argv[ac++] = "HOME=/home/player";
+    argv[ac++] = "USER=player";
+    argv[ac++] = "LOGNAME=player";
+    argv[ac++] = "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    argv[ac++] = "LANG=en_US.UTF-8";
+    argv[ac++] = "DISPLAY=:0";
+    argv[ac++] = "WAYLAND_DISPLAY=wayland-0";
+    argv[ac++] = "XDG_RUNTIME_DIR=/tmp/xdg-player";
+    argv[ac++] = "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/xdg-player/bus";
+    argv[ac++] = "PRESSURE_VESSEL_VARIABLE_DIR=/home/player/.local/share/open-console/pressure-vessel";
+    argv[ac++] = profenv;
+    argv[ac++] = "steam";
+    argv[ac++] = "-shutdown";
+    argv[ac++] = NULL;
+    execvp("timeout", argv);
+    _exit(127);
+}
+
+static void stop_marker_cleanup(void) {
+    unlink(CLIENT_MARKER_FILE);
+}
+
+static void shutdown_child_cleanup(pid_t *sd_pid) {
+    if (*sd_pid <= 0) return;
+    int st = 0;
+    pid_t r = waitpid(*sd_pid, &st, WNOHANG);
+    if (r == 0) {
+        kill(-*sd_pid, SIGTERM);
+        kill(*sd_pid, SIGTERM);
+        for (int i = 0; i < 20; i++) {
+            r = waitpid(*sd_pid, &st, WNOHANG);
+            if (r == *sd_pid || r < 0) break;
+            msleep(10);
+        }
+        if (r == 0) {
+            kill(-*sd_pid, SIGKILL);
+            kill(*sd_pid, SIGKILL);
+            waitpid(*sd_pid, &st, WNOHANG);
+        }
+    }
+    *sd_pid = -1;
+}
+
+static int client_stop_run(int explicit_timeout_ms, bool forced) {
+    int timeout_ms = explicit_timeout_ms > 0 ? explicit_timeout_ms
+                                             : client_default_timeout_ms();
+    long long start_ms = now_ms();
+    long long own_deadline = start_ms + timeout_ms;
+    pid_t init_pid = 0;
+    unsigned long long init_start = 0;
+    if (!read_active(&init_pid, &init_start)) {
+        fprintf(stderr, "[oc-client-stop] no active profile\n");
+        fflush(stderr);
+        return 0;
+    }
+    char profile_name[64] = {0};
+    read_active_name(profile_name, sizeof profile_name);
+    int lockfd = open(CLIENT_LOCK_FILE, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lockfd < 0) {
+        fprintf(stderr, "[oc-client-stop] cannot open client close lock\n");
+        fflush(stderr);
+        return 1;
+    }
+    bool got_lock = false;
+    while (now_ms() < own_deadline) {
+        if (!active_same(init_pid, init_start)) {
+            close(lockfd);
+            return 0;
+        }
+        if (flock(lockfd, LOCK_EX | LOCK_NB) == 0) {
+            got_lock = true;
+            break;
+        }
+        if (errno != EWOULDBLOCK && errno != EAGAIN) break;
+        msleep(50);
+    }
+    if (!got_lock) {
+        if (flock(lockfd, LOCK_EX | LOCK_NB) == 0) {
+            got_lock = true;
+        } else {
+            fprintf(stderr, "[oc-client-stop] timed out joining another client close\n");
+            fflush(stderr);
+            close(lockfd);
+            return 124;
+        }
+    }
+    struct cstop_ctx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    long long marker_deadline = 0;
+    bool marker_sent = false;
+    bool have_marker = read_client_marker(init_pid, init_start, &marker_deadline,
+                                          &marker_sent);
+    if (have_marker && marker_deadline > 0 && marker_deadline < own_deadline)
+        own_deadline = marker_deadline;
+    int rc = 0;
+    pid_t sd_pid = -1;
+    int nclient = cscan_client(&ctx);
+    if (nclient == 0) {
+        fprintf(stderr, "[oc-client-stop] no client processes running\n");
+        fflush(stderr);
+        stop_marker_cleanup();
+        flock(lockfd, LOCK_UN);
+        close(lockfd);
+        return 0;
+    }
+    if (!forced) {
+        while (game_tracked_processes_live()) {
+            if (!active_same(init_pid, init_start)) {
+                rc = 0;
+                goto done;
+            }
+            if (now_ms() >= own_deadline) {
+                fprintf(stderr, "[oc-client-stop] game processes still live; not starting shutdown\n");
+                fflush(stderr);
+                rc = 1;
+                goto done;
+            }
+            msleep(50);
+        }
+    }
+    if (!(have_marker && marker_sent)) {
+        long long bound = own_deadline - now_ms();
+        if (bound < 0) bound = 0;
+        write_client_marker(init_pid, init_start, own_deadline, false);
+        fprintf(stderr, "[oc-client-stop] requesting steam -shutdown (bound %lldms)\n",
+                bound);
+        fflush(stderr);
+        sd_pid = spawn_shutdown_request(profile_name);
+        if (sd_pid > 0) {
+            write_client_marker(init_pid, init_start, own_deadline, true);
+            marker_sent = true;
+            have_marker = true;
+        } else {
+            fprintf(stderr, "[oc-client-stop] could not start steam -shutdown\n");
+            fflush(stderr);
+        }
+    } else {
+        fprintf(stderr, "[oc-client-stop] joining client close already requested\n");
+        fflush(stderr);
+    }
+    bool escalated_term = false;
+    bool escalated_kill = false;
+    long long term_deadline = 0;
+    long long kill_deadline = 0;
+    for (;;) {
+        if (!active_same(init_pid, init_start)) {
+            rc = 0;
+            break;
+        }
+        int st = 0;
+        if (sd_pid > 0) {
+            pid_t r = waitpid(sd_pid, &st, WNOHANG);
+            if (r == sd_pid || r < 0) sd_pid = -1;
+        }
+        nclient = cscan_client(&ctx);
+        long long now = now_ms();
+        if (nclient == 0) {
+            if (escalated_kill) rc = 4;
+            else if (escalated_term) rc = 3;
+            else rc = 0;
+            break;
+        }
+        if (!escalated_term && now >= own_deadline) {
+            fprintf(stderr, "[oc-client-stop] client still running after %dms; sending SIGTERM\n",
+                    timeout_ms);
+            fflush(stderr);
+            for (int i = 0; i < ctx.ntr; i++) {
+                if (!ctrack_alive(&ctx.tr[i])) continue;
+                kill(ctx.tr[i].pid, SIGTERM);
+                ctx.tr[i].termed = 1;
+            }
+            escalated_term = true;
+            term_deadline = now + CLIENT_TERM_GRACE_MS;
+        } else if (escalated_term && !escalated_kill && now >= term_deadline) {
+            fprintf(stderr, "[oc-client-stop] client still running after SIGTERM; sending SIGKILL\n");
+            fflush(stderr);
+            for (int i = 0; i < ctx.ntr; i++) {
+                if (!ctrack_alive(&ctx.tr[i])) continue;
+                kill(ctx.tr[i].pid, SIGKILL);
+            }
+            escalated_kill = true;
+            kill_deadline = now + 5000;
+        } else if (escalated_term && !escalated_kill) {
+            for (int i = 0; i < ctx.ntr; i++) {
+                if (ctx.tr[i].termed || !ctrack_alive(&ctx.tr[i])) continue;
+                kill(ctx.tr[i].pid, SIGTERM);
+                ctx.tr[i].termed = 1;
+            }
+        } else if (escalated_kill && now >= kill_deadline) {
+            fprintf(stderr, "[oc-client-stop] client processes survived SIGKILL (%d)\n",
+                    ctx.ntr);
+            fflush(stderr);
+            rc = 1;
+            break;
+        }
+        msleep(100);
+    }
+done:
+    shutdown_child_cleanup(&sd_pid);
+    if (rc == 0 || rc == 3 || rc == 4) {
+        stop_marker_cleanup();
+        if (rc == 0)
+            fprintf(stderr, "[oc-client-stop] client closed gracefully\n");
+        else if (rc == 3)
+            fprintf(stderr, "[oc-client-stop] client closed after SIGTERM\n");
+        else
+            fprintf(stderr, "[oc-client-stop] client closed after SIGKILL\n");
+        fflush(stderr);
+    }
+    flock(lockfd, LOCK_UN);
+    close(lockfd);
+    return rc;
+}
+
+static void spawn_client_stop(void) {
+    if (g_client_stop_started) return;
+    g_client_stop_started = true;
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        int rc = client_stop_run(0, false);
+        _exit(rc);
+    }
+    if (pid < 0) {
+        g_client_stop_started = false;
         return;
     }
-    if (got && next != g_attention) {
-        g_attention = next;
-        if (g_state != GS_OPENING) g_attention = 0;
-        write_state_file();
-        report_state_change();
+    g_client_stop_pid = pid;
+}
+
+static void abort_client_stop(void) {
+    if (g_client_stop_pid > 0) {
+        kill(g_client_stop_pid, SIGTERM);
+        for (int i = 0; i < 20; i++) {
+            if (waitpid(g_client_stop_pid, NULL, WNOHANG) > 0 || errno == ECHILD)
+                break;
+            msleep(10);
+        }
+        kill(g_client_stop_pid, SIGKILL);
+        waitpid(g_client_stop_pid, NULL, WNOHANG);
+        g_client_stop_pid = -1;
     }
+    g_client_stop_started = false;
+    g_client_stop_retry_at = 0;
+}
+
+static void finish_game_end(void) {
+    const char *reason = g_end_reason[0] ? g_end_reason : "exited";
+    const char *msg = g_end_message[0] ? g_end_message : NULL;
+    const char *outcome = g_ack_outcome[0] ? g_ack_outcome : "closed";
+    report_ended(reason, msg);
+    for (int i = 0; i < g_nacks; i++) write_ack(g_acks[i], "ok", outcome);
+    reset_game();
+}
+
+static void poll_client_stop(void) {
+    if (g_client_stop_pid <= 0) {
+        if (g_client_stop_started && g_client_stop_retry_at > 0 &&
+            now_ms() >= g_client_stop_retry_at && g_have_game &&
+            g_state == GS_CLOSING && g_stage == ST_CLOSING_CLIENT && !g_guard.active) {
+            g_client_stop_started = false;
+            g_client_stop_retry_at = 0;
+            spawn_client_stop();
+        }
+        return;
+    }
+    int st = 0;
+    pid_t r = waitpid(g_client_stop_pid, &st, WNOHANG);
+    if (r <= 0) return;
+    g_client_stop_pid = -1;
+    g_client_stop_started = false;
+    int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    if (!g_have_game) return;
+    if (rc == 0 || rc == 3 || rc == 4) {
+        if (g_state == GS_CLOSING && g_stage == ST_CLOSING_CLIENT)
+            finish_game_end();
+    } else {
+        fprintf(stderr, "[oc-game-watch] client close helper exited %d; retrying\n", rc);
+        fflush(stderr);
+        g_client_stop_retry_at = now_ms() + 1000;
+    }
+}
+
+static void maybe_start_client_stop(void) {
+    if (!g_have_game || g_state != GS_CLOSING || g_stage != ST_CLOSING_CLIENT)
+        return;
+    if (g_client_stop_started) return;
+    if (g_guard.active && g_guard.ntracked > 0) return;
+    if (g_client_stop_retry_at > 0 && now_ms() < g_client_stop_retry_at) return;
+    spawn_client_stop();
 }
 
 static void reset_guard(void) {
@@ -1951,6 +3005,7 @@ static void reset_guard(void) {
 }
 
 static void reset_game(void) {
+    abort_client_stop();
     att_stop();
     g_attention = 0;
     g_attention_rule[0] = '\0';
@@ -1961,6 +3016,19 @@ static void reset_game(void) {
     memset(&g_spec, 0, sizeof g_spec);
     g_spec.tree = true;
     g_state = 0;
+    g_stage = ST_NONE;
+    g_progress = -1;
+    g_opening_cancelled = 0;
+    g_end_reason[0] = '\0';
+    g_end_message[0] = '\0';
+    g_ack_outcome[0] = '\0';
+    g_last_report_valid = 0;
+    g_last_state = 0;
+    g_last_stage = ST_NONE;
+    g_last_progress = -1;
+    g_last_attention = 0;
+    g_report_pending = 0;
+    g_att_buf_len = 0;
     g_ever_running = 0;
     g_source_seen = 0;
     g_launch_seen = 0;
@@ -1972,6 +3040,7 @@ static void reset_game(void) {
     g_ntracked = 0;
     g_nbaseline = 0;
     unlink(STATE_FILE);
+    stop_marker_cleanup();
 }
 
 static void clear_all_state(void) {
@@ -1979,14 +3048,48 @@ static void clear_all_state(void) {
     reset_game();
 }
 
+static void set_pending_end(const char *reason, const char *message,
+                            const char *ack_outcome) {
+    snprintf(g_end_reason, sizeof g_end_reason, "%s", reason ? reason : "exited");
+    if (message) snprintf(g_end_message, sizeof g_end_message, "%s", message);
+    else g_end_message[0] = '\0';
+    snprintf(g_ack_outcome, sizeof g_ack_outcome, "%s",
+             ack_outcome && ack_outcome[0] ? ack_outcome : "closed");
+}
+
+static void start_client_closing_phase(void) {
+    g_state = GS_CLOSING;
+    if (!g_end_reason[0]) strcpy(g_end_reason, "exited");
+    if (!g_ack_outcome[0]) strcpy(g_ack_outcome, "closed");
+    g_stage = ST_CLOSING_CLIENT;
+    g_progress = -1;
+    g_attention = 0;
+    att_stop();
+    write_state_file();
+    report_state_change();
+    maybe_start_client_stop();
+}
+
+static void enter_closing_client(const char *reason, const char *message,
+                                 const char *ack_outcome) {
+    set_pending_end(reason, message, ack_outcome);
+    start_client_closing_phase();
+}
+
+static void opening_failed(const char *reason, const char *message) {
+    if (!g_have_game || g_state != GS_OPENING) return;
+    if (source_has_client()) {
+        enter_closing_client(reason, message, "closed");
+    } else {
+        set_pending_end(reason, message, "closed");
+        finish_game_end();
+    }
+}
+
 static void end_game(const char *reason, const char *message) {
     if (!g_have_game) return;
-    if (strcmp(reason, "closed") == 0) {
-        for (int i = 0; i < g_nacks; i++)
-            write_ack(g_acks[i], "ok", "closed");
-    }
-    report_ended(reason, message);
-    reset_game();
+    if (!g_end_reason[0]) set_pending_end(reason, message, "closed");
+    finish_game_end();
 }
 
 static void snapshot_baseline(void) {
@@ -2015,6 +3118,9 @@ static void load_state_file(void) {
     }
     char source[64] = {0}, id[128] = {0}, rule[256] = {0};
     char attention_rule[64] = {0};
+    char stage_text[32] = {0}, end_reason[32] = {0}, end_message[256] = {0};
+    char ack_outcome[32] = {0};
+    int progress = -1, cancelled_opening = 0;
     int attention = 0, state_num = 0, have = 0;
     int ever = 0, seen_alive = 0, launch_seen = 0, close_timeout = 10;
     long long close_deadline = 0;
@@ -2050,6 +3156,10 @@ static void load_state_file(void) {
             }
             continue;
         }
+        if (strncmp(line, "end_message ", 12) == 0) {
+            snprintf(end_message, sizeof end_message, "%s", line + 12);
+            continue;
+        }
         char key[32] = {0}, value[512] = {0};
         if (sscanf(line, "%31s %511s", key, value) != 2) continue;
         if (strcmp(key, "source") == 0 && valid_source_token(value)) {
@@ -2075,6 +3185,20 @@ static void load_state_file(void) {
             close_deadline = strtoll(value, NULL, 10);
         } else if (strcmp(key, "launch_sid") == 0) {
             launch_sid = strtoul(value, NULL, 10);
+        } else if (strcmp(key, "stage") == 0) {
+            if (stage_parse(value) != ST_NONE) snprintf(stage_text, sizeof stage_text, "%s", value);
+        } else if (strcmp(key, "progress") == 0) {
+            int p = atoi(value);
+            if (p >= 0 && p <= 100) progress = p;
+        } else if (strcmp(key, "end_reason") == 0) {
+            if (strcmp(value, "exited") == 0 || strcmp(value, "failed") == 0)
+                snprintf(end_reason, sizeof end_reason, "%s", value);
+        } else if (strcmp(key, "ack_outcome") == 0) {
+            if (strcmp(value, "closed") == 0 || strcmp(value, "cancel_requested") == 0 ||
+                strcmp(value, "cancelled") == 0)
+                snprintf(ack_outcome, sizeof ack_outcome, "%s", value);
+        } else if (strcmp(key, "cancelled_opening") == 0) {
+            cancelled_opening = atoi(value) ? 1 : 0;
         } else if (strcmp(key, "attention") == 0) {
             attention = atoi(value) ? 1 : 0;
         } else if (strcmp(key, "attention_rule") == 0) {
@@ -2098,6 +3222,13 @@ static void load_state_file(void) {
     else strcpy(g_rule, "tree");
     parse_rule(g_rule, &g_spec);
     g_state = (enum game_state)state_num;
+    g_stage = stage_text[0] ? stage_parse(stage_text) : ST_NONE;
+    g_progress = (g_stage != ST_NONE && progress >= 0 && progress <= 100)
+                     ? progress : -1;
+    if (end_reason[0]) strcpy(g_end_reason, end_reason);
+    if (end_message[0]) strcpy(g_end_message, end_message);
+    if (ack_outcome[0]) strcpy(g_ack_outcome, ack_outcome);
+    g_opening_cancelled = cancelled_opening ? true : false;
     if (attention_rule[0]) strcpy(g_attention_rule, attention_rule);
     g_attention = (attention && g_state == GS_OPENING) ? 1 : 0;
     g_ever_running = ever;
@@ -2106,6 +3237,12 @@ static void load_state_file(void) {
     g_launch_sid = launch_sid;
     g_close_timeout = close_timeout;
     g_close_deadline = close_deadline;
+    g_last_report_valid = 1;
+    g_last_state = g_state;
+    g_last_stage = g_stage;
+    g_last_progress = g_progress;
+    g_last_attention = g_attention;
+    g_last_report_ms = now_ms();
     sort_tracks(g_baseline, g_nbaseline);
     sort_tracks(g_tracked, g_ntracked);
 }
@@ -2255,6 +3392,8 @@ static void begin_game(const char *source, const char *id, const char *rule,
     }
     g_attention = 0;
     g_state = GS_OPENING;
+    g_stage = source_has_client() ? ST_STARTING_CLIENT : ST_LAUNCHING;
+    g_progress = -1;
     g_ever_running = 0;
     g_source_seen = 0;
     g_launch_seen = 0;
@@ -2324,21 +3463,41 @@ static void handle_request(const char *line) {
             return;
         }
         if (g_state == GS_OPENING) {
-            /* The opening ends at once for the player. If the source may
-             * still start the game late, keep a guard that closes it. */
+            /* Cancelling an opening arms the late-start guard and closes the
+             * source client the same way; the close answer waits until the
+             * client is gone (T11). */
             char outcome[32];
             if (strcmp(cancel, "cancelled") == 0) strcpy(outcome, "cancelled");
             else strcpy(outcome, "cancel_requested");
-            write_ack(token, "ok", outcome);
             bool guard_needed = strcmp(outcome, "cancel_requested") == 0;
             if (guard_needed) arm_guard_from_game(timeout);
             else reset_guard();
-            report_ended("exited", NULL);
-            reset_game();
+            g_attention = 0;
+            set_pending_end("exited", NULL, outcome);
+            g_nacks = 0;
+            if (g_nacks < MAX_ACKS) strcpy(g_acks[g_nacks++], token);
+            if (source_has_client()) {
+                g_opening_cancelled = true;
+                g_close_timeout = timeout;
+                g_close_deadline = now_ms() + (long long)timeout * 1000;
+                start_client_closing_phase();
+            } else {
+                g_state = GS_CLOSING;
+                g_stage = ST_CLOSING_GAME;
+                g_progress = -1;
+                write_state_file();
+                report_state_change();
+                finish_game_end();
+            }
             return;
         }
         if (g_state == GS_RUNNING) {
             g_state = GS_CLOSING;
+            g_stage = ST_CLOSING_GAME;
+            g_progress = -1;
+            g_attention = 0;
+            att_stop();
+            set_pending_end("exited", NULL, "closed");
             g_close_timeout = timeout;
             g_close_deadline = now_ms() + (long long)g_close_timeout * 1000;
             g_nacks = 0;
@@ -2352,9 +3511,12 @@ static void handle_request(const char *line) {
             for (int i = 0; i < g_nacks; i++)
                 if (strcmp(g_acks[i], token) == 0) have = true;
             if (!have && g_nacks < MAX_ACKS) strcpy(g_acks[g_nacks++], token);
+            if (!g_end_reason[0]) strcpy(g_end_reason, "exited");
+            if (!g_ack_outcome[0]) strcpy(g_ack_outcome, "closed");
             if (g_close_deadline == 0)
                 g_close_deadline = now_ms() + (long long)g_close_timeout * 1000;
             write_state_file();
+            maybe_start_client_stop();
             return;
         }
         write_ack(token, "ok", "closed");
@@ -2426,45 +3588,57 @@ static void scan_once(void) {
 
     if (g_have_game) {
         bool dirty = false;
-        bool allow_new = (g_state == GS_OPENING);
-        struct track next[MAX_TRACKED];
+        bool compute_game = !(g_opening_cancelled ||
+                              (g_state == GS_CLOSING &&
+                               g_stage == ST_CLOSING_CLIENT));
         bool excluded_drop = false;
-        unsigned long old_launch_sid = g_launch_sid;
-        int next_n = compute_pids(procs, n, &g_spec, g_baseline, g_nbaseline,
-                                  g_tracked, g_ntracked, allow_new, next,
-                                  MAX_TRACKED, &excluded_drop, g_id, &g_launch_sid,
-                                  g_ever_running, false);
-        if (old_launch_sid != g_launch_sid) dirty = true;
-        if (!tracks_equal(next, next_n, g_tracked, g_ntracked)) {
-            memcpy(g_tracked, next, (size_t)next_n * sizeof *next);
-            g_ntracked = next_n;
-            dirty = true;
-        }
         bool source_alive = false, helper_present = false;
-        scan_liveness(procs, n, &g_spec, g_baseline, g_nbaseline,
-                      &source_alive, &helper_present);
-        if (g_spec.tree && !g_launch_seen && launch_done_matches()) {
-            g_launch_seen = true;
+        if (compute_game) {
+            bool allow_new = (g_state == GS_OPENING);
+            struct track next[MAX_TRACKED];
+            unsigned long old_launch_sid = g_launch_sid;
+            int next_n = compute_pids(procs, n, &g_spec, g_baseline, g_nbaseline,
+                                      g_tracked, g_ntracked, allow_new, next,
+                                      MAX_TRACKED, &excluded_drop, g_id,
+                                      &g_launch_sid, g_ever_running, false);
+            if (old_launch_sid != g_launch_sid) dirty = true;
+            if (!tracks_equal(next, next_n, g_tracked, g_ntracked)) {
+                memcpy(g_tracked, next, (size_t)next_n * sizeof *next);
+                g_ntracked = next_n;
+                dirty = true;
+            }
+            scan_liveness(procs, n, &g_spec, g_baseline, g_nbaseline,
+                          &source_alive, &helper_present);
+            if (g_spec.tree && !g_launch_seen && launch_done_matches()) {
+                g_launch_seen = true;
+                dirty = true;
+            }
+            if (!g_spec.tree && g_spec.has_alive && source_alive &&
+                !g_source_seen) {
+                g_source_seen = true;
+                dirty = true;
+            }
+        } else if (g_ntracked != 0) {
+            g_ntracked = 0;
             dirty = true;
         }
-        if (!g_spec.tree && g_spec.has_alive && source_alive && !g_source_seen) {
-            g_source_seen = true;
-            dirty = true;
-        }
+
         if (g_state == GS_OPENING) {
             if (g_ntracked > 0) {
                 g_state = GS_RUNNING;
+                g_stage = ST_NONE;
+                g_progress = -1;
                 g_ever_running = 1;
                 g_launch_gone_since = 0;
                 att_stop();
                 g_attention = 0;
-                dirty = true;
                 write_state_file();
                 dirty = false;
                 report_state_change();
             } else if (g_spec.proton) {
-                bool session_alive = proton_launch_alive(procs, n, g_baseline, g_nbaseline,
-                                                         g_id, g_launch_sid);
+                bool session_alive = proton_launch_alive(procs, n, g_baseline,
+                                                         g_nbaseline, g_id,
+                                                         g_launch_sid);
                 if (helper_present) {
                     if (!g_launch_seen) {
                         g_launch_seen = true;
@@ -2475,17 +3649,18 @@ static void scan_once(void) {
                     if (g_launch_gone_since == 0) {
                         g_launch_gone_since = now;
                     } else if (now - g_launch_gone_since >= 100) {
-                        free_processes(procs, n);
-                        end_game("failed", "the game could not be opened");
-                        return;
+                        opening_failed("failed", "the game could not be opened");
+                        if (!g_have_game) goto after_game;
+                        dirty = false;
                     }
                 } else {
                     g_launch_gone_since = 0;
                 }
-            } else if (!g_spec.tree && g_spec.has_alive && g_source_seen && !source_alive) {
-                free_processes(procs, n);
-                end_game("failed", "the source ended before the game started");
-                return;
+            } else if (!g_spec.tree && g_spec.has_alive && g_source_seen &&
+                       !source_alive) {
+                opening_failed("failed", "the source ended before the game started");
+                if (!g_have_game) goto after_game;
+                dirty = false;
             } else if (g_spec.tree) {
                 if (helper_present) {
                     if (!g_launch_seen) {
@@ -2497,9 +3672,9 @@ static void scan_once(void) {
                     if (g_launch_gone_since == 0) {
                         g_launch_gone_since = now;
                     } else if (now - g_launch_gone_since >= 100) {
-                        free_processes(procs, n);
-                        end_game("exited", NULL);
-                        return;
+                        opening_failed("failed", "the game could not be opened");
+                        if (!g_have_game) goto after_game;
+                        dirty = false;
                     }
                 }
             }
@@ -2510,40 +3685,51 @@ static void scan_once(void) {
                      * and start time): drop it without counting the game as
                      * ended; back to opening for a real launch (Z4). */
                     g_state = GS_OPENING;
+                    g_stage = ST_LAUNCHING;
+                    g_progress = -1;
                     g_ever_running = 0;
                     g_launch_gone_since = 0;
-                    dirty = true;
                     write_state_file();
                     dirty = false;
                     report_state_change();
+                } else if (source_has_client()) {
+                    enter_closing_client("exited", NULL, "closed");
+                    dirty = false;
                 } else {
-                    free_processes(procs, n);
                     end_game("exited", NULL);
-                    return;
+                    goto after_game;
                 }
             }
         } else if (g_state == GS_CLOSING) {
-            if (g_ntracked == 0) {
-                free_processes(procs, n);
-                end_game("closed", NULL);
-                return;
-            }
-            if (g_close_deadline == 0)
-                g_close_deadline = now + (long long)g_close_timeout * 1000;
-            if (now < g_close_deadline) {
-                for (int i = 0; i < g_ntracked; i++) {
-                    if (g_tracked[i].termed) continue;
-                    signal_tracks(&g_tracked[i], 1, SIGTERM, now);
-                    g_tracked[i].termed = 1;
-                    dirty = true;
+            if (g_stage == ST_CLOSING_CLIENT) {
+                /* Waiting for the shared client close helper. */
+            } else if (g_ntracked == 0) {
+                if (source_has_client()) {
+                    start_client_closing_phase();
+                    dirty = false;
+                } else {
+                    finish_game_end();
+                    goto after_game;
                 }
             } else {
-                signal_tracks(g_tracked, g_ntracked, SIGKILL, now);
+                if (g_close_deadline == 0)
+                    g_close_deadline = now + (long long)g_close_timeout * 1000;
+                if (now < g_close_deadline) {
+                    for (int i = 0; i < g_ntracked; i++) {
+                        if (g_tracked[i].termed) continue;
+                        signal_tracks(&g_tracked[i], 1, SIGTERM, now);
+                        g_tracked[i].termed = 1;
+                        dirty = true;
+                    }
+                } else {
+                    signal_tracks(g_tracked, g_ntracked, SIGKILL, now);
+                }
             }
         }
-        if (dirty) write_state_file();
+        if (g_have_game && dirty) write_state_file();
     }
 
+after_game:
     if (g_guard.active) {
         long long ttl = 300000;
         char ttl_buf[32];
@@ -2554,16 +3740,15 @@ static void scan_once(void) {
         if (g_guard.created_ms == 0) g_guard.created_ms = now;
         if (now - g_guard.created_ms >= ttl) {
             reset_guard();
-            free_processes(procs, n);
-            return;
+            goto after_guard;
         }
         bool dirty = false;
         struct track next[MAX_TRACKED];
         unsigned long old_guard_sid = g_guard.launch_sid;
         int next_n = compute_pids(procs, n, &g_guard.spec, g_guard.baseline,
-                                  g_guard.nbaseline, g_guard.tracked, g_guard.ntracked,
-                                  true, next, MAX_TRACKED, NULL, g_guard.id,
-                                  &g_guard.launch_sid, 1, true);
+                                  g_guard.nbaseline, g_guard.tracked,
+                                  g_guard.ntracked, true, next, MAX_TRACKED,
+                                  NULL, g_guard.id, &g_guard.launch_sid, 1, true);
         if (old_guard_sid != g_guard.launch_sid) dirty = true;
         if (!tracks_equal(next, next_n, g_guard.tracked, g_guard.ntracked)) {
             memcpy(g_guard.tracked, next, (size_t)next_n * sizeof *next);
@@ -2580,9 +3765,11 @@ static void scan_once(void) {
             dirty = true;
         }
         if (g_guard.ntracked == 0) {
-            if (g_guard.close_deadline != 0 ||
-                (!g_guard.spec.tree && g_guard.spec.has_alive &&
-                 g_guard.source_seen && !source_alive)) {
+            /* Keep the guard after the cancelled opening's client is gone:
+             * a late game process can still appear from an already started
+             * Steam action. It ends with the TTL, another game, or after a
+             * tracked late process was closed. */
+            if (g_guard.close_deadline != 0) {
                 reset_guard();
                 dirty = false;
             }
@@ -2602,23 +3789,45 @@ static void scan_once(void) {
         }
         if (g_guard.active && dirty) write_guard_file();
     }
+after_guard:
     free_processes(procs, n);
+    maybe_start_client_stop();
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--client-stop") == 0) {
+        int timeout_ms = 0;
+        bool forced = false;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--forced") == 0) {
+                forced = true;
+            } else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
+                long secs = strtol(argv[++i], NULL, 10);
+                if (secs > 0 && secs <= 3600) timeout_ms = (int)(secs * 1000);
+            }
+        }
+        return client_stop_run(timeout_ms, forced);
+    }
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
     load_state_file();
     load_guard_file();
     if (g_have_game && g_state == GS_OPENING) att_start();
+    if (g_have_game && g_state == GS_CLOSING && g_stage == ST_CLOSING_CLIENT)
+        maybe_start_client_stop();
     while (!stop_requested) {
         process_requests();
         att_poll();
+        poll_client_stop();
         scan_once();
+        maybe_start_client_stop();
+        flush_pending_report();
         int delay = 250;
         if (g_have_game) {
             if (g_state == GS_OPENING) delay = 20;
+            else if (g_state == GS_CLOSING &&
+                     g_stage == ST_CLOSING_CLIENT) delay = 100;
             else delay = 250;
         } else if (g_guard.active) {
             delay = 100;
