@@ -305,9 +305,12 @@ text. Effects are API calls, games/details fetches and window intents.
   taken while windows behind keep focus. `Start` keeps the restart behaviour
   during a running game: existing game windows keep focus and the launcher
   stays hidden, while a source client window is never adopted as the game.
-  `ResumeGame` chooses the front-before-menu game window if still open, else the
-  newest game window, else a sole client fallback (L89-L90), and always asks to
-  activate/unminimize it even if the policy believes it is already active;
+  `ResumeGame` chooses the newest non-client game window that mapped after the
+  menu opened, otherwise the game window that was front before the menu
+  (captured before the screen change clears eligible windows), otherwise the
+  newest remaining non-client window, else a sole client fallback (L89-L90),
+  and always asks to activate/unminimize it even if the policy believes it is
+  already active;
   `ShowSource` shows the preferred window (hiding the launcher and keeping a
   previous chord dismissal for when it closes); `MenuOpened`, `GameEnded`,
   `LauncherFront` and launcher-owned screens clear chosen windows and show the

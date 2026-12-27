@@ -134,6 +134,7 @@ pub struct WindowPolicy {
     source_target: Option<u64>,
     eligible: HashSet<u64>,
     menu_front: Option<u64>,
+    menu_new: Vec<u64>,
     menu_focus_budget: u8,
     force_focus: bool,
     visible: bool,
@@ -170,6 +171,7 @@ impl WindowPolicy {
             source_target: None,
             eligible: HashSet::new(),
             menu_front: None,
+            menu_new: Vec::new(),
             menu_focus_budget: MENU_FOCUS_BUDGET,
             force_focus: false,
             visible: false,
@@ -267,6 +269,23 @@ impl WindowPolicy {
 
     fn newest_eligible(&self) -> Option<u64> {
         self.newest_open_matching(|id| self.eligible.contains(&id))
+    }
+
+    /// The game window that owned the front on `Playing` before the menu
+    /// opened, captured before the screen change clears eligible windows.
+    fn front_game_before_menu(&self) -> Option<u64> {
+        self.front_window_id()
+            .filter(|id| self.is_game_window(*id))
+            .or_else(|| self.newest_game_window())
+    }
+
+    /// Newest non-client game window that mapped while the menu was open.
+    fn newest_menu_new_game(&self) -> Option<u64> {
+        self.menu_new
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.is_game_window(*id))
     }
 
     /// Newest eligible game window by appearance order (focus rule).
@@ -404,6 +423,12 @@ impl WindowPolicy {
             self.game_source = source.map(str::to_string);
         }
         if screen != self.screen {
+            let entering_menu = screen == FrontScreen::Menu;
+            let front_before_menu = if entering_menu {
+                self.front_game_before_menu()
+            } else {
+                None
+            };
             // Set the screen first so the foreign rule of the new screen is
             // the one that decides adoption and promotion below.
             self.screen = screen;
@@ -450,8 +475,8 @@ impl WindowPolicy {
                     self.eligible.clear();
                     self.source_request = false;
                     self.source_target = None;
-                    self.attention_dismissed = false;
                     self.opening_new.clear();
+                    self.menu_new.clear();
                     self.menu_focus_budget = MENU_FOCUS_BUDGET;
                 }
                 FrontScreen::Launcher
@@ -463,6 +488,12 @@ impl WindowPolicy {
                     self.source_request = false;
                     self.source_target = None;
                     self.opening_new.clear();
+                    if entering_menu {
+                        self.menu_front = front_before_menu;
+                        self.menu_new.clear();
+                    } else {
+                        self.menu_new.clear();
+                    }
                     self.menu_focus_budget = MENU_FOCUS_BUDGET;
                 }
             }
@@ -494,13 +525,12 @@ impl WindowPolicy {
                 }
             }
             WindowIntent::MenuOpened => {
-                // Remember the game window that owned the front before the
-                // menu so resume returns to it while it is still open.
-                let front = self
-                    .front_window_id()
-                    .filter(|id| self.is_game_window(*id))
-                    .or_else(|| self.newest_game_window());
-                self.menu_front = front;
+                // `update_with_source` captures the pre-menu front before the
+                // screen change; a direct intent captures it here.
+                if self.screen != FrontScreen::Menu {
+                    self.menu_front = self.front_game_before_menu();
+                    self.menu_new.clear();
+                }
                 self.hold_hidden = false;
                 self.adopt_preexisting = false;
                 self.screen = FrontScreen::Menu;
@@ -517,6 +547,7 @@ impl WindowPolicy {
                 self.source_request = false;
                 self.source_target = None;
                 self.menu_front = None;
+                self.menu_new.clear();
                 self.menu_focus_budget = MENU_FOCUS_BUDGET;
                 self.force_focus = false;
                 self.attention = false;
@@ -529,15 +560,18 @@ impl WindowPolicy {
                 self.source_request = false;
                 self.source_target = None;
                 self.attention_dismissed = false;
-                // Prefer the game window that was in front before the menu,
-                // then the newest non-client window. A source client window
-                // is only the fallback when it is the only candidate (L89-L90).
+                // A non-client window of the game that mapped after the menu
+                // opened wins (newest such); otherwise the window that was
+                // front before the menu, else the newest non-client window. A
+                // source client window is only the fallback when it is the
+                // only candidate (L89-L90).
                 let target = self
-                    .menu_front
-                    .filter(|id| self.is_game_window(*id))
+                    .newest_menu_new_game()
+                    .or_else(|| self.menu_front.filter(|id| self.is_game_window(*id)))
                     .or_else(|| self.newest_game_window())
                     .or_else(|| self.newest_non_launcher());
                 self.menu_front = None;
+                self.menu_new.clear();
                 self.menu_focus_budget = MENU_FOCUS_BUDGET;
                 if let Some(id) = target {
                     self.eligible.insert(id);
@@ -566,6 +600,7 @@ impl WindowPolicy {
                 self.eligible.clear();
                 self.source_request = false;
                 self.source_target = None;
+                self.menu_new.clear();
                 self.menu_focus_budget = MENU_FOCUS_BUDGET;
                 self.force_focus = false;
                 self.attention_dismissed = self.attention;
@@ -630,6 +665,7 @@ impl WindowPolicy {
                 self.appeared.retain(|x| *x != id);
                 self.eligible.remove(&id);
                 self.opening_new.remove(&id);
+                self.menu_new.retain(|x| *x != id);
                 if self.menu_front == Some(id) {
                     self.menu_front = None;
                 }
@@ -682,8 +718,12 @@ impl WindowPolicy {
                         self.opening_new.insert(id);
                     }
                     let is_client = client_window_source(&app_id).is_some();
+                    let is_foreign = self.window_is_foreign(&app_id);
+                    if self.screen == FrontScreen::Menu && !is_client && !is_foreign {
+                        self.menu_new.push(id);
+                    }
                     if !is_client
-                        && !self.window_is_foreign(&app_id)
+                        && !is_foreign
                         && (self.adopt_preexisting
                             || (self.started
                                 && self.session_known

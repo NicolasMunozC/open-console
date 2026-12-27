@@ -466,7 +466,7 @@ async fn f6_first_snapshot_running_never_brings_an_old_window_forward() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_window_opened_under_the_menu_never_takes_the_front_and_front_before_menu_wins_resume() {
+async fn a_window_opened_under_the_menu_never_takes_the_front_and_wins_resume() {
     let temp = TempDir::new();
     let server = base_server(&temp).await;
     let launcher = start_launcher(&server).await;
@@ -489,6 +489,8 @@ async fn a_window_opened_under_the_menu_never_takes_the_front_and_front_before_m
     );
     top(&launcher, 3, "late", false);
     top(&launcher, 1, LAUNCHER_APP_ID, true);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = drain(&mut commands);
     assert!(launcher.action(Action::ResumeGame));
     wait_for(&launcher, 1000, |s| s.screen == Screen::Playing).await;
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -498,20 +500,47 @@ async fn a_window_opened_under_the_menu_never_takes_the_front_and_front_before_m
         "resume did not hide the launcher: {resumed:?}"
     );
     assert!(
-        resumed.contains(&WindowCommand::Activate(2)),
-        "resume did not focus the window that was front before the menu: {resumed:?}"
+        resumed.contains(&WindowCommand::Activate(3)),
+        "resume did not focus the window mapped after the menu opened: {resumed:?}"
     );
     assert!(
-        !resumed.contains(&WindowCommand::Activate(3)),
-        "resume focused the window opened under the menu: {resumed:?}"
+        !resumed.contains(&WindowCommand::Activate(2)),
+        "resume focused the older window instead of the one mapped under the menu: {resumed:?}"
     );
-    // Once the earlier game window is gone, resume picks the newest remaining
-    // non-client window.
+    launcher.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_uses_the_front_before_menu_known_before_the_screen_change() {
+    let temp = TempDir::new();
+    let server = base_server(&temp).await;
+    let launcher = start_launcher(&server).await;
+    let mut commands = launcher.window_commands();
+    to_games(&launcher).await;
+    own(&launcher);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = drain(&mut commands);
+    assert!(launcher.action(Action::Launch {
+        key: key("steam", "1")
+    }));
+    wait_for(&launcher, 1500, |s| s.screen == Screen::OpeningGame).await;
+    server.wait_launch_requested().await;
+    server.set_game_state("steam", "1", Some("Game One"), "running");
+    wait_for(&launcher, 1500, |s| s.screen == Screen::Playing).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = drain(&mut commands);
+    // Two game windows appeared after running: the newer by appearance (3)
+    // owns the front. Activating the older one later changes activation order,
+    // not the front window.
+    top(&launcher, 2, "steam_app_1", false);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    top(&launcher, 3, "steam_app_1_main", false);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    top(&launcher, 2, "steam_app_1", true);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = drain(&mut commands);
     assert!(launcher.action(Action::OpenMenu));
     wait_for(&launcher, 1000, |s| s.screen == Screen::Menu).await;
-    let _ = drain(&mut commands);
-    close(&launcher, 2);
-    tokio::time::sleep(Duration::from_millis(60)).await;
     let _ = drain(&mut commands);
     assert!(launcher.action(Action::ResumeGame));
     wait_for(&launcher, 1000, |s| s.screen == Screen::Playing).await;
@@ -519,7 +548,11 @@ async fn a_window_opened_under_the_menu_never_takes_the_front_and_front_before_m
     let resumed = drain(&mut commands);
     assert!(
         resumed.contains(&WindowCommand::Activate(3)),
-        "resume did not focus the newest remaining non-client window: {resumed:?}"
+        "resume did not use the front window known before the screen changed: {resumed:?}"
+    );
+    assert!(
+        !resumed.contains(&WindowCommand::Activate(2)),
+        "resume used the later activation order instead of the pre-menu front: {resumed:?}"
     );
     launcher.shutdown().await;
 }

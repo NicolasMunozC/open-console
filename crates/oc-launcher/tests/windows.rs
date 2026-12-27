@@ -1365,3 +1365,92 @@ fn attention_and_show_source_prefer_the_game_window_and_use_the_client_when_alon
     assert!(cmds.contains(&WindowCommand::HideLauncher), "{cmds:?}");
     assert_eq!(only.front_window_id(), Some(26));
 }
+
+#[test]
+fn l120_replay_resume_returns_to_the_minimized_game() {
+    let mut p = WindowPolicy::new();
+    p.intent(WindowIntent::Start);
+    let ev = |p: &mut WindowPolicy, id, app: &str, activated, minimized| {
+        p.handle(WindowEvent::Toplevel {
+            id,
+            app_id: app.into(),
+            activated,
+            minimized,
+        })
+    };
+    ev(&mut p, 25, LAUNCHER_APP_ID, true, false);
+    p.update_with_source(FrontScreen::Opening, false, Some("steam"), &[]);
+    ev(&mut p, 20, "steam", true, false);
+    p.update_with_source(FrontScreen::Playing, false, Some("steam"), &[]);
+    ev(&mut p, 21, "steam_app_332310", true, false);
+    p.update_with_source(
+        FrontScreen::Menu,
+        false,
+        Some("steam"),
+        &[WindowIntent::MenuOpened],
+    );
+    for _ in 0..5 {
+        ev(&mut p, 20, "steam", true, false);
+        ev(&mut p, 21, "steam_app_332310", false, true);
+    }
+    ev(&mut p, 20, "steam", true, false);
+    let c = p.update_with_source(
+        FrontScreen::Playing,
+        false,
+        Some("steam"),
+        &[WindowIntent::ResumeGame],
+    );
+    assert!(c.contains(&WindowCommand::Activate(21)), "{c:?}");
+    assert!(!c.contains(&WindowCommand::Activate(20)), "{c:?}");
+}
+
+#[test]
+fn window_mapped_after_menu_wins_resume_then_closed_falls_back() {
+    let source = Some("steam");
+    let mut policy = base_with_launcher();
+    let _ = policy.update_with_source(FrontScreen::Opening, false, source, &[]);
+    let _ = top(&mut policy, 26, "steam", true);
+    let _ = policy.update_with_source(FrontScreen::Playing, false, source, &[]);
+    let _ = top(&mut policy, 27, "steam_app_332310", true);
+    let _ = policy.update_with_source(
+        FrontScreen::Menu,
+        false,
+        source,
+        &[WindowIntent::MenuOpened],
+    );
+    // The game's main window maps while the menu is open: it does not take
+    // the front under the menu, but it wins on resume (newest such).
+    let _ = top(&mut policy, 29, "steam_app_332310_main", true);
+    let c = policy.update_with_source(
+        FrontScreen::Playing,
+        false,
+        source,
+        &[WindowIntent::ResumeGame],
+    );
+    assert!(c.contains(&WindowCommand::Activate(29)), "{c:?}");
+    assert!(!c.contains(&WindowCommand::Activate(27)), "{c:?}");
+
+    // If the window mapped under the menu closed before resume, the window
+    // that was front before the menu wins.
+    let mut closed_new = base_with_launcher();
+    let _ = closed_new.update_with_source(FrontScreen::Opening, false, source, &[]);
+    let _ = top(&mut closed_new, 26, "steam", true);
+    let _ = closed_new.update_with_source(FrontScreen::Playing, false, source, &[]);
+    let _ = top(&mut closed_new, 27, "steam_app_332310", true);
+    let _ = closed_new.update_with_source(
+        FrontScreen::Menu,
+        false,
+        source,
+        &[WindowIntent::MenuOpened],
+    );
+    let _ = top(&mut closed_new, 29, "steam_app_332310_main", true);
+    let _ = closed(&mut closed_new, 29);
+    let c = closed_new.update_with_source(
+        FrontScreen::Playing,
+        false,
+        source,
+        &[WindowIntent::ResumeGame],
+    );
+    assert!(c.contains(&WindowCommand::Activate(27)), "{c:?}");
+    assert!(!c.contains(&WindowCommand::Activate(26)), "{c:?}");
+}
