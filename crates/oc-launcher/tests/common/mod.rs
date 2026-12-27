@@ -71,6 +71,8 @@ pub struct SessionGame {
     pub id: String,
     pub name: Option<String>,
     pub state: String,
+    pub stage: Option<String>,
+    pub progress: Option<u8>,
     pub attention: bool,
 }
 
@@ -208,6 +210,18 @@ impl FakeServer {
     }
 
     pub fn set_game_state(&self, source: &str, id: &str, name: Option<&str>, state: &str) {
+        self.set_game_state_stage(source, id, name, state, None, None);
+    }
+
+    pub fn set_game_state_stage(
+        &self,
+        source: &str,
+        id: &str,
+        name: Option<&str>,
+        state: &str,
+        stage: Option<&str>,
+        progress: Option<u8>,
+    ) {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.session_game = Some(SessionGame {
@@ -215,6 +229,8 @@ impl FakeServer {
                 id: id.into(),
                 name: name.map(str::to_string),
                 state: state.into(),
+                stage: stage.map(str::to_string),
+                progress,
                 attention: false,
             });
         }
@@ -246,6 +262,8 @@ impl FakeServer {
                 id: id.into(),
                 name: name.map(str::to_string),
                 state: state.into(),
+                stage: None,
+                progress: None,
                 attention,
             });
         }
@@ -485,6 +503,12 @@ fn render_snapshot(inner: &Inner) -> String {
         let mut gv = json!({"source": g.source, "id": g.id, "state": g.state});
         if let Some(n) = &g.name {
             gv["name"] = json!(n);
+        }
+        if let Some(stage) = &g.stage {
+            gv["stage"] = json!(stage);
+        }
+        if let Some(progress) = g.progress {
+            gv["progress"] = json!(progress);
         }
         if g.attention {
             gv["attention"] = json!(true);
@@ -890,6 +914,8 @@ async fn route(
                     id: id.into(),
                     name,
                     state: initial,
+                    stage: None,
+                    progress: None,
                     attention: false,
                 });
                 let _ = snapshot_frame_lock(&mut inner);

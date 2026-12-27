@@ -31,6 +31,17 @@
   };
 
   const OPENING_GUARD_MS = 2500;
+  const GAME_STAGES = new Set([
+    'starting_client',
+    'updating_client',
+    'signing_in',
+    'syncing',
+    'installing',
+    'preparing_graphics',
+    'launching',
+    'closing_game',
+    'closing_client',
+  ]);
   const HERO_SCREENS = ['games', 'opening_game', 'playing', 'menu', 'closing_game'];
   const VEIL_SCREENS = ['opening_game', 'playing', 'menu', 'closing_game'];
 
@@ -159,6 +170,52 @@
       ? format(strings.closingGame.title, { name: state.game.name })
       : strings.closingGame.titleGeneric,
   );
+  const stageName = $derived.by(() => {
+    const value = state.game?.stage;
+    return typeof value === 'string' && GAME_STAGES.has(value) ? value : null;
+  });
+  const stageClient = $derived.by(() => {
+    const value = state.game?.client;
+    return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+  });
+  const stageInfo = $derived.by(() => {
+    if (!stageName) return null;
+    const s = strings.stages;
+    switch (stageName) {
+      case 'starting_client':
+        return {
+          text: stageClient ? format(s.startingClient, { client: stageClient }) : s.startingClientNeutral,
+        };
+      case 'updating_client':
+        return {
+          text: stageClient ? format(s.updatingClient, { client: stageClient }) : s.updatingClientNeutral,
+        };
+      case 'signing_in':
+        return { text: s.signingIn };
+      case 'syncing':
+        return { text: s.syncing };
+      case 'installing':
+        return { text: s.installing };
+      case 'preparing_graphics':
+        return { text: s.preparingGraphics, hint: s.preparingGraphicsHint };
+      case 'launching':
+        return { text: s.launching };
+      case 'closing_game':
+        return { text: s.closingGame };
+      case 'closing_client':
+        return {
+          text: stageClient ? format(s.closingClient, { client: stageClient }) : s.closingClientNeutral,
+          hint: s.closingClientHint,
+        };
+      default:
+        return null;
+    }
+  });
+  const stageProgress = $derived.by(() => {
+    if (!stageName) return null;
+    const value = state.game?.progress;
+    return Number.isInteger(value) && value >= 0 && value <= 100 ? value : null;
+  });
 
   const menuItems = $derived([
     {
@@ -534,7 +591,7 @@
 
   $effect(() => {
     const screen = state.screen;
-    if (screen !== 'opening_profile' && screen !== 'opening_game') {
+    if (screen !== 'opening_profile') {
       elapsed = 0;
       return;
     }
@@ -665,8 +722,28 @@
         {#if openingAttention}
           <p class="attention" data-opening-attention>{strings.openingGame.attention}</p>
         {/if}
-        <div class="bar" aria-hidden="true"><i></i></div>
-        <div class="elapsed">{format(strings.openingGame.elapsed, { seconds: elapsed })}</div>
+        <div class="stage" role="status" aria-live="polite" data-opening-stage>
+          {stageInfo ? stageInfo.text : strings.stages.noStage}
+        </div>
+        {#if stageInfo?.hint}
+          <p class="stage-hint" data-stage-hint>{stageInfo.hint}</p>
+        {/if}
+        {#if stageProgress !== null}
+          <div
+            class="bar"
+            role="progressbar"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow={stageProgress}
+          >
+            <i style={`width: ${stageProgress}%`}></i>
+          </div>
+          <div class="elapsed" data-opening-progress>
+            {format(strings.stages.progress, { value: stageProgress })}
+          </div>
+        {:else}
+          <div class="bar" aria-hidden="true"><i></i></div>
+        {/if}
         <div class="btn-row">
           <button
             type="button"
@@ -745,8 +822,29 @@
       <section class="screen center" aria-label={strings.aria.closingGame} data-screen="closing_game">
         <div class="kicker">{strings.closingGame.kicker}</div>
         <h1>{closingGameTitle}</h1>
+        {#if stageInfo}
+          <div class="stage" role="status" aria-live="polite" data-closing-stage>{stageInfo.text}</div>
+          {#if stageInfo.hint}
+            <p class="stage-hint" data-stage-hint>{stageInfo.hint}</p>
+          {/if}
+        {/if}
         <p>{strings.closingGame.body}</p>
-        <div class="bar" aria-hidden="true"><i></i></div>
+        {#if stageProgress !== null}
+          <div
+            class="bar"
+            role="progressbar"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow={stageProgress}
+          >
+            <i style={`width: ${stageProgress}%`}></i>
+          </div>
+          <div class="elapsed" data-closing-progress>
+            {format(strings.stages.progress, { value: stageProgress })}
+          </div>
+        {:else}
+          <div class="bar" aria-hidden="true"><i></i></div>
+        {/if}
       </section>
     {:else if state.screen === 'closing_profile'}
       <section
@@ -921,6 +1019,20 @@
     font-size: var(--fs-elapsed);
     color: var(--muted);
     font-variant-numeric: tabular-nums;
+  }
+  .stage {
+    font-size: var(--fs-elapsed);
+    color: var(--text);
+    font-weight: 700;
+    letter-spacing: var(--ls-tight-3);
+    max-width: var(--center-p-max-w);
+    overflow-wrap: anywhere;
+  }
+  .center .stage-hint {
+    font-size: var(--fs-detail);
+    line-height: var(--center-p-lh);
+    color: var(--quiet);
+    max-width: var(--center-p-max-w);
   }
   .attention {
     color: var(--accent) !important;

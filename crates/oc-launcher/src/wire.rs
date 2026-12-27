@@ -5,6 +5,7 @@
 //! `ocd` lives here, so a late naming change (for example T6b2's ended event)
 //! touches this module only.
 
+use crate::state::GameStage;
 use serde_json::Value;
 use std::fmt;
 
@@ -258,6 +259,8 @@ pub struct WireGameState {
     pub id: String,
     pub name: Option<String>,
     pub state: WireGamePhase,
+    pub stage: Option<GameStage>,
+    pub progress: Option<u8>,
     pub attention: bool,
 }
 
@@ -355,11 +358,27 @@ fn parse_game_state(value: &Value) -> Result<WireGameState, WireError> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(WireError::Malformed),
     };
+    // T11 additive fields: unknown/wrong stage and invalid/missing progress
+    // simply become absent; they never make the whole snapshot malformed.
+    let stage = obj
+        .get("stage")
+        .and_then(Value::as_str)
+        .and_then(GameStage::parse);
+    let progress = if stage.is_some() {
+        obj.get("progress")
+            .and_then(Value::as_u64)
+            .and_then(|value| u8::try_from(value).ok())
+            .filter(|value| *value <= 100)
+    } else {
+        None
+    };
     Ok(WireGameState {
         source,
         id,
         name,
         state,
+        stage,
+        progress,
         attention,
     })
 }

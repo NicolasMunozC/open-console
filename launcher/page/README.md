@@ -11,16 +11,22 @@ accept/back; `opening_game` offers «Volver a los juegos» (`cancel_opening()`)
 and «Ver qué está pasando» (`show_source()`), focuses «Ver qué está pasando»
 by default and ignores A/B during the first 2.5 s after the screen appears (a
 held or repeated launching press never cancels), and shows that the game needs
-an answer when `game.attention` is true. `game_failed` maps to «No se pudo
-abrir el juego» / «No se pudo abrir el juego. Inténtalo de nuevo en un
-momento.». `playing` with `game.waiting: true` is the
-waiting view for a game that already runs while its window has not appeared:
-it offers «Ver qué está pasando» (`show_source()`) when `game.source_window`
-says a source/game window exists (default focus there) and a visible «Abrir
-menú» (`open_menu()`), and A/B never close or cancel the running game; the pad
-chord opens the menu through the logic. The opening and waiting texts do not
-promise a time and never mention Steam; the missing-pad notice only asks to
-connect a controller (the product has no keyboard handling).
+an answer when `game.attention` is true. Its status line shows the source's
+`game.stage` text instead of elapsed seconds (with `game.progress` it shows the
+percentage and a bar), or a neutral truthful text when no stage has arrived;
+stages follow the last snapshot even if they repeat or go backwards. Closing
+shows «Cerrando el juego» then «Cerrando el cliente» text from the stage. Client
+names are data (`game.client`) from the source label table, so no page copy
+names Steam; a source without a client label uses neutral text. `game_failed`
+maps to «No se pudo abrir el juego» / «No se pudo abrir el juego. Inténtalo de
+nuevo en un momento.». `playing` with `game.waiting: true` is the waiting view
+for a game that already runs while its window has not appeared: it offers «Ver
+qué está pasando» (`show_source()`) when `game.source_window` says a
+source/game window exists (default focus there) and a visible «Abrir menú»
+(`open_menu()`), and A/B never close or cancel the running game; the pad chord
+opens the menu through the logic. The opening and waiting texts do not promise
+a time; the missing-pad notice only asks to connect a controller (the product
+has no keyboard handling).
  It receives whole state snapshots and input events, draws them, and
 sends small actions back through one module (`src/bridge.js`). All logic — the
 slot socket, pad reading, windows and screen ownership — lives in the Rust
@@ -34,7 +40,7 @@ Requirements: Node `^22.12` (or `>=24`), `npm`, and Firefox for the layout check
 ```bash
 npm ci          # install the committed lockfile
 npm run dev     # Vite dev server with the fake bridge (development only)
-npm test        # Vitest: 63 tests (logic helpers, fake bridge, bridge, build, DOM flows)
+npm test        # Vitest: 76 tests (logic helpers, fake bridge, bridge, build, DOM flows)
 npm run build   # production build in dist/, relative paths, no fake bridge
 npm run check   # svelte-check (0 errors, 0 warnings)
 npm run layout  # Firefox layout check + screenshots at 1920x1080
@@ -74,7 +80,8 @@ Sent whole at start and on every change:
   games: [{ key, source, name, installed,
             description?, genres?, developer?,
             images: { cover?, wide?, logo? } }],
-  game?: { key, name, state: "opening" | "running" | "closing", attention?: true,
+  game?: { key, name, state: "opening" | "running" | "closing",
+            stage?, progress?, client?, attention?: true,
             waiting?: true, source_window?: true },
   error?: { code, retry },
   pad: { connected }
@@ -92,6 +99,13 @@ Sent whole at start and on every change:
   console name are rendered strictly as text, never as HTML.
 - `where` is shown as `En uso en <where>` (or `In use on <where>`). Profiles
   with `in_use` or `unavailable` cannot be picked; the page explains why.
+- `game.stage` is one of `starting_client`, `updating_client`, `signing_in`,
+  `syncing`, `installing`, `preparing_graphics`, `launching`, `closing_game`,
+  `closing_client`; unknown values are treated as absent. `game.progress` is an
+  integer 0-100, meaningful only with `stage`; invalid progress is ignored.
+  `game.client` is the source's client display label as data (for example
+  `"Steam"`); when absent the stage copy uses neutral text. Old `ocd` without
+  these fields shows the neutral opening text and the previous closing screen.
 - `game.attention: true` shows the page text that the game needs an answer in
   the opening screen (never mentions any source; no time promise).
 - `game.waiting: true` is additive (interface version stays 1): on `playing`,
@@ -147,9 +161,11 @@ menu to the game without closing it.
 
 ### Page-owned state
 
-Focus, dialogs, elapsed counters, the clock/greeting and animation belong to
-the page. The opening screen's 2.5 s A/B guard is page-owned and starts again
-whenever `opening_game` appears or its game key changes. Focus is remembered by
+Focus, dialogs, the profile-opening elapsed counter, the clock/greeting and
+animation belong to the page; the game opening/closing stage and progress are
+data from the logic, not a timer. The opening screen's 2.5 s A/B guard is
+page-owned and starts again whenever `opening_game` appears or its game key
+changes. Focus is remembered by
 profile `id` and game `key` and reconciled when lists reorder or change,
 falling back to the previous index clamped to the list.
 Only the focused row window is rendered: the game row keeps at most 17 items in
@@ -215,8 +231,10 @@ scripts; inline `style` attributes are used only for CSS variables referencing
 - Free, in-use (with `where`) and unavailable profiles, with neutral fictional
   names; avatars are a generated data-URI image for one profile and initials
   for the rest.
-- Slow opening: profile 1.8 s (no cancel while it opens), game 4 s, closing
-  game 1.2 s, closing profile 0.9 s, initial loading 350 ms.
+- Slow opening: profile 1.8 s (no cancel while it opens), game 4 s through the
+  T11 stages (`starting_client` to `launching` with progress), closing game
+  1.2 s through `closing_game` then `closing_client`, closing profile 0.9 s,
+  initial loading 350 ms; cancelling an opening also passes through closing.
 - Picking the profile `Dani` fails with each mapped error code in turn (so every
   error code can be reviewed); retry repeats and cycles, dismiss returns.
 - Keyboard mapping on the dev page: arrows → left/right/up/down, Enter/Space →
@@ -225,8 +243,11 @@ scripts; inline `style` attributes are used only for CSS variables referencing
 - Debug query parameters (dev only) select a screen/state immediately for review:
   `?screen=<screen>`, `?locale=en|es`, `?code=<error code>`, `?retry=0`,
   `?empty=profiles|games`, `?hundred=1`, `?long=1`, `?broken=1`,
-  `?pad=off`, `?connection=reconnecting`, `?waiting=1`, `?source=1`. Normal development (`npm run dev`
-  without a query) starts at loading and runs the full flow.
+  `?pad=off`, `?connection=reconnecting`, `?waiting=1`, `?source=1`,
+  `?stage=<stage>&progress=<0-100>` (any T11 stage on `opening_game` or
+  `closing_game`) and `?client=0` (simulate a source without a client label).
+  Normal development (`npm run dev` without a query) starts at loading and
+  runs the full flow.
 
 ## How to replace the page
 
@@ -272,9 +293,12 @@ launcher/page/
 
 - No «Jugar» button (L74): the focused game launches with A/Enter and the hint
   reads «Jugar».
-- Progress bars are static (no infinite sliding animation): the task forbids
-  constant animation; the bar still marks a waiting state and elapsed time is
-  shown as text. Transitions respect `prefers-reduced-motion`.
+- Progress bars never animate indefinitely: the task forbids constant
+  animation. With `game.progress` the bar fills to the reported percentage and
+  the percentage is shown; without progress the bar keeps its static 04-calma
+  fill. Only profile opening still shows elapsed time as text; game opening
+  shows the stage text instead. Transitions respect
+  `prefers-reduced-motion`.
 - The error screen does not show a raw daemon detail line: only mapped readable
   text and recovery buttons (never raw codes/messages).
 - `playing` with the game window in front has no menu button: raising the menu
@@ -309,5 +333,5 @@ script is optional `fsevents` (macOS only, not installed on Linux); no
 dependency downloads binaries at install time on Linux.
 
 Production build (`npm run build`): `dist/index.html` 0.66 kB,
-`dist/assets/*.css` 24.88 kB (5.68 kB gzip), `dist/assets/*.js` 102.40 kB
-(34.13 kB gzip). The layout check is 23 scenarios × 6 viewports = 138 checks.
+`dist/assets/*.css` 25.37 kB (5.77 kB gzip), `dist/assets/*.js` 110.92 kB
+(36.09 kB gzip). The layout check is 23 scenarios × 6 viewports = 138 checks.

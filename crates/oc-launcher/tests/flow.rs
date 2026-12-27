@@ -48,6 +48,8 @@ fn wgame(source: &str, id: &str) -> WireGameState {
         id: id.into(),
         name: Some(format!("Game {id}")),
         state: WireGamePhase::Running,
+        stage: None,
+        progress: None,
         attention: false,
     }
 }
@@ -1546,6 +1548,8 @@ fn randomized_sequences_keep_invariants() {
                             id: "1".into(),
                             name: Some("G1".into()),
                             state: WireGamePhase::Opening,
+                            stage: None,
+                            progress: None,
                             attention: false,
                         }),
                         3 | 4 => Some(WireGameState {
@@ -1553,6 +1557,8 @@ fn randomized_sequences_keep_invariants() {
                             id: "1".into(),
                             name: Some("G1".into()),
                             state: WireGamePhase::Running,
+                            stage: None,
+                            progress: None,
                             attention: false,
                         }),
                         _ => Some(WireGameState {
@@ -1560,6 +1566,8 @@ fn randomized_sequences_keep_invariants() {
                             id: "2".into(),
                             name: Some("G2".into()),
                             state: WireGamePhase::Closing,
+                            stage: None,
+                            progress: None,
                             attention: false,
                         }),
                     };

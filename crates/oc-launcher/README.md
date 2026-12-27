@@ -89,7 +89,8 @@ let image = images.load("oc-image://...").await?; // LoadedImage { bytes: Arc<[u
     "developer": "TT Games",
     "images": {"cover":"oc-image://...","wide":"oc-image://..."}
   }],
-  "game": {"key":"g:...","name":"LEGO Worlds","state":"opening","attention":true},
+  "game": {"key":"g:...","name":"LEGO Worlds","state":"opening",
+           "stage":"launching","progress":45,"client":"Steam","attention":true},
   "error": {"code":"profile_in_use","retry":true},
   "pad": {"connected": true}
 }
@@ -99,7 +100,15 @@ let image = images.load("oc-image://...").await?; // LoadedImage { bytes: Arc<[u
 `opening_game`, `playing`, `menu`, `closing_game`, `closing_profile`, `error`.
 `connection` is `ok` or `reconnecting`. Profile status is `free`, `in_use`
 (with optional `where`) or `unavailable`. `game.state` is `opening`,
-`running` or `closing`; `game.attention: true` is additive and present while
+`running` or `closing`; `game.stage` and `game.progress` are additive (T11):
+`stage` is one of `starting_client`, `updating_client`, `signing_in`, `syncing`,
+`installing`, `preparing_graphics`, `launching`, `closing_game`,
+`closing_client` (unknown values are absent); `progress` is an integer 0-100,
+present only with a stage (out of range, wrong type or without a stage is
+dropped, never a malformed snapshot). `game.client` is the source's client
+display label from the label table (only that table names Steam; absent for
+sources without a client, such as local games). Old `ocd` without these fields
+keeps working. `game.attention: true` is additive and present while
 the source needs an answer from the player (for Steam, a launch-log step
 waiting for the user that was not answered at once, reported after a short
 delay so a self-answering step does not flash the source window). `game.waiting: true`
@@ -144,9 +153,11 @@ text. Effects are API calls, games/details fetches and window intents.
   active profile goes directly to `games`; a failed pick shows `error`. The
   launcher never waits for the source to prepare; games appear at once.
 - Launch: `games` → `opening_game` → `playing` (snapshot `opening`/`running`).
-  The screen follows ocd and player actions only, never windows: `running` is
-  always `playing` (or `menu` when opened); there is no GameWindow-driven
-  return to `opening_game`. The page ignores A/B on `opening_game` during the
+  Opening and closing `stage`/`progress` are passed through from the last
+  snapshot unchanged (stages may repeat or go backwards); the page owns all
+  copy and uses `game.client` as data. The screen follows ocd and player
+  actions only, never windows: `running` is always `playing` (or `menu` when
+  opened); there is no GameWindow-driven return to `opening_game`. The page ignores A/B on `opening_game` during the
   first 2.5 s and defaults focus to «Ver qué está pasando», so the flow's
   `cancel_opening()` only arrives from a deliberate choice after that; a Steam
   `Install=1` helper never marks the game running or ended. On `playing` the launcher shows the waiting view
@@ -163,10 +174,17 @@ text. Effects are API calls, games/details fetches and window intents.
   `games`. `leave_profile()` from `menu` closes the game first, then releases
   the profile (`closing_profile`), then `profiles` (L63). From `games`
   `leave_profile()` releases directly.
-- Game end/close: ended events (`exited`, `closed`, `failed`) and snapshots
-  without a game exit `playing`/`menu`/`opening_game`/`closing_game` and
-  bring the launcher to the front (`WindowIntent::GameEnded`), including over
-  windows the source leaves open. `failed` while opening/playing shows
+- Game end/close: a `running` -> `closing` reported by ocd without a player
+  request shows `closing_game` (never games, error or waiting) with the launcher
+  seen and owning the pad; ended then returns to `games` with the existing
+  games list, so the page keeps the same selected game. Player close and
+  cancelling an opening pass through the same closing screen; no launch, pick
+  or cancel action fits while closing, and a profile change requested from the
+  menu still releases after the game ends. Ended events (`exited`, `closed`,
+  `failed`) and snapshots without a game exit
+  `playing`/`menu`/`opening_game`/`closing_game` and bring the launcher to the
+  front (`WindowIntent::GameEnded`), including over windows the source leaves
+  open. `failed` while opening/playing shows
   `game_failed`; `failed` during a requested close is just closed. Menu,
   Error and closing screens always keep the launcher in front from the action
   that enters them (`WindowIntent::MenuOpened` too), even while ocd still
@@ -190,9 +208,12 @@ text. Effects are API calls, games/details fetches and window intents.
   server messages; this client bounds frames/messages at 64 KiB).
 - Slot snapshot: `{ready, console_name, profiles, session}`; session carries
   `state`, optional `profile` and optional `game`.
-- T6b2 game state assumed exactly: `session.game = {source, id, name?,
-  state: "opening"|"running"|"closing"}`; ended event with `source`, `id`,
-  `reason: "exited"|"closed"|"failed"`. The parser accepts type `game_ended`
+- T6b2 game state plus T11 additive fields: `session.game = {source, id,
+  name?, state: "opening"|"running"|"closing", stage?, progress?, attention?}`.
+  `stage` is one of the nine T11 names above (unknown = absent); `progress` is
+  an integer 0-100 only with a stage (out of range/wrong type = absent, the
+  snapshot still parses); old servers without them parse as absent. Ended
+  event with `source`, `id`, `reason: "exited"|"closed"|"failed"`. The parser accepts type `game_ended`
   (and any `game_*end*`/`game_*exit*` event carrying the same fields); other
   unknown event types are ignored. `POST /session/close-game` is sent with an
   empty JSON object; launching while a game is open maps `409 game_running`.

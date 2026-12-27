@@ -10,6 +10,17 @@ use crate::wire::*;
 /// Games in the focus neighbourhood get their details requested first.
 pub const FOCUS_NEIGHBOURHOOD: usize = 5;
 
+/// Source display labels for the client a source may run; only this table
+/// names a client (T11). A source without a row uses neutral stage text.
+const SOURCE_CLIENT_LABELS: &[(&str, &str)] = &[("steam", "Steam")];
+
+fn client_label(source: &str) -> Option<&'static str> {
+    SOURCE_CLIENT_LABELS
+        .iter()
+        .find(|(id, _)| *id == source)
+        .map(|(_, label)| *label)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiRequest {
     PickProfile { profile: String },
@@ -1458,10 +1469,22 @@ impl Flow {
                         WireGamePhase::Closing => GamePhase::Closing,
                     },
                 };
+                let (stage, progress) =
+                    if matches!(self.screen, Screen::OpeningGame | Screen::ClosingGame) {
+                        self.session_game
+                            .as_ref()
+                            .map(|g| (g.stage, g.progress))
+                            .unwrap_or((None, None))
+                    } else {
+                        (None, None)
+                    };
                 GameStatus {
                     key: r.key,
                     name: clean_text(&r.name, MAX_NAME_BYTES),
                     state,
+                    stage,
+                    progress,
+                    client: client_label(&r.source).map(str::to_string),
                     attention: self
                         .session_game
                         .as_ref()

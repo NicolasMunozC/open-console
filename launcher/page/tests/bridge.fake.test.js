@@ -4,6 +4,7 @@ import {
   FAKE_PROFILES,
   FAKE_GAMES,
   FAKE_FAILING_PROFILE_ID,
+  FAKE_STAGES,
   FAKE_TRANSITIONS,
 } from '../src/bridge.fake.js';
 import { ERROR_CODES } from '../src/i18n/index.js';
@@ -122,6 +123,9 @@ describe('fake bridge', () => {
     const game = last().games[0];
     b.send('launch', game.key);
     b.send('cancel_opening');
+    expect(last().screen).toBe('closing_game');
+    expect(last().game.state).toBe('closing');
+    vi.advanceTimersByTime(FAKE_TRANSITIONS.closingGameMs);
     expect(last().screen).toBe('games');
     expect(last().game).toBeFalsy();
     vi.advanceTimersByTime(FAKE_TRANSITIONS.openingGameMs * 2);
@@ -279,6 +283,32 @@ describe('fake bridge', () => {
     expect(sO[0].pad.connected).toBe(false);
     expect(sO[0].connection).toBe('reconnecting');
     off.dispose();
+  });
+
+  it('exposes every T11 stage and progress in debug scenarios', () => {
+    for (const stage of FAKE_STAGES) {
+      const screen = stage.startsWith('closing_') ? 'closing_game' : 'opening_game';
+      const b = make(`?screen=${screen}&stage=${stage}&progress=35`);
+      const states = [];
+      b.onState((s) => states.push(s));
+      expect(states[0].game.stage, stage).toBe(stage);
+      expect(states[0].game.progress, stage).toBe(35);
+      if (['starting_client', 'updating_client', 'closing_client'].includes(stage)) {
+        expect(states[0].game.client, stage).toBe('Steam');
+      }
+      b.dispose();
+    }
+    const noClient = make('?screen=opening_game&stage=starting_client&client=0');
+    const sNo = [];
+    noClient.onState((s) => sNo.push(s));
+    expect(sNo[0].game.client).toBeUndefined();
+    noClient.dispose();
+    const bad = make('?screen=opening_game&stage=booting&progress=101');
+    const sBad = [];
+    bad.onState((s) => sBad.push(s));
+    expect(sBad[0].game.stage).toBeUndefined();
+    expect(sBad[0].game.progress).toBeUndefined();
+    bad.dispose();
   });
 
   it('exposes debug state/input injection only on the dev fake', () => {

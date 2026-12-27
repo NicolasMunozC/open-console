@@ -176,6 +176,8 @@ fn state_json_matches_l74_fields_and_omits_absent_optionals() {
                 id: "1".into(),
                 name: Some("Game One".into()),
                 state: WireGamePhase::Running,
+                stage: None,
+                progress: None,
                 attention: false,
             });
             s
@@ -605,4 +607,113 @@ fn t6f_waiting_fields_are_additive_and_omitted_when_false() {
         serde_json::json!({"action": "open_menu"})
     );
     assert_eq!(parse_page_action("open_menu", None), Some(Action::OpenMenu));
+}
+
+#[test]
+fn t11_stage_and_progress_are_additive_validated_and_old_ocd_still_works() {
+    use oc_launcher::flow::{Flow, FlowEvent};
+    use oc_launcher::state::ConnectionState;
+    use oc_launcher::wire::parse_frame;
+
+    fn snapshot_with_game_fields(fields: &str) -> String {
+        format!(
+            r#"{{"type":"snapshot","seq":1,"snapshot":{{"ready":true,"console_name":"Sala","profiles":[],"session":{{"state":"active","profile":"a","game":{{"source":"steam","id":"100","name":"Juego","state":"opening"{fields}}}}}}}}}"#
+        )
+    }
+
+    fn state_for(fields: &str) -> Value {
+        let text = snapshot_with_game_fields(fields);
+        let event = parse_frame(&text).expect("snapshot must parse");
+        let oc_launcher::wire::ServerEvent::Snapshot(snapshot) = event else {
+            panic!("expected snapshot");
+        };
+        let mut flow = Flow::new("es");
+        flow.handle(FlowEvent::Connection(ConnectionState::Ok));
+        flow.handle(FlowEvent::Snapshot {
+            snapshot,
+            fresh: true,
+        });
+        serde_json::to_value(flow.state()).unwrap()
+    }
+
+    const STAGES: &[&str] = &[
+        "starting_client",
+        "updating_client",
+        "signing_in",
+        "syncing",
+        "installing",
+        "preparing_graphics",
+        "launching",
+        "closing_game",
+        "closing_client",
+    ];
+    for stage in STAGES {
+        let fields = format!(r#","stage":"{stage}","progress":45"#);
+        let state = state_for(&fields);
+        assert_eq!(state["game"]["stage"], *stage, "stage {stage}");
+        assert_eq!(state["game"]["progress"], 45, "progress for {stage}");
+        assert_eq!(state["game"]["client"], "Steam");
+    }
+
+    for progress in ["0", "100"] {
+        let state = state_for(&format!(r#","stage":"installing","progress":{progress}"#));
+        assert_eq!(state["game"]["progress"], progress.parse::<u64>().unwrap());
+    }
+
+    // Out of range, wrong type or missing stage: progress is absent, the
+    // snapshot and stage still work and the message never fails.
+    for fields in [
+        r#","stage":"installing","progress":101"#,
+        r#","stage":"installing","progress":-1"#,
+        r#","stage":"installing","progress":42.5"#,
+        r#","stage":"installing","progress":"40""#,
+        r#","stage":"installing","progress":true"#,
+        r#","stage":"installing","progress":null"#,
+        r#","progress":40"#,
+    ] {
+        let state = state_for(fields);
+        let game = &state["game"];
+        assert!(
+            game.get("progress").is_none(),
+            "progress for {fields}: {game}"
+        );
+        if fields.contains("installing") {
+            assert_eq!(game["stage"], "installing", "stage for {fields}");
+        } else {
+            assert!(game.get("stage").is_none(), "stage for {fields}: {game}");
+        }
+    }
+
+    // Unknown or wrong-typed stage is absent (never an error) and takes the
+    // progress with it.
+    for fields in [
+        r#","stage":"booting","progress":40"#,
+        r#","stage":"Steam","progress":40"#,
+        r#","stage":3,"progress":40"#,
+        r#","stage":null,"progress":40"#,
+    ] {
+        let state = state_for(fields);
+        let game = &state["game"];
+        assert!(game.get("stage").is_none(), "stage for {fields}: {game}");
+        assert!(
+            game.get("progress").is_none(),
+            "progress for {fields}: {game}"
+        );
+    }
+
+    // Old ocd without the additive fields keeps working.
+    let state = state_for("");
+    assert_eq!(state["screen"], "opening_game");
+    assert_eq!(state["game"]["state"], "opening");
+    assert!(state["game"].get("stage").is_none());
+    assert!(state["game"].get("progress").is_none());
+
+    // Persisted/plain state objects without the new optionals still decode
+    // and re-serialize without nulls.
+    let plain = serde_json::json!({"key":"k","name":"N","state":"opening"});
+    let decoded: GameStatus = serde_json::from_value(plain).expect("old state parses");
+    let value = serde_json::to_value(decoded).unwrap();
+    assert!(value.get("stage").is_none());
+    assert!(value.get("progress").is_none());
+    assert!(value.get("client").is_none());
 }

@@ -12,6 +12,35 @@ export const FAKE_TRANSITIONS = {
 
 export const FAKE_FAILING_PROFILE_ID = 'dani';
 
+export const FAKE_STAGES = Object.freeze([
+  'starting_client',
+  'updating_client',
+  'signing_in',
+  'syncing',
+  'installing',
+  'preparing_graphics',
+  'launching',
+  'closing_game',
+  'closing_client',
+]);
+
+const FAKE_OPENING_STAGES = [
+  { stage: 'starting_client', progress: 10 },
+  { stage: 'updating_client', progress: 25 },
+  { stage: 'signing_in', progress: 40 },
+  { stage: 'syncing', progress: 55 },
+  { stage: 'installing', progress: 70 },
+  { stage: 'preparing_graphics', progress: 82 },
+  { stage: 'launching', progress: 95 },
+];
+
+const SOURCE_CLIENT_LABELS = { steam: 'Steam' };
+
+function clientForGame(game) {
+  const source = String(game?.key ?? '').split(':')[0];
+  return SOURCE_CLIENT_LABELS[source] ?? undefined;
+}
+
 const GAME_PALETTES = [
   ['#1f6fb5', '#4a9fe0', '#ffce2c', '#e84a3a'],
   ['#9d1f2e', '#f0b34a', '#1f4f9d', '#f2e9d8'],
@@ -298,6 +327,15 @@ function buildScenario(query) {
   }
   const free = profiles.find((p) => p.status === 'free');
   const firstGame = games[0];
+  const stageParam = params.get('stage');
+  const stage = FAKE_STAGES.includes(stageParam) ? stageParam : null;
+  const progressRaw = params.get('progress');
+  const progressNumber =
+    progressRaw !== null && /^\d+$/.test(progressRaw) ? Number(progressRaw) : null;
+  const progress =
+    progressNumber !== null && progressNumber >= 0 && progressNumber <= 100
+      ? progressNumber
+      : null;
   const scenario = {
     locale,
     profiles,
@@ -310,6 +348,9 @@ function buildScenario(query) {
     sourceWindow: params.get('source') === '1',
     code: params.get('code'),
     retry: params.get('retry') !== '0',
+    stage,
+    progress,
+    client: params.get('client') !== '0',
     free,
     firstGame,
   };
@@ -341,6 +382,17 @@ export function createFakeBridge(options = {}) {
     games: scenario.games,
     pad: scenario.pad,
   };
+
+  function activeGame(game, phase, extra = {}) {
+    const client = scenario.client ? clientForGame(game) : undefined;
+    return {
+      key: game.key,
+      name: game.name,
+      state: phase,
+      ...(client ? { client } : {}),
+      ...extra,
+    };
+  }
 
   function clearTimer() {
     if (timer !== null) {
@@ -420,7 +472,7 @@ export function createFakeBridge(options = {}) {
 
   function finishLaunch(game) {
     if (state.screen !== 'opening_game' || !state.game || state.game.key !== game.key) return;
-    setScreen('playing', { game: { key: game.key, name: game.name, state: 'running' } });
+    setScreen('playing', { game: activeGame(game, 'running') });
   }
 
   function startLaunch(key) {
@@ -428,11 +480,48 @@ export function createFakeBridge(options = {}) {
     if (!game) return;
     clearTimer();
     retryTarget = { type: 'launch', key };
+    const first = FAKE_OPENING_STAGES[0];
     setScreen('opening_game', {
-      game: { key: game.key, name: game.name, state: 'opening' },
+      game: activeGame(game, 'opening', { stage: first.stage, progress: first.progress }),
       error: undefined,
     });
-    arm(() => finishLaunch(game), FAKE_TRANSITIONS.openingGameMs);
+    let index = 0;
+    const step = Math.max(
+      1,
+      Math.floor(FAKE_TRANSITIONS.openingGameMs / FAKE_OPENING_STAGES.length),
+    );
+    const tick = () => {
+      if (state.screen !== 'opening_game' || !state.game) return;
+      index += 1;
+      if (index < FAKE_OPENING_STAGES.length) {
+        const item = FAKE_OPENING_STAGES[index];
+        setScreen('opening_game', {
+          game: { ...state.game, stage: item.stage, progress: item.progress },
+        });
+        arm(tick, step);
+      } else {
+        finishLaunch(game);
+      }
+    };
+    arm(tick, step);
+  }
+
+  function startClosing(game, after) {
+    clearTimer();
+    const total = FAKE_TRANSITIONS.closingGameMs;
+    const half = Math.max(1, Math.floor(total / 2));
+    setScreen('closing_game', {
+      game: { ...game, state: 'closing', stage: 'closing_game' },
+    });
+    arm(() => {
+      if (state.screen !== 'closing_game') return;
+      setScreen('closing_game', {
+        game: { ...state.game, state: 'closing', stage: 'closing_client' },
+      });
+      arm(() => {
+        if (state.screen === 'closing_game') after();
+      }, Math.max(1, total - half));
+    }, half);
   }
 
   function finishCloseGame() {
@@ -454,14 +543,11 @@ export function createFakeBridge(options = {}) {
       return;
     }
     if ((state.screen === 'menu' || state.screen === 'playing') && state.game) {
-      clearTimer();
-      const closingGame = { ...state.game, state: 'closing' };
-      setScreen('closing_game', { game: closingGame });
-      arm(() => {
+      startClosing(state.game, () => {
         if (state.screen !== 'closing_game') return;
         setScreen('closing_profile', { game: undefined });
         arm(finishLeaveProfile, FAKE_TRANSITIONS.closingProfileMs);
-      }, FAKE_TRANSITIONS.closingGameMs);
+      });
     }
   }
 
@@ -488,7 +574,13 @@ export function createFakeBridge(options = {}) {
         if (state.screen === 'opening_game') {
           clearTimer();
           retryTarget = null;
-          setScreen('games', { game: undefined, error: undefined });
+          if (state.game) {
+            startClosing(state.game, () =>
+              setScreen('games', { game: undefined, error: undefined }),
+            );
+          } else {
+            setScreen('games', { game: undefined, error: undefined });
+          }
         }
         return;
       }
@@ -525,8 +617,7 @@ export function createFakeBridge(options = {}) {
         if ((state.screen !== 'menu' && state.screen !== 'playing') || !state.game) return;
         clearTimer();
         retryTarget = null;
-        setScreen('closing_game', { game: { ...state.game, state: 'closing' } });
-        arm(finishCloseGame, FAKE_TRANSITIONS.closingGameMs);
+        startClosing(state.game, finishCloseGame);
         return;
       }
       case 'leave_profile': {
@@ -601,20 +692,19 @@ export function createFakeBridge(options = {}) {
     }
     if (requested === 'closing_profile' && free) state.profile = { ...free };
     if (['opening_game', 'closing_game'].includes(requested) && scenario.firstGame) {
-      state.game = {
-        key: scenario.firstGame.key,
-        name: scenario.firstGame.name,
-        state: requested === 'opening_game' ? 'opening' : 'closing',
-      };
+      const game = activeGame(
+        scenario.firstGame,
+        requested === 'opening_game' ? 'opening' : 'closing',
+      );
+      if (scenario.stage) game.stage = scenario.stage;
+      if (scenario.progress !== null) game.progress = scenario.progress;
+      state.game = game;
     }
     if (['playing', 'menu'].includes(requested) && scenario.firstGame) {
-      state.game = {
-        key: scenario.firstGame.key,
-        name: scenario.firstGame.name,
-        state: 'running',
+      state.game = activeGame(scenario.firstGame, 'running', {
         ...(requested === 'playing' && scenario.waiting ? { waiting: true } : {}),
         ...(requested === 'playing' && scenario.sourceWindow ? { source_window: true } : {}),
-      };
+      });
     }
     if (requested === 'error') {
       const params = parseQuery(query);

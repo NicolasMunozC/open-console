@@ -25,7 +25,9 @@ WebKitGTK. `Cargo.lock` is committed and the image builds it with
   request.
 - Commands and events exactly as `launcher/page/README.md` documents:
   `launcher_ready`, `launcher_send {action, arg}`, events `launcher:state` and
-  `launcher:input`. The capability allows only `core:event:allow-listen` and
+  `launcher:input`. The full state is relayed unchanged, including the
+  additive T11 `game.stage`, `game.progress` and `game.client` fields. The
+  capability allows only `core:event:allow-listen` and
   `core:event:allow-unlisten`.
 - Answers the `oc-image:` scheme (and `http://oc-image.localhost/`) through
   `oc_launcher::image::ImageLoader`; anything else returns 404 `text/plain`

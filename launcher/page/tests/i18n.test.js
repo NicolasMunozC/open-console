@@ -129,6 +129,21 @@ describe('i18n', () => {
     }
   });
 
+  it('client names come from data, never from the page copy', () => {
+    for (const strings of [es, en]) {
+      const flat = flatten(strings);
+      for (const [key, value] of Object.entries(flat)) {
+        expect(value, key).not.toMatch(/steam/i);
+      }
+      expect(strings.stages.startingClient).toContain('{client}');
+      expect(strings.stages.updatingClient).toContain('{client}');
+      expect(strings.stages.closingClient).toContain('{client}');
+      expect(strings.stages.startingClientNeutral).not.toContain('{client}');
+      expect(strings.stages.closingClientNeutral).not.toContain('{client}');
+      expect(strings.stages.closingClientHint).not.toMatch(/nube|cloud/i);
+    }
+  });
+
   it('neutral Spanish avoids voseo', () => {
     const flat = flatten(es);
     for (const value of Object.values(flat)) {

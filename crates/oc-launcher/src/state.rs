@@ -111,6 +111,16 @@ pub struct GameStatus {
     pub key: String,
     pub name: String,
     pub state: GamePhase,
+    /// Additive (T11): the source's own step while opening or closing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<GameStage>,
+    /// Additive (T11): 0-100, meaningful only together with `stage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    /// Additive (T11): display label of the source's client, from the label
+    /// table; omitted for sources without a client (such as local games).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub attention: bool,
     /// Additive (L90): the running game has no eligible window in front and
@@ -129,6 +139,53 @@ pub enum GamePhase {
     Opening,
     Running,
     Closing,
+}
+
+/// Additive stage values in the slot API game object (T11). Unknown values
+/// are treated as absent by the wire parser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameStage {
+    StartingClient,
+    UpdatingClient,
+    SigningIn,
+    Syncing,
+    Installing,
+    PreparingGraphics,
+    Launching,
+    ClosingGame,
+    ClosingClient,
+}
+
+impl GameStage {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "starting_client" => Some(GameStage::StartingClient),
+            "updating_client" => Some(GameStage::UpdatingClient),
+            "signing_in" => Some(GameStage::SigningIn),
+            "syncing" => Some(GameStage::Syncing),
+            "installing" => Some(GameStage::Installing),
+            "preparing_graphics" => Some(GameStage::PreparingGraphics),
+            "launching" => Some(GameStage::Launching),
+            "closing_game" => Some(GameStage::ClosingGame),
+            "closing_client" => Some(GameStage::ClosingClient),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GameStage::StartingClient => "starting_client",
+            GameStage::UpdatingClient => "updating_client",
+            GameStage::SigningIn => "signing_in",
+            GameStage::Syncing => "syncing",
+            GameStage::Installing => "installing",
+            GameStage::PreparingGraphics => "preparing_graphics",
+            GameStage::Launching => "launching",
+            GameStage::ClosingGame => "closing_game",
+            GameStage::ClosingClient => "closing_client",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
