@@ -690,21 +690,23 @@ line for the current action ends the opening with `failed` and the safe message
 not counted as the game or as its end, so a long first-time install stays
 `opening`.
 
-Close only the game (Steam stays signed in and running, as do the profile and
-console):
+Close the game (Steam closes with its game; the profile and console stay):
 
 ```sh
 ocd session close-game 1
 ```
 
-Expected: `closed steam:332310 in console 1`, and the game ends while Steam
-remains open in the stream; the session `game` field disappears. The helper
+Expected: `closed steam:332310 in console 1`, and the game ends and Steam
+closes completely in the stream (bounded at 60 s while it saves to the cloud)
+before the command answers; the session `game` field disappears. The helper
 asks each game process to end once, waits up to 10 s and only then forces it.
-Called while the game is still `opening`, it cancels as far as Steam allows:
-the opening ends at once for the player (the session `game` disappears) and
-the command reports truthfully `close requested for ...: the launch request was
-cancelled as far as the source allows; the game may still start and will be
-closed if it does`; if Steam starts it late the image closes it unseen. Calling
+The launcher shows the real stage (`closing_game` then `closing_client`) while
+this happens. Called while the game is still `opening`, it cancels as far as
+Steam allows: the image reports `closing_game` and `closing_client`, closes
+Steam, and only then answers (the session `game` disappears with end reason
+`closed`), reporting `close requested for ...` when the source may still start
+it late; if Steam starts it late the image closes it unseen. A game that ends
+by itself closes Steam too (`closing_client`) and ends with reason `exited`. Calling
 it again after the game ended fails clearly with `no game` (a close just after
 the end is `409 no_game`); while a close is in flight another operation is
 `409 console_busy`. Games started from Steam's own window (not through Open
@@ -787,8 +789,9 @@ Opening a game from the launcher (T6e phone checklist, real pad and real Steam):
    «Cerrar juego» must not close the game: move left/right between «Cancelar»
    and «Sí, cerrar juego». Try «Cancelar» (or B) first and confirm the game
    is still running; then choose «Cerrar juego» → move to «Sí, cerrar juego»
-   → A. The launcher shows «Cerrando <name>…» and returns to the games row;
-   Steam stays open and the profile stays active.
+   → A. The launcher shows «Cerrando <name>…» (closing the game, then the
+   client) and returns to the games row only once Steam is gone; the profile
+   stays active.
 7. **Opening touching the pad (timing) and pad isolation.** Press B on the
    games row to leave the profile (it stops Steam and returns to the picker),
    pick the same profile again and launch the same game at once as soon as its
@@ -800,9 +803,9 @@ Opening a game from the launcher (T6e phone checklist, real pad and real Steam):
    «Cambiar perfil»: the dialog «¿Cambiar de perfil?» opens («Cancelar»
    focused, confirm «Cambiar perfil»). Confirm: the launcher shows «Cerrando
    el perfil…», closes the game and profile, and returns to «¿Quién juega?».
-   Pick profile B: its game row appears and Steam starts for B. (From the
-   games row, B alone leaves the profile with no game running and no
-   confirmation.)
+   Pick profile B: its game row appears, and Steam starts for B when a game
+   is launched. (From the games row, B alone leaves the profile with no game
+   running and no confirmation.)
 9. **Waiting view for a running game without a window.** Whenever a game is
    running but the launcher is in front with no eligible game window (its
    window has not appeared yet, or a popup closed over it, or the window was
@@ -823,10 +826,11 @@ Opening a game from the launcher (T6e phone checklist, real pad and real Steam):
     the opening cancels and the launcher returns to the games row. Changing
     profile stops the profile cleanly and a later launch starts Steam again.
 
-Optional: for a genuinely cold Steam in the two openings, set
-`enabled = false` under `[prepare]` (or `prepare = false` in one profile) in
-`config.toml` before starting the console; by default choosing a profile
-starts Steam in the background.
+Steam opens only when its game is launched and closes completely when the
+game ends, so both openings are genuinely cold; there is no background
+preparation to configure. Old config files with `[prepare]` or a profile
+`prepare` key still load (the keys are ignored with one warning and the file
+is not rewritten).
 
 Switch profile (release, then pick; the stream and Sunshine stay up):
 

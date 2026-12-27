@@ -32,6 +32,21 @@ pub const CONTAINER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_CONTAINER_NAME_PREFIX: &str = "open-console-";
 pub const DEFAULT_IMAGE: &str = "localhost/open-console:dev";
 pub const DEFAULT_PROFILE_STOP_TIMEOUT_SECS: u64 = 20;
+/// Time the image gives the game process to end after a close request before
+/// forcing it (passed to `oc-profile close-game --timeout`).
+pub const DEFAULT_CLOSE_GAME_TIMEOUT_SECS: u64 = 10;
+/// Upper bound the image puts on closing the source's client after the game
+/// ends (for example while Steam saves to the cloud), before killing it.
+pub const IMAGE_CLIENT_CLOSE_TIMEOUT_SECS: u64 = 60;
+/// Margin for helper startup, process scanning and the kill after the image's
+/// client-close bound.
+pub const CLOSE_GAME_TIMEOUT_MARGIN_SECS: u64 = 20;
+/// Client-side limit for `oc-profile close-game`. It is deliberately above
+/// the image's total bound (game close wait + client close bound = 70 s) so
+/// ocd never kills the helper while a client is saving to the cloud.
+pub const DEFAULT_CLOSE_GAME_COMMAND_TIMEOUT_SECS: u64 = DEFAULT_CLOSE_GAME_TIMEOUT_SECS
+    + IMAGE_CLIENT_CLOSE_TIMEOUT_SECS
+    + CLOSE_GAME_TIMEOUT_MARGIN_SECS;
 /// Grace period given to `podman stop` so the image can stop Steam and the
 /// session gracefully (inside the container: `oc-profile stop --timeout 20`
 /// first, then the session).
@@ -44,7 +59,7 @@ pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 90;
 pub const DEFAULT_CONTAINER_GONE_TIMEOUT_SECS: u64 = 60;
 /// Container label contract version. The package version label is
 /// informational; this one gates new picks, never stop/release/recheck.
-pub const CONTAINER_CONTRACT_VERSION: &str = "3";
+pub const CONTAINER_CONTRACT_VERSION: &str = "4";
 
 /// Typed failure of the in-container `oc-profile` helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,6 +432,12 @@ pub struct HelperGame {
     pub state: String,
     #[serde(default)]
     pub attention: bool,
+    /// Additive stage from the image status (absent when unknown or old image).
+    #[serde(default)]
+    pub stage: Option<serde_json::Value>,
+    /// Additive progress from the image status (0-100, only with a stage).
+    #[serde(default)]
+    pub progress: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -538,6 +559,9 @@ pub struct RuntimeConfig {
     /// overrides the list (empty disables them, e.g. in integration tests).
     pub lib32_binds: Option<Vec<PathBuf>>,
     pub command_timeout: Duration,
+    /// Client-side timeout for `oc-profile close-game` (see
+    /// `DEFAULT_CLOSE_GAME_COMMAND_TIMEOUT_SECS`).
+    pub close_game_command_timeout: Duration,
     pub start_timeout: Duration,
     pub poll_interval: Duration,
     pub container_stop_timeout_secs: u64,
@@ -588,6 +612,9 @@ impl Default for RuntimeConfig {
             instance_id: None,
             lib32_binds: None,
             command_timeout: Duration::from_secs(DEFAULT_COMMAND_TIMEOUT_SECS),
+            close_game_command_timeout: Duration::from_secs(
+                DEFAULT_CLOSE_GAME_COMMAND_TIMEOUT_SECS,
+            ),
             start_timeout: Duration::from_secs(30),
             poll_interval: Duration::from_millis(100),
             container_stop_timeout_secs: DEFAULT_CONTAINER_STOP_TIMEOUT_SECS,
@@ -649,6 +676,13 @@ impl RuntimeConfig {
         }
         if let Some(instance) = overrides::nonempty("OCD_INSTANCE_ID") {
             self.instance_id = Some(instance);
+        }
+        if let Some(value) = overrides::var("OCD_CLOSE_GAME_TIMEOUT_MS") {
+            if let Ok(ms) = value.parse::<u64>() {
+                if ms >= 20 {
+                    self.close_game_command_timeout = Duration::from_millis(ms);
+                }
+            }
         }
         self
     }
@@ -1547,20 +1581,6 @@ impl PodmanRuntime {
         Ok(())
     }
 
-    pub fn exec_prepare(
-        &self,
-        console: u32,
-        expected_instance: &str,
-        source: &str,
-    ) -> Result<(), RuntimeError> {
-        self.exec_profile(
-            console,
-            expected_instance,
-            &["prepare".to_string(), source.to_string()],
-        )?;
-        Ok(())
-    }
-
     pub fn exec_launch(
         &self,
         console: u32,
@@ -1586,7 +1606,10 @@ impl PodmanRuntime {
         expected_instance: &str,
         timeout_secs: u64,
     ) -> Result<String, RuntimeError> {
-        let result = self.exec_profile(
+        // The image may spend up to its own game-close wait plus the 60 s
+        // client-close bound (saving to the cloud) before answering; this
+        // command limit is above that total (see the constants above).
+        let result = self.exec_profile_with_timeout(
             console,
             expected_instance,
             &[
@@ -1594,6 +1617,8 @@ impl PodmanRuntime {
                 "--timeout".to_string(),
                 timeout_secs.to_string(),
             ],
+            self.config.close_game_command_timeout,
+            ParentDeathPolicy::KillWithParent,
         )?;
         Ok(result.stdout)
     }

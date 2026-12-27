@@ -11,15 +11,15 @@ use crate::registry::{
 };
 use crate::runtime::{
     ConsoleStatus, ContainerLifecycle, PodmanRuntime, RuntimeError,
-    DEFAULT_PROFILE_STOP_TIMEOUT_SECS,
+    DEFAULT_CLOSE_GAME_TIMEOUT_SECS, DEFAULT_PROFILE_STOP_TIMEOUT_SECS,
 };
 use crate::saves::{self, ImportReport, SavesError, SavesListing};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
 
 /// Launch sources are a platform type, not a Steam-only string: adding a
 /// non-Steam launcher (L13) means adding a variant here.
@@ -42,14 +42,74 @@ impl GameSource {
     pub fn name(self) -> &'static str {
         self.container_arg()
     }
+}
 
-    /// Only sources with a background prepare step are started on pick.
-    pub fn has_prepare(self) -> bool {
-        matches!(self, Self::Steam)
+/// Source-neutral stage values the image may report while a game opens or
+/// closes (T11). Unknown values are dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameStage {
+    StartingClient,
+    UpdatingClient,
+    SigningIn,
+    Syncing,
+    Installing,
+    PreparingGraphics,
+    Launching,
+    ClosingGame,
+    ClosingClient,
+}
+
+impl GameStage {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "starting_client" => Some(Self::StartingClient),
+            "updating_client" => Some(Self::UpdatingClient),
+            "signing_in" => Some(Self::SigningIn),
+            "syncing" => Some(Self::Syncing),
+            "installing" => Some(Self::Installing),
+            "preparing_graphics" => Some(Self::PreparingGraphics),
+            "launching" => Some(Self::Launching),
+            "closing_game" => Some(Self::ClosingGame),
+            "closing_client" => Some(Self::ClosingClient),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StartingClient => "starting_client",
+            Self::UpdatingClient => "updating_client",
+            Self::SigningIn => "signing_in",
+            Self::Syncing => "syncing",
+            Self::Installing => "installing",
+            Self::PreparingGraphics => "preparing_graphics",
+            Self::Launching => "launching",
+            Self::ClosingGame => "closing_game",
+            Self::ClosingClient => "closing_client",
+        }
     }
 }
 
-pub const DEFAULT_CLOSE_GAME_TIMEOUT_SECS: u64 = 10;
+/// Normalize the optional `stage`/`progress` fields from a game report or
+/// helper status. An unknown or wrong-typed stage drops the stage and its
+/// progress; bad or out-of-range progress is dropped while a valid stage
+/// stays. Never fails the surrounding report.
+pub fn normalize_stage_and_progress(
+    stage: Option<&serde_json::Value>,
+    progress: Option<&serde_json::Value>,
+) -> (Option<GameStage>, Option<u8>) {
+    let Some(stage) = stage
+        .and_then(serde_json::Value::as_str)
+        .and_then(GameStage::parse)
+    else {
+        return (None, None);
+    };
+    let progress = progress
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|value| u8::try_from(value).ok())
+        .filter(|value| *value <= 100);
+    (Some(stage), progress)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameState {
@@ -84,6 +144,11 @@ pub struct GameRecord {
     pub name: Option<String>,
     pub state: GameState,
     pub attention: bool,
+    pub stage: Option<GameStage>,
+    pub progress: Option<u8>,
+    /// True once the player asked to close this game (close-game, profile
+    /// release/change or console stop), so the end reason is `closed`.
+    pub close_requested: bool,
 }
 
 impl GameRecord {
@@ -151,6 +216,8 @@ pub struct GameReport {
     pub id: String,
     pub state: ReportedGame,
     pub attention: bool,
+    pub stage: Option<GameStage>,
+    pub progress: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -473,6 +540,7 @@ pub struct Orchestrator {
     registry: SessionRegistry,
     runtime: RwLock<Arc<PodmanRuntime>>,
     state: Mutex<State>,
+    game_changed: Condvar,
     console_locks: Mutex<BTreeMap<u32, Arc<Mutex<()>>>>,
     rebuild_lock: RwLock<()>,
     state_observer: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -487,6 +555,7 @@ impl Orchestrator {
             registry,
             runtime: RwLock::new(Arc::new(runtime)),
             state: Mutex::new(State::default()),
+            game_changed: Condvar::new(),
             console_locks: Mutex::new(BTreeMap::new()),
             rebuild_lock: RwLock::new(()),
             state_observer: RwLock::new(None),
@@ -553,20 +622,36 @@ impl Orchestrator {
         })
     }
 
-    fn set_game(&self, console: u32, game: GameRecord) {
+    fn game_visible_eq(a: &GameRecord, b: &GameRecord) -> bool {
+        a.source == b.source
+            && a.id == b.id
+            && a.name == b.name
+            && a.state == b.state
+            && a.attention == b.attention
+            && a.stage == b.stage
+            && a.progress == b.progress
+    }
+
+    fn set_game(&self, console: u32, game: GameRecord) -> bool {
         let changed = {
             let mut state = self.lock_state();
             let previous = state.games.insert(console, game.clone());
-            previous.as_ref() != Some(&game)
+            previous
+                .as_ref()
+                .map(|previous| !Self::game_visible_eq(previous, &game))
+                .unwrap_or(true)
         };
+        self.game_changed.notify_all();
         if changed {
             self.notify_game_observer(GameChange::Changed { console, game });
             self.notify_state_observer();
         }
+        changed
     }
 
     fn clear_game(&self, console: u32, reason: GameEndReason, message: Option<String>) -> bool {
         let removed = self.lock_state().games.remove(&console);
+        self.game_changed.notify_all();
         if let Some(game) = removed {
             self.notify_game_observer(GameChange::Ended {
                 console,
@@ -587,17 +672,19 @@ impl Orchestrator {
         }
     }
 
+    /// Mark the current game as closing because the player asked
+    /// (close-game, release/pick/switch or console stop). A state change
+    /// without a stage clears any previous opening stage.
     fn begin_closing_game(&self, console: u32) -> Option<GameRecord> {
         let previous = self.game_for(console)?;
-        if previous.state != GameState::Closing {
-            self.set_game(
-                console,
-                GameRecord {
-                    state: GameState::Closing,
-                    ..previous.clone()
-                },
-            );
+        let mut next = previous.clone();
+        next.close_requested = true;
+        if next.state != GameState::Closing {
+            next.state = GameState::Closing;
+            next.stage = None;
+            next.progress = None;
         }
+        self.set_game(console, next);
         Some(previous)
     }
 
@@ -621,7 +708,12 @@ impl Orchestrator {
         };
         match game.state {
             GameState::Closing => {
-                self.clear_game(console, GameEndReason::Closed, None);
+                let reason = if game.close_requested {
+                    GameEndReason::Closed
+                } else {
+                    GameEndReason::Exited
+                };
+                self.clear_game(console, reason, None);
             }
             GameState::Opening => {
                 self.clear_game(
@@ -644,7 +736,14 @@ impl Orchestrator {
         let Some(helper) = status.game.as_ref() else {
             if let Some(game) = current {
                 let (reason, message) = match game.state {
-                    GameState::Closing => (GameEndReason::Closed, None),
+                    GameState::Closing => (
+                        if game.close_requested {
+                            GameEndReason::Closed
+                        } else {
+                            GameEndReason::Exited
+                        },
+                        None,
+                    ),
                     GameState::Opening => (
                         GameEndReason::Failed,
                         Some("the source ended before the game started".to_string()),
@@ -661,6 +760,8 @@ impl Orchestrator {
         let Some(state) = GameState::parse(&helper.state) else {
             return;
         };
+        let (stage, progress) =
+            normalize_stage_and_progress(helper.stage.as_ref(), helper.progress.as_ref());
         match current {
             None => {
                 self.set_game(
@@ -671,6 +772,9 @@ impl Orchestrator {
                         name: None,
                         state,
                         attention: helper.attention,
+                        stage,
+                        progress,
+                        close_requested: stage == Some(GameStage::ClosingGame),
                     },
                 );
             }
@@ -683,15 +787,26 @@ impl Orchestrator {
                     (GameState::Running, GameState::Opening) => GameState::Running,
                     (state, _) => state,
                 };
-                if next_state != game.state || game.attention != helper.attention {
-                    self.set_game(
-                        console,
-                        GameRecord {
-                            state: next_state,
-                            attention: helper.attention,
-                            ..game
-                        },
-                    );
+                let state_changed = next_state != game.state;
+                let (next_stage, next_progress) = if state_changed || stage.is_some() {
+                    (stage, progress)
+                } else {
+                    (game.stage, game.progress)
+                };
+                let close_requested =
+                    game.close_requested || next_stage == Some(GameStage::ClosingGame);
+                let next = GameRecord {
+                    state: next_state,
+                    attention: helper.attention,
+                    stage: next_stage,
+                    progress: next_progress,
+                    close_requested,
+                    ..game.clone()
+                };
+                if !Self::game_visible_eq(&game, &next)
+                    || next.close_requested != game.close_requested
+                {
+                    self.set_game(console, next);
                 }
             }
             Some(_) => {}
@@ -1563,58 +1678,6 @@ impl Orchestrator {
         }
     }
 
-    /// True when the selected profile allows background preparing: the
-    /// global `[prepare] enabled` setting (default true) unless the profile
-    /// overrides it.
-    pub fn prepare_enabled(&self, profile: &str) -> bool {
-        let config = self.config_snapshot();
-        config
-            .profiles
-            .iter()
-            .find(|entry| entry.id == profile)
-            .and_then(|entry| entry.prepare)
-            .unwrap_or(config.prepare.enabled)
-    }
-
-    /// Start the active profile's sources without a game, best effort and
-    /// outside the pick operation. Never changes the game list or session.
-    pub fn prepare_profile_sources(
-        &self,
-        console: u32,
-        profile: &str,
-    ) -> Result<(), OrchestratorError> {
-        if !self.prepare_enabled(profile) {
-            return Ok(());
-        }
-        let snapshot = self.registry.snapshot();
-        let active = snapshot.sessions.iter().any(|session| {
-            session.console == console
-                && matches!(&session.state, SessionState::Active(held) if held.profile == profile)
-        });
-        if !active {
-            return Ok(());
-        }
-        let instance = {
-            let state = self.lock_state();
-            state
-                .running
-                .get(&console)
-                .map(|entry| entry.instance.clone())
-                .filter(|instance| !instance.is_empty())
-        };
-        let Some(instance) = instance else {
-            return Ok(());
-        };
-        let runtime = self.runtime();
-        for source in GameSource::ALL {
-            if !source.has_prepare() {
-                continue;
-            }
-            runtime.exec_prepare(console, &instance, source.container_arg())?;
-        }
-        Ok(())
-    }
-
     pub fn launch(
         &self,
         console: u32,
@@ -1698,6 +1761,9 @@ impl Orchestrator {
                     name,
                     state: GameState::Opening,
                     attention: false,
+                    stage: None,
+                    progress: None,
+                    close_requested: false,
                 },
             );
         }
@@ -1746,62 +1812,54 @@ impl Orchestrator {
         if current.source != report.source || current.id != report.id {
             return Err(OrchestratorError::GameMismatch { console });
         }
+        let mut next = current.clone();
         match report.state {
             ReportedGame::Opening => {
-                if current.attention != report.attention {
-                    self.set_game(
-                        console,
-                        GameRecord {
-                            attention: report.attention,
-                            ..current
-                        },
-                    );
-                    Ok(true)
-                } else {
-                    Ok(false)
+                next.attention = report.attention;
+                if current.state == GameState::Opening {
+                    if let Some(stage) = report.stage {
+                        next.stage = Some(stage);
+                        next.progress = report.progress;
+                    }
                 }
             }
             ReportedGame::Running => {
-                let next_state = if current.state == GameState::Opening {
-                    GameState::Running
+                if current.state == GameState::Opening {
+                    next.state = GameState::Running;
+                    next.attention = report.attention;
+                    next.stage = report.stage;
+                    next.progress = report.progress;
+                } else if current.state == GameState::Running {
+                    next.attention = report.attention;
+                    if let Some(stage) = report.stage {
+                        next.stage = Some(stage);
+                        next.progress = report.progress;
+                    }
                 } else {
-                    current.state
-                };
-                if next_state != current.state || current.attention != report.attention {
-                    self.set_game(
-                        console,
-                        GameRecord {
-                            state: next_state,
-                            attention: report.attention,
-                            ..current
-                        },
-                    );
-                    Ok(true)
-                } else {
-                    Ok(false)
+                    next.attention = report.attention;
                 }
             }
             ReportedGame::Closing => {
-                if current.state != GameState::Closing || current.attention != report.attention {
-                    self.set_game(
-                        console,
-                        GameRecord {
-                            state: GameState::Closing,
-                            attention: report.attention,
-                            ..current
-                        },
-                    );
-                    Ok(true)
+                if current.state != GameState::Closing {
+                    next.state = GameState::Closing;
+                    next.attention = report.attention;
+                    next.stage = report.stage;
+                    next.progress = report.progress;
                 } else {
-                    Ok(false)
+                    next.attention = report.attention;
+                    if let Some(stage) = report.stage {
+                        next.stage = Some(stage);
+                        next.progress = report.progress;
+                    }
+                }
+                if next.stage == Some(GameStage::ClosingGame) {
+                    next.close_requested = true;
                 }
             }
             ReportedGame::Ended { reason, message } => {
-                let (reason, message) = if current.state == GameState::Closing {
+                let (end_reason, end_message) = if current.close_requested {
                     (GameEndReason::Closed, None)
-                } else if current.state == GameState::Opening
-                    && matches!(reason, ReportedEndReason::Failed)
-                {
+                } else if matches!(reason, ReportedEndReason::Failed) {
                     (
                         GameEndReason::Failed,
                         Some(sanitize_failed_message(message.as_deref())),
@@ -1809,9 +1867,10 @@ impl Orchestrator {
                 } else {
                     (GameEndReason::Exited, None)
                 };
-                Ok(self.clear_game(console, reason, message))
+                return Ok(self.clear_game(console, end_reason, end_message));
             }
         }
+        Ok(self.set_game(console, next))
     }
 
     pub fn close_game(&self, console: u32) -> Result<GameCloseReport, OrchestratorError> {
@@ -1836,16 +1895,50 @@ impl Orchestrator {
         let entry = self
             .resolve_running_entry(console)?
             .ok_or(OrchestratorError::ConsoleNotRunning { console })?;
-        let was_opening = current.state == GameState::Opening;
-        if current.state != GameState::Closing {
-            self.set_game(
-                console,
-                GameRecord {
-                    state: GameState::Closing,
-                    ..current.clone()
-                },
-            );
+        if current.state == GameState::Closing {
+            // The client is already closing (usually because the game ended
+            // by itself). Asking now is a player close too, but it must not
+            // signal the source or game a second time: mark the request and
+            // wait for the image's ended report.
+            self.begin_closing_game(console);
+            let timeout = self.runtime().config().close_game_command_timeout;
+            let deadline = Instant::now() + timeout;
+            let mut state = self.lock_state();
+            loop {
+                let still_present = state
+                    .games
+                    .get(&console)
+                    .is_some_and(|game| game.source == current.source && game.id == current.id);
+                if !still_present {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(OrchestratorError::Runtime(RuntimeError::Timeout {
+                        command: format!("waiting for {} to finish closing", current.label()),
+                        after: timeout,
+                    }));
+                }
+                let (guard, _) = self
+                    .game_changed
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = guard;
+            }
+            return Ok(GameCloseReport {
+                source: current.source,
+                id: current.id,
+                outcome: "closed".to_string(),
+                message: "the game was closed".to_string(),
+            });
         }
+        let was_opening = current.state == GameState::Opening;
+        let mut next = current.clone();
+        next.state = GameState::Closing;
+        next.stage = None;
+        next.progress = None;
+        next.close_requested = true;
+        self.set_game(console, next);
         match self.runtime().exec_close_game(
             console,
             &entry.instance,
@@ -2215,6 +2308,11 @@ impl Orchestrator {
                                                 && valid_game_id_token(&game.id)
                                             {
                                                 if let Some(state) = GameState::parse(&game.state) {
+                                                    let (stage, progress) =
+                                                        normalize_stage_and_progress(
+                                                            game.stage.as_ref(),
+                                                            game.progress.as_ref(),
+                                                        );
                                                     games.insert(
                                                         console,
                                                         GameRecord {
@@ -2223,6 +2321,10 @@ impl Orchestrator {
                                                             name: None,
                                                             state,
                                                             attention: game.attention,
+                                                            stage,
+                                                            progress,
+                                                            close_requested: stage
+                                                                == Some(GameStage::ClosingGame),
                                                         },
                                                     );
                                                 }

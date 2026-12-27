@@ -1058,7 +1058,16 @@ fn cli_status() -> Result<(), OcdError> {
                     let source = game.get("source").and_then(Value::as_str).unwrap_or("");
                     let id = game.get("id").and_then(Value::as_str).unwrap_or("");
                     let state = game.get("state").and_then(Value::as_str).unwrap_or("");
-                    println!("game\t{index}\t{source}\t{id}\t{state}");
+                    let mut line = format!("game\t{index}\t{source}\t{id}\t{state}");
+                    if let Some(stage) = game.get("stage").and_then(Value::as_str) {
+                        line.push('\t');
+                        line.push_str(stage);
+                        if let Some(progress) = game.get("progress").and_then(Value::as_u64) {
+                            line.push('\t');
+                            line.push_str(&progress.to_string());
+                        }
+                    }
+                    println!("{line}");
                 }
             }
         }

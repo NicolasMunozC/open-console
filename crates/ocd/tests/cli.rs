@@ -964,3 +964,31 @@ fn busy_port_skip_reports_ephemeral_range_and_reserved_ports_remedy() {
     assert_eq!(rest, format!("Open Console {added_index}"));
     drop(listener);
 }
+
+#[test]
+fn legacy_prepare_keys_are_ignored_with_one_warning_and_file_unchanged() {
+    let env = TestEnv::new();
+    let text = "\
+[prepare]
+enabled = false
+
+[[profiles]]
+id = \"a\"
+name = \"A\"
+home = \"/home/example/a\"
+prepare = false
+";
+    write_config(&env, text);
+    let out = env.ocd(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "a\tA\t/home/example/a\n");
+    let err = stderr(&out);
+    assert_eq!(
+        err.lines().count(),
+        1,
+        "expected one warning line, got: {err:?}"
+    );
+    assert!(err.contains("warning"), "{err}");
+    assert!(err.contains("prepare"), "{err}");
+    assert_eq!(fs::read_to_string(env.config_path()).unwrap(), text);
+}

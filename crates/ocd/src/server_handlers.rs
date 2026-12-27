@@ -17,8 +17,9 @@ use crate::local_game::{
     add_local_game_in_config, remove_local_game_from_config, validate_game_id, LocalGameInput,
 };
 use crate::orchestrator::{
-    valid_game_id_token, valid_game_source_token, GameReport, GameSource, LiveConsole,
-    Orchestrator, OrchestratorError, RecheckOutcome, ReportedEndReason, ReportedGame,
+    normalize_stage_and_progress, valid_game_id_token, valid_game_source_token, GameReport,
+    GameSource, LiveConsole, Orchestrator, OrchestratorError, RecheckOutcome, ReportedEndReason,
+    ReportedGame,
 };
 use crate::pairing::{self, PairingError, PairingGate, PairingSlot};
 use crate::profile::validate_profile_for_config;
@@ -717,7 +718,6 @@ async fn admin_pick(
     .await;
     ctx.daemon.spawn_library_check();
     result?;
-    ctx.daemon.spawn_prepare(console, request.profile.clone());
     Ok(Json(json!({
         "console": console,
         "profile": request.profile,
@@ -854,6 +854,11 @@ struct GameStateReportRequest {
     message: Option<String>,
     #[serde(default)]
     attention: Option<bool>,
+    /// Optional stage/progress (T11): invalid values are dropped, never a 400.
+    #[serde(default)]
+    stage: Option<Value>,
+    #[serde(default)]
+    progress: Option<Value>,
 }
 
 async fn slot_game_state(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, ApiError> {
@@ -920,11 +925,18 @@ async fn slot_game_state(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Val
             )))
         }
     };
+    let (stage, progress) = if matches!(state, ReportedGame::Ended { .. }) {
+        (None, None)
+    } else {
+        normalize_stage_and_progress(request.stage.as_ref(), request.progress.as_ref())
+    };
     let report = GameReport {
         source: request.source,
         id: request.id,
         state,
         attention: request.attention.unwrap_or(false),
+        stage,
+        progress,
     };
     let changed = ctx
         .daemon
@@ -954,7 +966,6 @@ async fn slot_pick(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, A
     .await;
     ctx.daemon.spawn_library_check();
     result?;
-    ctx.daemon.spawn_prepare(console, request.profile.clone());
     Ok(Json(json!({"profile": request.profile, "state": "active"})))
 }
 

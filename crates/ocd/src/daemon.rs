@@ -510,6 +510,12 @@ impl DaemonState {
                 if game.attention {
                     object["attention"] = json!(true);
                 }
+                if let Some(stage) = game.stage {
+                    object["stage"] = json!(stage.as_str());
+                    if let Some(progress) = game.progress {
+                        object["progress"] = json!(progress);
+                    }
+                }
                 (console, object.to_string())
             }
             GameChange::Ended {
@@ -613,21 +619,6 @@ impl DaemonState {
         self.events
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Ask the image to prepare the profile's sources in the background after
-    /// a pick. Best effort: never delays or fails the pick; a later launch
-    /// starts the source again if preparation failed.
-    pub fn spawn_prepare(self: &Arc<Self>, console: u32, profile: String) {
-        if !self.orchestrator.prepare_enabled(&profile) {
-            return;
-        }
-        let daemon = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            let _ = daemon
-                .orchestrator
-                .prepare_profile_sources(console, &profile);
-        });
     }
 
     pub fn spawn_library_check(self: &Arc<Self>) {
@@ -932,6 +923,12 @@ fn game_json(game: &GameRecord) -> Value {
     }
     if game.attention {
         object["attention"] = json!(true);
+    }
+    if let Some(stage) = game.stage {
+        object["stage"] = json!(stage.as_str());
+        if let Some(progress) = game.progress {
+            object["progress"] = json!(progress);
+        }
     }
     object
 }

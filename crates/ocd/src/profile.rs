@@ -81,7 +81,6 @@ pub(crate) fn validate_profile_for_config(
         id: id.to_string(),
         name: name.to_string(),
         home: home.to_path_buf(),
-        prepare: None,
     })
 }
 

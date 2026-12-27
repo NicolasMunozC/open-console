@@ -3,8 +3,10 @@ mod common;
 use common::{FakePodman, TestEnv};
 use ocd::{
     Console, ConsoleStatus, HelperError, OcdError, PodmanRuntime, PortProbe, Profile,
-    RuntimeConfig, RuntimeError, DEFAULT_COMMAND_TIMEOUT_SECS, DEFAULT_CONTAINER_GONE_TIMEOUT_SECS,
-    DEFAULT_CONTAINER_STOP_TIMEOUT_SECS,
+    RuntimeConfig, RuntimeError, DEFAULT_CLOSE_GAME_COMMAND_TIMEOUT_SECS,
+    DEFAULT_CLOSE_GAME_TIMEOUT_SECS, DEFAULT_COMMAND_TIMEOUT_SECS,
+    DEFAULT_CONTAINER_GONE_TIMEOUT_SECS, DEFAULT_CONTAINER_STOP_TIMEOUT_SECS,
+    IMAGE_CLIENT_CLOSE_TIMEOUT_SECS,
 };
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -69,6 +71,7 @@ fn fixture(env: &TestEnv) -> (RuntimeConfig, FakePodman, Console, Vec<Profile>) 
         instance_id: Some("inst-test".to_string()),
         lib32_binds: Some(vec![PathBuf::from("/usr/lib32/libnvidia-test.so")]),
         command_timeout: Duration::from_secs(5),
+        close_game_command_timeout: Duration::from_secs(5),
         start_timeout: Duration::from_secs(5),
         poll_interval: Duration::from_millis(10),
         container_stop_timeout_secs: 10,
@@ -88,13 +91,11 @@ fn fixture(env: &TestEnv) -> (RuntimeConfig, FakePodman, Console, Vec<Profile>) 
             id: "b".to_string(),
             name: "B".to_string(),
             home: home_b,
-            prepare: None,
         },
         Profile {
             id: "a".to_string(),
             name: "A".to_string(),
             home: home_a,
-            prepare: None,
         },
     ];
     (config, fake, console, profiles)
@@ -179,7 +180,7 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         "--label".into(),
         version_label,
         "--label".into(),
-        "open-console.contract=3".into(),
+        "open-console.contract=4".into(),
         "--label".into(),
         "open-console.profiles=a,b".into(),
         "--label".into(),
@@ -228,7 +229,7 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         "-e".into(),
         "OC_SLOT_GID=2011".into(),
         "-e".into(),
-        "OC_CONTRACT=3".into(),
+        "OC_CONTRACT=4".into(),
         "-e".into(),
         "TZ=Test/Zone".into(),
         "-v".into(),
@@ -1321,7 +1322,7 @@ fn stop_removes_a_stopped_leftover_by_id_without_stop_command() {
         &[
             ("open-console.console", "1"),
             ("open-console.version", env!("CARGO_PKG_VERSION")),
-            ("open-console.contract", "3"),
+            ("open-console.contract", "4"),
             ("open-console.profiles", "a,b"),
             ("open-console.instance", "inst-test"),
         ],
@@ -1379,7 +1380,7 @@ fn absence_is_only_confirmed_by_container_exists_exit_one() {
         &[
             ("open-console.console", "1"),
             ("open-console.version", env!("CARGO_PKG_VERSION")),
-            ("open-console.contract", "3"),
+            ("open-console.contract", "4"),
             ("open-console.profiles", "a,b"),
             ("open-console.instance", "inst-test"),
         ],
@@ -1458,7 +1459,7 @@ fn console_api_dir_is_created_at_0700_before_the_container_starts_and_mounted_re
         .iter()
         .find(|arg| arg.starts_with("open-console.contract="))
         .expect("contract label");
-    assert_eq!(contract, "open-console.contract=3");
+    assert_eq!(contract, "open-console.contract=4");
 }
 
 #[test]
@@ -1490,6 +1491,19 @@ fn default_stop_timeouts_leave_clear_margins_for_graceful_shutdown() {
         defaults.container_gone_timeout
             >= Duration::from_secs(DEFAULT_CONTAINER_STOP_TIMEOUT_SECS + 10),
         "post-stop wait must be clearly above the podman stop grace"
+    );
+    assert_eq!(DEFAULT_CLOSE_GAME_TIMEOUT_SECS, 10);
+    assert_eq!(IMAGE_CLIENT_CLOSE_TIMEOUT_SECS, 60);
+    assert_eq!(
+        defaults.close_game_command_timeout,
+        Duration::from_secs(DEFAULT_CLOSE_GAME_COMMAND_TIMEOUT_SECS)
+    );
+    assert!(
+        defaults.close_game_command_timeout
+            > Duration::from_secs(
+                DEFAULT_CLOSE_GAME_TIMEOUT_SECS + IMAGE_CLIENT_CLOSE_TIMEOUT_SECS
+            ),
+        "close-game exec limit must fit a client saving to the cloud"
     );
 }
 
@@ -1583,4 +1597,40 @@ fn start_refuses_image_with_wrong_or_missing_contract_and_says_what_to_rebuild()
             "container must not start with a mismatched image"
         );
     }
+}
+
+#[test]
+fn close_game_uses_its_own_bounded_timeout_and_status_accepts_stage_fields() {
+    let env = TestEnv::new();
+    let (mut config, fake, _console, _profiles) = fixture(&env);
+    config.close_game_command_timeout = Duration::from_millis(100);
+    let rt = runtime(config);
+    fake.add_container("open-console-1");
+    fake.set("oc-profile.close-game.sleep", "5");
+    let start = Instant::now();
+    let err = rt
+        .exec_close_game(1, "inst-test", DEFAULT_CLOSE_GAME_TIMEOUT_SECS)
+        .expect_err("close-game must time out on its own limit");
+    assert!(matches!(err, RuntimeError::Timeout { .. }), "{err}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "close-game did not honor its own timeout: {:?}",
+        start.elapsed()
+    );
+    fake.clear("oc-profile.close-game.sleep");
+
+    fake.status_file(
+        "open-console-1",
+        r#"{"profile":"a","running":true,"session_ready":true,"busy":false,"game_state_known":true,"game":{"source":"steam","id":"100","state":"closing","stage":"closing_client","progress":40}}"#,
+    );
+    let status = rt.status(1, "inst-test").expect("status with stage");
+    let game = status.game.expect("game status");
+    assert_eq!(game.stage, Some(serde_json::json!("closing_client")));
+    assert_eq!(game.progress, Some(serde_json::json!(40)));
+    fake.status_file(
+        "open-console-1",
+        r#"{"profile":"a","running":true,"session_ready":true,"busy":false,"game_state_known":true,"game":{"source":"steam","id":"100","state":"closing"}}"#,
+    );
+    let status = rt.status(1, "inst-test").expect("status without stage");
+    assert!(status.game.expect("game status").stage.is_none());
 }

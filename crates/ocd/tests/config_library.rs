@@ -103,41 +103,27 @@ fn discovery_is_enabled_by_default_and_can_be_disabled() {
 }
 
 #[test]
-fn prepare_can_be_disabled_globally_or_per_profile() {
+fn legacy_prepare_keys_load_ignored_and_serialize_without_them() {
     let env = TestEnv::new();
     fs::create_dir_all(env.config_dir()).unwrap();
     let home_a = env.profile_home("a");
     let home_b = env.profile_home("b");
-    fs::write(
-        env.config_path(),
-        format!(
-            "[prepare]\nenabled = false\n\n[[profiles]]\nid = \"a\"\nname = \"A\"\nhome = \"{}\"\n\n[[profiles]]\nid = \"b\"\nname = \"B\"\nhome = \"{}\"\nprepare = false\n",
-            home_a.display(),
-            home_b.display()
-        ),
-    )
-    .unwrap();
-    let config = load_config(&env.config_path()).expect("prepare config accepted");
-    assert!(!config.prepare.enabled);
-    assert_eq!(
-        config
-            .profiles
-            .iter()
-            .find(|p| p.id == "b")
-            .unwrap()
-            .prepare,
-        Some(false)
+    let text = format!(
+        "[prepare]\nenabled = false\n\n[[profiles]]\nid = \"a\"\nname = \"A\"\nhome = \"{}\"\n\n[[profiles]]\nid = \"b\"\nname = \"B\"\nhome = \"{}\"\nprepare = false\n",
+        home_a.display(),
+        home_b.display()
+    );
+    fs::write(env.config_path(), &text).unwrap();
+    let config = load_config(&env.config_path()).expect("legacy prepare config still loads");
+    assert_eq!(config.profiles.len(), 2);
+    let serialized = serialize_config(&config).expect("serialize");
+    assert!(
+        !serialized.contains("prepare"),
+        "removed prepare keys must not be written back: {serialized}"
     );
     assert_eq!(
-        config
-            .profiles
-            .iter()
-            .find(|p| p.id == "a")
-            .unwrap()
-            .prepare,
-        None
+        fs::read_to_string(env.config_path()).unwrap(),
+        text,
+        "loading must not rewrite the config file"
     );
-    fs::write(env.config_path(), "").unwrap();
-    let default = load_config(&env.config_path()).expect("default config");
-    assert!(default.prepare.enabled);
 }

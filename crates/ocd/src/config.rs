@@ -22,7 +22,6 @@ pub struct Config {
     pub invalid_games: Vec<InvalidLocalGame>,
     pub library: LibraryConfig,
     pub discovery: DiscoveryConfig,
-    pub prepare: PrepareConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -47,20 +46,30 @@ struct ConfigOnDisk<'a> {
     details: &'a DetailsConfig,
     #[serde(skip_serializing_if = "DiscoveryConfig::is_default")]
     discovery: &'a DiscoveryConfig,
-    #[serde(skip_serializing_if = "PrepareConfig::is_default")]
-    prepare: &'a PrepareConfig,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 struct ConfigOnDiskOwned {
-    profiles: Vec<Profile>,
+    profiles: Vec<ProfileOnDisk>,
     consoles: Vec<Console>,
     games: Vec<toml::Value>,
     library: LibraryConfig,
     details: DetailsConfig,
     discovery: DiscoveryConfig,
-    prepare: PrepareConfig,
+    /// Removed `[prepare]` section: accepted and ignored for old configs.
+    prepare: Option<toml::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileOnDisk {
+    id: String,
+    name: String,
+    home: PathBuf,
+    /// Removed per-profile `prepare` key: accepted and ignored.
+    #[serde(default)]
+    prepare: Option<toml::Value>,
 }
 
 impl Serialize for Config {
@@ -77,15 +86,36 @@ impl Serialize for Config {
             library: &self.library,
             details: &self.discovery.details,
             discovery: &self.discovery,
-            prepare: &self.prepare,
         }
         .serialize(serializer)
+    }
+}
+
+fn warn_legacy_prepare_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "ocd: warning: [prepare] and profile prepare are no longer supported and are ignored (a source opens with its game and closes with it)"
+        );
     }
 }
 
 impl<'de> Deserialize<'de> for Config {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = ConfigOnDiskOwned::deserialize(deserializer)?;
+        if raw.prepare.is_some() || raw.profiles.iter().any(|profile| profile.prepare.is_some()) {
+            warn_legacy_prepare_once();
+        }
+        let profiles: Vec<Profile> = raw
+            .profiles
+            .into_iter()
+            .map(|profile| Profile {
+                id: profile.id,
+                name: profile.name,
+                home: profile.home,
+            })
+            .collect();
         let mut games = Vec::new();
         let mut invalid_games = Vec::new();
         for value in raw.games {
@@ -159,7 +189,7 @@ impl<'de> Deserialize<'de> for Config {
             used.insert(entry.id.clone());
         }
         Ok(Config {
-            profiles: raw.profiles,
+            profiles,
             consoles: raw.consoles,
             games,
             invalid_games,
@@ -168,7 +198,6 @@ impl<'de> Deserialize<'de> for Config {
                 enabled: raw.discovery.enabled,
                 details: raw.details,
             },
-            prepare: raw.prepare,
         })
     }
 }
@@ -292,26 +321,6 @@ impl Default for DiscoveryConfig {
 }
 
 impl DiscoveryConfig {
-    pub fn is_default(&self) -> bool {
-        self.enabled
-    }
-}
-
-/// Optional `[prepare]` section: start the profile's sources in the background
-/// after a profile is picked so opening a game is fast. Default on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct PrepareConfig {
-    pub enabled: bool,
-}
-
-impl Default for PrepareConfig {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
-}
-
-impl PrepareConfig {
     pub fn is_default(&self) -> bool {
         self.enabled
     }
@@ -496,16 +505,11 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Profile {
     pub id: String,
     pub name: String,
     pub home: PathBuf,
-    /// Per-profile override of `[prepare] enabled`; omitted uses the global
-    /// setting (on by default).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prepare: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
