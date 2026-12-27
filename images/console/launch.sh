@@ -36,6 +36,15 @@ starttime() { # pid (shell builtins: no per-poll process forks)
     printf '%s\n' "${20}"
 }
 
+mono_now() { # monotonic whole seconds from /proc/uptime
+    local up _rest
+    if { read -r up _rest < /proc/uptime; } 2>/dev/null && [ -n "$up" ]; then
+        printf '%s\n' "${up%.*}"
+    else
+        printf '0\n'
+    fi
+}
+
 alive_identity() { # pid starttime
     local p=$1 want=$2 line st
     { read -r line < "/proc/$p/stat"; } 2>/dev/null || return 1
@@ -80,7 +89,7 @@ steam_follow_or_gone() { # 0 if alive or reappeared within the grace, 1 if gone 
     while :; do
         if alive_identity "$steam_pid" "$steam_start"; then return 0; fi
         if follow_steam_process; then return 0; fi
-        now_s=$(date +%s)
+        now_s=$(mono_now)
         [ -z "$gone_since" ] && gone_since=$now_s
         if [ $((now_s - gone_since)) -ge "$STEAM_GONE_GRACE" ]; then return 1; fi
         sleep 0.1
@@ -258,7 +267,7 @@ run_request_process() { # appid
     safe_log "$LOGDIR/steam.log"
     setsid steam "steam://rungameid/$appid" >>"$LOGDIR/steam.log" 2>&1 </dev/null &
     req_pid=$!
-    deadline=$(( $(date +%s) + REQUEST_TIMEOUT ))
+    deadline=$(( $(mono_now) + REQUEST_TIMEOUT ))
     while :; do
         state=$(awk '/^State:/{print $2; exit}' "/proc/$req_pid/status" 2>/dev/null || true)
         if [ -z "$state" ] || [ "$state" = Z ]; then
@@ -269,7 +278,7 @@ run_request_process() { # appid
             if follow_steam_process; then
                 gone_since=""
             else
-                now_s=$(date +%s)
+                now_s=$(mono_now)
                 [ -z "$gone_since" ] && gone_since=$now_s
                 if [ $((now_s - gone_since)) -ge "$STEAM_GONE_GRACE" ]; then
                     req_kill TERM "$req_pid"
@@ -286,7 +295,7 @@ run_request_process() { # appid
         else
             gone_since=""
         fi
-        if [ "$(date +%s)" -ge "$deadline" ]; then
+        if [ "$(mono_now)" -ge "$deadline" ]; then
             req_kill KILL "$req_pid"
             req_reap "$req_pid"
             die "Steam launch request for $appid timed out"
@@ -319,8 +328,8 @@ watch_mode() { # appid pid start logfile offset identity
     SCAN_BASE=$SCAN_OFF
     trap 'rm -f -- "$PENDING_FILE" 2>/dev/null || true' EXIT
     trap 'exit 0' TERM INT
-    local deadline=$(( $(date +%s) + WATCH_TIMEOUT )) resent=0 up_seen=0 rc now line miss_since=""
-    while [ "$(date +%s)" -le "$deadline" ]; do
+    local deadline=$(( $(mono_now) + WATCH_TIMEOUT )) resent=0 up_seen=0 rc now line miss_since=""
+    while [ "$(mono_now)" -le "$deadline" ]; do
         if ! alive_identity "$pid" "$pstart"; then
             # A cold client update can replace Steam with a new -gamepadui
             # pid and a new command line; follow it, and only stop after it
@@ -330,7 +339,7 @@ watch_mode() { # appid pid start logfile offset identity
                 miss_since=""
                 printf '%s %s\n' "$pid" "$pstart" > "$PIDFILE" 2>/dev/null || true
             else
-                now=$(date +%s)
+                now=$(mono_now)
                 if [ -z "$miss_since" ]; then
                     miss_since=$now
                 elif [ $((now - miss_since)) -ge "$STEAM_GONE_GRACE" ]; then
@@ -346,7 +355,7 @@ watch_mode() { # appid pid start logfile offset identity
         rc=$?
         if [ "$rc" = 0 ]; then exit 0; fi
         if [ "$rc" = 2 ]; then
-            now=$(date +%s)
+            now=$(mono_now)
             [ "$up_seen" = 0 ] && up_seen=$now
             if [ "$resent" = 0 ] && [ $((now - up_seen)) -ge "$UP_RESEND_GRACE" ]; then
                 # Never resend after a cancel removed the pending record.
@@ -451,7 +460,7 @@ if [ -z "$steam_pid" ]; then
         while :; do
             if scan_log "$game"; then return 0; fi
             if follow_steam_process; then return 1; fi
-            now_s=$(date +%s)
+            now_s=$(mono_now)
             [ -z "${cold_gone_since:-}" ] && cold_gone_since=$now_s
             if [ $((now_s - cold_gone_since)) -ge "$STEAM_GONE_GRACE" ]; then
                 die "Steam exited before launch could be queued"
