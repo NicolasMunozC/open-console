@@ -520,40 +520,77 @@ static bool cmd_has_token(const char *cmd, size_t len, const char *want) {
     return false;
 }
 
-static bool cmd_has_token_before_double_dash(const char *cmd, size_t len,
-                                             const char *want) {
-    if (!cmd) return false;
+static bool token_basename_equals(const char *cmd, size_t start, size_t tlen,
+                                  const char *want) {
     size_t wlen = strlen(want);
-    size_t i = 0;
+    const char *base = cmd + start;
+    size_t blen = tlen;
+    for (size_t k = 0; k < tlen; k++) {
+        if (cmd[start + k] == '/') {
+            base = cmd + start + k + 1;
+            blen = tlen - k - 1;
+        }
+    }
+    return blen == wlen && memcmp(base, want, wlen) == 0;
+}
+
+/* Find the program token (argv basename == program) and the segment from it to
+ * the next `--` token after it (or the end). A launch wrapper carries `--`
+ * before the wrapped command, so the wrapper prefix is ignored: the segment
+ * starts at the matched reaper token, not at argv[0] (Z4 follow-up). */
+static bool cmd_program_segment(const char *cmd, size_t len,
+                                const char *program, size_t *seg_start,
+                                size_t *seg_end) {
+    if (!cmd) return false;
+    size_t i = 0, start = 0;
+    bool found = false;
     while (i < len) {
-        size_t start = i;
+        size_t s = i;
         while (i < len && cmd[i] != '\0') i++;
-        size_t tlen = i - start;
-        if (tlen == 2 && memcmp(cmd + start, "--", 2) == 0) return false;
-        if (tlen == wlen && memcmp(cmd + start, want, wlen) == 0) return true;
-        i++;
+        size_t tlen = i - s;
+        if (!found) {
+            if (tlen > 0 && token_basename_equals(cmd, s, tlen, program)) {
+                found = true;
+                start = s;
+            }
+        } else if (tlen == 2 && memcmp(cmd + s, "--", 2) == 0) {
+            *seg_start = start;
+            *seg_end = s;
+            return true;
+        }
+        if (i < len) i++;
+    }
+    if (!found) return false;
+    *seg_start = start;
+    *seg_end = len;
+    return true;
+}
+
+static bool cmd_segment_has_token(const char *cmd, size_t seg_start,
+                                  size_t seg_end, const char *want) {
+    size_t wlen = strlen(want);
+    size_t i = seg_start;
+    while (i < seg_end) {
+        size_t s = i;
+        while (i < seg_end && cmd[i] != '\0') i++;
+        size_t tlen = i - s;
+        if (tlen == wlen && memcmp(cmd + s, want, wlen) == 0) return true;
+        if (i < seg_end) i++;
     }
     return false;
 }
 
-static bool cmd_token_basename(const char *cmd, size_t len, const char *want) {
-    if (!cmd) return false;
-    size_t wlen = strlen(want);
-    size_t i = 0;
-    while (i < len) {
-        size_t start = i;
-        while (i < len && cmd[i] != '\0') i++;
-        size_t tlen = i - start;
-        const char *base = cmd + start;
-        size_t blen = tlen;
-        for (size_t k = 0; k < tlen; k++) {
-            if (cmd[start + k] == '/') {
-                base = cmd + start + k + 1;
-                blen = tlen - k - 1;
-            }
-        }
-        if (blen == wlen && memcmp(base, want, wlen) == 0) return true;
-        i++;
+static bool proc_segment_excluded(const struct proc_info *p,
+                                  const struct rule_spec *spec) {
+    if (!p->cmd || !p->active_profile || spec->tree || spec->nnots == 0)
+        return false;
+    size_t seg_start = 0, seg_end = 0;
+    if (!cmd_program_segment(p->cmd, p->cmd_len, spec->pats[0], &seg_start,
+                             &seg_end))
+        return false;
+    for (int i = 0; i < spec->nnots; i++) {
+        if (cmd_segment_has_token(p->cmd, seg_start, seg_end, spec->nots[i]))
+            return true;
     }
     return false;
 }
@@ -832,12 +869,16 @@ static void free_processes(struct proc_info *procs, int n) {
 
 static bool proc_matches_rule(const struct proc_info *p, const struct rule_spec *spec) {
     if (!p->cmd || !p->active_profile || spec->tree || spec->npats == 0) return false;
-    if (!cmd_token_basename(p->cmd, p->cmd_len, spec->pats[0])) return false;
+    size_t seg_start = 0, seg_end = 0;
+    if (!cmd_program_segment(p->cmd, p->cmd_len, spec->pats[0], &seg_start,
+                             &seg_end))
+        return false;
     for (int i = 1; i < spec->npats; i++) {
-        if (!cmd_has_token(p->cmd, p->cmd_len, spec->pats[i])) return false;
+        if (!cmd_segment_has_token(p->cmd, seg_start, seg_end, spec->pats[i]))
+            return false;
     }
     for (int i = 0; i < spec->nnots; i++) {
-        if (cmd_has_token_before_double_dash(p->cmd, p->cmd_len, spec->nots[i]))
+        if (cmd_segment_has_token(p->cmd, seg_start, seg_end, spec->nots[i]))
             return false;
     }
     return true;
@@ -869,6 +910,21 @@ static bool lineage_has_root(struct proc_info *procs, int n, int idx,
             if (roots[r].pid == procs[ci].pid && roots[r].start == procs[ci].start)
                 return true;
         }
+        pid_t next = procs[ci].ppid;
+        if (next <= 1 || next == cur) return false;
+        cur = next;
+    }
+    return false;
+}
+
+static bool lineage_has_excluded(struct proc_info *procs, int n, int idx,
+                                  const struct rule_spec *spec) {
+    if (spec->tree || spec->nnots == 0) return false;
+    pid_t cur = procs[idx].pid;
+    for (int depth = 0; depth < 64; depth++) {
+        int ci = find_proc(procs, n, cur);
+        if (ci < 0) return false;
+        if (proc_segment_excluded(&procs[ci], spec)) return true;
         pid_t next = procs[ci].ppid;
         if (next <= 1 || next == cur) return false;
         cur = next;
@@ -916,12 +972,19 @@ static bool under_main_launch_without_adapter(struct proc_info *procs, int n, in
 static int compute_pids(struct proc_info *procs, int n, const struct rule_spec *spec,
                         const struct track *baseline, int nbaseline,
                         const struct track *prev, int nprev,
-                        bool allow_new, struct track *out, int max_out) {
+                        bool allow_new, struct track *out, int max_out,
+                        bool *excluded_drop) {
     int out_n = 0;
+    if (excluded_drop) *excluded_drop = false;
     if (!spec->tree) {
         struct track roots[MAX_ROOTS];
         int nroots = 0;
         for (int i = 0; i < n && nroots < MAX_ROOTS; i++) {
+            /* A process present in the baseline before this launch is never
+             * the game: leftovers of a closed game or another run stay out
+             * (Z4). */
+            if (in_track(baseline, nbaseline, procs[i].pid, procs[i].start))
+                continue;
             if (proc_matches_rule(&procs[i], spec)) {
                 roots[nroots].pid = procs[i].pid;
                 roots[nroots].start = procs[i].start;
@@ -931,6 +994,14 @@ static int compute_pids(struct proc_info *procs, int n, const struct rule_spec *
         }
         for (int i = 0; i < n && out_n < max_out; i++) {
             if (!procs[i].active_profile) continue;
+            if (in_track(baseline, nbaseline, procs[i].pid, procs[i].start))
+                continue;
+            if (lineage_has_excluded(procs, n, i, spec)) {
+                if (excluded_drop &&
+                    track_find(prev, nprev, procs[i].pid, procs[i].start) >= 0)
+                    *excluded_drop = true;
+                continue;
+            }
             bool included = lineage_has_root(procs, n, i, roots, nroots) ||
                             lineage_has_track(procs, n, i, prev, nprev);
             if (!included) continue;
@@ -999,6 +1070,7 @@ static const char *state_name(enum game_state state) {
         default: return "none";
     }
 }
+
 
 static void write_state_file(void) {
     if (!g_have_game) {
@@ -1128,6 +1200,20 @@ static bool valid_attention_rule(const char *rule) {
     return rule && (!strcmp(rule, "steam-log") || !strcmp(rule, "-"));
 }
 
+/* A waiting step raises attention only after a delay so a self-answering step
+ * (ShowInterstitials/ProcessingShaderCache/CreatingProcess normally answer in
+ * under 15 s) does not flash the source window (Z3). Tests may shorten it with
+ * the root-only hook. */
+#define ATTENTION_DELAY_MS 15000
+static int attention_delay_ms(void) {
+    char buf[32];
+    if (read_file(CTL "/test-attention-delay-ms", buf, sizeof buf)) {
+        long v = atol(buf);
+        if (v > 0 && v <= 60000) return (int)v;
+    }
+    return ATTENTION_DELAY_MS;
+}
+
 static void att_stop(void) {
     if (g_att_fd >= 0) {
         close(g_att_fd);
@@ -1195,7 +1281,7 @@ struct att_state {
  * raise attention or report a failure (L79). Returns true when this was the
  * current launch's failure line. */
 static bool process_action_line(const char *line, const char *appid,
-                                struct att_state *st, bool live) {
+                                struct att_state *st, bool live, int delay_ms) {
     if (strstr(line, "Console Log Start")) {
         st->max_action = 0;
         st->action_ended = false;
@@ -1234,7 +1320,7 @@ static bool process_action_line(const char *line, const char *appid,
     if (strstr(line, "LaunchApp waiting for user response to ")) {
         if (live) {
             st->pending = true;
-            st->deadline = now_ms() + 1000;
+            st->deadline = now_ms() + delay_ms;
         }
     } else if (strstr(line, "LaunchApp continues with user response") ||
                strstr(line, "changed task to Completed")) {
@@ -1291,7 +1377,7 @@ static void baseline_action_state(int fd, off_t size, const char *appid,
                 if (line_len > 0) {
                     line[line_len] = '\0';
                     line_len = 0;
-                    process_action_line(line, appid, st, false);
+                    process_action_line(line, appid, st, false, ATTENTION_DELAY_MS);
                 }
             } else if (!skip_partial && line_len + 1 < sizeof line) {
                 line[line_len++] = c;
@@ -1305,7 +1391,7 @@ static void baseline_action_state(int fd, off_t size, const char *appid,
     }
 }
 
-static void att_child_loop(const char *appid) {
+static void att_child_loop(const char *appid, int delay_ms) {
     signal(SIGTERM, SIG_DFL);
     signal(SIGINT, SIG_DFL);
     signal(SIGPIPE, SIG_IGN);
@@ -1391,7 +1477,7 @@ static void att_child_loop(const char *appid) {
                         line_len = 0;
                         bool live = !carry_old;
                         carry_old = false;
-                        if (process_action_line(line, appid, &st, live)) {
+                        if (process_action_line(line, appid, &st, live, delay_ms)) {
                             close(fd);
                             _exit(0);
                         }
@@ -1432,12 +1518,13 @@ static void att_start(void) {
     int flags = fcntl(pfd[0], F_GETFL, 0);
     if (flags >= 0) fcntl(pfd[0], F_SETFL, flags | O_NONBLOCK);
     fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    int delay_ms = attention_delay_ms();
     pid_t pid = fork();
     if (pid == 0) {
         close(pfd[0]);
         dup2(pfd[1], 1);
         close(pfd[1]);
-        att_child_loop(g_id);
+        att_child_loop(g_id, delay_ms);
         _exit(0);
     }
     close(pfd[1]);
@@ -1749,16 +1836,24 @@ static void arm_guard_from_game(int timeout) {
     write_guard_file();
 }
 
-static void begin_game(const char *source, const char *id, const char *rule,
-                       int timeout, bool copy_guard_baseline, const char *attention_rule) {
-    reset_game();
-    if (copy_guard_baseline && g_guard.active) {
-        g_nbaseline = g_guard.nbaseline;
-        memcpy(g_baseline, g_guard.baseline, (size_t)g_nbaseline * sizeof *g_baseline);
-        reset_guard();
-    } else {
-        snapshot_baseline();
+static void close_guard_late_starts(void) {
+    if (!g_guard.active) return;
+    for (int i = 0; i < g_guard.ntracked; i++) {
+        char st = 0, comm[32] = {0};
+        pid_t ppid = 0;
+        unsigned long long start = 0;
+        if (!parse_stat(g_guard.tracked[i].pid, &st, &ppid, &start, comm,
+                        sizeof comm))
+            continue;
+        if (start != g_guard.tracked[i].start) continue;
+        (void)kill(g_guard.tracked[i].pid, SIGKILL);
     }
+}
+
+static void begin_game(const char *source, const char *id, const char *rule,
+                       int timeout, const char *attention_rule) {
+    reset_game();
+    snapshot_baseline();
     g_have_game = 1;
     strcpy(g_source, source);
     strcpy(g_id, id);
@@ -1812,14 +1907,14 @@ static void handle_request(const char *line) {
             }
             return;
         }
-        bool reuse_guard = g_guard.active &&
-                           strcmp(g_guard.source, source) == 0 &&
-                           strcmp(g_guard.id, id) == 0;
-        if (g_guard.active && !reuse_guard) {
-            /* Starting any other game ends the cancelled opening's guard. */
+        if (g_guard.active) {
+            /* A cancelled opening's late starts are closed unseen; the new
+             * opening takes a fresh baseline and never reuses the guard's
+             * baseline or tracked set (Z4). */
+            close_guard_late_starts();
             reset_guard();
         }
-        begin_game(source, id, rule, timeout, reuse_guard, attention_rule);
+        begin_game(source, id, rule, timeout, attention_rule);
         write_ack(token, "ok", "-");
         return;
     }
@@ -1910,8 +2005,10 @@ static void scan_once(void) {
         bool dirty = false;
         bool allow_new = (g_state == GS_OPENING);
         struct track next[MAX_TRACKED];
+        bool excluded_drop = false;
         int next_n = compute_pids(procs, n, &g_spec, g_baseline, g_nbaseline,
-                                  g_tracked, g_ntracked, allow_new, next, MAX_TRACKED);
+                                  g_tracked, g_ntracked, allow_new, next,
+                                  MAX_TRACKED, &excluded_drop);
         if (!tracks_equal(next, next_n, g_tracked, g_ntracked)) {
             memcpy(g_tracked, next, (size_t)next_n * sizeof *next);
             g_ntracked = next_n;
@@ -1958,9 +2055,22 @@ static void scan_once(void) {
             }
         } else if (g_state == GS_RUNNING) {
             if (g_ntracked == 0) {
-                free_processes(procs, n);
-                end_game("exited", NULL);
-                return;
+                if (excluded_drop) {
+                    /* A tracked root exec'd into an excluded form (same pid
+                     * and start time): drop it without counting the game as
+                     * ended; back to opening for a real launch (Z4). */
+                    g_state = GS_OPENING;
+                    g_ever_running = 0;
+                    g_launch_gone_since = 0;
+                    dirty = true;
+                    write_state_file();
+                    dirty = false;
+                    report_state_change();
+                } else {
+                    free_processes(procs, n);
+                    end_game("exited", NULL);
+                    return;
+                }
             }
         } else if (g_state == GS_CLOSING) {
             if (g_ntracked == 0) {
@@ -2001,7 +2111,7 @@ static void scan_once(void) {
         struct track next[MAX_TRACKED];
         int next_n = compute_pids(procs, n, &g_guard.spec, g_guard.baseline,
                                   g_guard.nbaseline, g_guard.tracked, g_guard.ntracked,
-                                  true, next, MAX_TRACKED);
+                                  true, next, MAX_TRACKED, NULL);
         if (!tracks_equal(next, next_n, g_guard.tracked, g_guard.ntracked)) {
             memcpy(g_guard.tracked, next, (size_t)next_n * sizeof *next);
             g_guard.ntracked = next_n;

@@ -108,7 +108,7 @@ log "pipewire: $(timeout 1 pactl info 2>/dev/null | grep -E '^Server Name' || ec
 # Headless wlroots compositor; labwc starts its own Xwayland on :0.
 export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=1
 exec 4> >(exec "$LOG_CAP" "$LOGDIR/labwc.log" "$LOG_MAX_BYTES")
-labwc >&4 2>&1 &
+labwc -C /usr/local/lib/oc-session/labwc >&4 2>&1 &
 labwc_pid=$!
 labwc_ready=0
 for _ in $(seq 100); do

@@ -401,11 +401,20 @@ async fn f5_resume_after_game_window_closes_activates_only_remaining_window() {
     wait_launch_requested(&server).await;
     server.set_game_state("steam", "1", Some("Game One"), "running");
     tokio::time::sleep(Duration::from_millis(100)).await;
-    // Game window appears after running: eligible and takes the front.
-    top(&launcher, 3, "steam_app_1", true);
+    // Game window appears after running: eligible, hides the launcher and
+    // takes the seat focus.
+    top(&launcher, 3, "steam_app_1", false);
     wait_for(&launcher, 1500, |s| s.screen == Screen::Playing).await;
     tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(drain(&mut commands).contains(&WindowCommand::Activate(3)));
+    let during = drain(&mut commands);
+    assert!(
+        during.contains(&WindowCommand::HideLauncher),
+        "playing with an eligible window did not hide the launcher: {during:?}"
+    );
+    assert!(
+        during.contains(&WindowCommand::Activate(3)),
+        "eligible game window did not get focus: {during:?}"
+    );
     pad_menu(&pad, &pad_path);
     wait_for(&launcher, 1000, |s| s.screen == Screen::Menu).await;
     let _ = drain(&mut commands);
@@ -416,10 +425,13 @@ async fn f5_resume_after_game_window_closes_activates_only_remaining_window() {
     wait_for(&launcher, 1000, |s| s.screen == Screen::Playing).await;
     tokio::time::sleep(Duration::from_millis(80)).await;
     let after = drain(&mut commands);
-    assert_eq!(
-        after,
-        vec![WindowCommand::Activate(2)],
-        "resume must activate only the remaining window, once"
+    assert!(
+        after.contains(&WindowCommand::HideLauncher),
+        "resume did not hide the launcher over the remaining window: {after:?}"
+    );
+    assert!(
+        !after.contains(&WindowCommand::Activate(3)),
+        "resume activated the closed window: {after:?}"
     );
     launcher.shutdown().await;
 }
@@ -462,8 +474,8 @@ async fn f6_first_snapshot_running_never_brings_an_old_window_forward() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     let after = drain(&mut commands);
     assert!(
-        after.contains(&WindowCommand::Activate(2)),
-        "show_source did not show the existing window: {after:?}"
+        after.contains(&WindowCommand::HideLauncher),
+        "show_source did not hide the launcher to show the existing window: {after:?}"
     );
     launcher.shutdown().await;
 }
@@ -481,12 +493,208 @@ async fn a_window_opened_under_the_menu_never_takes_the_front_and_is_the_one_res
     let _ = drain(&mut commands);
     top(&launcher, 3, "late", true);
     tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(drain(&mut commands), vec![WindowCommand::Activate(1)]);
+    let under_menu = drain(&mut commands);
+    assert!(
+        !under_menu.contains(&WindowCommand::HideLauncher),
+        "a window under the menu hid the launcher: {under_menu:?}"
+    );
     top(&launcher, 3, "late", false);
     top(&launcher, 1, LAUNCHER_APP_ID, true);
     assert!(launcher.action(Action::ResumeGame));
     wait_for(&launcher, 1000, |s| s.screen == Screen::Playing).await;
     tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(drain(&mut commands), vec![WindowCommand::Activate(3)]);
+    let resumed = drain(&mut commands);
+    assert!(
+        resumed.contains(&WindowCommand::HideLauncher),
+        "resume did not hide the launcher: {resumed:?}"
+    );
+    assert!(
+        resumed.contains(&WindowCommand::Activate(3)),
+        "resume did not focus the newest window: {resumed:?}"
+    );
+    launcher.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn z1_seen_and_focus_are_separate_and_pad_follows_seen() {
+    let temp = TempDir::new();
+    let server = base_server(&temp).await;
+    let pad = TestPad::default();
+    let pad_path = PathBuf::from("/dev/input/event24");
+    pad.0.lock().unwrap().paths.push(pad_path.clone());
+    let launcher = Launcher::spawn_with_pad(config_for(&server), PadHub::new(pad.clone()));
+    let mut commands = launcher.window_commands();
+    let mut inputs = launcher.inputs();
+    wait_for(&launcher, 1500, |s| {
+        s.screen == Screen::Profiles && s.connection == ConnectionState::Ok
+    })
+    .await;
+    to_games(&launcher).await;
+    own(&launcher);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = drain(&mut commands);
+
+    assert!(launcher.action(Action::Launch {
+        key: key("steam", "1")
+    }));
+    wait_for(&launcher, 1500, |s| s.screen == Screen::OpeningGame).await;
+    wait_launch_requested(&server).await;
+    let _ = drain(&mut commands);
+
+    // Source window appears while opening (attention false): the launcher
+    // stays seen on top and keeps the pad, but the window gets the seat focus.
+    top(&launcher, 2, "Steam", false);
+    let mut got_focus = false;
+    for _ in 0..80 {
+        let cmds = drain(&mut commands);
+        assert!(
+            !cmds.contains(&WindowCommand::HideLauncher),
+            "source window hid the launcher while opening: {cmds:?}"
+        );
+        if cmds.contains(&WindowCommand::Activate(2)) {
+            got_focus = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(got_focus, "source window did not get seat focus");
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while !pad.0.lock().unwrap().grabbed.contains(&pad_path) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(pad.0.lock().unwrap().grabbed.contains(&pad_path));
+    // The launcher page gets pad events because the launcher is seen.
+    pad_accept(&pad, &pad_path);
+    let ev = tokio::time::timeout(Duration::from_millis(500), inputs.recv())
+        .await
+        .expect("pad input missing while the launcher is seen")
+        .expect("input event");
+    assert_eq!(ev, InputEvent::Accept);
+
+    // A real waiting step raises attention: launcher hides to show the source
+    // and the pad follows what is seen (the source, which already has focus).
+    server.set_game_attention(true);
+    let mut hidden = false;
+    for _ in 0..100 {
+        if drain(&mut commands).contains(&WindowCommand::HideLauncher) {
+            hidden = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hidden, "attention did not hide the launcher");
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while pad.0.lock().unwrap().grabbed.contains(&pad_path) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!pad.0.lock().unwrap().grabbed.contains(&pad_path));
+    pad_accept(&pad, &pad_path);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), inputs.recv())
+            .await
+            .is_err(),
+        "launcher page received pad input while hidden (source shown)"
+    );
+    let state = launcher.current_state();
+    assert_eq!(state.screen, Screen::OpeningGame);
+    assert!(state.game.as_ref().unwrap().attention);
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == "/session/launch")
+            .count(),
+        1
+    );
+
+    // SELECT+START brings the opening screen back on top; pad goes to the
+    // launcher again and the source keeps the seat focus; mapping the launcher
+    // into focus takes it back at once.
+    pad_menu(&pad, &pad_path);
+    let mut shown = false;
+    for _ in 0..120 {
+        if drain(&mut commands).contains(&WindowCommand::ShowLauncher) {
+            shown = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        shown,
+        "chord did not show the opening screen over the source"
+    );
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while !pad.0.lock().unwrap().grabbed.contains(&pad_path) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(pad.0.lock().unwrap().grabbed.contains(&pad_path));
+    top(&launcher, 1, LAUNCHER_APP_ID, true);
+    let mut refocused = false;
+    for _ in 0..80 {
+        if drain(&mut commands).contains(&WindowCommand::Activate(2)) {
+            refocused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(refocused, "launcher kept focus over the source window");
+    let state = launcher.current_state();
+    assert_eq!(state.screen, Screen::OpeningGame);
+    assert!(state.game.as_ref().unwrap().attention);
+
+    // Source window closing and reopening must not hide the launcher again
+    // after the chord.
+    close(&launcher, 2);
+    top(&launcher, 3, "Steam", true);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let after = drain(&mut commands);
+    assert!(
+        !after.contains(&WindowCommand::HideLauncher),
+        "launcher gave way again by itself after the chord: {after:?}"
+    );
+    assert!(pad.0.lock().unwrap().grabbed.contains(&pad_path));
+
+    // «Ver qué está pasando» explicitly hides the launcher to show the source.
+    assert!(launcher.action(Action::ShowSource));
+    let mut hidden_again = false;
+    for _ in 0..120 {
+        if drain(&mut commands).contains(&WindowCommand::HideLauncher) {
+            hidden_again = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(hidden_again, "show_source did not show the source window");
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while pad.0.lock().unwrap().grabbed.contains(&pad_path) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!pad.0.lock().unwrap().grabbed.contains(&pad_path));
+
+    // Closing the shown window brings the launcher back; a new source window
+    // does not hide it by itself after the chord.
+    close(&launcher, 3);
+    top(&launcher, 4, "Steam", true);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let after = drain(&mut commands);
+    assert!(
+        !after.contains(&WindowCommand::HideLauncher),
+        "launcher gave way again by itself after the chord: {after:?}"
+    );
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while !pad.0.lock().unwrap().grabbed.contains(&pad_path) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(pad.0.lock().unwrap().grabbed.contains(&pad_path));
+
+    // Failure ends the opening ahead of windows; the launcher is seen with the pad.
+    server.end_game("steam", "1", "failed");
+    wait_for(&launcher, 1500, |s| s.screen == Screen::Error).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while !pad.0.lock().unwrap().grabbed.contains(&pad_path) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(pad.0.lock().unwrap().grabbed.contains(&pad_path));
     launcher.shutdown().await;
 }

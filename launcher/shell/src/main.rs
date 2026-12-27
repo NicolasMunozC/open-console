@@ -182,9 +182,17 @@ fn install_window_guards(window: &WebviewWindow) -> tauri::Result<()> {
 
 fn show_launcher(window: &WebviewWindow) {
     log("window: show fullscreen");
-    let _ = window.show();
+    // Fullscreen before mapping avoids showing a smaller frame over what is
+    // behind; never take focus: a source/game window keeps the seat focus
+    // while the launcher is on top (labwc may focus a mapped window; the
+    // window policy takes it back at once).
     let _ = window.set_fullscreen(true);
-    let _ = window.set_focus();
+    let _ = window.show();
+}
+
+fn hide_launcher(window: &WebviewWindow) {
+    log("window: hide");
+    let _ = window.hide();
 }
 
 fn spawn_state_and_window_tasks(
@@ -272,17 +280,22 @@ fn spawn_state_and_window_tasks(
     tauri::async_runtime::spawn(async move {
         let mut shown = shown_rx;
         loop {
-            let show_now = *shown.borrow();
-            if show_now {
-                let already = {
-                    let mut guard = shared.shown.lock().unwrap();
-                    let was = *guard;
-                    *guard = true;
-                    was
-                };
-                if !already {
-                    if let Some(window) = window_app.get_webview_window("main") {
+            let want = *shown.borrow_and_update();
+            let changed = {
+                let mut guard = shared.shown.lock().unwrap();
+                if *guard == want {
+                    false
+                } else {
+                    *guard = want;
+                    true
+                }
+            };
+            if changed {
+                if let Some(window) = window_app.get_webview_window("main") {
+                    if want {
                         show_launcher(&window);
+                    } else {
+                        hide_launcher(&window);
                     }
                 }
             }

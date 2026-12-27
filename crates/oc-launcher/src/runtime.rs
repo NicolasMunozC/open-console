@@ -9,7 +9,7 @@ use crate::pad::{GrabError, OpenError, PadBackend, PadHub, PadHubEvent, ReadErro
 use crate::state::*;
 use crate::wayland::{spawn_wayland, WaylandHandle};
 use crate::windows::{FrontScreen, WindowCommand, WindowEvent, WindowIntent, WindowPolicy};
-use crate::wire::{ApiFailure, ServerEvent, WireGameDetail, DEFAULT_SOCKET_PATH};
+use crate::wire::{clean_text, ApiFailure, ServerEvent, WireGameDetail, DEFAULT_SOCKET_PATH};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -258,8 +258,8 @@ impl Launcher {
         self.window_tx.subscribe()
     }
 
-    /// Replay-safe view of whether the window policy asked to show the
-    /// launcher (set before `ShowLauncher` is broadcast, so a subscriber that
+    /// Replay-safe target visibility of the launcher window (true shown,
+    /// false hidden; set before the command is broadcast, so a subscriber that
     /// starts just after `spawn` cannot miss it).
     pub fn window_shown(&self) -> watch::Receiver<bool> {
         self.window_shown.clone()
@@ -300,6 +300,10 @@ impl Drop for Launcher {
 // ---------------------------------------------------------------------------
 // Actor
 // ---------------------------------------------------------------------------
+
+fn log_window(message: &str) {
+    eprintln!("[launcher] window: {message}");
+}
 
 struct Actor {
     flow: Flow,
@@ -443,9 +447,55 @@ impl Actor {
             return;
         }
         let ready = matches!(event, WindowEvent::Ready);
+        let (kind, id, before_app, activated) = match &event {
+            WindowEvent::Toplevel {
+                id,
+                app_id,
+                activated,
+            } => (
+                "toplevel",
+                Some(*id),
+                Some(clean_text(app_id, 256)),
+                Some(*activated),
+            ),
+            WindowEvent::Closed { id } => (
+                "closed",
+                Some(*id),
+                self.policy.app_id_of(*id).map(str::to_string),
+                None,
+            ),
+            WindowEvent::Ready => ("ready", None, None, None),
+            WindowEvent::Disconnected => ("disconnected", None, None, None),
+        };
         let mut commands = self.policy.handle(event);
         if ready {
             commands.extend(self.policy.intent(WindowIntent::Start));
+        }
+        match kind {
+            "toplevel" => {
+                let id = id.unwrap_or(0);
+                let app = self
+                    .policy
+                    .app_id_of(id)
+                    .map(str::to_string)
+                    .or(before_app)
+                    .unwrap_or_default();
+                log_window(&format!(
+                    "event toplevel id={id} app_id=\"{}\" mapped=true activated={} eligible={} reason={}",
+                    clean_text(&app, 256),
+                    activated.unwrap_or(false),
+                    self.policy.is_eligible(id),
+                    self.policy.window_reason(id)
+                ));
+            }
+            "closed" => {
+                log_window(&format!(
+                    "event closed id={} app_id=\"{}\" mapped=false",
+                    id.unwrap_or(0),
+                    clean_text(&before_app.unwrap_or_default(), 256)
+                ));
+            }
+            other => log_window(&format!("event {other}")),
         }
         self.apply_window_commands(commands);
         self.publish();
@@ -484,12 +534,38 @@ impl Actor {
         for command in commands {
             match &command {
                 WindowCommand::Activate(id) => {
+                    let app = self.policy.app_id_of(*id).unwrap_or("");
+                    log_window(&format!(
+                        "front focus id={} app_id=\"{}\" seen={} reason={}",
+                        id,
+                        clean_text(app, 256),
+                        self.policy.launcher_should_be_front(),
+                        self.policy.front_reason()
+                    ));
                     if let Some(wayland) = &mut self.wayland {
                         wayland.activate(*id);
                     }
                 }
                 WindowCommand::ShowLauncher => {
+                    log_window(&format!(
+                        "front see=true target=launcher focus_id={:?} reason={}",
+                        self.policy.front_window_id(),
+                        self.policy.front_reason()
+                    ));
                     let _ = self.show_tx.send(true);
+                }
+                WindowCommand::HideLauncher => {
+                    let target = self.policy.front_window_id();
+                    let app = target
+                        .and_then(|id| self.policy.app_id_of(id))
+                        .unwrap_or("");
+                    log_window(&format!(
+                        "front see=false target_id={:?} app_id=\"{}\" reason={}",
+                        target,
+                        clean_text(app, 256),
+                        self.policy.front_reason()
+                    ));
+                    let _ = self.show_tx.send(false);
                 }
             }
             let _ = self.window_tx.send(command);

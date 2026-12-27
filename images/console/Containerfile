@@ -97,6 +97,14 @@ COPY --from=tools /out-oc-log-cap /usr/local/lib/oc-log-cap
 COPY --from=tools /out-oc-game-watch /usr/local/bin/oc-game-watch
 COPY --from=tools /out-oc-vkbd-hold /usr/local/bin/oc-vkbd-hold
 COPY --from=shell-builder --chmod=0755 /out-open-console-launcher /usr/local/bin/open-console-launcher
+# Session labwc configuration: root-owned read-only, loaded with `labwc -C`
+# so a config in the session's or a profile's HOME cannot add to or replace it
+# (labwc merges XDG configs only with -m). Keeps the launcher always on top.
+RUN mkdir -p /usr/local/lib/oc-session
+COPY --chown=0:0 images/console/labwc /usr/local/lib/oc-session/labwc
+RUN chown -R root:root /usr/local/lib/oc-session/labwc \
+    && chmod 0555 /usr/local/lib/oc-session/labwc \
+    && chmod 0444 /usr/local/lib/oc-session/labwc/rc.xml
 COPY images/console/root-entrypoint.sh /usr/local/bin/oc-slot-root
 COPY images/console/session.sh /usr/local/bin/oc-slot-session
 COPY images/console/input-broker.sh /usr/local/bin/oc-input-broker

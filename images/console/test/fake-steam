@@ -157,6 +157,30 @@ console_log() {
     mkdir -p "$HOME/.local/share/Steam/logs"
     printf '%s\n' "$*" >> "$CONSOLE_LOG"
 }
+write_wrapper() {
+    local wrapper="$HOME/.oc-test/steam-launch-wrapper"
+    mkdir -p "$HOME/.oc-test"
+    cat > "$wrapper" <<'WRAP'
+#!/bin/bash
+# Test stand-in for Steam's steam-launch-wrapper: argv carries `--` then the
+# real reaper command as arguments. In the phased model it holds this argv for
+# a moment and then execs the wrapped command in the same pid.
+if [ -f "$HOME/.oc-test-phased" ]; then
+    d=$(cat "$HOME/.oc-test-phase-delay" 2>/dev/null || echo 0.2)
+    case "$d" in ''|*[!0-9.]*|*.*.*) d=0.2 ;; esac
+    sleep "$d"
+    while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+    [ "$1" = "--" ] && shift
+    exec "$@"
+fi
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+[ "$1" = "--" ] && shift
+"$@" &
+child=$!
+wait "$child"
+WRAP
+    chmod 0755 "$wrapper"
+}
 write_reaper() {
     local reaper="$HOME/.oc-test/reaper"
     mkdir -p "$HOME/.oc-test"
@@ -180,6 +204,13 @@ fi
 exit 0
 REAPER
     chmod 0755 "$reaper"
+}
+
+phase_delay() {
+    local d
+    d=$(timeout 1 cat -- "$HOME/.oc-test-phase-delay" 2>/dev/null || true)
+    case "$d" in ''|*[!0-9.]*|*.*.*) d=0.2 ;; esac
+    printf '%s\n' "$d"
 }
 
 start_game_process() { # appid
@@ -206,7 +237,22 @@ start_game_process() { # appid
     if [ ! -x "$cmd" ]; then
         cmd=/bin/sleep
     fi
-    if [ "$cmd" = /bin/sleep ]; then
+    if [ -f "$HOME/.oc-test-phased" ]; then
+        # Real Steam's argv sequence, each phase long enough to be seen:
+        # `/bin/sh -c ...`, `steam-launch-wrapper -- reaper ... -- ...`, then
+        # `reaper ... -- ...` (same pid and start time through exec).
+        write_wrapper
+        local wrapper="$HOME/.oc-test/steam-launch-wrapper"
+        local d
+        d=$(phase_delay)
+        if [ "$cmd" = /bin/sleep ]; then
+            setsid /bin/sh -c 'sleep "$1"; exec "$2" -- bash "$3" SteamLaunch "AppId=$4" -- /bin/sleep 300' \
+                sh "$d" "$wrapper" "$reaper" "$appid" >>"$HOME/.oc-test/game.log" 2>&1 </dev/null &
+        else
+            setsid /bin/sh -c 'sleep "$1"; exec "$2" -- bash "$3" SteamLaunch "AppId=$4" -- "$5" "$4"' \
+                sh "$d" "$wrapper" "$reaper" "$appid" "$cmd" >>"$HOME/.oc-test/game.log" 2>&1 </dev/null &
+        fi
+    elif [ "$cmd" = /bin/sleep ]; then
         setsid bash "$reaper" SteamLaunch "AppId=$appid" -- /bin/sleep 300 \
             >>"$HOME/.oc-test/game.log" 2>&1 </dev/null &
     else
@@ -214,6 +260,38 @@ start_game_process() { # appid
             >>"$HOME/.oc-test/game.log" 2>&1 </dev/null &
     fi
     printf '%s\n' "$!" > "$pidfile"
+}
+
+ui_focus_loader() {
+    local log="$HOME/source-window.log" st focused=0 lost=0 seen=0
+    mkdir -p "$HOME/.oc-test"
+    : > "$HOME/.oc-test/ui-loading"
+    while :; do
+        [ -f "$HOME/.oc-test/daemon.pid" ] || exit 0
+        st=""
+        if [ -f "$log" ]; then
+            st=$(grep -o 'event=\(focused\|unfocused\)' "$log" 2>/dev/null | tail -n 1 || true)
+        fi
+        if [ "$st" = "event=focused" ]; then
+            seen=1
+            lost=0
+            focused=$((focused + 1))
+            if [ "$focused" -ge 8 ]; then
+                : > "$HOME/.oc-test/ui-ready"
+                exit 0
+            fi
+        else
+            focused=0
+            if [ "$seen" = 1 ]; then
+                lost=$((lost + 1))
+                if [ "$lost" -ge 20 ]; then
+                    : > "$HOME/.oc-test/ui-stalled"
+                    exit 0
+                fi
+            fi
+        fi
+        sleep 0.05
+    done
 }
 
 deliver_url() { # url
@@ -253,8 +331,21 @@ deliver_url() { # url
         # the first --, exactly as in the real Steam log.
         write_reaper
         rm -f -- "$HOME/.oc-test/install-started" "$HOME/.oc-test/install-helper.pid"
-        setsid bash "$HOME/.oc-test/reaper" SteamLaunch "AppId=$appid" "Install=1" -- /bin/sleep 300 \
-            >>"$HOME/.oc-test/install.log" 2>&1 </dev/null &
+        if [ -f "$HOME/.oc-test-phased" ]; then
+            write_wrapper
+            inst_d=$(phase_delay)
+            setsid /bin/sh -c 'sleep "$1"; exec "$2" -- bash "$3" SteamLaunch "AppId=$4" "Install=1" -- /bin/sleep 300' \
+                sh "$inst_d" "$HOME/.oc-test/steam-launch-wrapper" "$HOME/.oc-test/reaper" \
+                "$appid" >>"$HOME/.oc-test/install.log" 2>&1 </dev/null &
+        elif [ -f "$HOME/.oc-test-install-wrapper" ]; then
+            write_wrapper
+            setsid bash "$HOME/.oc-test/steam-launch-wrapper" -- \
+                bash "$HOME/.oc-test/reaper" SteamLaunch "AppId=$appid" "Install=1" \
+                -- /bin/sleep 300 >>"$HOME/.oc-test/install.log" 2>&1 </dev/null &
+        else
+            setsid bash "$HOME/.oc-test/reaper" SteamLaunch "AppId=$appid" "Install=1" -- /bin/sleep 300 \
+                >>"$HOME/.oc-test/install.log" 2>&1 </dev/null &
+        fi
         install_pid=$!
         printf '%s\n' "$install_pid" > "$HOME/.oc-test/install-helper.pid"
         : > "$HOME/.oc-test/install-started"
@@ -271,6 +362,26 @@ deliver_url() { # url
         done
         kill -KILL -- "-$install_pid" 2>/dev/null || true
         wait "$install_pid" 2>/dev/null || true
+    fi
+    if [ -f "$HOME/.oc-test-focus-ui" ]; then
+        # Model a Steam UI that works only while its window has the seat
+        # focus (Z1): it becomes ready after ~0.4 s of focus and never
+        # recovers if focus is lost for a second while loading. An
+        # interstitial asked before the UI is ready is lost (opening never
+        # completes).
+        local ui_ready=0
+        for _ in $(seq 1 200); do
+            if [ -f "$HOME/.oc-test/ui-ready" ]; then ui_ready=1; break; fi
+            if [ -f "$HOME/.oc-test/ui-stalled" ]; then break; fi
+            sleep 0.05
+        done
+        console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp waiting for user response to ShowInterstitials \"\""
+        if [ "$ui_ready" = 1 ]; then
+            sleep 0.2
+            console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp continues with user response \"OK\""
+        else
+            return 0
+        fi
     fi
     console_log "GameAction [AppID $appid, ActionID $action_id] : LaunchApp changed task to SynchronizingCloud with \"\""
     if [ -f "$HOME/.oc-test-fail-launch" ]; then
@@ -384,6 +495,8 @@ for arg in "$@"; do
                 sleep_pid=""
             fi
             rm -f "$HOME/.oc-test"/action-* 2>/dev/null || true
+            rm -f "$HOME/.oc-test/ui-ready" "$HOME/.oc-test/ui-stalled"\
+                "$HOME/.oc-test/ui-loading" "$HOME/source-window.log" 2>/dev/null || true
             : > "$HOME/.oc-test/ready"
             console_log "Client version: 1794536281"
             if [ -f "$HOME/.oc-test-split-start" ]; then
@@ -403,6 +516,9 @@ for arg in "$@"; do
             fi
             spawn_window
             console_log "ExecCommandLine: \"'/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'\""
+            if [ -f "$HOME/.oc-test-focus-ui" ]; then
+                ui_focus_loader >/dev/null 2>&1 </dev/null &
+            fi
             if [ -n "$cmd_url" ]; then
                 if [ -f "$HOME/.oc-test-cold-lost-url" ]; then
                     printf 'dropped-commandline %s\n' "$cmd_url" >> "$LOG"

@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <keyboard>
+    <default />
+  </keyboard>
+  <windowRules>
+    <windowRule identifier="open-console-launcher">
+      <action name="ToggleAlwaysOnTop" />
+    </windowRule>
+  </windowRules>
+</labwc_config>

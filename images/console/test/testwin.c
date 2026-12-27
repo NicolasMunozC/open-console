@@ -76,7 +76,7 @@ int main(int argc, char **argv)
                     (unsigned char *)title, (int)strlen(title));
     Atom wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(dpy, win, &wm_delete, 1);
-    XSelectInput(dpy, win, ExposureMask | StructureNotifyMask);
+    XSelectInput(dpy, win, ExposureMask | StructureNotifyMask | FocusChangeMask);
     XMapWindow(dpy, win);
     XFlush(dpy);
     logmsg("event=shown title=%s app_id=%s width=%d height=%d", title, app_id, width, height);
@@ -88,6 +88,10 @@ int main(int argc, char **argv)
                 XSetForeground(dpy, DefaultGC(dpy, screen), color);
                 XFillRectangle(dpy, win, DefaultGC(dpy, screen), 0, 0, width, height);
                 XFlush(dpy);
+            } else if (ev.type == FocusIn) {
+                logmsg("event=focused");
+            } else if (ev.type == FocusOut) {
+                logmsg("event=unfocused");
             } else if (ev.type == ClientMessage &&
                        (Atom)ev.xclient.data.l[0] == wm_delete) {
                 stopping = 1;

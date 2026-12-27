@@ -71,6 +71,7 @@ pub struct SessionGame {
     pub id: String,
     pub name: Option<String>,
     pub state: String,
+    pub attention: bool,
 }
 
 #[derive(Clone)]
@@ -204,6 +205,38 @@ impl FakeServer {
                 id: id.into(),
                 name: name.map(str::to_string),
                 state: state.into(),
+                attention: false,
+            });
+        }
+        self.broadcast_snapshot();
+    }
+
+    pub fn set_game_attention(&self, attention: bool) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(g) = &mut inner.session_game {
+                g.attention = attention;
+            }
+        }
+        self.broadcast_snapshot();
+    }
+
+    pub fn set_game_state_attention(
+        &self,
+        source: &str,
+        id: &str,
+        name: Option<&str>,
+        state: &str,
+        attention: bool,
+    ) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.session_game = Some(SessionGame {
+                source: source.into(),
+                id: id.into(),
+                name: name.map(str::to_string),
+                state: state.into(),
+                attention,
             });
         }
         self.broadcast_snapshot();
@@ -417,6 +450,9 @@ fn render_snapshot(inner: &Inner) -> String {
         let mut gv = json!({"source": g.source, "id": g.id, "state": g.state});
         if let Some(n) = &g.name {
             gv["name"] = json!(n);
+        }
+        if g.attention {
+            gv["attention"] = json!(true);
         }
         session["game"] = gv;
     }
@@ -799,6 +835,7 @@ async fn route(
                     id: id.into(),
                     name,
                     state: initial,
+                    attention: false,
                 });
                 let _ = snapshot_frame_lock(&mut inner);
                 json_reply(200, json!({"launched": {"source": source, "id": id}}))

@@ -620,23 +620,26 @@ Opening a game from the launcher (T6e phone checklist, real pad and real Steam):
    appears after picking, focus a game and press A once, then do not touch
    the pad until the game is on screen. Time it from A until the game appears
    (or note the seconds in «Lleva N s» on «Abriendo <name>…»). While opening,
-   the launcher stays in front with «Abriendo <name>…», «Volver a los juegos»
-   and «Ver qué está pasando» even if Steam's window appears behind; the
-   default focus is the harmless «Ver qué está pasando» and A/B are ignored
-   during the first 2.5 s after the screen appears (a held or repeated
-   launching press never cancels). It gives way by itself only when the
-   game's own window appears after the game is running, or when Steam needs an
-   answer. If Steam logs a launch failure, the launcher shows «No se pudo abrir
-   el juego» / «No se pudo abrir el juego. Inténtalo de nuevo en un momento.»
-   with «Reintentar». Report whether the game opened by itself and the time.
+   the launcher stays seen on top with «Abriendo <name>…», «Volver a los
+   juegos» and «Ver qué está pasando»; the default focus is the harmless «Ver
+   qué está pasando» and A/B are ignored during the first 2.5 s after the
+   screen appears (a held or repeated launching press never cancels). Steam's
+   window keeps the seat focus behind the launcher so its UI loads and answers
+   steps; when Steam needs an answer the launcher hides to show its window, and
+   SELECT+START brings the opening screen back. It gives way by itself only
+   when the game's own window appears after the game is running, or when Steam
+   needs an answer. If Steam logs a launch failure, the launcher shows «No se
+   pudo abrir el juego» / «No se pudo abrir el juego. Inténtalo de nuevo en un
+   momento.» with «Reintentar». Report whether the game opened by itself and
+   the time.
 4. **Pad, rumble and event nodes only (L86).** In Steam's window and in the
    game confirm the on-screen pad is seen (D-pad/stick, A/B, etc.) and that
    rumble works in the game. The console exposes no `/dev/hidraw*`: the pad
    reaches Steam and the game only through its event node (an Xbox One pad
-   needs only that). If Steam needs an answer while opening, the source
-   window comes forward (the opening screen also carries «El juego necesita
-   una respuesta para continuar.»); answer it with the pad, and the launcher
-   returns.
+   needs only that). If Steam needs an answer while opening, the launcher
+   hides and the source window comes forward (the opening screen also carries
+   «El juego necesita una respuesta para continuar.»); answer it with the pad,
+   and SELECT+START / the answer brings the launcher back.
 5. **SELECT+START menu, resume, pad still works.** In the game press
    SELECT+START on the on-screen pad: the launcher comes over the game with
    «Juego en curso» and «Seguir jugando» / «Cerrar juego» / «Cambiar perfil».

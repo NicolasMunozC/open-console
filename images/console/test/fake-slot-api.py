@@ -469,6 +469,42 @@ def handle_conn(conn):
             schedule_running(source, gid)
             http_json(conn, 200, {"launched": {"source": source, "id": gid}})
             return
+        if method == "POST" and clean == "/session/game-state":
+            try:
+                payload = json.loads(body or b"{}")
+            except ValueError:
+                error(conn, 400, "invalid_json", "invalid json")
+                return
+            source = str(payload.get("source", ""))
+            gid = str(payload.get("id", ""))
+            state_name = payload.get("state", "")
+            if not source or not gid or state_name not in (
+                "opening", "running", "closing", "ended"
+            ):
+                error(conn, 400, "invalid_game_state", "invalid game state report")
+                return
+            ended = None
+            with lock:
+                if state_name == "ended":
+                    ended = (source, gid, payload.get("reason", "exited"))
+                    g = state["session"].get("game")
+                    if g and g.get("source") == source and str(g.get("id")) == gid:
+                        state["session"].pop("game", None)
+                else:
+                    game = {
+                        "source": source,
+                        "id": gid,
+                        "name": game_name(source, gid) or gid,
+                        "state": state_name,
+                    }
+                    if payload.get("attention") is True:
+                        game["attention"] = True
+                    state["session"]["game"] = game
+            if ended:
+                emit_ended(*ended)
+            emit_snapshot()
+            http_json(conn, 200, {"ok": True, "changed": True})
+            return
         if method == "POST" and clean == "/session/close-game":
             with lock:
                 game = state["session"].get("game")
@@ -586,6 +622,20 @@ def control_command(msg):
             config[key] = value
         return {"ok": True, "config": {k: (list(v) if isinstance(v, tuple) else v)
                                       for k, v in config.items()}}
+    if cmd == "reset":
+        with lock:
+            for p in state["profiles"]:
+                p["state"] = "free"
+                p.pop("console_name", None)
+                p.pop("message", None)
+            state["session"] = {"state": "idle"}
+            config["pick_delay"] = 0.0
+            config["close_delay"] = 0.0
+            config["close_report_delay"] = 0.0
+            config["fail_close"] = False
+            config["fail_profile"] = None
+        emit_snapshot()
+        return {"ok": True, "reset": True}
     if cmd == "game_state":
         want = msg.get("state")
         with lock:

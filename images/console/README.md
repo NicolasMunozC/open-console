@@ -53,6 +53,25 @@ rootless containers cannot grant them.
   repeated launching press never cancels), after which B or A on «Volver a los
   juegos» cancels the opening.
 
+The session `labwc` loads only the image's root-owned read-only config
+(`/usr/local/lib/oc-session/labwc`, mode 0555 with `rc.xml` 0444, installed from
+`images/console/labwc/rc.xml`) with `labwc -C`; labwc merges XDG configs from
+the session's or a profile's HOME only with `-m`, so they cannot add to or
+replace it. The config keeps the launcher always on top (`ToggleAlwaysOnTop`
+for `open-console-launcher`) and preserves labwc's default keybinds
+(`<default />`). Being seen and focus are separate (Z1/Z2): the launcher gives
+way by hiding its window and comes back by showing it (front rule L90: seen
+everywhere except a playing game with an eligible window, or the source shown
+on request or because it needs an answer); whenever a source or game window
+exists it keeps the seat focus even while the launcher is on top, the launcher
+never activates itself over it and takes focus back at once if it got it by
+being mapped, and with several windows focus goes to the newest eligible game
+window, else the newest source window. The pad follows what is seen, never the
+seat focus. Moonlight keyboard input goes to the focused window behind the
+launcher while the launcher is seen (Wayland has one seat focus and Steam
+needs it); the pad never reaches a window behind the launcher, and mouse
+clicks land on the launcher surface that is on top.
+
 Both are supervised with `oc-supervise.sh` (own process group, 0.3 s initial
 backoff doubling to 5 s) and bounded logs (`logs/vkbd.log`, `logs/launcher.log`
 under the console `session/` state). A launcher crash or crash loop never ends
@@ -412,12 +431,22 @@ line split across the baseline boundary is carried into the live reader and
 applied as an old line; log rotation, truncation, a watcher restart and a
 launch requested before the start line is written all keep the numbering
 correct. A `LaunchApp waiting for user response to
-<Step>` line not followed by `continues with user response` within one second
-reports `attention:true`; an automatic continuation, `Completed`, or the game
-entering `running` clears it; a `LaunchApp failed with AppError_*` line (or
-`changed task to Failed`) for the current action reports `failed` with the safe
-message above and ends the opening. Steps that only take time never set
-attention. Release/pick/stop clear both. `game_state` survives an `ocd` restart
+<Step>` line not followed by `continues with user response` reports
+`attention:true` after a short delay (15 s by default; a self-answering step
+normally answers in under 15 s, so it does not flash Steam; tests shorten the
+delay with the root-only hook `/run/oc-ctl/test-attention-delay-ms`); an
+automatic continuation, `Completed`, or the game entering `running` clears it;
+a `LaunchApp failed with AppError_*` line (or `changed task to Failed`) for the
+current action reports `failed` with the safe message above and ends the
+opening. Steps that only take time never end or fail the opening. A waiting
+step that persists (a request Steam accepted before its UI was ready whose
+interstitial was lost) keeps opening with attention reported; nothing is
+resent or restarted (Z3; no safe automatic recovery exists, the player can
+cancel or retry). Closing an opening arms the close guard; a same-game relaunch
+right after takes a fresh baseline, closes already-running late starts of the
+cancelled action unseen and never reuses the guard's baseline or tracked set,
+and non-`tree` rules never treat a process that existed before the launch as
+the game (Z4). Release/pick/stop clear both. `game_state` survives an `ocd` restart
 (restored from `status --json`) and a launcher restart (slot API). Process scans avoid reading every command line on each pass: active
 profile membership is cached by pid namespace depth (excluding the session
 tree), cmdlines are cached per `(pid, start)` after two matching scans (helper
@@ -526,15 +555,20 @@ later real start unseen), watcher restart during `Install=1`, guard 5-minute
 expiry and reset by another game, boot watcher CPU bound, broker binding
 event nodes only (never hidraw, including hotplug, stale hidraw binds cleaned,
 pre-T6f container capabilities, profile cannot open a hidraw node), plus in the
-real-session launcher: source window on games/opening keeping the front,
-attention showing the source with pad delivered there, `Ver qué está pasando` +
-chord return, running without a window showing the `playing` waiting view with
+real-session launcher: source window on games/opening seen behind the
+launcher with seat focus kept, attention hiding the launcher to show the
+source with pad delivered there, `Ver qué está pasando` + chord return,
+running without a window showing the `playing` waiting view with
 A/B never closing it and the visible menu option, game window after running
 taking over, a failed close keeping Error in front with the pad, closing
-keeping the launcher front before ocd reports closing, and launcher restart
-over a leftover source window. The host-side `test/test-watch-boot.sh` drives
+keeping the launcher seen before ocd reports closing, launcher restart over a
+leftover source window, the labwc root-owned -C config, and a real 
+`oc-profile launch` with fake-steam whose UI only loads while its window has
+seat focus. The host-side `test/test-watch-boot.sh` drives
 the real `launch.sh` boot watcher across a source pid change and measures its
-CPU (recorded before ~32% of a core, after ~1.3%).
+CPU (recorded before ~32% of a core, after ~1.3%). Image checks cover Z3
+attention delay/no-flash and Z4 warm relaunch right after a cancelled opening;
+the real-session E2E covers Z1 seen/focus and focus-dependent fake-steam UI.
 
 T6d adds a real-session launcher suite (test image `test/E2E.Containerfile`:
 product session kept, only `/usr/bin/steam` replaced by the fake stand-in plus

@@ -99,9 +99,10 @@ let image = images.load("oc-image://...").await?; // LoadedImage { bytes: Arc<[u
 `opening_game`, `playing`, `menu`, `closing_game`, `closing_profile`, `error`.
 `connection` is `ok` or `reconnecting`. Profile status is `free`, `in_use`
 (with optional `where`) or `unavailable`. `game.state` is `opening`,
-`running` or `closing`; `game.attention: true` is additive and present only
-while the source needs an answer from the player (for Steam, a launch-log
-step waiting for the user that was not answered at once). `game.waiting: true`
+`running` or `closing`; `game.attention: true` is additive and present while
+the source needs an answer from the player (for Steam, a launch-log step
+waiting for the user that was not answered at once, reported after a short
+delay so a self-answering step does not flash the source window). `game.waiting: true`
 and `game.source_window: true` are additive (version stays 1, omitted when
 false): `waiting` marks the `playing` waiting view when the launcher is in
 front without an eligible game window, and `source_window` says an existing
@@ -246,23 +247,29 @@ text. Effects are API calls, games/details fetches and window intents.
   `open-console-launcher` is ours; a later window claiming the same app_id is
   an ordinary window, and every other toplevel is a game/source window
   regardless of its class or steam-like name.
-- One front rule, in one place (`WindowPolicy::desired_target`): the launcher
-  owns the front and the pad on every screen except (a) `Playing` with an
-  eligible game window and (b) the source shown by request or because it needs
-  an answer (`attention`). Eligible windows appeared after the game was known
-  to run, or were explicitly chosen by the player through resume/see, and stay
-  chosen until that window closes or the launcher is brought back. A window
-  present before is never brought forward by itself, including when the first
-  snapshot after Launch already says running; Launch's own scan covers the
-  gap. Error, Menu and closing screens always keep the launcher in front from
-  the moment the action is taken. `Start` keeps the existing restart behaviour
-  during a running game: existing game windows keep the front and the launcher
-  stays hidden. `ResumeGame` explicitly chooses the newest open non-launcher
-  window; `ShowSource` chooses it for source view; `MenuOpened`,
-  `GameEnded`, `LauncherFront` and launcher-owned screens clear chosen windows
-  and show/activate the launcher. The source exception is scoped to Opening or
-  Playing; `LauncherFront` dismisses attention until it changes or ShowSource is
-  requested again.
+- Being seen and focus are separate (Z1/Z2). One front rule in
+  `WindowPolicy::emit_sync`: the launcher is *seen* on every screen except (a)
+  `Playing` with an eligible game window and (b) the source shown by request or
+  because it needs an answer (`attention`). It is always on top (labwc rule)
+  and gives way by hiding (`HideLauncher`) and comes back by showing
+  (`ShowLauncher`); it never activates itself over a window. Whenever a source
+  or game window exists it keeps the seat focus, also while the launcher is on
+  top; if the launcher gets focus by being mapped, the policy emits
+  `Activate(window)` at once. With several windows focus goes to the newest
+  eligible game window, else the newest source window. The pad follows what is
+  seen, never the focus. Eligible windows appeared after the game was known to
+  run, or were explicitly chosen through resume/see, and stay chosen until
+  that window closes or the launcher is brought back. A window present before
+  is never brought forward by itself except through the source exception,
+  including when the first snapshot after Launch already says running.
+  Error, Menu and closing screens keep the launcher seen on top from the moment
+  the action is taken while windows behind keep focus. `Start` keeps the
+  restart behaviour during a running game: existing game windows keep focus
+  and the launcher stays hidden. `ResumeGame` chooses the newest open
+  non-launcher window; `ShowSource` shows it (hiding the launcher and keeping a
+  previous chord dismissal for when it closes); `MenuOpened`, `GameEnded`,
+  `LauncherFront` and launcher-owned screens clear chosen windows and show the
+  launcher. `LauncherFront` dismisses attention until it changes.
 - Runtime wires the flow and policy together in one update per flow event, so
   the screen never follows windows and the policy recomputes one target from
   the new screen plus the event's intents. `WindowSettings { enabled, wayland }`

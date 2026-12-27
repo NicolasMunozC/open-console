@@ -2779,6 +2779,9 @@ rm -rf "$HOME_A/.local/share/Steam/logs"
 start_console "$C4" "$STATE4" "$PROFILES" "$LIB" "$HOSTDEV" 6 29989 "$GAME_API4_DIR"
 run_ok "$C4" oc-profile pick a
 touch "$HOME_A/.oc-test-game"
+# Shorten the wait-step attention delay for the image suite (the product
+# default is 15 s, exercised once without the hook); root-only test file.
+podman exec -u 0 "$C4" sh -c 'echo 1000 > /run/oc-ctl/test-attention-delay-ms'
 
 write_game_cmd() { # body
     cat > "$HOME_A/.oc-test-game-cmd"
@@ -3563,7 +3566,8 @@ wait_game_absent "$C4" 60
 rm -f "$HOME_A/.oc-test-wait-step" "$HOME_A/.oc-test/wait-answered"
 pass "T6f a waiting Steam step raises attention and the answer clears it"
 
-# Fast automatic waiting steps and a long time-only step never raise attention.
+# Fast automatic waiting steps and a long time-only step do not raise
+# attention (Z3: attention waits for a short delay so they do not flash Steam).
 : > "$GAME_API4_LOG"
 touch "$HOME_A/.oc-test-auto-steps"
 printf '2.0\n' > "$HOME_A/.oc-test-slow-step"
@@ -3581,7 +3585,7 @@ assert_not_grep "$(cat "$GAME_API4_LOG")" '"id":"821","attention":true' "attenti
 run_ok "$C4" oc-profile close-game --timeout 2
 wait_game_absent "$C4" 60
 rm -f "$HOME_A/.oc-test-auto-steps" "$HOME_A/.oc-test-slow-step"
-pass "T6f Steam time-only and automatic waiting steps never raise attention"
+pass "T6f Steam time-only and automatic waiting steps do not raise attention"
 
 # W1: Steam's install-script Step is not the game and not its end. Steam's
 # reaper helper carries Install=1 before --; the watcher's Steam rule ignores
@@ -3917,6 +3921,229 @@ x1_cleanup
 run_ok "$C4" oc-profile stop --timeout 10
 pass "X1-g: a Console Log Start split across the baseline boundary resets action ids"
 
+
+# Z1/Z2: a source is hidden while opening (front rule L90), focus stays on
+# its window, and attention is raised for a persistent wait only after a
+# short delay (Z3). Z4: close guard leftovers never become the next game.
+z_cleanup() {
+    rm -f "$HOME_A"/.oc-test-ui-gate "$HOME_A"/.oc-test-focus-ui \
+        "$HOME_A"/.oc-test-window "$HOME_A"/.oc-test/steam-window \
+        "$HOME_A"/.oc-test/steam-window-visible \
+        "$HOME_A"/.oc-test/ui-ready "$HOME_A"/.oc-test/ui-stalled \
+        "$HOME_A"/.oc-test/ui-loading "$HOME_A"/.oc-test-install-step \
+        "$HOME_A"/.oc-test-install-wrapper "$HOME_A"/.oc-test-phased \
+        "$HOME_A"/.oc-test-phase-delay \
+        "$HOME_A"/.oc-test-install-release "$HOME_A"/.oc-test/install-started \
+        "$HOME_A"/.oc-test-wait-step "$HOME_A"/.oc-test-wait-answered \
+        "$HOME_A"/.oc-test/wait-answered "$HOME_A"/.oc-test-fail-launch \
+        "$HOME_A"/.oc-test/old-failed \
+        "$HOME_A"/.oc-test-auto-steps "$HOME_A"/.oc-test-slow-step \
+        "$HOME_A"/.oc-test-wait-then-fail "$HOME_A"/.oc-test/wait-failed-now \
+        "$HOME_A"/.oc-test-launch-delay "$HOME_A"/.oc-test-boot-delay \
+        "$HOME_A"/.oc-test-steam-kill "$HOME_A"/.oc-test/action-* \
+        "$HOME_A"/.oc-test-ui-lost 2>/dev/null || true
+    rm -rf "$HOME_A/.local/share/Steam/logs"
+}
+z_restore_delay() {
+    podman exec -u 0 "$C4" sh -c 'echo 1000 > /run/oc-ctl/test-attention-delay-ms'
+}
+
+# Z3: with the product default 15 s delay, a self-answering wait under 15 s
+# never flashes attention; a stuck wait raises it once the delay elapses.
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+z_cleanup
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+podman exec -u 0 "$C4" sh -c 'rm -f /run/oc-ctl/test-attention-delay-ms'
+echo ShowEula > "$HOME_A/.oc-test-wait-step"
+rm -f "$HOME_A/.oc-test/wait-answered"
+z_t0=$(date +%s)
+run_ok "$C4" oc-profile launch steam 960
+wait_game_state "$C4" steam 960 opening 60
+sleep 3
+game_json_of "$C4"
+z_state=$(printf '%s' "$GAME_JSON" | python3 -c 'import json,sys; g=json.load(sys.stdin).get("game") or {}; print(g.get("state","-"), g.get("attention",False))')
+[ "$z_state" = "opening False" ] || fail "Z3: a waiting step flashed attention before the delay: $z_state"
+wait_attention "$C4" yes 260
+z_t1=$(date +%s)
+[ $((z_t1 - z_t0)) -ge 12 ] || fail "Z3: attention was raised too early (${z_t0}-${z_t1}s)"
+[ $((z_t1 - z_t0)) -le 26 ] || fail "Z3: attention was raised too late (${z_t0}-${z_t1}s)"
+assert_eq "$(cat "$HOME_A/.local/share/Steam/logs/console_log.txt" | grep -c 'waiting for user response to ShowEula')" "1" "Z3: waiting step not reported once"
+touch "$HOME_A/.oc-test/wait-answered"
+wait_game_state "$C4" steam 960 running 100
+wait_attention "$C4" no 40
+run_ok "$C4" oc-profile close-game --timeout 2
+wait_game_absent "$C4" 60
+z_cleanup
+z_restore_delay
+run_ok "$C4" oc-profile stop --timeout 10
+pass "Z3: attention waits for the default delay so a self-answering step does not flash Steam"
+
+# Z3/Y2: a wait that persists (a request accepted before Steam's UI was ready,
+# its interstitial lost) keeps the opening with attention; nothing is resent
+# or restarted.
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+z_cleanup
+: > "$HOME_A/.oc-test-game"
+echo ShowInterstitials > "$HOME_A/.oc-test-wait-step"
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+run_ok "$C4" oc-profile launch steam 961
+assert_grep "$LAST_OUT" 'Steam is starting' "Z3 lost-request launch was not queued"
+wait_game_state "$C4" steam 961 opening 60
+for _ in $(seq 1 160); do
+    grep -q 'waiting for user response to ShowInterstitials' "$HOME_A/.local/share/Steam/logs/console_log.txt" 2>/dev/null && break
+    sleep 0.05
+done
+assert_grep "$(cat "$HOME_A/.local/share/Steam/logs/console_log.txt")" 'LaunchApp waiting for user response to ShowInterstitials' "Z3: persistent interstitial wait was not logged"
+wait_attention "$C4" yes 100
+sleep 2
+game_state_of "$C4"
+assert_eq "$GAME_SOURCE/$GAME_ID/$GAME_STATE" "steam/961/opening" "Z3: a persistent wait did not keep the opening"
+assert_not_grep "$(cat "$HOME_A/.local/share/Steam/logs/console_log.txt")" 'GameAction \[AppID 961.*continues with user response' "Z3: the lost interstitial was answered by itself"
+assert_eq "$(grep -c '^invoke -gamepadui' "$HOME_A/fake-steam.log")" "1" "Z3: the source was restarted after a persistent wait"
+assert_eq "$(grep -cE '^invoke .*rungameid/961' "$HOME_A/fake-steam.log")" "1" "Z3: the launch request was resent after a persistent wait"
+assert_not_grep "$(cat "$HOME_A/.oc-test/game-starts.log" 2>/dev/null || true)" '^961$' "Z3: a game process started after a lost interstitial"
+run_ok "$C4" oc-profile close-game --timeout 1
+assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "Z3 cancel after lost interstitial outcome"
+wait_game_absent "$C4" 30
+z_cleanup
+run_ok "$C4" oc-profile stop --timeout 10
+pass "Z3: a persistent waiting step keeps opening with attention and is not resent or restarted"
+
+# Z4: closing an opening arms the close guard; relaunching the same game right
+# after must not take the old late start (or the new Install=1 helper) for the
+# new game: it stays opening through ProcessingInstallScript and then runs.
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+z_cleanup
+rm -f "$HOME_A/.oc-test/game-starts.log"
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/fake-steam.log"
+: > "$HOME_A/.oc-test-install-step"
+run_ok "$C4" oc-profile launch steam 962
+assert_grep "$LAST_OUT" 'Steam is starting' "Z4 first launch was not queued"
+wait_for_file "$HOME_A/.oc-test/install-started" "Z4 first install helper never started"
+wait_game_state "$C4" steam 962 opening 60
+run_ok "$C4" oc-profile close-game --timeout 1
+assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "Z4 cancel outcome"
+wait_game_absent "$C4" 30
+# Let the cancelled action start the real game; the guard closes it unseen.
+rm -f "$HOME_A/.oc-test-install-release"
+: > "$HOME_A/.oc-test-install-release"
+for _ in $(seq 1 120); do
+    grep -qx '962' "$HOME_A/.oc-test/game-starts.log" 2>/dev/null && break
+    sleep 0.05
+done
+grep -qx '962' "$HOME_A/.oc-test/game-starts.log" 2>/dev/null \
+    || fail "Z4: late start of the cancelled opening never appeared"
+sleep 0.4
+# Relaunch the same game on the warm Steam right away, with a new Install=1
+# step that must stay opening, not be taken for the game.
+rm -f "$HOME_A/.oc-test/install-started" "$HOME_A/.oc-test-install-release"
+run_ok "$C4" oc-profile launch steam 962
+wait_for_file "$HOME_A/.oc-test/install-started" "Z4 second install helper never started"
+wait_game_state "$C4" steam 962 opening 60
+sleep 0.5
+game_state_of "$C4"
+assert_eq "$GAME_SOURCE/$GAME_ID/$GAME_STATE" "steam/962/opening" "Z4: warm relaunch after close was taken as running during Install=1"
+: > "$HOME_A/.oc-test-install-release"
+wait_game_state "$C4" steam 962 running 120
+sleep 0.5
+game_state_of "$C4"
+assert_eq "$GAME_SOURCE/$GAME_ID/$GAME_STATE" "steam/962/running" "Z4: relaunch did not stay running after Install=1"
+run_ok "$C4" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "Z4 relaunch close outcome"
+wait_game_absent "$C4" 60
+z_cleanup
+run_ok "$C4" oc-profile stop --timeout 10
+pass "Z4: a warm relaunch right after closing an opening keeps opening through Install=1 and then runs"
+
+# Z4b: Steam's steam-launch-wrapper carries the reaper command after its own
+# `--`; it must not match the reaper rule during ProcessingInstallScript (its
+# Install=1 lives after the wrapper's first --), nor adopt the install helper
+# as a child of a matching root.
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+z_cleanup
+rm -f "$HOME_A/.oc-test/game-starts.log"
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/fake-steam.log"
+: > "$HOME_A/.oc-test-install-step"
+: > "$HOME_A/.oc-test-install-wrapper"
+run_ok "$C4" oc-profile launch steam 963
+assert_grep "$LAST_OUT" 'Steam is starting' "Z4b launch was not queued"
+wait_for_file "$HOME_A/.oc-test/install-started" "Z4b install wrapper never started"
+wait_game_state "$C4" steam 963 opening 60
+sleep 0.6
+game_state_of "$C4"
+assert_eq "$GAME_SOURCE/$GAME_ID/$GAME_STATE" "steam/963/opening" "Z4b: the install wrapper was taken for the game"
+: > "$HOME_A/.oc-test-install-release"
+wait_game_state "$C4" steam 963 running 120
+sleep 0.5
+game_state_of "$C4"
+assert_eq "$GAME_SOURCE/$GAME_ID/$GAME_STATE" "steam/963/running" "Z4b: the game did not stay running after the install wrapper ended"
+run_ok "$C4" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "Z4b close outcome"
+wait_game_absent "$C4" 60
+z_cleanup
+run_ok "$C4" oc-profile stop --timeout 10
+pass "Z4b: the Steam launch wrapper and its Install=1 helper are not taken for the game"
+
+# Z4c: the full real argv sequence of Steam's install step and of the game,
+# each phase long enough for the poll to see it:
+#   /bin/sh -c, steam-launch-wrapper -- reaper ... Install=1 -- ..., reaper ... Install=1 -- ...
+# and for the game the same without Install=1. The install phases never count
+# as the game; the game phases start it and exec reaper -> reaper stays running.
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+z_cleanup
+rm -f "$HOME_A/.oc-test/game-starts.log"
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/fake-steam.log"
+: > "$HOME_A/.oc-test-install-step"
+: > "$HOME_A/.oc-test-phased"
+printf '0.25\n' > "$HOME_A/.oc-test-phase-delay"
+run_ok "$C4" oc-profile launch steam 964
+assert_grep "$LAST_OUT" 'Steam is starting' "Z4c launch was not queued"
+wait_for_file "$HOME_A/.oc-test/install-started" "Z4c phased install sequence never started"
+wait_game_state "$C4" steam 964 opening 60
+sleep 0.8
+game_state_of "$C4"
+assert_eq "$GAME_SOURCE/$GAME_ID/$GAME_STATE" "steam/964/opening" "Z4c: a phased install wrapper/helper phase was taken for the game"
+: > "$HOME_A/.oc-test-install-release"
+wait_game_state "$C4" steam 964 running 150
+sleep 0.9
+game_state_of "$C4"
+assert_eq "$GAME_SOURCE/$GAME_ID/$GAME_STATE" "steam/964/running" "Z4c: the game's wrapper -> reaper exec ended or lost the game"
+assert_grep "$(cat "$HOME_A/.local/share/Steam/logs/console_log.txt")" 'LaunchApp changed task to ProcessingInstallScript' "Z4c: install step not modeled"
+assert_grep "$(cat "$HOME_A/.local/share/Steam/logs/console_log.txt")" 'LaunchApp changed task to Completed with' "Z4c: launch never completed"
+run_ok "$C4" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "Z4c close outcome"
+wait_game_absent "$C4" 60
+z_cleanup
+run_ok "$C4" oc-profile stop --timeout 10
+pass "Z4c: phased install wrapper/helper never starts the game and the game's wrapper -> reaper stays running"
+
 # W1 cancel: cancelling during Install=1 ends at once and the guard closes the
 # real game if Steam starts it after the helper finishes, unseen.
 run_ok "$C4" oc-profile stop --timeout 10
@@ -4135,6 +4362,11 @@ for p in a b; do
     printf 'profile %s\n' "$p" > "$E2E_PROFILES/$p/home/IDENTITY"
     : > "$E2E_PROFILES/$p/.steamapps-v2"
 done
+# A labwc config in the session's or a profile's HOME must not add to or
+# replace the image's root-owned -C config (labwc merges XDG only with -m).
+mkdir -p "$E2E_STATE/session/.config/labwc" "$E2E_PROFILES/a/home/.config/labwc"
+printf '<not-valid-session-config' > "$E2E_STATE/session/.config/labwc/rc.xml"
+printf '<not-valid-profile-config' > "$E2E_PROFILES/a/home/.config/labwc/rc.xml"
 
 api_ctl() { # ctl-socket json
     python3 - "$1" "$2" <<'PYX'
@@ -4238,6 +4470,16 @@ wait_focus() { # true|false ticks
     done
     fail "launcher focus never became $want (last: $(last_focus))"
 }
+last_visibility() { grep -E 'window: (show fullscreen|hide)' "$(launcher_log)" 2>/dev/null | tail -n 1 || true; }
+wait_seen() { # show|hide ticks
+    local want=$1 ticks=${2:-80} i pat
+    if [ "$want" = show ]; then pat='window: show fullscreen'; else pat='window: hide'; fi
+    for i in $(seq 1 "$ticks"); do
+        if printf '%s\n' "$(last_visibility)" | grep -qF -- "$pat"; then return 0; fi
+        sleep 0.1
+    done
+    fail "launcher visibility never became $want (last: $(last_visibility))"
+}
 wait_launcher_new() { # old-pid old-ready-count ticks
     local old=$1 old_count=$2 ticks=${3:-150} i p
     for i in $(seq 1 "$ticks"); do
@@ -4273,6 +4515,67 @@ shot_pair() { # base-name
     shot_one "$name-1280x720" 1280 720
     set_mode 1920x1080
     sleep 0.8
+}
+pixel_center() { # png-file -> "r g b"
+    python3 - "$1" <<'PYX'
+import sys, struct, zlib
+fn = sys.argv[1]
+data = open(fn, "rb").read()
+assert data[:8] == b"\x89PNG\r\n\x1a\n"
+pos = 8
+idat = b""
+w = h = ct = None
+while pos < len(data):
+    ln = struct.unpack(">I", data[pos:pos + 4])[0]
+    tag = data[pos + 4:pos + 8]
+    chunk = data[pos + 8:pos + 8 + ln]
+    pos += 12 + ln
+    if tag == b"IHDR":
+        w, h, bd, ct, _, _, _ = struct.unpack(">IIBBBBB", chunk)
+    elif tag == b"IDAT":
+        idat += chunk
+    elif tag == b"IEND":
+        break
+bpp = {2: 3, 6: 4}[ct]
+raw = zlib.decompress(idat)
+stride = w * bpp
+prev = bytearray(stride)
+i = 0
+target = h // 2
+row_data = None
+for row in range(target + 1):
+    f = raw[i]
+    i += 1
+    cur = bytearray(raw[i:i + stride])
+    i += stride
+    for j in range(stride):
+        a = cur[j - bpp] if j >= bpp else 0
+        b = prev[j]
+        c = prev[j - bpp] if j >= bpp else 0
+        if f == 1:
+            cur[j] = (cur[j] + a) & 255
+        elif f == 2:
+            cur[j] = (cur[j] + b) & 255
+        elif f == 3:
+            cur[j] = (cur[j] + ((a + b) // 2)) & 255
+        elif f == 4:
+            p = a + b - c
+            pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+            pr = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+            cur[j] = (cur[j] + pr) & 255
+    prev = cur
+    if row == target:
+        row_data = cur
+x = w // 2
+o = x * bpp
+print(row_data[o], row_data[o + 1], row_data[o + 2])
+PYX
+}
+shot_center_rgb() { # name
+    local name=$1 out
+    out="$SHOTS/$name.png"
+    session_run "$E2E_C" grim - > "$out" || fail "grim failed for $name"
+    pixel_center "$out"
 }
 spawn_testwin() { # container profile title app-id role
     local c=$1 prof=$2 title=$3 appid=$4 role=$5 i
@@ -4326,6 +4629,15 @@ sleep 0.5
 wait_log_count "$E2E_LOG" 'window: app_id=open-console-launcher' 1 60
 wait_log_count "$E2E_LOG" 'window: focused=true label=main' 1 60
 wait_state 'screen=profiles connection=ok profile=- game=-' 60
+# Root-owned read-only labwc config loaded with -C; session/profile HOME
+# configs were planted but cannot replace or extend it.
+cfg_meta=$(podman exec -u 0 "$E2E_C" stat -c '%u:%g %a' /usr/local/lib/oc-session/labwc /usr/local/lib/oc-session/labwc/rc.xml | tr '\n' ' ')
+assert_grep "$cfg_meta" '0:0 555 .*0:0 444' "labwc config is not root-owned read-only: $cfg_meta"
+write_rc=0
+podman exec -u 1000 "$E2E_C" sh -c ': > /usr/local/lib/oc-session/labwc/x' >/dev/null 2>&1 || write_rc=$?
+[ "$write_rc" != 0 ] || fail "uid 1000 could write the labwc config directory"
+labwc_cmd=$(podman exec -u 0 "$E2E_C" sh -c 'p=$(pgrep -x labwc | head -n1); tr "\0" " " < /proc/$p/cmdline' 2>/dev/null || true)
+assert_grep "$labwc_cmd" 'labwc -C /usr/local/lib/oc-session/labwc' "labwc did not load the root-owned config with -C: $labwc_cmd"
 assert_not_grep "$(cat "$E2E_LOG")" 'input:' "launcher received input before any pad event"
 assert_eq "$(session_run "$E2E_C" sh -c "wlr-randr --output HEADLESS-1 | grep -o '1920x1080' | head -n1" | tr -d '\r\n')" "1920x1080" "session output is not 1920x1080"
 assert_grep "$(cat "$E2E_LOG")" 'TZ=Some\("Etc/GMT\+5"\)' "launcher did not receive the container TZ"
@@ -4470,7 +4782,8 @@ pass "T6d game window came to front; no pad input reached launcher over game; me
 
 pad_chord "$E2E_C" /dev/input/event90
 wait_state 'screen=menu connection=ok profile=a game=running' 60
-wait_focus true 40
+wait_seen show 40
+wait_focus false 40
 shot_pair menu
 # Pad menu input reaches the page (which ignores it) while the logic toggles.
 IN_BEFORE=$(grep -c 'input: menu' "$E2E_LOG" || true)
@@ -4482,7 +4795,8 @@ wait_focus false 40
 assert_eq "$(grep -c 'page: action' "$E2E_LOG" || true)" "$ACT_BEFORE" "page acted on the pad menu input"
 pad_chord "$E2E_C" /dev/input/event90
 wait_state 'screen=menu connection=ok profile=a game=running' 40
-wait_focus true 40
+wait_seen show 40
+wait_focus false 40
 pass "T6d SELECT+START raises the menu over the game and toggles back; pad menu input is ignored by the page and handled by logic; menu screen captured at both sizes"
 
 # F2: close the game from the menu confirmation while ocd has not reported
@@ -4497,11 +4811,13 @@ pad_key "$E2E_C" /dev/input/event90 304
 wait_log_count "$E2E_LOG" 'page: action CloseGame' 1 40
 wait_state 'screen=closing_game connection=ok profile=a game=closing' 40
 sleep 0.4
-assert_grep "$(last_focus)" 'focused=true label=main' "closing screen jumped back to the game before ocd reported closing"
+assert_grep "$(last_visibility)" 'window: show fullscreen' "closing screen hid the launcher"
+assert_grep "$(last_focus)" 'focused=false label=main' "closing screen took the seat focus from the game window"
 REQS=$(api_ctl "$E2E_CTL" '{"cmd":"requests"}')
 assert_grep "$REQS" '"path": "/session/close-game"' "close-game was not requested"
 wait_state 'screen=games connection=ok profile=a game=-' 120
-wait_focus true 40
+wait_seen show 40
+wait_focus false 40
 api_set close_report_delay 0
 kill_testwin "$E2E_C" TERM
 sleep 0.4
@@ -4520,7 +4836,8 @@ wait_state 'screen=playing connection=ok profile=a game=running' 80
 wait_focus false 40
 pad_chord "$E2E_C" /dev/input/event90
 wait_state 'screen=menu connection=ok profile=a game=running' 40
-wait_focus true 40
+wait_seen show 40
+wait_focus false 40
 api_set fail_close true
 pad_hat "$E2E_C" /dev/input/event90 17 1
 pad_key "$E2E_C" /dev/input/event90 304
@@ -4530,7 +4847,8 @@ pad_key "$E2E_C" /dev/input/event90 304
 wait_log_count "$E2E_LOG" 'page: action CloseGame' 2 40
 wait_state 'screen=error connection=ok profile=a game=running' 60
 sleep 0.3
-assert_grep "$(last_focus)" 'focused=true label=main' "Error screen left the running game in front after a failed close"
+assert_grep "$(last_visibility)" 'window: show fullscreen' "Error screen hid the launcher"
+assert_grep "$(last_focus)" 'focused=false label=main' "Error screen took the seat focus from the running game window"
 api_set fail_close false
 kill_testwin "$E2E_C" TERM
 api_ctl "$E2E_CTL" '{"cmd":"end_game","reason":"exited"}' >/dev/null
@@ -4660,7 +4978,8 @@ pass "T6d launcher killed with a game in front restarts hidden; game and session
 # verify the chord still works over the surviving game.
 pad_chord "$E2E_C" /dev/input/event90
 wait_state 'screen=menu connection=ok profile=a game=running' 60
-wait_focus true 40
+wait_seen show 40
+wait_focus false 40
 OLD=$(launcher_pid "$E2E_C")
 RDY=$(grep -c 'page: ready' "$E2E_LOG")
 SHOW=$(grep -c 'window: show fullscreen' "$E2E_LOG")
@@ -4672,7 +4991,8 @@ wait_state 'screen=playing connection=ok profile=a game=running' 60
 assert_eq "$(grep -c 'window: show fullscreen' "$E2E_LOG")" "$SHOW" "launcher mapped itself on menu restart over the game"
 pad_chord "$E2E_C" /dev/input/event90
 wait_state 'screen=menu connection=ok profile=a game=running' 60
-wait_focus true 40
+wait_seen show 40
+wait_focus false 40
 pass "T6d launcher killed in menu restarts hidden over the game; chord raises menu again"
 
 # Change profile over a running game: close_game is sent before releasing.
@@ -4749,10 +5069,15 @@ wait_state 'screen=games connection=ok profile=a game=-' 80
 run_ok "$E2E_C" oc-profile pick a
 spawn_testwin "$E2E_C" a "Steam" Steam t6f-games-src
 sleep 0.5
-assert_grep "$(last_focus)" 'focused=true label=main' "source window buried the launcher on the games screen"
-wait_focus true 40
+assert_grep "$(cat "$E2E_PROFILES/a/home/t6f-games-src.log")" 'event=focused' "source window did not keep the seat focus on games"
+wait_focus false 40
+wait_seen show 40
+assert_grep "$(last_focus)" 'focused=false label=main' "launcher took focus from the source window on games"
+SRC_RGB=$(shot_center_rgb t6f-games-src-on-top)
+[ "$SRC_RGB" != "21 36 30" ] || fail "source window covered the launcher on games (center pixel $SRC_RGB)"
 kill_testwin "$E2E_C" TERM
 sleep 0.3
+wait_focus true 40
 
 # Launch a game; Steam's source window appears while opening: launcher keeps
 # the front and its opening screen offers the source view.
@@ -4761,10 +5086,14 @@ pad_key "$E2E_C" /dev/input/event90 304
 wait_state 'screen=opening_game connection=ok profile=a game=opening' 60
 spawn_testwin "$E2E_C" a "Steam" Steam t6f-opening-src
 sleep 0.5
-wait_focus true 40
+wait_focus false 40
+wait_seen show 40
 wait_state 'screen=opening_game connection=ok profile=a game=opening' 10
 assert_grep "$(cat "$E2E_PROFILES/a/home/t6f-opening-src.log")" 'event=shown title=Steam app_id=Steam' "source window did not appear while opening"
-pass "T6f launcher keeps the front on games and while a game opens even when the source window appears"
+assert_grep "$(cat "$E2E_PROFILES/a/home/t6f-opening-src.log")" 'event=focused' "source window did not keep the seat focus while opening"
+SRC_RGB=$(shot_center_rgb t6f-opening-src-on-top)
+[ "$SRC_RGB" != "21 36 30" ] || fail "source window covered the launcher while opening (center pixel $SRC_RGB)"
+pass "T6f launcher stays seen on top while a game opens and the source window keeps focus"
 
 # Attention: the source window comes to the front with the pad working there,
 # and the launcher returns when the answer arrives.
@@ -4772,13 +5101,17 @@ spawn_pad_reader "$E2E_C" a
 sleep 0.3
 IN_BEFORE=$(grep -c 'input:' "$E2E_LOG" || true)
 api_ctl "$E2E_CTL" '{"cmd":"attention","value":true}' >/dev/null
+wait_seen hide 40
 wait_focus false 40
+SRC_RGB=$(shot_center_rgb t6f-attention-source)
+[ "$SRC_RGB" = "21 36 30" ] || fail "attention did not hide the launcher to show the source (center pixel $SRC_RGB)"
 pad_key "$E2E_C" /dev/input/event90 304
 for _ in $(seq 1 40); do [ -s "$E2E_PROFILES/a/home/pad-recv.log" ] && break; sleep 0.05; done
 [ -s "$E2E_PROFILES/a/home/pad-recv.log" ] || fail "source window did not receive the pad while attention was pending"
 assert_eq "$(grep -c 'input:' "$E2E_LOG" || true)" "$IN_BEFORE" "launcher received pad input while behind the source window"
 api_ctl "$E2E_CTL" '{"cmd":"attention","value":false}' >/dev/null
-wait_focus true 40
+wait_seen show 40
+wait_focus false 40
 wait_state 'screen=opening_game connection=ok profile=a game=opening' 10
 pass "T6f attention shows the source window with the pad working there and the launcher returns afterwards"
 
@@ -4790,9 +5123,11 @@ pad_hat "$E2E_C" /dev/input/event90 16 1
 pad_hat "$E2E_C" /dev/input/event90 16 1
 pad_key "$E2E_C" /dev/input/event90 304
 wait_log_count "$E2E_LOG" 'page: action ShowSource' 1 40
+wait_seen hide 40
 wait_focus false 40
 pad_chord "$E2E_C" /dev/input/event90
-wait_focus true 40
+wait_seen show 40
+wait_focus false 40
 pass "T6f Ver qué está pasando shows the source and SELECT+START brings the launcher back"
 
 # Game becomes running while the old source window is still open: the screen
@@ -4802,14 +5137,17 @@ pass "T6f Ver qué está pasando shows the source and SELECT+START brings the la
 api_ctl "$E2E_CTL" '{"cmd":"game_state","state":"running"}' >/dev/null
 wait_state 'screen=playing connection=ok profile=a game=running' 60
 sleep 0.4
-wait_focus true 40
+wait_seen show 40
+wait_focus false 40
 SHOW_BEFORE=$(grep -c 'page: action ShowSource' "$E2E_LOG" || true)
 pad_key "$E2E_C" /dev/input/event90 304
 wait_log_count "$E2E_LOG" 'page: action ShowSource' $((SHOW_BEFORE + 1)) 40
+wait_seen hide 40
 wait_focus false 40
 pad_chord "$E2E_C" /dev/input/event90
 wait_state 'screen=menu connection=ok profile=a game=running' 40
-wait_focus true 40
+wait_seen show 40
+wait_focus false 40
 # Remove the old source window while the menu is open so resuming returns to
 # the launcher's waiting view; the new game window then takes the front.
 kill_testwin "$E2E_C" TERM
@@ -4832,15 +5170,81 @@ wait_focus true 40
 sleep 0.3
 spawn_testwin "$E2E_C" a "Steam" Steam t6f-leftover-src
 sleep 0.4
-wait_focus true 40
+wait_focus false 40
+wait_seen show 40
 OLD=$(launcher_pid "$E2E_C")
 RDY=$(grep -c 'page: ready' "$E2E_LOG")
 pad_reset "$E2E_C" /dev/input/event90
 session_run "$E2E_C" sh -c "kill -9 $OLD"
 wait_launcher_new "$OLD" "$RDY"
 wait_state 'screen=games connection=ok profile=a game=-' 80
+wait_seen show 40
+wait_focus false 40
+pass "T6f launcher restarted over a leftover source window is seen on games with focus kept on the source"
+
+# Z1: real launcher + real image watcher + fake-steam. Steam's UI works only
+# while its window has the seat focus; with the launcher seen on top it must
+# keep focus, load its UI and open the game without attention flashing.
+kill_testwin "$E2E_C" TERM
+sleep 0.3
 wait_focus true 40
-pass "T6f launcher restarted over a leftover source window returns front on the games screen"
+ZFOC="$E2E_PROFILES/a/home"
+rm -rf "$ZFOC/.oc-test" "$ZFOC/source-window.log" "$ZFOC/fake-steam.log"
+mkdir -p "$ZFOC/.oc-test"
+: > "$ZFOC/.oc-test-focus-ui"
+: > "$ZFOC/.oc-test-window"
+: > "$ZFOC/.oc-test-game"
+cat > "$ZFOC/.oc-test-game-cmd" <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+chmod 0755 "$ZFOC/.oc-test-game-cmd"
+rm -f "$ZFOC/.config/labwc/rc.xml" 2>/dev/null || true
+run_ok "$E2E_C" oc-profile stop --timeout 10
+run_ok "$E2E_C" oc-profile pick a
+run_ok "$E2E_C" oc-profile launch steam 100
+assert_grep "$LAST_OUT" 'Steam is starting' "Z1 real fake-steam launch was not queued"
+wait_for_file "$ZFOC/.oc-test/ui-ready" "Z1: fake Steam UI never became ready (window lost focus while loading)"
+wait_state 'screen=opening_game connection=ok profile=a game=opening' 80
+wait_seen show 40
+wait_focus false 40
+assert_grep "$(cat "$ZFOC/source-window.log")" 'event=shown title=Steam app_id=Steam' "Z1: Steam source window did not appear"
+assert_grep "$(cat "$ZFOC/source-window.log")" 'event=focused' "Z1: Steam window never got the seat focus while the launcher was seen"
+assert_grep "$(cat "$E2E_LOG")" 'window: event toplevel id=[0-9]+ app_id=' "Z1: launcher window event log missing"
+assert_grep "$(cat "$E2E_LOG")" 'window: front see=(true|false) ' "Z1: launcher front decision log missing"
+ZRGB=$(shot_center_rgb z1-real-steam-on-top)
+[ "$ZRGB" != "21 36 30" ] || fail "Z1: Steam window covered the seen launcher (center pixel $ZRGB)"
+wait_state 'screen=playing connection=ok profile=a game=running' 120
+wait_seen show 40
+wait_focus false 40
+ZCPU=$(session_run "$E2E_C" python3 -c 'import os,time
+def procs():
+    out=[]
+    for p in os.listdir("/proc"):
+        if not p.isdigit(): continue
+        try:
+            cmd=open(f"/proc/{p}/cmdline","rb").read().decode("utf-8","replace")
+            if "open-console-launcher" not in cmd and "WebKit" not in cmd: continue
+            st=open(f"/proc/{p}/stat").read().rsplit(")",1)[1].split()
+            out.append((int(st[11])+int(st[12])))
+        except OSError: pass
+    return out
+a=procs(); t0=time.time(); time.sleep(3); b=procs(); t1=time.time()
+ticks=sum(b)-sum(a); hz=os.sysconf("SC_CLK_TCK")
+print(f"{100.0*ticks/(hz*(t1-t0)):.2f}")')
+python3 - "$ZCPU" <<'PYX' || fail "Z1 idle launcher CPU too high ($ZCPU%)"
+import sys
+assert float(sys.argv[1]) < 5.0, sys.argv[1]
+PYX
+run_ok "$E2E_C" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "Z1 real fake-steam close outcome"
+wait_state 'screen=games connection=ok profile=a game=-' 100
+kill_testwin "$E2E_C" TERM
+run_ok "$E2E_C" oc-profile stop --timeout 10
+sleep 0.3
+wait_focus true 40
+pass "Z1: seen launcher stays on top while the source window keeps seat focus and Steam's UI opens the game (idle launcher CPU ${ZCPU}%)"
+
 kill_testwin "$E2E_C" TERM
 sleep 0.3
 pad_key "$E2E_C" /dev/input/event90 305
