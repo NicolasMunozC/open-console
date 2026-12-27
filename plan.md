@@ -223,6 +223,7 @@ Después de la fase 5 (idea, sin fecha): diseños de la consola creados por la c
 - **Iconos de botones según el mando conectado** (PlayStation, Xbox, Switch): se detectan automáticamente a partir de lo que informa Moonlight, con una elección manual en la app de escritorio cuando se quiera forzar; si no se conoce el tipo, se usan los de Xbox.
 - **Esconder el puntero del ratón**: la interfaz ya lo oculta; terminarlo de pulir en todos los flujos espera a que los juegos abran de forma fiable.
 - **Juegos de emuladores (Eden, Lichii), un emulador a la vez** (usuario: "Los emuladores los vemos despues uno en uno. Como una feature futura").
+- **Botones de destrabar con espera**: al abrir un juego solo está disponible «Cancelar» desde el primer momento; los demás botones aparecen a los 30 segundos, o al instante si la fuente pide una respuesta o hay un error, para invitar a esperar en vez de apretar (idea del dueño, 2026-12-27, no primordial; L123 de `odd/tasks/phase-1-remote-session.md`).
 
 ## Pendientes de diseño para la fase 1
 
