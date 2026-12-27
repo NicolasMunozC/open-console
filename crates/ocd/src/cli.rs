@@ -7,6 +7,7 @@ use crate::console::{
 use crate::daemon::run_serve;
 use crate::error::OcdError;
 use crate::firewall::{self, FirewallVerb};
+use crate::local_game::{add_local_game, remove_local_game, validate_game_id, LocalGameInput};
 use crate::profile::add_profile;
 use serde_json::{json, Value};
 use std::io::Write;
@@ -23,10 +24,15 @@ commands:\n\
 \x20 profile add <id> --name <name> --home <dir>\n\
 \x20             register an existing directory as a profile\n\
 \x20 profile list\n\
-\x20 profile import-saves <profile> <source> <game> [--replace]\n\
+\x20 profile import-saves <profile> <source> <game> [--replace] [--from <dir>]\n\
 \x20             copy the PC's Proton prefix into the profile's lib-upper layer\n\
 \x20 profile saves <profile>\n\
 \x20             list profile lib-upper save data and PC import availability\n\
+\x20 game add <id> --name <name> --dir <dir> --exe <relative path>\n\
+\x20             [--proton <tool>] [--arg <a>]...\n\
+\x20             add a non-Steam game from a folder on the PC\n\
+\x20 game list\n\
+\x20 game remove <id>\n\
 \x20 console add [--name <name>] [--no-firewall]\n\
 \x20 console list\n\
 \x20 console remove <n> [--no-firewall]\n\
@@ -34,6 +40,15 @@ commands:\n\
 \x20 console start <n>\n\
 \x20 console stop <n>\n\
 \x20 console recheck <n>\n\
+\x20 console pair <n> <pin> [--name <name>] [--request <id>]\n\
+\x20             approve a waiting Moonlight pairing request\n\
+\x20 console pair <n> --list\n\
+\x20             list Moonlight pairing requests waiting for a PIN\n\
+\x20 console devices <n>\n\
+\x20             list devices paired to a console\n\
+\x20 console unpair <n> <device id>\n\
+\x20 console unpair <n> --all\n\
+\x20             unpair one device or all devices from a console\n\
 \x20 session pick <n> <profile>\n\
 \x20 session release <n>\n\
 \x20 session launch <n> <source> <id>\n\
@@ -85,6 +100,7 @@ fn run(args: &[String]) -> Result<(), OcdError> {
             }
             cli_games()
         }
+        Some("game") => run_game(&args[1..]),
         Some("profile") => run_profile(&args[1..]),
         Some("console") => run_console(&args[1..]),
         Some("session") => run_session(&args[1..]),
@@ -173,30 +189,63 @@ fn profile_add(args: &[String]) -> Result<(), OcdError> {
 
 fn profile_import_saves(args: &[String]) -> Result<(), OcdError> {
     let mut replace = false;
+    let mut from: Option<String> = None;
     let mut positional = Vec::new();
-    for arg in args {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
         match arg.as_str() {
             "--replace" => {
                 if replace {
                     return Err(OcdError::usage("option '--replace' given twice"));
                 }
                 replace = true;
+                i += 1;
+            }
+            "--from" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| OcdError::usage("option '--from' requires a value"))?;
+                if from.replace(value.clone()).is_some() {
+                    return Err(OcdError::usage("option '--from' given twice"));
+                }
+                i += 2;
             }
             other if other.starts_with("--") => {
                 return Err(OcdError::usage(format!("unknown option '{other}'")));
             }
-            other => positional.push(other.to_string()),
+            other => {
+                positional.push(other.to_string());
+                i += 1;
+            }
         }
     }
     if positional.len() != 3 {
         return Err(OcdError::usage(
-            "usage: ocd profile import-saves <profile> <source> <game> [--replace]",
+            "usage: ocd profile import-saves <profile> <source> <game> [--replace] [--from <dir>]",
         ));
     }
     let profile = &positional[0];
     let source = &positional[1];
     let game = &positional[2];
-    let body = json!({"source": source, "id": game, "replace": replace}).to_string();
+    if source == "local" && from.is_none() {
+        return Err(OcdError::usage(
+            "missing required option '--from' for a local game",
+        ));
+    }
+    if source != "local" && from.is_some() {
+        return Err(OcdError::usage(
+            "option '--from' is only valid for a local game",
+        ));
+    }
+    let body = json!({
+        "source": source,
+        "id": game,
+        "replace": replace,
+        "from": from,
+        "client_pid": std::process::id(),
+    })
+    .to_string();
     println!("importing saves for profile '{profile}' from {source}:{game}...");
     let _ = std::io::stdout().flush();
     let value = admin_call_unbounded(
@@ -275,7 +324,7 @@ fn local_profile_saves(profile: &str) -> Result<Value, OcdError> {
     }
     let data_dir = data_dir_from_env()?;
     let library = config.steamapps_path()?;
-    let listing = crate::saves::list_profile_saves(&data_dir, &library, profile)
+    let listing = crate::saves::list_profile_saves(&data_dir, &library, profile, &config.games)
         .map_err(|err| OcdError::failure(err.to_string()))?;
     Ok(json!({
         "profile": listing.profile,
@@ -288,6 +337,166 @@ fn local_profile_saves(profile: &str) -> Result<Value, OcdError> {
             "pc_has_data": game.pc_has_data,
         })).collect::<Vec<_>>(),
     }))
+}
+
+fn run_game(args: &[String]) -> Result<(), OcdError> {
+    match args.first().map(String::as_str) {
+        Some("add") => game_add(&args[1..]),
+        Some("list") => {
+            if args.len() != 1 {
+                return Err(OcdError::usage("game list takes no arguments"));
+            }
+            let path = config_path_from_env()?;
+            let config = load_config(&path)?;
+            for game in &config.games {
+                let base = format!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    game.id,
+                    game.name,
+                    game.dir.display(),
+                    game.exe,
+                    game.proton.as_deref().unwrap_or("-")
+                );
+                match crate::local_game::local_game_unavailable_reason(&config, game) {
+                    Some(reason) => {
+                        println!("{base}\tunavailable\t{}", reason.replace(['\n', '\r'], " "))
+                    }
+                    None => println!("{base}"),
+                }
+            }
+            for game in &config.invalid_games {
+                println!(
+                    "{}\t{}\t-\t-\t-\tunavailable\t{}",
+                    game.id,
+                    game.name,
+                    game.reason.replace(['\n', '\r'], " ")
+                );
+            }
+            Ok(())
+        }
+        Some("remove") => {
+            if args.len() != 2 {
+                return Err(OcdError::usage("usage: ocd game remove <id>"));
+            }
+            let id = &args[1];
+            validate_game_id(id).map_err(OcdError::Failure)?;
+            if admin_call_if_running("DELETE", &format!("/config/games/{id}"), None)?.is_some() {
+                println!("removed game '{id}'");
+                return Ok(());
+            }
+            let path = config_path_from_env()?;
+            let removed = remove_local_game(&path, id)?;
+            println!("removed game '{}'", removed);
+            Ok(())
+        }
+        None => Err(OcdError::usage("missing game subcommand")),
+        Some(other) => Err(OcdError::usage(format!(
+            "unknown game subcommand '{other}'"
+        ))),
+    }
+}
+
+fn game_add(args: &[String]) -> Result<(), OcdError> {
+    let mut id: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut dir: Option<String> = None;
+    let mut exe: Option<String> = None;
+    let mut proton: Option<String> = None;
+    let mut game_args: Vec<String> = Vec::new();
+    let mut no_conhost = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let take_value = |label: &str, option: &str| -> Result<String, OcdError> {
+            let value = args
+                .get(i + 1)
+                .ok_or_else(|| OcdError::usage(format!("option '{option}' requires a value")))?;
+            let _ = label;
+            Ok(value.clone())
+        };
+        match arg.as_str() {
+            "--name" => {
+                let value = take_value("name", "--name")?;
+                if name.replace(value).is_some() {
+                    return Err(OcdError::usage("option '--name' given twice"));
+                }
+                i += 2;
+            }
+            "--dir" => {
+                let value = take_value("dir", "--dir")?;
+                if dir.replace(value).is_some() {
+                    return Err(OcdError::usage("option '--dir' given twice"));
+                }
+                i += 2;
+            }
+            "--exe" => {
+                let value = take_value("exe", "--exe")?;
+                if exe.replace(value).is_some() {
+                    return Err(OcdError::usage("option '--exe' given twice"));
+                }
+                i += 2;
+            }
+            "--proton" => {
+                let value = take_value("proton", "--proton")?;
+                if proton.replace(value).is_some() {
+                    return Err(OcdError::usage("option '--proton' given twice"));
+                }
+                i += 2;
+            }
+            "--arg" => {
+                let value = take_value("arg", "--arg")?;
+                game_args.push(value);
+                i += 2;
+            }
+            "--no-conhost" => {
+                if no_conhost {
+                    return Err(OcdError::usage("option '--no-conhost' given twice"));
+                }
+                no_conhost = true;
+                i += 1;
+            }
+            _ if arg.starts_with("--") => {
+                return Err(OcdError::usage(format!("unknown option '{arg}'")));
+            }
+            _ => {
+                if id.replace(arg.clone()).is_some() {
+                    return Err(OcdError::usage(format!("unexpected argument '{arg}'")));
+                }
+                i += 1;
+            }
+        }
+    }
+    let id = id.ok_or_else(|| OcdError::usage("missing game id"))?;
+    let name = name.ok_or_else(|| OcdError::usage("missing required option '--name'"))?;
+    let dir = dir.ok_or_else(|| OcdError::usage("missing required option '--dir'"))?;
+    let exe = exe.ok_or_else(|| OcdError::usage("missing required option '--exe'"))?;
+    let input = LocalGameInput {
+        id: id.clone(),
+        name,
+        dir,
+        exe,
+        args: game_args,
+        proton,
+        no_conhost,
+    };
+    let body = json!({
+        "id": input.id,
+        "name": input.name,
+        "dir": input.dir,
+        "exe": input.exe,
+        "args": input.args,
+        "proton": input.proton,
+        "no_conhost": input.no_conhost,
+    })
+    .to_string();
+    if admin_call_if_running("POST", "/config/games", Some(&body))?.is_some() {
+        println!("added game '{id}'");
+        return Ok(());
+    }
+    let path = config_path_from_env()?;
+    let added = add_local_game(&path, input)?;
+    println!("added game '{}'", added.id);
+    Ok(())
 }
 
 fn run_console(args: &[String]) -> Result<(), OcdError> {
@@ -310,6 +519,9 @@ fn run_console(args: &[String]) -> Result<(), OcdError> {
         Some("start") => console_lifecycle(&args[1..], "start"),
         Some("stop") => console_lifecycle(&args[1..], "stop"),
         Some("recheck") => console_lifecycle(&args[1..], "recheck"),
+        Some("pair") => console_pair(&args[1..]),
+        Some("devices") => console_devices(&args[1..]),
+        Some("unpair") => console_unpair(&args[1..]),
         None => Err(OcdError::usage("missing console subcommand")),
         Some(other) => Err(OcdError::usage(format!(
             "unknown console subcommand '{other}'"
@@ -341,6 +553,15 @@ fn parse_console_number(arguments: &[String], command: &str) -> Result<u32, OcdE
 fn console_lifecycle(args: &[String], action: &str) -> Result<(), OcdError> {
     let index = parse_console_number(args, action)?;
     let value = admin_call("POST", &format!("/consoles/{index}/{action}"), Some(""))?;
+    if action == "start" {
+        if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
+            for warning in warnings {
+                if let Some(warning) = warning.as_str() {
+                    eprintln!("ocd: warning: {warning}");
+                }
+            }
+        }
+    }
     match action {
         "start" => println!("started console {index}"),
         "stop" => println!("stopped console {index}"),
@@ -356,6 +577,198 @@ fn console_lifecycle(args: &[String], action: &str) -> Result<(), OcdError> {
         }
         _ => {}
     }
+    Ok(())
+}
+
+fn console_pair(args: &[String]) -> Result<(), OcdError> {
+    let mut name: Option<String> = None;
+    let mut request: Option<String> = None;
+    let mut list = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "--name" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| OcdError::usage("option '--name' requires a value"))?;
+                if name.replace(value.clone()).is_some() {
+                    return Err(OcdError::usage("option '--name' given twice"));
+                }
+                i += 2;
+            }
+            "--request" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| OcdError::usage("option '--request' requires a value"))?;
+                if request.replace(value.clone()).is_some() {
+                    return Err(OcdError::usage("option '--request' given twice"));
+                }
+                i += 2;
+            }
+            "--list" => {
+                if list {
+                    return Err(OcdError::usage("option '--list' given twice"));
+                }
+                list = true;
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(OcdError::usage(format!("unknown option '{other}'")));
+            }
+            _ => {
+                positional.push(arg.clone());
+                i += 1;
+            }
+        }
+    }
+    if list {
+        if positional.len() != 1 || name.is_some() || request.is_some() {
+            return Err(OcdError::usage("usage: ocd console pair <n> --list"));
+        }
+        let index = parse_console_number(&positional, "pair")?;
+        let value = admin_call("GET", &format!("/consoles/{index}/pairing/requests"), None)?;
+        let requests = value
+            .get("requests")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if requests.is_empty() {
+            println!(
+                "no pairing requests waiting for console {index}; ask Moonlight for a PIN first"
+            );
+            return Ok(());
+        }
+        for request in requests {
+            let id = request.get("id").and_then(Value::as_str).unwrap_or("");
+            let name = request.get("name").and_then(Value::as_str).unwrap_or("");
+            let address = request.get("address").and_then(Value::as_str).unwrap_or("");
+            println!("{id}\t{name}\t{address}");
+        }
+        return Ok(());
+    }
+    if positional.len() != 2 {
+        return Err(OcdError::usage(
+            "usage: ocd console pair <n> <pin> [--name <name>] [--request <id>]",
+        ));
+    }
+    let index = parse_console_number(&positional[..1], "pair")?;
+    let pin = &positional[1];
+    if !crate::pairing::valid_pin(pin) {
+        return Err(OcdError::usage("PIN must contain exactly 4 numeric digits"));
+    }
+    if let Some(name) = &name {
+        if !crate::pairing::valid_client_name(name) {
+            return Err(OcdError::usage(
+                "client name must contain between 1 and 128 bytes",
+            ));
+        }
+    }
+    if let Some(request) = &request {
+        if !crate::pairing::valid_pairing_id(request) {
+            return Err(OcdError::usage(
+                "pairing request id must contain exactly 32 hexadecimal characters",
+            ));
+        }
+    }
+    let mut body = json!({"pin": pin});
+    if let Some(name) = name {
+        body["name"] = json!(name);
+    }
+    if let Some(request) = request {
+        body["request"] = json!(request);
+    }
+    let value = admin_call(
+        "POST",
+        &format!("/consoles/{index}/pairing/pin"),
+        Some(&body.to_string()),
+    )?;
+    let paired = value.get("paired").cloned().unwrap_or(Value::Null);
+    let name = paired.get("name").and_then(Value::as_str).unwrap_or("");
+    println!("paired device '{name}' with console {index}");
+    let replaced = value
+        .get("replaced")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    if replaced == 1 {
+        println!("the device had been paired before; removed 1 old record");
+    } else if replaced > 1 {
+        println!("the device had been paired before; removed {replaced} old records");
+    }
+    Ok(())
+}
+
+fn console_devices(args: &[String]) -> Result<(), OcdError> {
+    let index = parse_console_number(args, "devices")?;
+    let value = admin_call("GET", &format!("/consoles/{index}/devices"), None)?;
+    let devices = value
+        .get("devices")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if devices.is_empty() {
+        println!("no paired devices on console {index}");
+        return Ok(());
+    }
+    for device in devices {
+        let uuid = device.get("uuid").and_then(Value::as_str).unwrap_or("");
+        let name = device.get("name").and_then(Value::as_str).unwrap_or("");
+        let enabled = device
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        println!(
+            "{uuid}\t{name}\t{}",
+            if enabled { "enabled" } else { "disabled" }
+        );
+    }
+    Ok(())
+}
+
+fn console_unpair(args: &[String]) -> Result<(), OcdError> {
+    let mut all = false;
+    let mut positional: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--all" => {
+                if all {
+                    return Err(OcdError::usage("option '--all' given twice"));
+                }
+                all = true;
+            }
+            other if other.starts_with("--") => {
+                return Err(OcdError::usage(format!("unknown option '{other}'")));
+            }
+            _ => positional.push(arg.clone()),
+        }
+    }
+    if all {
+        if positional.len() != 1 {
+            return Err(OcdError::usage("usage: ocd console unpair <n> --all"));
+        }
+        let index = parse_console_number(&positional, "unpair")?;
+        admin_call("DELETE", &format!("/consoles/{index}/devices"), None)?;
+        println!("unpaired all devices from console {index}");
+        return Ok(());
+    }
+    if positional.len() != 2 {
+        return Err(OcdError::usage("usage: ocd console unpair <n> <device id>"));
+    }
+    let index = parse_console_number(&positional[..1], "unpair")?;
+    let device = &positional[1];
+    if !crate::pairing::valid_device_id(device) {
+        return Err(OcdError::usage(
+            "device id must contain 1 to 64 ASCII letters, digits, '-' or '_'",
+        ));
+    }
+    admin_call(
+        "DELETE",
+        &format!("/consoles/{index}/devices/{device}"),
+        None,
+    )?;
+    println!("unpaired device '{device}' from console {index}");
     Ok(())
 }
 

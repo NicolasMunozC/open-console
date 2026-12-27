@@ -114,6 +114,11 @@ struct Inner {
     ws_connections: usize,
     launch_initial_state: String,
     fail_close: bool,
+    close_event_before_response_ms: u64,
+    close_in_flight: bool,
+    release_during_close: usize,
+    busy_releases: usize,
+    fail_release: bool,
 }
 
 pub struct FakeServer {
@@ -147,6 +152,11 @@ impl FakeServer {
             ws_connections: 0,
             launch_initial_state: "opening".into(),
             fail_close: false,
+            close_event_before_response_ms: 0,
+            close_in_flight: false,
+            release_during_close: 0,
+            busy_releases: 0,
+            fail_release: false,
         }));
         let (kill, _) = broadcast::channel(16);
         let accept = tokio::spawn(accept_loop(listener, inner.clone(), kill.subscribe()));
@@ -329,6 +339,31 @@ impl FakeServer {
 
     pub fn set_fail_close(&self, fail: bool) {
         self.inner.lock().unwrap().fail_close = fail;
+    }
+
+    /// When non-zero, POST /session/close-game clears the game and sends its
+    /// `game_ended` event this many milliseconds before answering the request;
+    /// DELETE /session/profile is refused with console_busy meanwhile (the
+    /// real ocd close operation still holds the console).
+    pub fn set_close_event_before_response(&self, ms: u64) {
+        self.inner.lock().unwrap().close_event_before_response_ms = ms;
+    }
+
+    /// Refuse the next N profile releases with 409 console_busy.
+    pub fn set_busy_releases(&self, count: usize) {
+        self.inner.lock().unwrap().busy_releases = count;
+    }
+
+    pub fn set_fail_release(&self, fail: bool) {
+        self.inner.lock().unwrap().fail_release = fail;
+    }
+
+    pub fn release_during_close(&self) -> usize {
+        self.inner.lock().unwrap().release_during_close
+    }
+
+    pub fn close_in_flight(&self) -> bool {
+        self.inner.lock().unwrap().close_in_flight
     }
 
     pub fn image_max_inflight(&self) -> usize {
@@ -794,6 +829,26 @@ async fn route(
         }
         ("DELETE", ["session", "profile"]) => {
             let mut inner = inner.lock().unwrap();
+            if inner.close_in_flight {
+                inner.release_during_close += 1;
+                return json_reply(
+                    409,
+                    json!({"error": {"code": "console_busy", "message": "console is busy"}}),
+                );
+            }
+            if inner.busy_releases > 0 {
+                inner.busy_releases -= 1;
+                return json_reply(
+                    409,
+                    json!({"error": {"code": "console_busy", "message": "console is busy"}}),
+                );
+            }
+            if inner.fail_release {
+                return json_reply(
+                    500,
+                    json!({"error": {"code": "internal_error", "message": "release failed"}}),
+                );
+            }
             if let Some(id) = inner.session_profile.take() {
                 if let Some(p) = inner.profiles.iter_mut().find(|p| p.id == id) {
                     p.state = "free".into();
@@ -842,16 +897,44 @@ async fn route(
             }
         }
         ("POST", ["session", "close-game"]) => {
-            let mut inner = inner.lock().unwrap();
-            if inner.fail_close {
-                return json_reply(
-                    500,
-                    json!({"error": {"code": "internal_error", "message": "close failed"}}),
-                );
-            }
-            if let Some(game) = &mut inner.session_game {
-                game.state = "closing".into();
-                let _ = snapshot_frame_lock(&mut inner);
+            let delay_ms = {
+                let mut inner = inner.lock().unwrap();
+                if inner.fail_close {
+                    return json_reply(
+                        500,
+                        json!({"error": {"code": "internal_error", "message": "close failed"}}),
+                    );
+                }
+                let delay_ms = inner.close_event_before_response_ms;
+                if delay_ms > 0 {
+                    inner.close_in_flight = true;
+                    let ended = inner
+                        .session_game
+                        .take()
+                        .map(|g| (g.source, g.id))
+                        .unwrap_or_else(|| ("steam".into(), "1".into()));
+                    inner.seq += 1;
+                    let seq = inner.seq;
+                    let text = json!({
+                        "type": "game_ended",
+                        "seq": seq,
+                        "source": ended.0,
+                        "id": ended.1,
+                        "reason": "closed"
+                    })
+                    .to_string();
+                    let _ = inner.events.send(text);
+                    let _ = snapshot_frame_lock(&mut inner);
+                } else if let Some(game) = &mut inner.session_game {
+                    game.state = "closing".into();
+                    let _ = snapshot_frame_lock(&mut inner);
+                }
+                delay_ms
+            };
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let mut inner = inner.lock().unwrap();
+                inner.close_in_flight = false;
             }
             json_reply(200, json!({"closed": true}))
         }

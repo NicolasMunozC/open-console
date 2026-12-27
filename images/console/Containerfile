@@ -85,7 +85,9 @@ RUN setcap -r /usr/sbin/labwc 2>/dev/null || true; \
 # Player uid 1000 maps to the host user with --userns=keep-id.
 RUN useradd -m -u 1000 -G input,video,audio player \
     && mkdir -p /library/steamapps /run/oc-profiles /run/oc-library /run/oc-host-dev \
-        /run/oc-api /var/lib/oc-slot /usr/local/lib/oc-profile /var/lib/dbus \
+        /run/oc-api /run/oc-games /run/oc-games-meta /run/oc-compat-tools \
+        /games /local-games /compat-tools \
+        /var/lib/oc-slot /usr/local/lib/oc-profile /usr/local/lib/oc-profile/sources /var/lib/dbus \
     && touch /etc/machine-id \
     && ln -sfn /etc/machine-id /var/lib/dbus/machine-id \
     && sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen \
@@ -118,6 +120,7 @@ COPY images/console/profile-session.sh /usr/local/bin/oc-profile-session
 COPY images/console/launch.sh /usr/local/lib/oc-profile/launch.sh
 COPY images/console/close-game.sh /usr/local/lib/oc-profile/close-game.sh
 COPY images/console/stop.sh /usr/local/lib/oc-profile/stop.sh
+COPY images/console/sources/local /usr/local/lib/oc-profile/sources/local
 COPY images/console/oc-supervise.sh /usr/local/lib/oc-supervise.sh
 COPY images/console/oc-log-cap.sh /usr/local/lib/oc-log-cap.sh
 RUN chmod 0755 /usr/local/bin/oc-slot-root /usr/local/bin/oc-slot-session \
@@ -126,7 +129,8 @@ RUN chmod 0755 /usr/local/bin/oc-slot-root /usr/local/bin/oc-slot-session \
         /usr/local/lib/oc-profile/tool-state.sh \
         /usr/local/lib/oc-profile/oc-socket-bind /usr/local/lib/oc-profile/oc-pid \
         /usr/local/lib/oc-profile/launch.sh /usr/local/lib/oc-profile/close-game.sh \
-        /usr/local/lib/oc-profile/stop.sh /usr/local/bin/oc-game-watch \
+        /usr/local/lib/oc-profile/stop.sh /usr/local/lib/oc-profile/sources/local \
+        /usr/local/bin/oc-game-watch \
         /usr/local/bin/oc-vkbd-hold /usr/local/bin/open-console-launcher \
         /usr/local/lib/oc-supervise.sh /usr/local/lib/oc-log-cap \
         /usr/local/lib/oc-log-cap.sh \
@@ -135,4 +139,7 @@ RUN chmod 0755 /usr/local/bin/oc-slot-root /usr/local/bin/oc-slot-session \
     && ! ldd /usr/local/bin/open-console-launcher | grep 'not found'
 
 WORKDIR /
+# Container contract version (must match ocd's CONTAINER_CONTRACT_VERSION).
+ENV OC_IMAGE_CONTRACT=3
+LABEL open-console.contract="3"
 ENTRYPOINT ["/usr/local/bin/oc-slot-root"]

@@ -72,7 +72,13 @@ window, else the newest source window. The pad follows what is seen, never the
 seat focus. Moonlight keyboard input goes to the focused window behind the
 launcher while the launcher is seen (Wayland has one seat focus and Steam
 needs it); the pad never reaches a window behind the launcher, and mouse
-clicks land on the launcher surface that is on top.
+clicks land on the launcher surface that is on top. A local game has no source
+window: a window that appeared while its opening was shown, or the first one
+that appears while it is playing, becomes eligible, is shown and takes the
+seat focus; later windows while it runs (such as a Steam prepared in the same
+profile) stay ineligible and cannot take the focus from it. When the local
+game ends the launcher returns seen, the prepared Steam gets the seat focus
+back and finishes loading, so a Steam game opened afterwards works.
 
 Both are supervised with `oc-supervise.sh` (own process group, 0.3 s initial
 backoff doubling to 5 s) and bounded logs (`logs/vkbd.log`, `logs/launcher.log`
@@ -139,8 +145,9 @@ kill it.
 
 ## Container contract (L16/L20)
 
-- Container name `open-console-<n>`, labels `open-console.console=<n>` and
-  `open-console.version`.
+- Container name `open-console-<n>`, labels `open-console.console=<n>`,
+  `open-console.version`, `open-console.profiles=<ids>` and
+  `open-console.games=<ids>` (local games mounted at start).
 - Environment: `OC_CONSOLE=<n>`, `OC_PORT=<base port>` (console n =
   `28989 + 100*(n-1)` (below the default Linux ephemeral range)), `OC_NAME=<Sunshine display name>`,
   `OC_SLOT_TAG=oc-console-<n>`, `OC_SLOT_GID=<2010 + n>`, and `TZ=<host IANA timezone name>`
@@ -159,6 +166,13 @@ kill it.
     `<data_dir>/profiles/<id>/lib-upper/...`; the old `<id>/compatdata` and
     `<id>/shadercache` host directories are no longer mounted or used.
   - `/run/oc-library` (the PC's `steamapps`, read-only)
+  - `/run/oc-games/<id>` (each local game folder, read-only), `/run/oc-games-meta`
+    (local launch metadata written by `ocd`, read-only) and
+    `/run/oc-compat-tools` (the PC Steam root's `compatibilitytools.d`,
+    read-only; empty tmpfs when absent). Session and profiles detach these
+    views fail-closed; profiles mount game overlays at `/games/<id>`,
+    per-game prefixes at `/local-games/<id>/compatdata` and read-only metadata
+    at `/local-games/config`.
   - `/run/oc-host-dev` (host `/dev`, read-only; broker only)
   - `/run/oc-api` (optional; the host's slot-scoped `ocd` socket directory,
     mounted read-only as a directory). When present it is visible and
@@ -204,6 +218,25 @@ kill it.
   requested stop can take is about 29 s**: 27 s bounded helper call plus 2 s
   bounded session shutdown, leaving 16 s margin under `ocd`'s 45 s `podman
   stop` grace. `ocd` uses `podman stop -t 45` (any value above 29 s works).
+- Local games (T9): `sources/local` resolves the configured Proton tool and
+  its required Steam Linux Runtime from the PC library's appmanifest, then runs
+  Proton in the profile namespaces with the pressure-vessel mounts for
+  `/games`, `/local-games`, `/library` and `/compat-tools`. `oc-game-watch`'s
+  `p` rule tracks the Windows game processes launched after the baseline
+  (ignoring Steam's prepared session and Wine service helpers), so wrappers
+  may exit or re-parent while the game keeps running, and a lingering
+  `winedevice.exe`/`wineserver` does not keep the game `running`. Rule parsing
+  is shared: `tree` (default), `m:...` (Steam recognition, required tokens and
+  `!token` exclusions evaluated from the matched program token to the next
+  `--`, plus optional `:a:<alive token>` source liveness) and `p` (local
+  Proton launch session and game-folder/executable roots). The same state file
+  and guard record hold both sides' fields (`source`, `id`, `rule`, `ever`,
+  `launch_sid`, baseline/tracked `(pid, start, session)` entries and the
+  Steam attention fields); `p` and `m:` are parsed independently and the
+  unrelated fields stay zero/ignored. Old state files written before
+  `launch_sid` or `p` existed still load safely: missing fields default to
+  zero/`tree`, and a local `p` record recovers its launch session from the
+  live profile processes after a watcher restart.
 - Game watcher: one long-lived source-neutral `oc-game-watch` per console,
   supervised with the same bounded log helper and restarted with backoff. It
   runs as root of the slot user namespace in the container's root mount
@@ -436,11 +469,15 @@ any other game starts, whichever is first (the image suite shortens the TTL
 through the root-only test file `/run/oc-ctl/test-guard-ttl-ms`).
 
 The watcher persists what it follows in `/run/oc-ctl/game-state` and
-`/run/oc-ctl/game-guard`: rule, baseline, tracked `(pid, start time, asked)`
-identities, source/launch state and closing deadlines. After a `pkill -KILL`
+`/run/oc-ctl/game-guard`: source, id, rule, baseline, tracked `(pid, start time,
+session, asked)` identities, source/launch state (`launch_sid`, `ever`,
+`launch_seen`, Steam attention) and closing deadlines. After a `pkill -KILL`
 restart it reloads them, checks process identity by pid and start time (a reused
 pid is not mistaken for the old process), continues a closing wait, removes an
-ended game, and never brings an ended game back. `<game-state>` remains the
+ended game, and never brings an ended game back. An older state file without
+the newer fields still loads: absent integers default to zero, an absent rule
+defaults to `tree`, and a local `p` rule recomputes its launch session from the
+running profile processes instead of failing. `<game-state>` remains the
 source/id/state/rule record (plus optional attention state) read by
 `oc-profile status --json` (a guard is not a game, so status shows
 `game:null`). For the Steam source rule (`steam-log`), the watcher starts a

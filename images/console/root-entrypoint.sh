@@ -24,6 +24,12 @@ die() { printf '[slot-root] %s\n' "$*" >&2; exit 1; }
 : "${OC_NAME:?OC_NAME is required}"
 : "${OC_SLOT_TAG:?OC_SLOT_TAG is required}"
 : "${OC_SLOT_GID:?OC_SLOT_GID is required}"
+image_contract="${OC_IMAGE_CONTRACT:-missing}"
+ocd_contract="${OC_CONTRACT:-missing}"
+if [ "$image_contract" = "missing" ] || [ "$ocd_contract" = "missing" ] ||
+    [ "$image_contract" != "$ocd_contract" ]; then
+    die "container contract mismatch: image '$image_contract', ocd '$ocd_contract'; rebuild the image with: podman build -t <image> -f images/console/Containerfile . (and install matching ocd if the image is newer)"
+fi
 
 case "$OC_CONSOLE" in ''|*[!0-9]*) die "OC_CONSOLE must be numeric" ;; esac
 case "$OC_PORT" in ''|*[!0-9]*) die "OC_PORT must be numeric" ;; esac
@@ -42,6 +48,22 @@ for m in /run/oc-host-dev /run/oc-profiles /run/oc-library /var/lib/oc-slot; do
     mountpoint -q "$m" || die "$m is not mounted"
 done
 [ -d /run/oc-host-dev/input ] || die "/run/oc-host-dev has no input/ (needs host /dev mounted read-only)"
+
+# T9 local game views: an older test fixture or an ocd without local games
+# may leave these unmounted; provide empty tmpfs views so the profile setup
+# can always detach them and never expose host content.
+for d in /run/oc-games-meta /run/oc-compat-tools; do
+    if ! mountpoint -q "$d"; then
+        mount -t tmpfs -o mode=0755,size=4k "oc-$(basename "$d")" "$d" \
+            || die "cannot mount empty $d"
+    fi
+done
+if ! mountpoint -q /run/oc-games; then
+    if ! awk '$5 ~ "^/run/oc-games/" { found=1 } END { exit !found }' /proc/self/mountinfo; then
+        mount -t tmpfs -o mode=0755,size=4k oc-games /run/oc-games \
+            || die "cannot mount empty /run/oc-games"
+    fi
+fi
 
 # Session runtime dir: root-owned parent so uid 1000 cannot replace the entry;
 # the inner run/ dir is writable by the session only.
@@ -175,14 +197,27 @@ unshare --mount --propagation slave --pid --fork -- /bin/sh -euc '
     count=$(awk "\$5 ~ \"^/proc/\"" /proc/self/mountinfo | wc -l)
     want=$(echo "$masks" | wc -w)
     [ "$count" = "$want" ] || { echo "[slot-root] session proc masks missing" >&2; exit 1; }
-    for m in /run/oc-host-dev /run/oc-profiles /run/oc-library; do
+    for m in /run/oc-host-dev /run/oc-profiles /run/oc-library /run/oc-games-meta /run/oc-compat-tools; do
         umount -l "$m" || { echo "[slot-root] cannot detach $m from the session; refusing to start" >&2; exit 1; }
     done
-    if awk "\$5 == \"/run/oc-host-dev\" || \$5 == \"/run/oc-profiles\" || \$5 == \"/run/oc-library\" { found=1 } END { exit !found }" /proc/self/mountinfo; then
+    if mountpoint -q /run/oc-games; then
+        umount -l /run/oc-games || { echo "[slot-root] cannot detach /run/oc-games from the session; refusing to start" >&2; exit 1; }
+    else
+        for m in $(awk "\$5 ~ \"^/run/oc-games/\" { print \$5 }" /proc/self/mountinfo); do
+            umount -l "$m" || { echo "[slot-root] cannot detach $m from the session; refusing to start" >&2; exit 1; }
+        done
+    fi
+    for d in /run/oc-games /run/oc-games-meta /run/oc-compat-tools; do
+        mount -t tmpfs -o mode=0755,size=4k "oc-session-empty-${d##*/}" "$d" || { echo "[slot-root] cannot hide $d in the session" >&2; exit 1; }
+    done
+    if awk "\$5 == \"/run/oc-host-dev\" || \$5 == \"/run/oc-profiles\" || \$5 == \"/run/oc-library\" || \$5 ~ \"^/run/oc-games/\" { found=1 } END { exit !found }" /proc/self/mountinfo; then
         echo "[slot-root] privileged view still mounted in the session; refusing to start" >&2
         exit 1
     fi
-    for d in /run/oc-host-dev /run/oc-profiles /run/oc-library; do
+    for d in /run/oc-games /run/oc-games-meta /run/oc-compat-tools; do
+        [ "$(awk -v d="$d" "\$5 == d { for (i = 1; i <= NF; i++) if (\$i == \"-\") { print \$(i + 1); exit } }" /proc/self/mountinfo | head -n 1)" = "tmpfs" ] || { echo "[slot-root] $d still exposes host mounts in the session" >&2; exit 1; }
+    done
+    for d in /run/oc-host-dev /run/oc-profiles /run/oc-library /run/oc-games /run/oc-games-meta /run/oc-compat-tools; do
         if [ -n "$(ls -A "$d" 2>/dev/null)" ]; then
             echo "[slot-root] $d still has content in the session; refusing to start" >&2
             exit 1

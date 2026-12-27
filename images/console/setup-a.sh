@@ -220,6 +220,87 @@ if [ "${#TOOLS[@]}" -gt 0 ]; then
     /usr/local/lib/oc-profile/tool-state.sh ensure-records "$P" "$OL" "${TOOLS[@]}"
 fi
 
+# T9: local game folders and PC Proton tools are read-only lower layers;
+# game-folder writes, prefixes and compatibilitytool locks stay in the
+# profile's own layer, per game/profile.
+clear_local_opaque() {
+    local p=$1
+    [ -d "$p" ] || return 0
+    setfattr -h -x user.overlay.opaque "$p" 2>/dev/null || true
+    setfattr -h -x trusted.overlay.opaque "$p" 2>/dev/null || true
+}
+
+mount -t tmpfs -o mode=0755,size=4k oc-games-view /games || fail "cannot mount /games view"
+mount -t tmpfs -o mode=0755,size=4k oc-local-games-view /local-games || fail "cannot mount /local-games view"
+mount -t tmpfs -o mode=0755,size=4k oc-compat-tools-view /compat-tools || fail "cannot mount /compat-tools view"
+mkdir -m 0755 /local-games/config || fail "cannot create local game config view"
+mount --bind /run/oc-games-meta /local-games/config || fail "cannot bind local game metadata"
+mount -o remount,ro,bind /local-games/config || fail "cannot make local game metadata read-only"
+
+local_game_ids=""
+for g in /run/oc-games/*; do
+    [ -d "$g" ] || continue
+    id=${g##*/}
+    if ! [[ "$id" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
+        fail "invalid local game id '$id'"
+    fi
+    meta="/run/oc-games-meta/$id"
+    if [ ! -f "$meta" ] || [ -L "$meta" ]; then
+        fail "local game metadata is missing for '$id'"
+    fi
+    safe_mkdir "$UPPER/local"
+    safe_mkdir "$UPPER/local/$id"
+    safe_mkdir "$UPPER/local/$id/game"
+    safe_mkdir "$UPPER/local/$id/compatdata"
+    safe_mkdir "$P/lib-work/local"
+    safe_mkdir "$P/lib-work/local/$id"
+    safe_mkdir "$P/lib-work/local/$id/game"
+    safe_chown_1000 "$UPPER/local"
+    safe_chown_1000 "$UPPER/local/$id"
+    safe_chown_1000 "$UPPER/local/$id/game"
+    safe_chown_1000 "$UPPER/local/$id/compatdata"
+    safe_chown_1000 "$P/lib-work/local"
+    safe_chown_1000 "$P/lib-work/local/$id"
+    safe_chown_1000 "$P/lib-work/local/$id/game"
+    clear_local_opaque "$UPPER/local"
+    clear_local_opaque "$UPPER/local/$id/game"
+    mkdir -m 0755 "/games/$id" || fail "cannot create game mount point for '$id'"
+    mount -t overlay "oc-game-$name-$id" \
+        -o "lowerdir=/run/oc-games/$id,upperdir=$UPPER/local/$id/game,workdir=$P/lib-work/local/$id/game,userxattr" \
+        "/games/$id" || fail "game overlay for '$id' failed"
+    mkdir -m 0755 "/local-games/$id" || fail "cannot create local game data dir for '$id'"
+    mkdir -m 0755 "/local-games/$id/compatdata" || fail "cannot create local prefix mount point for '$id'"
+    mount --bind "$UPPER/local/$id/compatdata" "/local-games/$id/compatdata" \
+        || fail "local prefix bind for '$id' failed"
+    local_game_ids="$local_game_ids $id"
+done
+
+for tool_path in /run/oc-compat-tools/*; do
+    [ -d "$tool_path" ] || continue
+    [ -f "$tool_path/toolmanifest.vdf" ] || continue
+    tool=${tool_path##*/}
+    case "$tool" in
+        ''|.|..|*/*|*:*|*,*|*$'\n'*)
+            printf '[setup] skipping compatibility tool with unsupported name %s\n' "$tool" >&2
+            continue
+            ;;
+    esac
+    safe_mkdir "$UPPER/compat-tools"
+    safe_mkdir "$UPPER/compat-tools/$tool"
+    safe_mkdir "$P/lib-work/compat-tools"
+    safe_mkdir "$P/lib-work/compat-tools/$tool"
+    safe_chown_1000 "$UPPER/compat-tools"
+    safe_chown_1000 "$UPPER/compat-tools/$tool"
+    safe_chown_1000 "$P/lib-work/compat-tools"
+    safe_chown_1000 "$P/lib-work/compat-tools/$tool"
+    clear_local_opaque "$UPPER/compat-tools"
+    clear_local_opaque "$UPPER/compat-tools/$tool"
+    mkdir -m 0755 "/compat-tools/$tool" || fail "cannot create compat tool mount point"
+    mount -t overlay "oc-compat-tool-$name-$tool" \
+        -o "lowerdir=$tool_path,upperdir=$UPPER/compat-tools/$tool,workdir=$P/lib-work/compat-tools/$tool,userxattr" \
+        "/compat-tools/$tool" || fail "compat tool overlay for '$tool' failed"
+done
+
 # Private /tmp with a fresh runtime dir; bind only the sockets the profile
 # needs (Wayland, X11, PipeWire, pulse). The source paths are session-writable,
 # so oc-socket-bind opens them with openat2(NO_SYMLINKS) and requires a Unix
@@ -247,22 +328,38 @@ mount -t tmpfs -o mode=1777,nosuid,nodev,size=1g oc-profile-shm /dev/shm \
 # a bind of the root-only per-console id file and survives. /run/oc-api is
 # optional (only when the host mounted the slot API) and is for the session
 # only, so profiles never see or connect to it (L32).
-for m in /run/oc-profiles /run/oc-library /run/oc-host-dev /var/lib/oc-slot; do
+for m in /run/oc-profiles /run/oc-library /run/oc-host-dev /var/lib/oc-slot /run/oc-games-meta /run/oc-compat-tools; do
     umount -l "$m" || fail "cannot detach $m"
 done
+if mountpoint -q /run/oc-games; then
+    umount -l /run/oc-games || fail "cannot detach /run/oc-games"
+else
+    for m in $(awk '$5 ~ "^/run/oc-games/" { print $5 }' /proc/self/mountinfo); do
+        umount -l "$m" || fail "cannot detach $m"
+    done
+fi
 if awk '$5 == "/run/oc-api"' /proc/self/mountinfo 2>/dev/null | grep -q .; then
     umount -l /run/oc-api || fail "cannot detach /run/oc-api"
 fi
 mount -t tmpfs -o mode=0755,size=4k oc-profile-empty /run/oc-session \
     || fail "cannot hide /run/oc-session"
+for d in /run/oc-games /run/oc-games-meta /run/oc-compat-tools; do
+    mount -t tmpfs -o mode=0755,size=4k "oc-empty-${d##*/}" "$d" \
+        || fail "cannot hide $d"
+done
 if awk '
     $5 == "/run/oc-profiles" || $5 == "/run/oc-library" ||
     $5 == "/run/oc-host-dev" || $5 == "/run/oc-api" ||
+    $5 ~ "^/run/oc-games/" ||
     $5 == "/var/lib/oc-slot" { found=1 }
     END { exit !found }' /proc/self/mountinfo; then
     fail "a privileged view is still mounted"
 fi
-for d in /run/oc-profiles /run/oc-library /run/oc-host-dev /var/lib/oc-slot /run/oc-session /run/oc-api; do
+for d in /run/oc-games /run/oc-games-meta /run/oc-compat-tools; do
+    [ "$(awk -v d="$d" '$5 == d { for (i = 1; i <= NF; i++) if ($i == "-") { print $(i + 1); exit } }' /proc/self/mountinfo | head -n 1)" = "tmpfs" ] \
+        || fail "$d still exposes host mounts"
+done
+for d in /run/oc-profiles /run/oc-library /run/oc-host-dev /var/lib/oc-slot /run/oc-session /run/oc-api /run/oc-games /run/oc-games-meta /run/oc-compat-tools; do
     [ -z "$(ls -A "$d" 2>/dev/null)" ] || fail "$d still has content"
 done
 [ ! -e /run/oc-session/run ] || fail "session runtime dir still visible"
@@ -331,6 +428,14 @@ fi
 [ -S /tmp/xdg-player/pulse/native ] || fail "pulse socket not bound in profile runtime"
 [ "$(ls -A /tmp/xdg-player | LC_ALL=C sort | tr '\n' ' ')" = "pipewire-0 pulse wayland-0 " ] \
     || fail "profile runtime dir has unexpected entries"
+mountpoint -q /games || fail "/games view is not mounted"
+mountpoint -q /local-games || fail "/local-games view is not mounted"
+mountpoint -q /compat-tools || fail "/compat-tools view is not mounted"
+for id in $local_game_ids; do
+    [ -f "/local-games/config/$id" ] || fail "metadata for local game '$id' is not readable"
+    [ -d "/games/$id" ] || fail "game folder for '$id' is missing"
+    [ -d "/local-games/$id/compatdata" ] || fail "prefix for '$id' is missing"
+done
 
 echo ok > /run/oc-ctl/ready
 for _ in $(seq 200); do

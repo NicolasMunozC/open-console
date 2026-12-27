@@ -1,0 +1,95 @@
+//! Local provider: hand-added games configured in `ocd` (T9). Artwork is
+//! user-provided through the existing user-image path; there is no online
+//! source text or source images.
+
+use crate::config::Config;
+use crate::providers::{GameProvider, GameSummary, GameText, ImageKind};
+use std::path::PathBuf;
+
+pub struct LocalProvider;
+
+impl LocalProvider {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl GameProvider for LocalProvider {
+    fn source(&self) -> &'static str {
+        "local"
+    }
+
+    fn normalize_id(&self, raw: &str) -> Result<String, String> {
+        crate::local_game::validate_game_id(raw)
+            .map_err(|_| format!("invalid game id '{}'", crate::text::bounded_echo(raw, 32)))?;
+        Ok(raw.to_string())
+    }
+
+    fn list(&self, config: &Config) -> Result<Vec<GameSummary>, String> {
+        let mut games: Vec<GameSummary> = config
+            .games
+            .iter()
+            .map(|game| {
+                let reason = crate::local_game::local_game_unavailable_reason(config, game);
+                GameSummary {
+                    source: "local".to_string(),
+                    id: game.id.clone(),
+                    name: game.name.clone(),
+                    fully_installed: true,
+                    state: if reason.is_some() {
+                        "unavailable".to_string()
+                    } else {
+                        "ready".to_string()
+                    },
+                    reason,
+                }
+            })
+            .collect();
+        for game in &config.invalid_games {
+            games.push(GameSummary {
+                source: "local".to_string(),
+                id: game.id.clone(),
+                name: game.name.clone(),
+                fully_installed: false,
+                state: "unavailable".to_string(),
+                reason: Some(game.reason.clone()),
+            });
+        }
+        Ok(games)
+    }
+
+    fn library_key(&self, config: &Config) -> Option<String> {
+        Some(format!(
+            "local:{}:{}",
+            serde_json::to_string(&config.games).unwrap_or_default(),
+            serde_json::to_string(&config.invalid_games).unwrap_or_default()
+        ))
+    }
+
+    fn watch_paths(&self, config: &Config) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = config.games.iter().map(|game| game.dir.clone()).collect();
+        for game in &config.invalid_games {
+            if let Some(dir) = game
+                .raw
+                .get("dir")
+                .and_then(toml::Value::as_str)
+                .filter(|raw| !raw.is_empty())
+            {
+                paths.push(PathBuf::from(dir));
+            }
+        }
+        paths
+    }
+
+    fn image(&self, _config: &Config, _id: &str, _kind: ImageKind) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn details_url(&self, _id: &str, _language: &str) -> Option<String> {
+        None
+    }
+
+    fn parse_details(&self, _id: &str, _body: &[u8]) -> Result<Option<GameText>, String> {
+        Ok(None)
+    }
+}

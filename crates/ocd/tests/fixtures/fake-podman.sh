@@ -93,6 +93,13 @@ case "$cmd" in
     if [ -f "$control/image.orphan" ]; then
       setsid sleep 1 &
     fi
+    if [ "${1:-}" = "inspect" ] && [ "$rc" = "0" ]; then
+      if [ -f "$control/image.contract" ]; then
+        cat "$control/image.contract"
+      else
+        printf '3'
+      fi
+    fi
     exit "$rc"
     ;;
   run)

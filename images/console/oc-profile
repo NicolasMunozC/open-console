@@ -661,6 +661,8 @@ launch() {
     if [ "$play_existing" = 0 ]; then
         if [ "$source" = "steam" ]; then
             rule="m:reaper:SteamLaunch:AppId=$game:!Install=1:a:-gamepadui"
+        elif [ "$source" = "local" ]; then
+            rule="p"
         else
             rule="tree"
         fi
@@ -689,6 +691,10 @@ launch() {
         die "launch $source $game in profile '$name' failed: $msg" 4
     fi
     if [ -n "$out" ]; then printf '%s\n' "$out"; fi
+    # Tell the watcher the launch helper completed successfully, so a source
+    # whose whole process came and went between two 20 ms scans still settles.
+    printf '%s %s\n' "$source" "$game" > "$CTL/launch-done.tmp" \
+        && mv -f "$CTL/launch-done.tmp" "$CTL/launch-done" || true
     log "launch $source $game in profile $name"
 }
 

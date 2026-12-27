@@ -1091,10 +1091,9 @@ fn import_checks_space_first_and_cleans_interrupted_leftovers_on_next_import() {
         .to_string_lossy()
         .starts_with("100.old-")));
     let leftover = temp_siblings(&compat, appid);
-    assert_eq!(
-        leftover.len(),
-        1,
-        "expected one temp leftover: {leftover:?}"
+    assert!(
+        leftover.is_empty(),
+        "failed import must leave no partial copy: {leftover:?}"
     );
     daemon.kill_daemon();
     daemon.start(&[]);

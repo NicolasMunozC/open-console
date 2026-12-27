@@ -163,6 +163,10 @@ export default {
       title: 'El perfil necesita prepararse',
       body: 'Tiene datos de una versión anterior. Prepáralo en el equipo o elige otro perfil.',
     },
+    profile_close_failed: {
+      title: 'No se pudo cerrar el perfil',
+      body: 'El perfil no se cerró en la consola. Vuelve a intentarlo o elige otro perfil.',
+    },
     profile_busy: {
       title: 'La consola está ocupada',
       body: 'Hay otra operación en curso. Espera un momento y vuelve a intentarlo.',

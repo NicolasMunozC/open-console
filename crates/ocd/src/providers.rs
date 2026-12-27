@@ -15,6 +15,10 @@ pub struct GameSummary {
     pub id: String,
     pub name: String,
     pub fully_installed: bool,
+    /// Explicit availability state: `"ready"` or `"unavailable"`.
+    pub state: String,
+    /// Why the game is unavailable; `None` when ready.
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -127,10 +131,12 @@ impl ProviderRegistry {
     }
 }
 
-/// Built-in providers. Steam is currently the first and only provider; adding
-/// another source only adds another provider here.
+/// Built-in providers: Steam and hand-added local games.
 pub fn default_registry() -> Arc<ProviderRegistry> {
-    ProviderRegistry::new(vec![Arc::new(crate::steam_provider::SteamProvider::new())])
+    ProviderRegistry::new(vec![
+        Arc::new(crate::steam_provider::SteamProvider::new()),
+        Arc::new(crate::local_provider::LocalProvider::new()),
+    ])
 }
 
 #[cfg(test)]
@@ -175,6 +181,8 @@ mod tests {
             id: id.to_string(),
             name: format!("Game {source}:{id}"),
             fully_installed: true,
+            state: "ready".to_string(),
+            reason: None,
         }
     }
 

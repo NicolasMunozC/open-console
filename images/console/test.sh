@@ -161,22 +161,28 @@ wait_session() {
     fail "session did not become ready in $c"
 }
 
-start_console() { # name state profiles library hostdev console_num port [api_dir]
+start_console() { # name state profiles library hostdev console_num port [api_dir] [games_dir]
     local name=$1 state=$2 profiles=$3 library=$4 hostdev=$5 num=$6 port=$7 api=${8:-}
+    local games=${9:-}
     CONTAINERS+=("$name")
-    local mount_api=()
-    [ -n "$api" ] && mount_api=(-v "$api:/run/oc-api:ro")
+    local extra_mounts=()
+    [ -n "$api" ] && extra_mounts+=(-v "$api:/run/oc-api:ro")
+    if [ -n "$games" ]; then
+        extra_mounts+=(-v "$games:/run/oc-games:ro")
+        extra_mounts+=(-v "$LOCAL_META:/run/oc-games-meta:ro")
+        extra_mounts+=(-v "$COMPAT_TOOLS:/run/oc-compat-tools:ro")
+    fi
     podman run -d --name "$name" \
         --userns=keep-id --user 0 --security-opt no-new-privileges \
         --cap-add SYS_ADMIN --init --network=none \
         -e OC_CONSOLE="$num" -e OC_PORT="$port" -e OC_NAME="Open Console $num" \
-        -e "OC_SLOT_TAG=oc-console-$num" -e "OC_SLOT_GID=$((2010 + num))" \
+        -e "OC_SLOT_TAG=oc-console-$num" -e "OC_SLOT_GID=$((2010 + num))" -e OC_CONTRACT=3 \
         -v "$state:/var/lib/oc-slot" \
         -v "$profiles:/run/oc-profiles" \
         -v "$HOME_A:/run/oc-profiles/a/home" \
         -v "$library:/run/oc-library:ro" \
         -v "$hostdev:/run/oc-host-dev:ro" \
-        "${mount_api[@]}" \
+        "${extra_mounts[@]}" \
         "$TEST_IMAGE" >/dev/null
     wait_session "$name"
 }
@@ -367,11 +373,78 @@ PROFILES="$TMP/profiles"
 HOME_A="$TMP/Steam Account A/home dir"
 LIB="$TMP/library"
 HOSTDEV="$TMP/hostdev"
-mkdir -p "$STATE1" "$STATE2" "$HOSTDEV/input"
+COMPAT_TOOLS="$TMP/compat-tools"
+LOCAL_META="$TMP/local-games-meta"
+mkdir -p "$STATE1" "$STATE2" "$HOSTDEV/input" "$LOCAL_META" \
+    "$COMPAT_TOOLS/GE-Proton11-14"
 STATE1_META=$(stat -c '%u:%g %a' "$STATE1")
 STATE2_META=$(stat -c '%u:%g %a' "$STATE2")
 WEIRD_NL=$'\n' 
 printf 'HOST-DEV-SENTINEL\n' > "$HOSTDEV/SENTINEL"
+
+# T9 stand-in Proton tool (compatibilitytools.d), host-side fake only.
+cat > "$COMPAT_TOOLS/GE-Proton11-14/toolmanifest.vdf" <<'EOF'
+"manifest"
+{
+  "version" "2"
+  "commandline" "/proton %verb%"
+  "require_tool_appid" "4183110"
+}
+EOF
+cat > "$COMPAT_TOOLS/GE-Proton11-14/proton" <<'EOF'
+#!/bin/bash
+set -u
+log="$HOME/.oc-test/local-proton.log"
+mkdir -p "$HOME/.oc-test"
+{
+    printf 'invoke'
+    for a in "$@"; do printf ' %s' "$a"; done
+    printf '\n'
+    printf 'uid=%s\n' "$(id -u)"
+    printf 'HOME=%s\n' "$HOME"
+    printf 'DATA=%s\n' "${STEAM_COMPAT_DATA_PATH:-}"
+    printf 'MOUNTS=%s\n' "${STEAM_COMPAT_MOUNTS:-}"
+    printf 'LIB=%s\n' "${STEAM_COMPAT_LIBRARY_PATHS:-}"
+    printf 'INSTALL=%s\n' "${STEAM_COMPAT_INSTALL_PATH:-}"
+    printf 'TOOLS=%s\n' "${STEAM_COMPAT_TOOL_PATHS:-}"
+    printf 'PV=%s\n' "${PRESSURE_VESSEL_VARIABLE_DIR:-}"
+    printf 'WINEDLLOVERRIDES=%s\n' "${WINEDLLOVERRIDES-}"
+} >> "$log"
+[ "${1:-}" = "run" ] || { printf 'bad verb\n' >&2; exit 2; }
+shift
+exe=${1:-}
+[ -n "$exe" ] || exit 2
+shift
+[ -f "$exe" ] || { printf 'missing exe %s\n' "$exe" >&2; exit 3; }
+game_dir=${exe%/*}
+game=${game_dir##*/}
+cd "$game_dir" || exit 4
+if [ -f "$HOME/.oc-test/local-fail" ]; then
+    printf 'simulated proton failure\n' >&2
+    exit 5
+fi
+if [ -f "$HOME/.oc-test/local-detach" ]; then
+    ( exec -a /home/player/.local/share/Steam/ubuntu12_64/steamwebhelper setsid sleep 60 ) &
+    sleep 0.3
+    exit 5
+fi
+# Persistent Wine service helper in the same session: it must never keep the
+# game running after the game's own processes end.
+( exec -a 'C:\windows\system32\winedevice.exe' sleep 300 ) &
+{
+    printf 'args'
+    for a in "$@"; do printf ' %s' "$a"; done
+    printf '\n'
+} >> "$log"
+scr="$HOME/.oc-test/local-game-script"
+if [ -x "$scr" ]; then
+    ( exec -a "Z:\\games\\$game\\${exe##*/}" bash "$scr" "$@" ) &
+else
+    ( exec -a "Z:\\games\\$game\\${exe##*/}" sleep 300 ) &
+fi
+exit 0
+EOF
+chmod 0755 "$COMPAT_TOOLS/GE-Proton11-14/proton"
 
 mkdir -p "$LIB/common/FakeGame" "$LIB/common/Steamworks Shared" \
     "$LIB/compatdata/100/pfx/drive_c/users/steamuser/Saved Games/fake" \
@@ -431,6 +504,16 @@ cat > "$LIB/appmanifest_222222.acf" <<'EOF'
 	"installdir"	"SteamLinuxRuntime_4"
 }
 EOF
+cat > "$LIB/appmanifest_4183110.acf" <<'EOF'
+"AppState"
+{
+	"appid"		"4183110"
+	"name"		"Steam Linux Runtime 4.0"
+	"StateFlags"	"4"
+	"buildid"	"1"
+	"installdir"	"SteamLinuxRuntime_4"
+}
+EOF
 cat > "$LIB/appmanifest_333333.acf" <<'EOF'
 "AppState"
 {
@@ -444,6 +527,20 @@ EOF
 mkdir -p "$LIB/common/Proton 11.0" "$LIB/common/SteamLinuxRuntime_4/steamrt4_platform/files" "$LIB/common/Proton Game"
 printf 'proton tool manifest\n' > "$LIB/common/Proton 11.0/toolmanifest.vdf"
 printf 'slr tool manifest\n' > "$LIB/common/SteamLinuxRuntime_4/toolmanifest.vdf"
+cat > "$LIB/common/SteamLinuxRuntime_4/_v2-entry-point" <<'EOF'
+#!/bin/bash
+set -u
+mkdir -p "$HOME/.oc-test"
+{
+    printf 'runtime'
+    for a in "$@"; do printf ' %s' "$a"; done
+    printf '\n'
+} >> "$HOME/.oc-test/local-runtime.log"
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+[ $# -gt 0 ] && shift
+exec "$@"
+EOF
+chmod 0755 "$LIB/common/SteamLinuxRuntime_4/_v2-entry-point"
 printf 'runtime ref\n' > "$LIB/common/SteamLinuxRuntime_4/steamrt4_platform/files/.ref"
 printf 'game data\n' > "$LIB/common/Proton Game/game.dat"
 gen_file "$LIB/common/FakeGame/game.bin" 'FAKE-GAME-BUILD-1' 1048576
@@ -653,7 +750,7 @@ start_w4_console() {
         --userns=keep-id --user 0 --security-opt no-new-privileges \
         --cap-add SYS_ADMIN --init --network=none \
         -e OC_CONSOLE=8 -e OC_PORT=29789 -e OC_NAME="Open Console 8" \
-        -e OC_SLOT_TAG=oc-console-8 -e OC_SLOT_GID=2018 \
+        -e OC_SLOT_TAG=oc-console-8 -e OC_SLOT_GID=2018 -e OC_CONTRACT=3 \
         -v "$W4_STATE:/var/lib/oc-slot" \
         -v "$W4_PROFILES:/run/oc-profiles" \
         -v "$W4_LIB:/run/oc-library:ro" \
@@ -2194,7 +2291,7 @@ podman run -d --name "$REAL_C" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
     --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=3 -e OC_PORT=29389 -e OC_NAME="Real Password Test" \
-    -e OC_SLOT_TAG=oc-console-3 -e OC_SLOT_GID=2013 -e WLR_RENDERER=pixman \
+    -e OC_SLOT_TAG=oc-console-3 -e OC_SLOT_GID=2013 -e OC_CONTRACT=3 -e WLR_RENDERER=pixman \
     -v "$REAL_STATE:/var/lib/oc-slot" \
     -v "$REAL_REALPROFILES:/run/oc-profiles" \
     -v "$LIB:/run/oc-library:ro" \
@@ -4354,9 +4451,58 @@ E2E_CTL="$TMP/e2e-ctl.sock"
 E2E_PROFILES="$TMP/e2e-profiles"
 E2E_LIB="$TMP/e2e-library"
 E2E_STATE="$TMP/e2e-state"
+E2E_LOCAL_GAMES="$TMP/e2e-local-games"
+E2E_LOCAL_META="$TMP/e2e-local-meta"
+E2E_LOCAL_COMPAT="$TMP/e2e-local-compat"
 SHOTS="/tmp/oc-slot-shots"
-mkdir -p "$E2E_API_DIR" "$E2E_LIB/steamapps/common" "$E2E_STATE" "$SHOTS"
+mkdir -p "$E2E_API_DIR" "$E2E_LIB/steamapps/common" "$E2E_STATE" "$SHOTS" \
+    "$E2E_LOCAL_GAMES/demo" "$E2E_LOCAL_META" "$E2E_LOCAL_COMPAT/GE-Proton11-14" \
+    "$E2E_LIB/steamapps/common/SteamLinuxRuntime_4"
 chmod 0755 "$E2E_API_DIR"
+printf 'fake local game\n' > "$E2E_LOCAL_GAMES/demo/Fake Game.exe"
+printf '%s\0' runner proton proton GE-Proton11-14 exe "Fake Game.exe" > "$E2E_LOCAL_META/demo"
+cat > "$E2E_LOCAL_COMPAT/GE-Proton11-14/toolmanifest.vdf" <<'EOF'
+"manifest"
+{
+  "version" "2"
+  "commandline" "/proton %verb%"
+  "require_tool_appid" "4183110"
+}
+EOF
+cat > "$E2E_LOCAL_COMPAT/GE-Proton11-14/proton" <<'EOF'
+#!/bin/bash
+set -u
+[ "${1:-}" = "run" ] || exit 2
+shift
+exe=${1:-}
+[ -n "$exe" ] || exit 2
+scr="$HOME/.oc-test/local-game-script"
+[ -x "$scr" ] || exit 3
+game_dir=${exe%/*}
+game=${game_dir##*/}
+( exec -a "Z:\\games\\$game\\${exe##*/}" bash "$scr" "$@" ) &
+exit 0
+EOF
+chmod 0755 "$E2E_LOCAL_COMPAT/GE-Proton11-14/proton"
+cat > "$E2E_LIB/steamapps/appmanifest_4183110.acf" <<'EOF'
+"AppState"
+{
+	"appid"		"4183110"
+	"name"		"Steam Linux Runtime 4.0"
+	"StateFlags"	"4"
+	"buildid"	"1"
+	"installdir"	"SteamLinuxRuntime_4"
+}
+EOF
+printf 'slr tool manifest\n' > "$E2E_LIB/steamapps/common/SteamLinuxRuntime_4/toolmanifest.vdf"
+cat > "$E2E_LIB/steamapps/common/SteamLinuxRuntime_4/_v2-entry-point" <<'EOF'
+#!/bin/bash
+set -u
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+[ $# -gt 0 ] && shift
+exec "$@"
+EOF
+chmod 0755 "$E2E_LIB/steamapps/common/SteamLinuxRuntime_4/_v2-entry-point"
 for p in a b; do
     mkdir -p "$E2E_PROFILES/$p/home" "$E2E_PROFILES/$p/lib-upper" "$E2E_PROFILES/$p/lib-work"
     printf 'profile %s\n' "$p" > "$E2E_PROFILES/$p/home/IDENTITY"
@@ -4609,13 +4755,16 @@ podman run -d --name "$E2E_C" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
     --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=7 -e OC_PORT=29589 -e OC_NAME="Sala de prueba" \
-    -e OC_SLOT_TAG=oc-console-7 -e OC_SLOT_GID=2017 -e WLR_RENDERER=pixman \
+    -e OC_SLOT_TAG=oc-console-7 -e OC_SLOT_GID=2017 -e OC_CONTRACT=3 -e WLR_RENDERER=pixman \
     -e TZ=Etc/GMT+5 \
     -v "$E2E_STATE:/var/lib/oc-slot" \
     -v "$E2E_PROFILES:/run/oc-profiles" \
     -v "$E2E_LIB/steamapps:/run/oc-library:ro" \
     -v "$HOSTDEV:/run/oc-host-dev:ro" \
     -v "$E2E_API_DIR:/run/oc-api:ro" \
+    -v "$E2E_LOCAL_GAMES:/run/oc-games:ro" \
+    -v "$E2E_LOCAL_META:/run/oc-games-meta:ro" \
+    -v "$E2E_LOCAL_COMPAT:/run/oc-compat-tools:ro" \
     "$E2E_IMAGE" >/dev/null
 for _ in $(seq 1 600); do
     if [ -f "$E2E_LOG" ] && grep -q 'window: show fullscreen' "$E2E_LOG" 2>/dev/null \
@@ -5245,6 +5394,115 @@ sleep 0.3
 wait_focus true 40
 pass "Z1: seen launcher stays on top while the source window keeps seat focus and Steam's UI opens the game (idle launcher CPU ${ZCPU}%)"
 
+# Z1/local: a local game window gets focus and is shown; a prepared Steam in
+# the same profile does not take the focus from it, waits unfocused until the
+# local game closes (then focus returns, its focus-dependent UI becomes ready)
+# and a Steam game opened afterwards opens against that prepared Steam.
+kill_testwin "$E2E_C" TERM
+sleep 0.3
+wait_focus true 40
+LOC_LOCAL="$ZFOC/local-game.log"
+cat > "$ZFOC/.oc-test/local-game-script" <<'GCMD'
+#!/bin/bash
+/usr/local/bin/oc-testwin --title "Juego Local" --app-id local_game --color 0x445566 \
+    --log /home/player/local-game.log >/dev/null 2>&1 &
+child=$!
+trap 'kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 0' TERM INT
+wait "$child"
+GCMD
+chmod 0755 "$ZFOC/.oc-test/local-game-script"
+rm -f "$LOC_LOCAL" "$ZFOC/source-window.log" "$ZFOC/fake-steam.log" \
+    "$ZFOC/.oc-test/ui-ready" "$ZFOC/.oc-test/ui-stalled" "$ZFOC/.oc-test/ui-loading"
+: > "$ZFOC/.oc-test-game"
+cat > "$ZFOC/.oc-test-game-cmd" <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+chmod 0755 "$ZFOC/.oc-test-game-cmd"
+run_ok "$E2E_C" oc-profile stop --timeout 10
+run_ok "$E2E_C" oc-profile pick a
+run_ok "$E2E_C" oc-profile launch local demo
+assert_grep "$LAST_OUT" 'launch started by source local' "Z1/local: local launch did not start"
+wait_state 'screen=playing connection=ok profile=a game=running' 140
+wait_seen hide 60
+wait_focus false 60
+wait_log_grep "$LOC_LOCAL" 'event=shown title=Juego Local app_id=local_game' \
+    "Z1/local: local game window did not appear"
+wait_log_grep "$LOC_LOCAL" 'event=focused' "Z1/local: local game window did not get seat focus"
+LLOCAL_RGB=$(shot_center_rgb z1-local-game-front)
+assert_eq "$LLOCAL_RGB" "68 85 102" "Z1/local: local game window not shown in front (center pixel $LLOCAL_RGB)"
+
+# Prepare Steam while the local game runs: it must not steal focus and its
+# UI must wait (not load and not stall) while the local game is in front.
+run_ok "$E2E_C" oc-profile prepare steam
+wait_log_grep "$ZFOC/source-window.log" 'event=shown title=Steam app_id=Steam' \
+    "Z1/local: prepared Steam window did not appear"
+wait_for_file "$ZFOC/.oc-test/ui-loading" "Z1/local: prepared Steam UI loader did not start"
+sleep 1.3
+[ ! -e "$ZFOC/.oc-test/ui-ready" ] || fail "Z1/local: prepared Steam became ready without focus"
+[ ! -e "$ZFOC/.oc-test/ui-stalled" ] || fail "Z1/local: prepared Steam lost focus while local game had it"
+assert_eq "$(grep -o 'event=\(focused\|unfocused\|closing\)' "$LOC_LOCAL" | tail -n1)" "event=focused" \
+    "Z1/local: prepared Steam took the focus from the local game"
+assert_grep "$(last_visibility)" 'window: hide' "Z1/local: launcher covered the local game when Steam appeared"
+LRGB2=$(shot_center_rgb z1-local-game-front2)
+assert_eq "$LRGB2" "68 85 102" "Z1/local: prepared Steam covered the local game (center pixel $LRGB2)"
+assert_grep "$(cat "$E2E_LOG")" 'event toplevel id=[0-9]+ app_id="Steam" mapped=true.*eligible=false.*reason=not_eligible_playing' \
+    "Z1/local: Steam window was not logged as ineligible while local game ran"
+
+# Close the local game: launcher returns seen over Steam and focus goes back
+# to it, so its UI finishes loading (no frozen Steam left behind).
+run_ok "$E2E_C" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "Z1/local: close local game outcome"
+wait_state 'screen=games connection=ok profile=a game=-' 100
+wait_seen show 60
+wait_focus false 60
+wait_for_file "$ZFOC/.oc-test/ui-ready" "Z1/local: prepared Steam did not finish loading after local game closed"
+[ ! -e "$ZFOC/.oc-test/ui-stalled" ] || fail "Z1/local: prepared Steam stalled after local game"
+wait_log_grep "$ZFOC/source-window.log" 'event=focused' "Z1/local: Steam did not regain seat focus after local game closed"
+
+# Opening a Steam game after closing the local game uses the prepared Steam.
+STEAM_GAME_STARTS=$(grep -c '^100$' "$ZFOC/.oc-test/game-starts.log" 2>/dev/null || true)
+run_ok "$E2E_C" oc-profile launch steam 100
+wait_state 'screen=playing connection=ok profile=a game=running' 140
+wait_seen show 40
+wait_focus false 40
+assert_grep "$(cat "$ZFOC/fake-steam.log")" 'invoke steam://rungameid/100' \
+    "Z1/local: Steam game launch after local did not use prepared Steam"
+for _ in $(seq 1 80); do
+    [ "$(grep -c '^100$' "$ZFOC/.oc-test/game-starts.log" 2>/dev/null || true)" -gt "$STEAM_GAME_STARTS" ] && break
+    sleep 0.1
+done
+[ "$(grep -c '^100$' "$ZFOC/.oc-test/game-starts.log" 2>/dev/null || true)" -gt "$STEAM_GAME_STARTS" ] \
+    || fail "Z1/local: Steam game did not start after closing the local game"
+run_ok "$E2E_C" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "Z1/local: close Steam game outcome"
+wait_state 'screen=games connection=ok profile=a game=-' 100
+
+# A Steam that was already prepared and ready before a local launch also
+# yields the focus and front to the local game and gets them back after it.
+rm -f "$LOC_LOCAL"
+run_ok "$E2E_C" oc-profile launch local demo
+assert_grep "$LAST_OUT" 'launch started by source local' "Z1/local: second local launch did not start"
+wait_state 'screen=playing connection=ok profile=a game=running' 140
+wait_seen hide 60
+wait_focus false 60
+wait_log_grep "$LOC_LOCAL" 'event=focused' "Z1/local: local game did not take focus from a ready prepared Steam"
+[ -e "$ZFOC/.oc-test/ui-ready" ] || fail "Z1/local: ready prepared Steam lost its ready state"
+[ ! -e "$ZFOC/.oc-test/ui-stalled" ] || fail "Z1/local: ready prepared Steam stalled behind local game"
+assert_eq "$(grep -o 'event=\(focused\|unfocused\|closing\)' "$LOC_LOCAL" | tail -n1)" "event=focused" \
+    "Z1/local: ready Steam took focus back from local game"
+run_ok "$E2E_C" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "Z1/local: second close local game outcome"
+wait_state 'screen=games connection=ok profile=a game=-' 100
+wait_seen show 60
+wait_focus false 60
+wait_for_file "$ZFOC/.oc-test/ui-ready" "Z1/local: prepared Steam was not focused after second local game"
+kill_testwin "$E2E_C" TERM
+sleep 0.3
+run_ok "$E2E_C" oc-profile stop --timeout 10
+wait_focus true 40
+pass "Z1 local game: its window gets focus and is shown; prepared Steam waits unfocused without taking focus or stalling, loads when focus returns, and opens a Steam game after the local game closes"
+
 kill_testwin "$E2E_C" TERM
 sleep 0.3
 pad_key "$E2E_C" /dev/input/event90 305
@@ -5267,7 +5525,7 @@ podman run -d --name "$BK" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
     --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=5 -e OC_PORT=29489 -e OC_NAME="Broker 5" \
-    -e OC_SLOT_TAG=oc-console-5 -e OC_SLOT_GID=2015 \
+    -e OC_SLOT_TAG=oc-console-5 -e OC_SLOT_GID=2015 -e OC_CONTRACT=3 \
     -v "$BSTATE:/var/lib/oc-slot" \
     -v "$BPROF:/run/oc-profiles" \
     -v "$LIB:/run/oc-library:ro" \
@@ -5555,5 +5813,278 @@ cursor_shot cursor-lock-after-motion
 [ "$(pngdiff solid "$SHOTS/cursor-lock-after-motion.png" 100 100 1 0x1e 0x2a 0x36)" -eq 0 ] \
     || fail "cursor: old locked client own pointer marker remained"
 pass "cursor: locked-pointer client receives relative motion unchanged and draws its own pointer while the system cursor hides"
+
+# --- T9: hand-added local games (source local, Proton outside Steam) -------
+T9_STATE="$TMP/state-t9"
+T9_GAMES="$TMP/local-games"
+T9_API_DIR="$TMP/t9-api"
+T9_API_LOG="$TMP/t9-api.log"
+mkdir -p "$T9_STATE" "$T9_GAMES/demo" "$T9_API_DIR"
+chmod 0755 "$T9_API_DIR"
+: > "$T9_API_LOG"
+python3 "$TMP/game-api.py" "$T9_API_DIR/ocd.sock" "$T9_API_LOG" >/dev/null 2>&1 &
+T9_API_PID=$!
+EXTRA_PIDS+=("$T9_API_PID")
+for _ in $(seq 1 80); do [ -S "$T9_API_DIR/ocd.sock" ] && break; sleep 0.05; done
+[ -S "$T9_API_DIR/ocd.sock" ] || fail "T9 game API test server did not start"
+printf 'fake windows game\n' > "$T9_GAMES/demo/Fake Game.exe"
+printf 'data\n' > "$T9_GAMES/demo/GameData.bin"
+printf '%s\0' runner proton proton GE-Proton11-14 exe "Fake Game.exe" arg --windowed \
+    > "$LOCAL_META/demo"
+# T9b fixture games and one badly named compatibility tool that must be skipped.
+mkdir -p "$COMPAT_TOOLS/Bad:Tool"
+printf '%s\n' '"manifest"' '{' '"require_tool_appid" "4183110"' '}' \
+    > "$COMPAT_TOOLS/Bad:Tool/toolmanifest.vdf"
+mkdir -p "$T9_GAMES/startexe" "$T9_GAMES/helpers" "$T9_GAMES/conhost" "$T9_GAMES/biglog"
+: > "$T9_GAMES/startexe/start.exe"
+: > "$T9_GAMES/helpers/helper.exe"
+: > "$T9_GAMES/conhost/console.exe"
+: > "$T9_GAMES/biglog/big.exe"
+printf '%s\0' runner proton proton GE-Proton11-14 exe "start.exe" > "$LOCAL_META/startexe"
+printf '%s\0' runner proton proton GE-Proton11-14 exe "helper.exe" > "$LOCAL_META/helpers"
+printf '%s\0' runner proton proton GE-Proton11-14 exe "console.exe" no_conhost 1 > "$LOCAL_META/conhost"
+printf '%s\0' runner proton proton GE-Proton11-14 exe "big.exe" > "$LOCAL_META/biglog"
+T9_PC_BEFORE=$(cd "$T9_GAMES/demo" && find . -type f -exec sha256sum {} + | sort)
+
+t9_write_script() {
+    cat > "$HOME_A/.oc-test/local-game-script"
+    chmod 0755 "$HOME_A/.oc-test/local-game-script"
+}
+rm -rf "$HOME_A/.oc-test"
+mkdir -p "$HOME_A/.oc-test"
+t9_write_script <<'GCMD'
+#!/bin/bash
+printf 'game wrote\n' > GameFile.txt
+mkdir -p "$STEAM_COMPAT_DATA_PATH/pfx"
+printf 'prefix wrote\n' > "$STEAM_COMPAT_DATA_PATH/pfx/save.dat"
+trap 'exit 0' TERM
+sleep 300 &
+wait $!
+GCMD
+C9="${PREFIX}-t9"
+start_console "$C9" "$T9_STATE" "$PROFILES" "$LIB" "$HOSTDEV" 8 29789 "$T9_API_DIR" "$T9_GAMES"
+run_ok "$C9" oc-profile pick a
+
+# A prepared Steam runs beside the local game and is not what launch tracks.
+rm -f "$HOME_A/fake-steam.log"
+run_ok "$C9" oc-profile prepare steam
+wait_log_grep "$HOME_A/fake-steam.log" 'invoke -gamepadui' "T9: prepared Steam did not start"
+STEAM_BEFORE=$(grep -c 'invoke -gamepadui' "$HOME_A/fake-steam.log")
+run_ok "$C9" oc-profile launch local demo
+assert_grep "$LAST_OUT" 'launch started by source local' "T9: local launch did not report started"
+wait_game_state "$C9" local demo running 120
+sleep 0.5
+assert_eq "$(cat "$HOME_A/.oc-test/local-runtime.log" 2>/dev/null | tail -n1)" \
+    "runtime --verb=run -- /compat-tools/GE-Proton11-14/proton run /games/demo/Fake Game.exe --windowed" \
+    "T9: runtime/proton/exe/args invocation"
+assert_grep "$(cat "$HOME_A/.oc-test/local-proton.log")" '^uid=1000$' "T9: proton not running as profile uid"
+assert_grep "$(cat "$HOME_A/.oc-test/local-proton.log")" '^DATA=/local-games/demo/compatdata$' "T9: wrong prefix path"
+assert_grep "$(cat "$HOME_A/.oc-test/local-proton.log")" '^MOUNTS=/games:/local-games:/library:/compat-tools$' "T9: missing pressure-vessel mounts"
+assert_grep "$(cat "$HOME_A/.oc-test/local-proton.log")" '^INSTALL=/games/demo$' "T9: wrong install path"
+assert_grep "$(cat "$HOME_A/.oc-test/local-proton.log")" '^args --windowed$' "T9: game arguments missing"
+assert_not_grep "$(cat "$HOME_A/.oc-test/local-proton.log")" 'conhost.exe=d' \
+    "T9b: conhost override must be opt-in, not default"
+assert_eq "$(grep -c 'invoke -gamepadui' "$HOME_A/fake-steam.log")" "$STEAM_BEFORE" "T9: local launch restarted prepared Steam"
+assert_grep "$(cat "$PROFILES/a/lib-upper/local/demo/game/GameFile.txt")" '^game wrote$' "T9: game folder write not in profile layer"
+assert_grep "$(cat "$PROFILES/a/lib-upper/local/demo/compatdata/pfx/save.dat")" '^prefix wrote$' "T9: prefix write not in profile layer"
+[ ! -e "$T9_GAMES/demo/GameFile.txt" ] || fail "T9: game folder write reached the PC folder"
+podman exec -u 0 "$C9" sh -c 'ps -eo args | grep -q "[w]inedevice.exe"' \
+    || fail "T9: fake Wine helper did not start"
+run_ok "$C9" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "T9: closing local game outcome"
+wait_game_absent "$C9" 80
+assert_not_grep "$(cat "$HOME_A/fake-steam.log")" 'invoke -shutdown' "T9: closing local game shut Steam down"
+assert_eq "$(grep -c 'invoke -gamepadui' "$HOME_A/fake-steam.log")" "$STEAM_BEFORE" "T9: closing local game restarted Steam"
+podman exec -u 0 "$C9" sh -c 'ps -eo args | grep -q "[w]inedevice.exe"' \
+    || fail "T9: Wine helper did not outlive the game (invalid test)"
+pass "T9 local game runs through Proton/SLR outside Steam beside a prepared Steam; writes stay in the profile layer and a lingering Wine helper does not keep it running"
+
+# The game's own exit ends it while the helper lingers; profile B stays apart.
+t9_write_script <<'GCMD'
+#!/bin/bash
+printf 'game b\n' > GameFile.txt
+mkdir -p "$STEAM_COMPAT_DATA_PATH/pfx"
+printf 'prefix b\n' > "$STEAM_COMPAT_DATA_PATH/pfx/save.dat"
+sleep 2
+exit 0
+GCMD
+run_ok "$C9" oc-profile launch local demo
+wait_game_state "$C9" local demo running 120
+wait_game_absent "$C9" 120
+assert_grep "$(cat "$PROFILES/a/lib-upper/local/demo/game/GameFile.txt")" '^game b$' "T9: profile A game write after second launch"
+run_ok "$C9" oc-profile stop --timeout 5
+run_ok "$C9" oc-profile pick b
+assert_eq "$([ -e "$PROFILES/b/lib-upper/local/demo/compatdata/pfx/save.dat" ] && echo yes || echo no)" "no" \
+    "T9: fresh profile B already has a local prefix"
+mkdir -p "$PROFILES/b/home/.oc-test"
+cat > "$PROFILES/b/home/.oc-test/local-game-script" <<'GCMD'
+#!/bin/bash
+printf 'game in b\n' > GameFile.txt
+mkdir -p "$STEAM_COMPAT_DATA_PATH/pfx"
+printf 'prefix in b\n' > "$STEAM_COMPAT_DATA_PATH/pfx/save.dat"
+sleep 300
+GCMD
+chmod 0755 "$PROFILES/b/home/.oc-test/local-game-script"
+run_ok "$C9" oc-profile launch local demo
+wait_game_state "$C9" local demo running 120
+sleep 0.5
+assert_grep "$(cat "$PROFILES/b/lib-upper/local/demo/game/GameFile.txt")" '^game in b$' "T9: profile B game write not isolated"
+assert_grep "$(cat "$PROFILES/b/lib-upper/local/demo/compatdata/pfx/save.dat")" '^prefix in b$' "T9: profile B prefix not isolated"
+assert_grep "$(cat "$PROFILES/a/lib-upper/local/demo/compatdata/pfx/save.dat")" '^prefix b$' "T9: profile A prefix changed by B"
+run_ok "$C9" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "T9: close profile B local game"
+wait_game_absent "$C9" 80
+T9_PC_AFTER=$(cd "$T9_GAMES/demo" && find . -type f -exec sha256sum {} + | sort)
+assert_eq "$T9_PC_AFTER" "$T9_PC_BEFORE" "T9: PC game folder changed"
+pass "T9 game exit ends while a Wine helper remains; profiles have separate per-game layers and the PC folder stays read-only"
+
+run_ok "$C9" oc-profile stop --timeout 5
+run_ok "$C9" oc-profile pick a
+
+# Closing asks once, waits, then forces a TERM-ignoring game and its child.
+rm -f "$HOME_A/.oc-test/local-close-events"
+t9_write_script <<'GCMD'
+#!/bin/bash
+trap 'printf "term-ignored\n" >> "$HOME/.oc-test/local-close-events"' TERM
+( exec -a 'Z:\games\demo\Child Game.exe' bash -c 'trap "" TERM; while :; do sleep 0.2; done' ) &
+while :; do sleep 0.2; done
+GCMD
+run_ok "$C9" oc-profile launch local demo
+wait_game_state "$C9" local demo running 120
+podman exec -u 0 "$C9" sh -c 'ps -eo args | grep -q "[C]hild Game.exe"' \
+    || fail "T9: forked game child did not appear"
+t0=$(date +%s)
+run_ok "$C9" oc-profile close-game --timeout 1
+t1=$(date +%s)
+assert_grep "$LAST_OUT" '^outcome=closed$' "T9: forcing close outcome"
+[ $((t1 - t0)) -ge 1 ] || fail "T9: close did not wait before forcing (${t0}-${t1}s)"
+wait_game_absent "$C9" 80
+assert_grep "$(cat "$HOME_A/.oc-test/local-close-events")" 'term-ignored' "T9: close did not ask TERM first"
+if podman exec -u 0 "$C9" sh -c 'ps -eo args | grep -q "[C]hild Game.exe"'; then
+    fail "T9: game child survived forced close"
+fi
+pass "T9 closing asks, waits and forces a TERM-ignoring local game and its child"
+
+# Failure to start reports the existing failed outcome.
+touch "$HOME_A/.oc-test/local-fail"
+run_ok "$C9" oc-profile launch local demo
+wait_game_absent "$C9" 100
+for _ in $(seq 1 100); do
+    grep -q '"state":"ended","source":"local","id":"demo","reason":"failed"' "$T9_API_LOG" && break
+    sleep 0.1
+done
+assert_grep "$(cat "$T9_API_LOG")" '"state":"ended","source":"local","id":"demo","reason":"failed"' \
+    "T9: failed local start was not reported as failed"
+assert_grep "$(cat "$T9_API_LOG")" 'the game could not be opened' \
+    "T9: failed local start message missing"
+rm -f "$HOME_A/.oc-test/local-fail"
+pass "T9 failure to start is reported with the existing failed outcome"
+
+# --- T9b: independent-check blockers ---------------------------------------
+# B3: configured executable named like a Wine helper still counts and ends.
+t9_write_script <<'GCMD'
+#!/bin/bash
+sleep 2
+exit 0
+GCMD
+rm -f "$HOME_A/.oc-test/local-proton.log"
+run_ok "$C9" oc-profile launch local startexe
+assert_grep "$LAST_OUT" 'launch started by source local' "T9b B3: launch startexe"
+wait_game_state "$C9" local startexe running 120
+wait_game_absent "$C9" 120
+pass "T9b B3: configured start.exe is the game, not a Wine helper, and ends cleanly"
+
+# B3/B7: a full-path Windows helper (rundll32.exe) must not keep the game open.
+t9_write_script <<'GCMD'
+#!/bin/bash
+( exec -a 'C:\windows\system32\rundll32.exe' sleep 30 ) &
+sleep 2
+exit 0
+GCMD
+rm -f "$HOME_A/.oc-test/local-proton.log"
+run_ok "$C9" oc-profile launch local helpers
+wait_game_state "$C9" local helpers running 120
+wait_game_absent "$C9" 120
+podman exec -u 0 "$C9" sh -c 'ps -eo args | grep -qF "C:\\windows\\system32\\rundll32.exe"' \
+    || fail "T9b B7: fake rundll32 helper did not outlive the game (invalid test)"
+pass "T9b B7: full-path rundll32.exe is a Wine helper and does not keep the game running"
+
+# B5: a detached unrelated profile process must not keep a failed opening alive.
+before_failed=$(grep -c '"reason":"failed"' "$T9_API_LOG" || true)
+touch "$HOME_A/.oc-test/local-detach"
+run_ok "$C9" oc-profile launch local demo
+wait_game_absent "$C9" 120
+for _ in $(seq 1 100); do
+    now_failed=$(grep -c '"reason":"failed"' "$T9_API_LOG" || true)
+    [ "$now_failed" -gt "$before_failed" ] && break
+    sleep 0.1
+done
+[ "$(grep -c '"reason":"failed"' "$T9_API_LOG" || true)" -gt "$before_failed" ] \
+    || fail "T9b B5: failed opening was hidden by an unrelated profile process"
+rm -f "$HOME_A/.oc-test/local-detach"
+pass "T9b B5: opening failure ignores a newer detached unrelated profile process"
+
+# B6: --no-conhost is per game and applies conhost.exe=d only to that game.
+t9_write_script <<'GCMD'
+#!/bin/bash
+sleep 2
+exit 0
+GCMD
+rm -f "$HOME_A/.oc-test/local-proton.log"
+run_ok "$C9" oc-profile launch local conhost
+wait_game_state "$C9" local conhost running 120
+assert_grep "$(cat "$HOME_A/.oc-test/local-proton.log")" '^WINEDLLOVERRIDES=.*conhost.exe=d' \
+    "T9b B6: no_conhost game did not disable conhost"
+wait_game_absent "$C9" 120
+pass "T9b B6: conhost override is opt-in per game"
+
+# B11: the local game log is capped by oc-log-cap.
+t9_write_script <<'GCMD'
+#!/bin/bash
+head -c 3000000 /dev/zero | tr '\0' x
+sleep 2
+exit 0
+GCMD
+rm -f "$HOME_A/.local/state/open-console/local-biglog.log"
+run_ok "$C9" oc-profile launch local biglog
+wait_game_state "$C9" local biglog running 120
+wait_game_absent "$C9" 120
+biglog_size=$(stat -c %s "$HOME_A/.local/state/open-console/local-biglog.log" 2>/dev/null || echo 0)
+[ "$biglog_size" -gt 0 ] && [ "$biglog_size" -le 1048576 ] \
+    || fail "T9b B11: local game log was not capped (size $biglog_size)"
+pass "T9b B11: local game log stays capped (size $biglog_size)"
+
+# B10: image contract is explicit in both directions.
+for contract_env in "OC_CONTRACT=2" "NONE"; do
+    if [ "$contract_env" = "NONE" ]; then
+        if out=$(podman run --rm -e OC_CONSOLE=1 -e OC_PORT=28989 -e OC_NAME=x \
+            -e OC_SLOT_TAG=oc-console-1 -e OC_SLOT_GID=2011 "$TEST_IMAGE" 2>&1); then
+            rc=0
+        else
+            rc=$?
+        fi
+    else
+        if out=$(podman run --rm -e OC_CONSOLE=1 -e OC_PORT=28989 -e OC_NAME=x \
+            -e OC_SLOT_TAG=oc-console-1 -e OC_SLOT_GID=2011 -e "$contract_env" "$TEST_IMAGE" 2>&1); then
+            rc=0
+        else
+            rc=$?
+        fi
+    fi
+    [ "$rc" -ne 0 ] || fail "T9b B10: mismatched contract ($contract_env) still started"
+    printf '%s\n' "$out" | grep -q 'contract mismatch' \
+        || fail "T9b B10: mismatched contract ($contract_env) message unclear: $out"
+    printf '%s\n' "$out" | grep -q 'rebuild the image' \
+        || fail "T9b B10: mismatched contract ($contract_env) did not say to rebuild: $out"
+done
+pass "T9b B10: image contract mismatch in either direction says what to rebuild"
+
+run_ok "$C9" oc-profile stop --timeout 5
+if podman exec -u 0 "$C9" sh -c 'ps -eo args | grep -q "[w]inedevice.exe"'; then
+    fail "T9: profile stop left a Wine helper running"
+fi
+kill "$T9_API_PID" 2>/dev/null || true
+wait "$T9_API_PID" 2>/dev/null || true
+pass "T9 profile stop clears local game helpers"
 
 printf '[test] all checks passed\n'

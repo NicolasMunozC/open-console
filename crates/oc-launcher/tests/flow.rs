@@ -1448,7 +1448,13 @@ fn check_invariants(
             assert!(state.game.is_none());
             assert!(state.error.is_none());
             if latest.session.profile.is_none() {
-                panic!("stuck closing_profile although snapshot is idle");
+                let release_in_flight = pending
+                    .values()
+                    .any(|r| matches!(r, ApiRequest::LeaveProfile));
+                assert!(
+                    release_in_flight,
+                    "stuck closing_profile although snapshot is idle and no release is in flight"
+                );
             }
             let _ = accepted;
         }
@@ -1932,4 +1938,272 @@ fn cancel_opening_press_arriving_after_running_never_closes_the_game() {
         flow.state().game.as_ref().unwrap().state,
         GamePhase::Running
     );
+}
+
+#[test]
+fn change_profile_waits_for_own_close_answer_before_release() {
+    let mut flow = start_on_games();
+    let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(1) }));
+    let launch_token = find_api(&eff, |r| matches!(r, ApiRequest::LaunchGame { .. })).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token: launch_token,
+            result: api_ok(),
+        },
+    );
+    feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_game("steam", "1", WireGamePhase::Running),
+            fresh: false,
+        },
+    );
+    feed(&mut flow, FlowEvent::Input(InputEvent::Menu));
+    let eff = feed(&mut flow, FlowEvent::Action(Action::LeaveProfile));
+    let close_token = find_api(&eff, |r| matches!(r, ApiRequest::CloseGame)).unwrap();
+    assert_eq!(flow.state().screen, Screen::ClosingGame);
+
+    // The server's game-ended event and snapshot arrive before the close
+    // request is answered: stay on closing_game and send no release yet.
+    let eff = feed(
+        &mut flow,
+        FlowEvent::GameEnded {
+            source: "steam".into(),
+            id: "1".into(),
+            reason: GameEndReason::Closed,
+        },
+    );
+    assert!(find_api(&eff, |r| matches!(r, ApiRequest::LeaveProfile)).is_none());
+    assert_eq!(flow.state().screen, Screen::ClosingGame);
+    let eff = feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_active("a"),
+            fresh: false,
+        },
+    );
+    assert!(find_api(&eff, |r| matches!(r, ApiRequest::LeaveProfile)).is_none());
+    assert_eq!(flow.state().screen, Screen::ClosingGame);
+
+    // Once our close request answers, the release is sent and closing_profile
+    // remains until its own answer arrives, even if an idle snapshot is early.
+    let eff = feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token: close_token,
+            result: api_ok(),
+        },
+    );
+    let leave_token =
+        find_api(&eff, |r| matches!(r, ApiRequest::LeaveProfile)).expect("release after answer");
+    assert_eq!(flow.state().screen, Screen::ClosingProfile);
+    let eff = feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_idle(),
+            fresh: false,
+        },
+    );
+    assert!(eff.is_empty());
+    assert_eq!(flow.state().screen, Screen::ClosingProfile);
+    // A pick cannot slip in before the release request is answered.
+    let eff = feed(
+        &mut flow,
+        FlowEvent::Action(Action::PickProfile { id: "a".into() }),
+    );
+    assert!(find_api(&eff, |r| matches!(r, ApiRequest::PickProfile { .. })).is_none());
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token: leave_token,
+            result: api_ok(),
+        },
+    );
+    assert_eq!(flow.state().screen, Screen::Profiles);
+    assert!(flow.state().error.is_none());
+}
+
+#[test]
+fn launch_after_close_waits_for_close_answer() {
+    let mut flow = start_on_games();
+    let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(1) }));
+    let token = find_api(&eff, |r| matches!(r, ApiRequest::LaunchGame { .. })).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token,
+            result: api_ok(),
+        },
+    );
+    feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_game("steam", "1", WireGamePhase::Running),
+            fresh: false,
+        },
+    );
+    feed(&mut flow, FlowEvent::Input(InputEvent::Menu));
+    let eff = feed(&mut flow, FlowEvent::Action(Action::CloseGame));
+    let close_token = find_api(&eff, |r| matches!(r, ApiRequest::CloseGame)).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::GameEnded {
+            source: "steam".into(),
+            id: "1".into(),
+            reason: GameEndReason::Closed,
+        },
+    );
+    feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_active("a"),
+            fresh: false,
+        },
+    );
+    assert_eq!(flow.state().screen, Screen::ClosingGame);
+    let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(2) }));
+    assert!(
+        eff.is_empty(),
+        "launch slipped in before close answer: {eff:?}"
+    );
+    let _eff = feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token: close_token,
+            result: api_ok(),
+        },
+    );
+    assert_eq!(flow.state().screen, Screen::Games);
+    let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(2) }));
+    assert!(find_api(&eff, |r| matches!(r, ApiRequest::LaunchGame { .. })).is_some());
+}
+
+#[test]
+fn pick_after_release_waits_for_release_answer() {
+    let mut flow = start_on_games();
+    let eff = feed(&mut flow, FlowEvent::Action(Action::LeaveProfile));
+    let leave_token = find_api(&eff, |r| matches!(r, ApiRequest::LeaveProfile)).unwrap();
+    assert_eq!(flow.state().screen, Screen::ClosingProfile);
+    feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_idle(),
+            fresh: false,
+        },
+    );
+    assert_eq!(flow.state().screen, Screen::ClosingProfile);
+    let eff = feed(
+        &mut flow,
+        FlowEvent::Action(Action::PickProfile { id: "a".into() }),
+    );
+    assert!(find_api(&eff, |r| matches!(r, ApiRequest::PickProfile { .. })).is_none());
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token: leave_token,
+            result: api_ok(),
+        },
+    );
+    assert_eq!(flow.state().screen, Screen::Profiles);
+    let eff = feed(
+        &mut flow,
+        FlowEvent::Action(Action::PickProfile { id: "a".into() }),
+    );
+    assert!(find_api(&eff, |r| matches!(r, ApiRequest::PickProfile { .. })).is_some());
+}
+
+#[test]
+fn close_after_cancel_waits_for_close_answer() {
+    let mut flow = start_on_games();
+    let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(1) }));
+    let launch_token = find_api(&eff, |r| matches!(r, ApiRequest::LaunchGame { .. })).unwrap();
+    feed(&mut flow, FlowEvent::Action(Action::CancelOpening));
+    let eff = feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token: launch_token,
+            result: api_ok(),
+        },
+    );
+    let close_token = find_api(&eff, |r| matches!(r, ApiRequest::CloseGame)).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::GameEnded {
+            source: "steam".into(),
+            id: "1".into(),
+            reason: GameEndReason::Closed,
+        },
+    );
+    feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_active("a"),
+            fresh: false,
+        },
+    );
+    assert_eq!(flow.state().screen, Screen::ClosingGame);
+    let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(2) }));
+    assert!(eff.is_empty());
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token: close_token,
+            result: api_ok(),
+        },
+    );
+    assert_eq!(flow.state().screen, Screen::Games);
+}
+
+#[test]
+fn profile_change_real_failures_use_release_failed() {
+    let mut flow = start_on_games();
+    let eff = feed(&mut flow, FlowEvent::Action(Action::LeaveProfile));
+    let token = find_api(&eff, |r| matches!(r, ApiRequest::LeaveProfile)).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token,
+            result: api_err(500, "internal_error"),
+        },
+    );
+    let s = flow.state();
+    assert_eq!(s.screen, Screen::Error);
+    assert_eq!(s.error.as_ref().unwrap().code, ErrorCode::ReleaseFailed);
+
+    // Failing to close the game while changing profile also reports it as a
+    // profile-change failure that can be retried.
+    let mut flow = start_on_games();
+    let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(1) }));
+    let launch_token = find_api(&eff, |r| matches!(r, ApiRequest::LaunchGame { .. })).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token: launch_token,
+            result: api_ok(),
+        },
+    );
+    feed(
+        &mut flow,
+        FlowEvent::Snapshot {
+            snapshot: snap_game("steam", "1", WireGamePhase::Running),
+            fresh: false,
+        },
+    );
+    feed(&mut flow, FlowEvent::Input(InputEvent::Menu));
+    let eff = feed(&mut flow, FlowEvent::Action(Action::LeaveProfile));
+    let close_token = find_api(&eff, |r| matches!(r, ApiRequest::CloseGame)).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token: close_token,
+            result: api_err(500, "internal_error"),
+        },
+    );
+    let s = flow.state();
+    assert_eq!(s.screen, Screen::Error);
+    assert_eq!(s.error.as_ref().unwrap().code, ErrorCode::ReleaseFailed);
+    assert!(s.error.as_ref().unwrap().retry);
+    let eff = feed(&mut flow, FlowEvent::Action(Action::Retry));
+    assert!(find_api(&eff, |r| matches!(r, ApiRequest::CloseGame)).is_some());
 }

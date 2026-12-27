@@ -11,7 +11,7 @@ Contract for phase 1 (`ocd serve`, T5e2). The daemon speaks HTTP/1.1 with JSON o
 
 - `XDG_RUNTIME_DIR` must be an existing directory owned by the current user with mode `0700` (not accessible by group or others); otherwise the daemon and CLI refuse it. The runtime directory `$XDG_RUNTIME_DIR/open-console` and per-console directories are mode `0700`; socket files are mode `0600`.
 - At a socket path, only an existing socket owned by the current user that is dead (`ECONNREFUSED`) is replaced. A regular file, symlink, directory, foreign socket or live socket is an error and is left untouched.
-- The host directory `$XDG_RUNTIME_DIR/open-console/consoles/<n>/` is created before console `n` starts and mounted read-only at `/run/oc-api` inside that console only (container contract version `2`).
+- The host directory `$XDG_RUNTIME_DIR/open-console/consoles/<n>/` is created before console `n` starts and mounted read-only at `/run/oc-api` inside that console only (container contract version `3`).
 - A slot's identity is the socket it connected to, never a request field. Admin routes do not exist on a slot socket and return `404`.
 - Only the console's session sees `/run/oc-api`; profile processes never do.
 - Firewall rules are not part of this API: the daemon gains no privileges and exposes no firewall endpoint (admin or slot). Only the user's `ocd` CLI runs the installed `oc-firewall` helper through `pkexec`; see `docs/CONFIG.md`.
@@ -40,6 +40,7 @@ Contract for phase 1 (`ocd serve`, T5e2). The daemon speaks HTTP/1.1 with JSON o
 - Per-client event queue: `16` events; a slow client that fills it is dropped without blocking other clients or requests.
 - WebSocket messages and frames: at most `1024` bytes each. A client that sends more is closed; clients sending partial frames stay bounded by the 1024-byte frame limit, so total memory is bounded even with 64 clients sending partial frames.
 - The numeric limits above, the slow recheck interval (`OCD_RECHECK_INTERVAL_MS`, where a short value also shortens the initial `Unknown` retry), the background recheck command timeout (`OCD_BACKGROUND_TIMEOUT_MS`), the response write timeout (`OCD_WRITE_TIMEOUT_MS`), the total response deadline (`OCD_RESPONSE_DEADLINE_MS`), the games cache TTL/max age (`OCD_GAMES_CACHE_TTL_MS`, `OCD_GAMES_CACHE_MAX_AGE_MS`) and the events restart backoff (`OCD_EVENTS_BACKOFF_MS`) can be lowered through test overrides only in debug builds (see `docs/CONFIG.md`); release binaries ignore those overrides.
+- Sunshine answers `POST /api/pin` within its `ping_timeout` (10 s by default); the daemon waits up to 30 s for that answer, and each pairing/unpairing operation has a 60 s overall deadline. Pairing routes run in the blocking pool without taking the console operation gate, so a pairing in progress never blocks other routes, consoles or console stop; stopping or replacing the console during pairing is re-checked before every step and ends without sending further credentials (`409 console_not_running`); `502 sunshine_unavailable` is for a live console whose Sunshine does not answer. Other Sunshine calls and duplicate cleanup use a 5 s timeout and device confirmation polls for up to 2 s; session-folder file reads are non-blocking, refuse symlinked components and non-regular files, require the daemon user as owner, and cap password at 256 B, the pinned public certificate at 64 KiB and `sunshine_state.json` at 4 MiB. Tests lower timeouts through debug-only `OCD_PAIRING_TIMEOUT_MS`, `OCD_PAIRING_REQUEST_TIMEOUT_MS`, `OCD_PAIRING_CONFIRM_TIMEOUT_MS` and `OCD_PAIRING_OPERATION_TIMEOUT_MS` overrides.
 
 ## Error shape
 
@@ -53,19 +54,19 @@ Every error response has the same shape:
 
 | HTTP | Codes |
 | --- | --- |
-| 400 | `bad_request`, `invalid_json`, `invalid_config`, `invalid_console_index`, `invalid_game_source`, `invalid_game_id` |
-| 404 | `not_found`, `console_not_found`, `profile_not_found`, `saves_not_found`, `game_not_found`, `image_not_found` |
+| 400 | `bad_request`, `invalid_json`, `invalid_config`, `invalid_console_index`, `invalid_game_source`, `invalid_game_id`, `invalid_pin`, `invalid_client_name`, `invalid_pairing_request`, `invalid_device_id` |
+| 404 | `not_found`, `console_not_found`, `profile_not_found`, `saves_not_found`, `game_not_found`, `image_not_found`, `pairing_request_not_found`, `device_not_found` |
 | 405 | `method_not_allowed` |
 | 408 | `request_timeout` |
-| 409 | `console_busy`, `console_has_session`, `console_not_active`, `console_not_running`, `console_already_running`, `console_not_unknown`, `console_pending`, `profile_in_use`, `profile_may_be_in_use`, `profile_home_missing`, `profile_not_mounted`, `library_in_use`, `launch_requires_active`, `game_running`, `no_game`, `game_mismatch`, `contract_mismatch`, `update_not_available`, `stale_operation`, `rebuild_already_done`, `config_in_use`, `port_busy`, `path_overlap`, `container_conflict`, `invalid_saves_path`, `saves_already_present`, `game_running_on_pc`, `legacy_profile_layer`, `helper_usage_or_state`, `helper_profile_not_mounted` |
+| 409 | `console_busy`, `console_has_session`, `console_not_active`, `console_not_running`, `console_already_running`, `console_not_unknown`, `console_pending`, `profile_in_use`, `profile_may_be_in_use`, `profile_home_missing`, `profile_not_mounted`, `library_in_use`, `launch_requires_active`, `game_running`, `game_not_available`, `no_game`, `game_mismatch`, `contract_mismatch`, `update_not_available`, `stale_operation`, `rebuild_already_done`, `config_in_use`, `port_busy`, `path_overlap`, `container_conflict`, `invalid_saves_path`, `saves_already_present`, `game_running_on_pc`, `legacy_profile_layer`, `helper_usage_or_state`, `helper_profile_not_mounted`, `no_pairing_request`, `multiple_pairing_requests`, `pin_rejected`, `pairing_busy` |
 | 413 | `body_too_large` |
 | 507 | `insufficient_space` |
 | 500 | `internal_error`, `config_write_failed`, `helper_setup_failed`, `helper_stray_state`, `helper_unexpected_exit`, `invalid_port_block`, `port_probe_failed`, `invalid_mount_path`, `subgid_invalid`, `io_error`, `user_lookup_failed`, `container_not_removed`, `stop_unconfirmed` |
-| 502 | `podman_failed`, `podman_unexpected_output`, `invalid_helper_status`, `console_not_ready` |
-| 503 | `daemon_not_ready`, `podman_unavailable`, `library_unavailable`, `host_setup_missing`, `host_group_missing`, `image_missing`, `container_start_pending`, `socket_error` |
-| 504 | `runtime_timeout` |
+| 502 | `podman_failed`, `podman_unexpected_output`, `invalid_helper_status`, `console_not_ready`, `sunshine_unavailable`, `sunshine_auth_failed`, `sunshine_unexpected_response`, `sunshine_bad_response`, `pairing_not_confirmed`, `pairing_duplicate_cleanup_failed`, `sunshine_state_unavailable`, `sunshine_certificate_mismatch` |
+| 503 | `daemon_not_ready`, `podman_unavailable`, `library_unavailable`, `host_setup_missing`, `host_group_missing`, `image_missing`, `image_contract_mismatch`, `container_start_pending`, `socket_error`, `sunshine_credentials_unavailable`, `sunshine_certificate_unavailable` |
+| 504 | `runtime_timeout`, `pairing_timeout` |
 
-Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `OrchestratorError`, `RegistryError` or `RuntimeError` fails to compile until it has a code and status.
+Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `OrchestratorError`, `RegistryError`, `PairingError` or `RuntimeError` fails to compile until it has a code and status.
 
 ## Common objects
 
@@ -91,7 +92,7 @@ Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `Orche
 
 - Profile `state`: `free`, `in_use`, `conflict`, `unknown`. `message` is present when relevant; in-use text is always `en uso en <console display name>`. A profile reserved by a saves import is shown as `in_use` with message `importing saves` (no console fields) and is unavailable to picks and other imports.
 - Session `state`: `idle`, `starting`, `active`, `switching`, `stopping`, `stop_failed`, `start_failed`, `blocked`, `unknown`. `access` is `play` or `update`.
-- Session `game` (optional, absent when no game was launched or after it ended): `source`, `id`, optional `name`, `state` `opening` | `running` | `closing`, and optional `attention: true` (present only while the source's own rules say it needs an answer from the player: for Steam, a launch-log step waiting for the user that is not answered at once, reported after a short delay so a self-answering step does not flash the source window; steps that only take time do not raise it and neither fail nor end the opening). It is source-neutral (`source` + `id`); Steam is currently the only source. `opening` starts when `launch` is accepted and never turns into a failure by time alone (cold Steam, updates and dialogs can take minutes); it fails only when the source or launch is known to have ended before the game ran: for Steam, a launch-log `LaunchApp failed with AppError_*` (or `changed task to Failed`) line newer than the launch request, for the same appid and latest action. Steam's `Install=1` helper runs (an `Install=1` argument before the first `--`) are never the game and never its end. A failed report carries a short source-neutral `message` (`the game could not be opened`), never host paths or source error text. `running` is reported by the image when the game processes are seen. `closing` is set while a running game closes; that close is bounded (ask each process once, wait, force). Cancelling an `opening` ends it at once for the player (the game leaves the session with end reason `closed`) while the image keeps an on-disk guard that closes a late start unseen; that guard ends after 5 minutes or as soon as any other game runs, whichever is first. The state is stored in the console and restored by `ocd` after a daemon restart, including `attention`; the launcher can restart freely because it reads the slot API.
+- Session `game` (optional, absent when no game was launched or after it ended): `source`, `id`, optional `name`, `state` `opening` | `running` | `closing`, and optional `attention: true` (present only while the source's own rules say it needs an answer from the player: for Steam, a launch-log step waiting for the user that is not answered at once, reported after a short delay so a self-answering step does not flash the source window; steps that only take time do not raise it and neither fail nor end the opening). It is source-neutral (`source` + `id`); `steam` and `local` are the supported sources. Local games run Proton directly in the profile without a Steam client. `opening` starts when `launch` is accepted and never turns into a failure by time alone (cold Steam, updates and dialogs can take minutes); it fails only when the source or launch is known to have ended before the game ran: for Steam, a launch-log `LaunchApp failed with AppError_*` (or `changed task to Failed`) line newer than the launch request, for the same appid and latest action; for a local game, its launch session ending before the game process appears. Steam's `Install=1` helper runs (an `Install=1` argument before the first `--`) are never the game and never its end. A failed report carries a short source-neutral `message` (`the game could not be opened`), never host paths or source error text. `running` is reported by the image when the game processes are seen. `closing` is set while a running game closes; that close is bounded (ask each process once, wait, force). Cancelling an `opening` ends it at once for the player (the game leaves the session with end reason `closed`) while the image keeps an on-disk guard that closes a late start unseen; that guard ends after 5 minutes or as soon as any other game runs, whichever is first. The state is stored in the console and restored by `ocd` after a daemon restart, including `attention`; the launcher can restart freely because it reads the slot API.
 - Console:
 
 ```json
@@ -99,7 +100,7 @@ Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `Orche
  "session":{"state":"active","profile":"a","access":"play"}}
 ```
 
-- Game: `{"source":"steam","id":"332310","name":"LEGO Worlds","fully_installed":true}`. Games are identified by `source` + `id`; other sources fit later.
+- Game: `{"source":"steam","id":"332310","name":"LEGO Worlds","fully_installed":true,"state":"ready","reason":null}`. Games are identified by `source` + `id`; other sources fit later. `state` is explicit and additive: `"ready"` or `"unavailable"`, with a human-readable `reason` when unavailable (for example a local folder that is missing, swapped for a symlink, overlaps HOME/profile/data/config/library/runtime/system paths, or an invalid hand-edited `[[games]]` entry). Admin listings include unavailable entries; slot listings only include ready games. Detail objects carry the same `state`/`reason` fields.
 - Status: `{"ready":true,"rebuild_error":null,"version":"0.1.0","recheck_interval_ms":30000,"discovery":<discovery>}`. `discovery` is additive and admin-only (never present on a slot socket):
 
 ```json
@@ -125,7 +126,7 @@ Available while rebuilding: `200` with `ready:false` and a `rebuild_error` strin
 
 Admin only (not mounted on slot sockets: `404 not_found` there). Copies the PC's Steam Proton prefix `<library>/compatdata/<appid>` into profile `{id}`'s own `<data dir>/profiles/<id>/lib-upper/compatdata/<appid>`. A fresh profile (no layer, empty `lib-upper`, and missing or empty old `<id>/compatdata`/`<id>/shadercache`) gets the image's `<id>/.steamapps-v2` marker as an empty regular file with mode `0600` owned by the user, durably before `lib-upper` becomes non-empty. Requires the daemon to be ready.
 
-Request: `{"source":"steam","id":"332310","replace":false}` (`{"game":"332310"}` is accepted as an alias for `id`; `replace` defaults to `false`). Only `source: "steam"` is supported now (`400 invalid_game_source` otherwise); `id` must be a positive decimal Steam appid (`400 invalid_game_id` otherwise).
+Request: `{"source":"steam","id":"332310","replace":false}` (`{"game":"332310"}` is accepted as an alias for `id`; `replace` defaults to `false`). `source` is `"steam"` (`id` a positive decimal Steam appid) or `"local"` (a configured local game id), else `400 invalid_game_id`/`400 invalid_game_source`. The importing CLI process and its own shell are never treated as the game using the PC prefix even when their working directory is inside it; any other process really using the prefix (environment, cwd, executable or open fds) still blocks the import. For `local` the body requires `"from":"/abs/pc/prefix/dir"` (the PC prefix directory to copy; absolute, no `..`, a real directory containing a real `pfx` directory, read-only); `from` is rejected for Steam with `400 bad_request`, and a `--from` without `pfx` (or the `pfx` directory itself, or HOME) is refused before anything is written. Local imports copy into `<data dir>/profiles/<id>/lib-upper/local/<game>/compatdata` (the directory Proton uses as `STEAM_COMPAT_DATA_PATH`, containing `pfx`), with the same marker, reservation, copy, replace, free-space and legacy-layer guarantees as Steam. A failed import leaves no partial copy or temporary sibling behind. An empty `compatdata` directory left by a profile pick is not a save: import treats it as absent and succeeds without `--replace`. A local game not in the config is `404 game_not_found`; a missing PC prefix is `404 saves_not_found`.
 
 ```json
 // 200
@@ -140,11 +141,11 @@ Request: `{"source":"steam","id":"332310","replace":false}` (`{"game":"332310"}`
 - With `replace: true` the existing prefix (directory, file or symlink itself, never its target) is moved to a timestamped sibling `<appid>.old-<timestamp>` in the same directory (`lib-upper/compatdata`); old data is never deleted. The copied tree is synced before it can replace the old prefix, the swap marker (`.oc-import-<appid>.swap`) is written and fsynced with its directory before the exchange, and every exchange/rename is followed by a directory fsync. The marker records the old prefix inode and the staged new copy inode; device numbers are ignored because they can change across a reboot on btrfs, while inodes survive it. `RENAME_EXCHANGE` keeps the final prefix present atomically; if a crash leaves the old prefix under the temporary sibling, the next import moves it to its backup name. A temp is deleted only with positive proof that its inode is the recorded new inode (different from the old inode) while the final or restored backup is the recorded old inode; previous-format markers without the new inode and every other combination preserve the temp as `<appid>.old-<timestamp>` instead (this also covers symlink/file entries and ambiguous inode matches such as nested subvolume roots). Temps are created with a `-new-` name and only a complete copy is renamed to `-ready-` before an exchange, so a leftover `-new-` sibling is provably an unfinished copy and is removed (even if the next import refuses `saves_already_present`). When the swap marker is missing, empty, truncated or invalid, an ambiguous sibling (ready, legacy or any other `.oc-import-<appid>-...`) may be the only copy of the old prefix after an exchange and is preserved as `<appid>.old-<timestamp>` instead of deleted. A failed copy leaves the old prefix untouched.
 - The PC side is read-only and stays byte-identical. Reflinks are attempted (`FICLONE`), falling back to a plain copy. Modes, mtimes (nanoseconds) and directory times are preserved; symlinks are recreated as symlinks without following their targets (never following `/` or home links). FIFOs, sockets and devices are skipped and reported in `skipped` (`kind`: `fifo`, `socket`, `device`, `unknown`). The copy runs in a blocking worker: other routes and consoles stay responsive, the HTTP response is sent when the copy finishes, and a disconnected client does not cancel it (reservation is released when the worker finishes or the daemon exits).
 - The CLI `ocd profile import-saves` prints `importing saves ...` before waiting, uses no client read timeout (copies may take minutes), reports skipped entries on stderr and never falls back to a local copy without a daemon.
-- This copies Proton prefixes only; native Linux games keep saves in the profile HOME (not copied) and Steam Cloud games may sync by themselves.
+- This copies Proton prefixes only (Steam: `<library>/compatdata/<appid>`; local: the explicit `--from <prefix dir>`); native Linux games keep saves in the profile HOME (not copied) and Steam Cloud games may sync by themselves.
 
 ### `GET /profiles/{id}/saves`
 
-Admin only (not on slot sockets). Lists the installed Steam games plus any game with profile prefix data, with profile prefix size and PC import availability.
+Admin only (not on slot sockets). Lists the installed Steam games, the configured local games, plus any game with profile prefix data, with profile prefix size and PC import availability.
 
 ```json
 // 200
@@ -154,7 +155,7 @@ Admin only (not on slot sockets). Lists the installed Steam games plus any game 
 ]}
 ```
 
-- `size` is the profile's `lib-upper/compatdata/<appid>` regular-file bytes (symlinks are never followed). `in_profile` is true when that directory exists; `pc_has_data` is true when the PC's `compatdata/<appid>` is a real directory available to import. Games with profile data but no installed manifest appear with `Steam app <appid>` as name. A fresh profile (no layer, empty `lib-upper` and missing or empty old `<id>/compatdata`/`<id>/shadercache`) lists normally and is read-only (it creates no marker or directories). A legacy layer (non-empty `lib-upper`, or non-empty old `<id>/compatdata`/`<id>/shadercache`, without `.steamapps-v2`) is refused with `409 legacy_profile_layer` rather than reporting misleading data, matching the image; empty old directories are not legacy, and with the marker present old directories are ignored. A symlink/non-regular marker is `409 invalid_saves_path`. `ocd` never creates or deletes the old `<id>/compatdata` and `<id>/shadercache` directories. `404 profile_not_found` for an unknown profile. `ocd profile saves <profile>` uses this route with a running daemon and computes the same listing locally from config/data dirs when no daemon is running.
+- `size` is the profile's `lib-upper/compatdata/<appid>` regular-file bytes for Steam or `<profile>/lib-upper/local/<id>/compatdata` for local games (symlinks are never followed). `in_profile` is true when that directory exists; `pc_has_data` is true only for Steam when the PC's `compatdata/<appid>` is a real directory available to import (local games always report `false`: their import takes an explicit `from`). Games with profile data but no installed manifest appear with `Steam app <appid>` or `Local game <id>` as name; configured local games appear with `source: "local"`. A fresh profile (no layer, empty `lib-upper` and missing or empty old `<id>/compatdata`/`<id>/shadercache`) lists normally and is read-only (it creates no marker or directories). A legacy layer (non-empty `lib-upper`, or non-empty old `<id>/compatdata`/`<id>/shadercache`, without `.steamapps-v2`) is refused with `409 legacy_profile_layer` rather than reporting misleading data, matching the image; empty old directories are not legacy, and with the marker present old directories are ignored. A symlink/non-regular marker is `409 invalid_saves_path`. `ocd` never creates or deletes the old `<id>/compatdata` and `<id>/shadercache` directories. `404 profile_not_found` for an unknown profile. `ocd profile saves <profile>` uses this route with a running daemon and computes the same listing locally from config/data dirs when no daemon is running.
 
 ### `GET /consoles`
 
@@ -162,7 +163,7 @@ Admin only (not on slot sockets). Lists the installed Steam games plus any game 
 
 ### `POST /consoles/{n}/start`
 
-`200 {"console":1,"running":true}`. Rechecks the console port block before starting.
+`200 {"console":1,"running":true,"warnings":[]}`. Rechecks the console port block before starting. `warnings` lists local games skipped at start because they are no longer available (folder missing/symlink-swapped/overlapping, Proton tool missing, invalid hand-edited entry); a bad game never stops the console from starting. Before running, the image's `open-console.contract` label is inspected and must equal the daemon's contract (`3`); a missing or different label fails with `503 image_contract_mismatch` and a message saying to rebuild the image (and install matching `ocd` when the image is newer).
 
 ### `POST /consoles/{n}/stop`
 
@@ -198,7 +199,7 @@ Request: `{"profile":"a"}` (`{"id":"a"}` is accepted as an alias). Reserves the 
 
 ### `GET /games`
 
-`200 {"games":[<game>, ...]}` from the configured providers (Steam currently). `503 library_unavailable` if no provider can be read; on the admin socket the message is the scan error, while the slot socket gets a safe source-neutral message without host paths. When several providers exist, games from working providers are still listed and an error is returned only if every provider fails. Scans are shared: at most one library scan runs at a time for all waiters (admin and slot), and the serialized JSON response is cached next to the scan result and invalidated by cheap metadata stamps of the library directories and `libraryfolders.vdf`, revalidated at most every 2 s, with a maximum cache age of 30 s so an in-place manifest edit is eventually seen even when the directory does not change. Cached requests reuse the immutable body bytes without re-cloning values or re-serializing. Waiting is async (never occupies the blocking pool); a disconnected client drops its wait while the shared scan still populates the cache for others.
+`200 {"games":[<game>, ...]}` from the configured providers (`steam` and `local`). `503 library_unavailable` if no provider can be read; on the admin socket the message is the scan error, while the slot socket gets a safe source-neutral message without host paths. When several providers exist, games from working providers are still listed and an error is returned only if every provider fails. Scans are shared: at most one library scan runs at a time for all waiters (admin and slot), and the serialized JSON response is cached next to the scan result and invalidated by cheap metadata stamps of the library directories and `libraryfolders.vdf`, revalidated at most every 2 s, with a maximum cache age of 30 s so an in-place manifest edit is eventually seen even when the directory does not change. Cached requests reuse the immutable body bytes without re-cloning values or re-serializing. Waiting is async (never occupies the blocking pool); a disconnected client drops its wait while the shared scan still populates the cache for others.
 
 ### `GET /games/{source}/{id}`
 
@@ -207,6 +208,7 @@ Returns one game from the current library listing with its optional details. `so
 ```json
 // 200 (all detail fields are optional and absent when missing)
 {"source":"steam","id":"332310","name":"LEGO Worlds","fully_installed":true,
+ "state":"ready","reason":null,
  "description":"Construye y explora mundos de ladrillos...",
  "genres":["Adventure","Casual"],"developer":"TT Games",
  "images":{
@@ -228,7 +230,7 @@ Returns the resolved image bytes with the detected `Content-Type` (`image/jpeg`,
 
 ### `POST /consoles/{n}/launch`
 
-Request: `{"source":"steam","id":"332310"}`. Requires an active profile. On success the session `game` becomes `opening`. Launching the same source/id again while it is `opening` or `running` keeps the existing behaviour (the launch request is sent again); while a running game is `closing`, any launch (same or different game) is refused with `409 game_running`, naming the open game; launching a different game while one is `opening`, `running` or `closing` is also `409 game_running`. After a cancelled opening the game is absent, so launching the same game again is a new opening. If the source refuses or fails before the game ever ran, the game is cleared and a `game_ended` event with reason `failed` and a short safe message is published.
+Request: `{"source":"steam","id":"332310"}` or `{"source":"local","id":"graveyard-keeper"}`. Requires an active profile. On success the session `game` becomes `opening`. A local game must be configured, ready and its folder mounted in this console (mounts are fixed at console start); otherwise launch is refused with `409 game_not_available` (or `404 game_not_found` when not configured), and the message says to restart the console. A local start is tracked by the processes that launch started (`source` adapter rule): the configured executable path inside `/games/<id>` or anything under that game folder, excluding Wine's own programs identified by full Windows/Proton paths (never bare names such as `start.exe`, and `rundll32.exe` does not keep a game running); never a prepared Steam or an unrelated newer profile process, and a failed opening is tied to this launch's own session/process tree. A start failure before the game ran reports `failed` with `the game could not be opened`. The optional per-game `no_conhost` setting adds `conhost.exe=d` only for that game; conhost is not disabled by default and ending a game never depends on it. Launching the same source/id again while it is `opening` or `running` keeps the existing behaviour (the launch request is sent again); while a running game is `closing`, any launch (same or different game) is refused with `409 game_running`, naming the open game; launching a different game while one is `opening`, `running` or `closing` is also `409 game_running`. After a cancelled opening the game is absent, so launching the same game again is a new opening. If the source refuses or fails before the game ever ran, the game is cleared and a `game_ended` event with reason `failed` and a short safe message is published.
 
 ```json
 // 200
@@ -257,6 +259,73 @@ Admin equivalent of the slot `POST /session/close-game`. Ends only the launched 
 - `closed`: the running game's process(es) ended after the request. `cancel_requested`: the opening was cancelled as far as the source allows and ended at once for the player; if the source starts it late, the watcher guard closes it unseen. These are the only outcomes.
 - While a close operation is in flight, another operation on the console (including a second close) is `409 console_busy` until it ends. A `closing` state restored after a daemon restart is completed by the helper: the next close call returns its truthful outcome, or `409 no_game` once the game has ended.
 - Profile release (`DELETE /consoles/{n}/profile`), profile pick/switch and console stop keep working in every game state (`opening`, `running`, `closing`) and clear the game (end reason `closed`). The end event is published once when the game leaves the session.
+
+### Pairing Moonlight devices
+
+Admin only; these routes do not exist on slot sockets (`404 not_found`). The daemon talks **directly** to the running console's Sunshine at `https://127.0.0.1:<base+1>` (Sunshine's web UI port, published on loopback only): it never uses any environment proxy (`ALL_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, in any case, are ignored) and never follows redirects. It authenticates with HTTP Basic user `slot` and that console's generated password file (`<data dir>/consoles/<n>/session/sunshine-web-password`, `0600`). Before any credential is sent, the TLS handshake must present exactly the public certificate stored beside it in the console's session folder under `.config/sunshine/credentials/cacert.pem` (public certificate, not the private key): the daemon pins that exact certificate (DER equality plus handshake signature verification) and refuses a missing/unreadable certificate with `503 sunshine_certificate_unavailable` or a different presented certificate with `502 sunshine_certificate_mismatch`, without sending an HTTP request. Only a console that is really `Running` (not pending, unknown, stopped or conflicted, with its Sunshine session ready and the same container epoch/instance) may be driven; the daemon checks it again before every step of a pairing/unpairing and immediately before sending credentials, so a console stopped or replaced mid-operation never sends the password or PIN to whoever holds the port next. Every read of a file in the session folder (password, public certificate, `sunshine_state.json`) opens non-blockingly, rejects any symlink in a component under the session folder, requires a regular file owned by the daemon user, and checks its size limit before reading. The password, PIN, certificates and Sunshine state never appear in logs, errors, events, API answers, process arguments or Debug output; Sunshine state is read only in memory to detect duplicate certificates and is never rewritten while Sunshine runs. Each pairing/unpairing operation is bounded in time (60 s overall by default, in addition to each request's timeout).
+
+Sunshine endpoints used (pinned 2026.914.233613): `GET /api/pin` (`pairings`: `id`, `name`, `address`), `POST /api/pin` (`pin`, `name`, `pairing_id`; answers only when the handshake resolves, allow about 30 s), `GET /api/clients/list` (`named_certs`: `name`, `uuid`, `enabled`), `POST /api/clients/unpair` (`uuid`) and `POST /api/clients/unpair-all`. Requests send `Content-Type: application/json` and no `Origin`/`Referer`, which this Sunshine's CSRF rule allows for non-browser clients. The CLI (`ocd console pair`, `ocd console devices`, `ocd console unpair`) uses these routes; successful commands exit `0`, daemon/operation errors exit `1` with one `ocd: <message>` line on stderr, and command-line usage errors exit `2`.
+
+#### `GET /consoles/{n}/pairing/requests`
+
+Lists the Moonlight clients waiting for a PIN on console `n`:
+
+```json
+// 200
+{"console":1,"requests":[{"id":"<32 hex>","name":"deck","address":"192.168.1.50"}]}
+```
+
+`requests` is empty when no client has asked yet or the request expired. Refusals: `404 console_not_found`, `409 console_not_running` (console stopped/not live, pending, unknown or conflicted), `503 sunshine_credentials_unavailable` (console's password file missing/unreadable), `503 sunshine_certificate_unavailable` (pinned public certificate missing/unreadable/not a regular file), `502 sunshine_certificate_mismatch` (presented certificate differs from the pinned one; nothing sent), `502 sunshine_unavailable` (connection refused, TLS failure or timeout), `502 sunshine_auth_failed` (401 from Sunshine), `502 sunshine_unexpected_response` / `sunshine_bad_response`.
+
+#### `POST /consoles/{n}/pairing/pin`
+
+Admin only. Submits a PIN for one waiting request:
+
+```json
+// Request (name and request optional; pairing_id is an alias for request)
+{"pin":"1234","name":"phone","request":"<32 hex>"}
+// 200
+{"console":1,"paired":{"name":"phone","uuid":"...","enabled":true},
+ "previously_paired":true,"replaced":[{"name":"phone","uuid":"..."}]}
+```
+
+- Input validation: `pin` must be 4 numeric digits (`400 invalid_pin`, never echoed); `name`, when present, must be 1..128 bytes (`400 invalid_client_name`); `request`, when present, must be 32 hexadecimal characters (`400 invalid_pairing_request`). Without `name`, the waiting request's name is used (or `Moonlight` when empty).
+- No waiting request: `409 no_pairing_request` with a message that Moonlight must show the PIN first; nothing is posted. More than one waiting and no `request`: `409 multiple_pairing_requests`, message lists every waiting request and never guesses. With `request`, an id no longer waiting is `404 pairing_request_not_found` (expired or cancelled; ask Moonlight for a new PIN).
+- Sunshine itself answers `POST /api/pin` within its `ping_timeout` (10 s by default) with true/false; the daemon allows up to 30 s for that answer. `{"status":false}` (wrong PIN, expired/cancelled request or failed handshake) is `409 pin_rejected`; no answer before the client timeout is `504 pairing_timeout`; no waiting request is `409 no_pairing_request`.
+- Success is confirmed by a **new** device record in Sunshine's paired-device list, never by the answer alone: if `POST /api/pin` answers true but no new device appears, `502 pairing_not_confirmed`. If the device was paired before, the same certificate may now sit in two records, which this Sunshine refuses ("Client certificate identity is not enabled"). The daemon reads only the certificate field (whitespace-normalized) of the new record and older records from that console's own `sunshine_state.json` in memory, then unpairs every older record with the same certificate by `uuid` through `POST /api/clients/unpair`. Other devices are untouched, `previously_paired` is true and `replaced` lists the removed records. The file is never rewritten while Sunshine runs. If an older record cannot be removed or is still listed after cleanup, `502 pairing_duplicate_cleanup_failed`; if the state file cannot be read to check duplicates, `502 sunshine_state_unavailable`.
+- Only one pairing or unpairing operation (`POST /pairing/pin`, `DELETE /devices/{uuid}`, `DELETE /devices`) runs at a time per console. A second one while the first is in progress is refused immediately with `409 pairing_busy` (`console <n> already has a pairing or unpairing in progress`); it is never queued and never waits for the first. `GET /pairing/requests`, `GET /devices` and other consoles are unaffected. The slot belongs to the operation, not to the connection: it stays held if the client disconnects and is released on success, error, timeout, console stop and panic; a console stopped during a pairing answers `console_not_running`.
+- Hidden failures map as for `GET /pairing/requests` (`sunshine_unavailable`, `sunshine_auth_failed`, `sunshine_unexpected_response`, `sunshine_bad_response`, `sunshine_certificate_unavailable`, `sunshine_certificate_mismatch`, and `409 console_not_running` if the console stops or is replaced mid-operation) plus `503 sunshine_credentials_unavailable`. A pairing never holds the console operation gate: other routes and consoles keep working, and stopping the console during it is clean and answers `console_not_running`.
+
+#### `GET /consoles/{n}/devices`
+
+Lists devices paired to console `n`'s Sunshine:
+
+```json
+// 200
+{"console":1,"devices":[{"name":"phone","uuid":"...","enabled":true}]}
+```
+
+Certificates are never returned (Sunshine's list does not expose them either). Same console/Sunshine errors as above; `name`/`address`/`uuid` are bounded printable text.
+
+#### `DELETE /consoles/{n}/devices/{uuid}`
+
+Unpairs one device by `uuid` (`400 invalid_device_id` if it is not 1..64 ASCII letters, digits, `-` or `_`):
+
+```json
+// 200
+{"console":1,"uuid":"...","removed":true}
+// 404 when not paired
+{"error":{"code":"device_not_found","message":"console 1 has no paired device '...'"}}
+```
+
+#### `DELETE /consoles/{n}/devices`
+
+Unpairs every device of console `n` (what the Sunshine web UI calls Unpair All; profiles, games and saves are untouched):
+
+```json
+// 200
+{"console":1,"unpaired":true}
+```
 
 ### `POST /config/reload`
 
@@ -306,6 +375,29 @@ Removes an idle console (admin only; used by `ocd console remove`). Refused with
 // 404 console_not_found, 409 config_in_use
 ```
 
+### `POST /config/games`
+
+Adds a hand-added local game through the daemon (admin only; used by `ocd game add` when a daemon is running). Same strict validation as the CLI (id, name, absolute folder without `..`, executable relative inside the folder with `/` separators and a regular file, optional arguments, optional `no_conhost`, optional Proton tool or PC default; refusals for `/etc`, system and runtime directories, nested folders inside another game, Proton tool names containing `:`/`,`, and reusing a game id that already has profile data/saves; path overlap rules). Refused with `409 config_in_use` while a console operation is in flight only for removals/changes; additions are accepted. Refused with `409 config_in_use` on reload/removal while a running console has the game's folder mounted.
+
+```json
+// Request
+{"id":"graveyard-keeper","name":"Graveyard Keeper",
+ "dir":"/home/example/Juegos/Graveyard Keeper v1.4",
+ "exe":"Graveyard Keeper.exe","args":["--windowed"],
+ "proton":"GE-Proton11-14"}
+// 200
+{"game":{"id":"graveyard-keeper","name":"Graveyard Keeper"}}
+```
+
+### `DELETE /config/games/{id}`
+
+Removes a local game from the config (admin only; used by `ocd game remove`). Also removes a raw hand-edited `[[games]]` entry that failed to parse/static validation, so a mistake can always be cleaned up without locking out `ocd` (`ocd game list` shows it as `unavailable` with its reason; entries without a usable id get the listed positional handle `invalid-<n>`, which this route accepts). Duplicate ids are all listed `unavailable` with a duplicate reason and never mounted. Never deletes game files, profile prefixes or saves. Refused with `409 config_in_use` while a running console has that game folder mounted; `404 game_not_found` when absent.
+
+```json
+// 200
+{"removed":{"id":"graveyard-keeper"}}
+```
+
 ### `GET /events`
 
 WebSocket. See [Events](#events).
@@ -341,7 +433,7 @@ On success `ocd` also asks the image to prepare the profile's sources in the bac
 
 ### `GET /games`
 
-`200 {"games":[<game>, ...]}`; safe messages on errors. Uses the same shared, cached single-flight scan and cached serialized body as the admin `/games` endpoint.
+`200 {"games":[<game>, ...]}` containing only ready games (`state:"ready"`); safe messages on errors. Uses the same shared, cached single-flight scan and cached serialized ready-only body as the admin `/games` endpoint, so a flood of slot list requests never re-filters or re-serializes hundreds of games.
 
 ### `GET /games/{source}/{id}` and `GET /games/{source}/{id}/images/{kind}`
 
@@ -349,7 +441,7 @@ Same source-neutral detail and image endpoints as the admin API, limited to game
 
 ### `POST /session/launch`
 
-Request: `{"source":"steam","id":"332310"}`.
+Request: `{"source":"steam","id":"332310"}` or `{"source":"local","id":"graveyard-keeper"}`.
 
 `200 {"launched":{"source":"steam","id":"332310"}}`.
 

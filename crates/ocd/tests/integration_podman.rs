@@ -257,6 +257,8 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
             },
         ],
         consoles: vec![console],
+        games: Vec::new(),
+        invalid_games: Vec::new(),
         library: LibraryConfig {
             steamapps: Some(library.clone()),
         },
@@ -268,6 +270,7 @@ fn real_podman_test_layer_start_pick_launch_release_stop() {
         image: test_image.clone(),
         data_dir: temp.join("data/open-console"),
         library_steamapps: library.clone(),
+        local_games: Vec::new(),
         host_dev: hostdev,
         uhid: None,
         gpu_device: None,
@@ -809,6 +812,8 @@ fn real_podman_import_saves_then_pick_sees_imported_save_and_isolates_profiles()
             },
         ],
         consoles: vec![console],
+        games: Vec::new(),
+        invalid_games: Vec::new(),
         library: LibraryConfig {
             steamapps: Some(library.clone()),
         },
@@ -820,6 +825,7 @@ fn real_podman_import_saves_then_pick_sees_imported_save_and_isolates_profiles()
         image: test_image.clone(),
         data_dir: data_dir.clone(),
         library_steamapps: library.clone(),
+        local_games: Vec::new(),
         host_dev: hostdev,
         uhid: None,
         gpu_device: None,

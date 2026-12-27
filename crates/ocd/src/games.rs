@@ -23,12 +23,14 @@ use tokio::sync::watch;
 #[derive(Debug, Clone)]
 struct ScanOutput {
     body: Bytes,
+    slot_body: Bytes,
     games: Arc<Vec<GameSummary>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct CachedListing {
     pub body: Bytes,
+    pub slot_body: Bytes,
     pub games: Arc<Vec<GameSummary>>,
 }
 
@@ -120,6 +122,8 @@ fn scan_games(registry: &ProviderRegistry, config: &Config) -> Result<ScanOutput
                 "id": game.id,
                 "name": game.name,
                 "fully_installed": game.fully_installed,
+                "state": game.state,
+                "reason": game.reason,
             })
         })
         .collect();
@@ -127,8 +131,24 @@ fn scan_games(registry: &ProviderRegistry, config: &Config) -> Result<ScanOutput
     // every cached request returns the body without cloning Values or
     // re-running serde_json.
     let body = serde_json::to_vec(&json!({"games": games_json})).map_err(|err| err.to_string())?;
+    let ready_json: Vec<Value> = games
+        .iter()
+        .filter(|game| game.state == "ready")
+        .map(|game| {
+            json!({
+                "source": game.source,
+                "id": game.id,
+                "name": game.name,
+                "fully_installed": game.fully_installed,
+                "state": game.state,
+            })
+        })
+        .collect();
+    let slot_body =
+        serde_json::to_vec(&json!({"games": ready_json})).map_err(|err| err.to_string())?;
     Ok(ScanOutput {
         body: Bytes::from(body),
+        slot_body: Bytes::from(slot_body),
         games: Arc::new(games),
     })
 }
@@ -167,6 +187,7 @@ impl GamesCache {
                     {
                         return Ok(CachedListing {
                             body: entry.output.body.clone(),
+                            slot_body: entry.output.slot_body.clone(),
                             games: entry.output.games.clone(),
                         });
                     }
@@ -174,6 +195,7 @@ impl GamesCache {
                     if signature == entry.signature {
                         let listing = CachedListing {
                             body: entry.output.body.clone(),
+                            slot_body: entry.output.slot_body.clone(),
                             games: entry.output.games.clone(),
                         };
                         inner.last_validated = Some(now);
@@ -223,6 +245,7 @@ impl GamesCache {
                 return match &*outcome {
                     Ok(output) => Ok(CachedListing {
                         body: output.body.clone(),
+                        slot_body: output.slot_body.clone(),
                         games: output.games.clone(),
                     }),
                     Err(message) => Err(message.clone()),

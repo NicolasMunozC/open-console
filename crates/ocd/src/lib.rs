@@ -13,7 +13,10 @@ mod firewall;
 mod games;
 mod images;
 mod library;
+mod local_game;
+mod local_provider;
 mod orchestrator;
+mod pairing;
 mod profile;
 mod providers;
 mod registry;
@@ -30,7 +33,7 @@ pub use config::{
     admin_socket_path_from_env, config_dir_from_env, config_path_from_env, data_dir_from_env,
     default_steamapps_dir_for_home, load_config, runtime_dir_from_env, serialize_config,
     user_home_from_env, validate_profile_id, Config, Console, DetailsConfig, DiscoveryConfig,
-    LibraryConfig, Profile, CONFIG_DIR_NAME, CONFIG_FILE_NAME,
+    LibraryConfig, LocalGame, Profile, CONFIG_DIR_NAME, CONFIG_FILE_NAME,
 };
 pub use console::{
     add_console, base_port, block_for_base, port_block_fits, remove_console, PortProbe,
@@ -41,6 +44,7 @@ pub use daemon::run_serve;
 pub use error::OcdError;
 pub use games::GamesCache;
 pub use library::{LibraryChangeWarning, LibrarySnapshot, LibraryWarning};
+pub use local_game::{add_local_game, remove_local_game, LocalGameInput};
 pub use orchestrator::{
     GameSource, Orchestrator, OrchestratorError, RebuildReport, RecheckOutcome,
 };

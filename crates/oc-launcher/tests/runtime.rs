@@ -427,3 +427,81 @@ async fn window_commands_stream_is_present_and_quiet_without_window() {
 async fn focus_neighbourhood_constant_is_five() {
     assert_eq!(FOCUS_NEIGHBOURHOOD, 5);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn change_profile_waits_for_close_answer_and_retries_console_busy() {
+    let temp = TempDir::new();
+    let server = FakeServer::start(temp.path()).await;
+    server.add_profile("a", "Perfil A", "free");
+    server.set_session_active(Some("a"));
+    server.set_games(vec![("steam", "1", "Game One", true)]);
+    let launcher = Launcher::spawn(config_for(&server));
+    wait_for(&launcher, 1500, |s| {
+        s.screen == Screen::Games && s.games.len() == 1
+    })
+    .await;
+    assert!(launcher.action(Action::Launch {
+        key: key("steam", "1")
+    }));
+    server.set_game_state("steam", "1", Some("Game One"), "running");
+    wait_for(&launcher, 1500, |s| {
+        s.screen == Screen::Playing && s.game.as_ref().map(|g| g.state) == Some(GamePhase::Running)
+    })
+    .await;
+    assert!(launcher.action(Action::OpenMenu));
+    wait_for(&launcher, 1500, |s| s.screen == Screen::Menu).await;
+
+    // The slot server emits game_ended and removes the game some ms before
+    // answering POST /session/close-game, holds the console busy meanwhile,
+    // and refuses the first release even after that with console_busy.
+    server.set_close_event_before_response(180);
+    server.set_busy_releases(1);
+    assert!(launcher.action(Action::LeaveProfile));
+    wait_for(&launcher, 1500, |s| s.screen == Screen::ClosingGame).await;
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    while !server
+        .requests()
+        .iter()
+        .any(|r| r.path == "/session/close-game")
+    {
+        assert!(Instant::now() < deadline, "close-game was never requested");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // While our own close request is unanswered no release may be sent and
+    // the closing screen stays up (never an immediate error).
+    let state = wait_for(&launcher, 1500, |s| s.screen == Screen::Profiles).await;
+    assert!(state.error.is_none(), "unexpected error: {:?}", state.error);
+    assert!(state.profile.is_none());
+    assert_eq!(
+        server.release_during_close(),
+        0,
+        "launcher released the profile while its close request was still unanswered"
+    );
+    assert!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.method == "DELETE" && r.path == "/session/profile")
+            .count()
+            >= 2,
+        "the console_busy release was not retried"
+    );
+    launcher.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_change_real_failure_shows_release_failed_error() {
+    let temp = TempDir::new();
+    let server = FakeServer::start(temp.path()).await;
+    server.add_profile("a", "Perfil A", "free");
+    server.set_session_active(Some("a"));
+    server.set_games(vec![("steam", "1", "Game One", true)]);
+    server.set_fail_release(true);
+    let launcher = Launcher::spawn(config_for(&server));
+    wait_for(&launcher, 1500, |s| s.screen == Screen::Games).await;
+    assert!(launcher.action(Action::LeaveProfile));
+    let state = wait_for(&launcher, 1500, |s| s.screen == Screen::Error).await;
+    assert_eq!(state.error.as_ref().unwrap().code, ErrorCode::ReleaseFailed);
+    assert!(state.error.as_ref().unwrap().retry);
+    launcher.shutdown().await;
+}

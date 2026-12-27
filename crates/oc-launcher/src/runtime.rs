@@ -22,6 +22,11 @@ pub const DEFAULT_LOCALE: &str = "es";
 pub const DEFAULT_INPUT_DIR: &str = "/dev/input";
 pub const DEFAULT_IMAGE_MAX_ENTRIES: usize = 48;
 pub const DEFAULT_IMAGE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// A request that follows one of our own may briefly see ocd's `console_busy`
+/// while the previous operation is finishing; retry it for this bounded time
+/// with the current (closing) screen shown instead of failing at once.
+const CONSOLE_BUSY_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+const CONSOLE_BUSY_RETRY_STEP: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone)]
 pub struct PadSettings {
@@ -399,15 +404,27 @@ impl Actor {
                     let client = self.client.clone();
                     let tx = self.internal_tx.clone();
                     self.tasks.spawn(async move {
-                        let result = match request {
-                            ApiRequest::PickProfile { profile } => {
-                                client.pick_profile(&profile).await
+                        let deadline = Instant::now() + CONSOLE_BUSY_RETRY_TIMEOUT;
+                        let result = loop {
+                            let outcome = match &request {
+                                ApiRequest::PickProfile { profile } => {
+                                    client.pick_profile(profile).await
+                                }
+                                ApiRequest::LeaveProfile => client.leave_profile().await,
+                                ApiRequest::LaunchGame { source, id } => {
+                                    client.launch(source, id).await
+                                }
+                                ApiRequest::CloseGame => client.close_game().await,
+                            };
+                            if let Err(failure) = &outcome {
+                                if failure.code.as_deref() == Some("console_busy")
+                                    && Instant::now() < deadline
+                                {
+                                    tokio::time::sleep(CONSOLE_BUSY_RETRY_STEP).await;
+                                    continue;
+                                }
                             }
-                            ApiRequest::LeaveProfile => client.leave_profile().await,
-                            ApiRequest::LaunchGame { source, id } => {
-                                client.launch(&source, &id).await
-                            }
-                            ApiRequest::CloseGame => client.close_game().await,
+                            break outcome;
                         };
                         let _ = tx.send(ActorMsg::Flow(FlowEvent::ApiResult { token, result }));
                     });
@@ -526,7 +543,14 @@ impl Actor {
             .as_ref()
             .map(|game| game.attention)
             .unwrap_or(false);
-        let commands = self.policy.update(screen, attention, intents);
+        let source = state
+            .game
+            .as_ref()
+            .and_then(|game| crate::wire::split_game_key(&game.key))
+            .map(|(source, _)| source);
+        let commands =
+            self.policy
+                .update_with_source(screen, attention, source.as_deref(), intents);
         self.apply_window_commands(commands);
     }
 

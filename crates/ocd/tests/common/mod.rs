@@ -23,12 +23,18 @@ impl TempDir {
             .as_nanos();
         let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         // Keep paths short enough for Unix socket paths (108-byte limit); the
-        // harness TMPDIR can be long. /tmp is the system temp directory.
-        let base = if std::path::Path::new("/tmp").is_dir() {
-            PathBuf::from("/tmp")
-        } else {
-            std::env::temp_dir()
-        };
+        // harness TMPDIR can be long. Honour an explicit absolute TMPDIR
+        // (for example /var/tmp when /tmp is full), else prefer /tmp.
+        let base = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path.is_dir())
+            .unwrap_or_else(|| {
+                if std::path::Path::new("/tmp").is_dir() {
+                    PathBuf::from("/tmp")
+                } else {
+                    std::env::temp_dir()
+                }
+            });
         let path = base.join(format!("ocd-{}-{}-{}", std::process::id(), nanos, n));
         fs::create_dir(&path).expect("create temp dir");
         Self { path }
@@ -250,8 +256,14 @@ impl TestEnv {
         cmd
     }
 
+    /// Path of the `ocd` binary under test, for tests that must run it
+    /// through a shell while keeping the shared isolated environment.
+    pub fn ocd_binary() -> &'static str {
+        env!("CARGO_BIN_EXE_ocd")
+    }
+
     pub fn ocd_command(&self, args: &[&str]) -> Command {
-        let mut cmd = self.command(env!("CARGO_BIN_EXE_ocd"));
+        let mut cmd = self.command(Self::ocd_binary());
         cmd.args(args);
         cmd
     }

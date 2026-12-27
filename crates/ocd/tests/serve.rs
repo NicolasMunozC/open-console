@@ -1368,7 +1368,7 @@ fn background_recheck_resolves_unknown_console_after_restart() {
             ("open-console.console", "1"),
             ("open-console.profiles", "a,b"),
             ("open-console.instance", "inst-test"),
-            ("open-console.contract", "2"),
+            ("open-console.contract", "3"),
             ("open-console.version", env!("CARGO_PKG_VERSION")),
         ],
     );
@@ -1789,12 +1789,15 @@ fn runtime_errors_are_mapped_and_slot_errors_do_not_leak_paths_or_podman_output(
     f.fake.clear("run.rc");
     f.fake.clear("run.stderr");
 
-    // Missing library is a 503 with safe slot text.
+    // A missing Steam library keeps the local provider working: /games is an
+    // empty list on both sockets, with no host path on the slot socket.
     fs::remove_dir_all(&f.library).unwrap();
     let response = f.admin("GET", "/games", None);
-    assert_error(&response, 503, "library_unavailable");
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["games"], serde_json::json!([]));
     let response = f.slot(1, "GET", "/games", None);
-    assert_error(&response, 503, "library_unavailable");
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["games"], serde_json::json!([]));
     assert!(!response.body.contains("/tmp/"), "{}", response.body);
 }
 

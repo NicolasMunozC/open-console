@@ -13,10 +13,14 @@ use crate::daemon::{
 use crate::details::{details_language, details_online};
 use crate::error::OcdError;
 use crate::images::{resolve_image, ResolvedImage};
-use crate::orchestrator::{
-    valid_game_id_token, valid_game_source_token, GameReport, GameSource, Orchestrator,
-    OrchestratorError, RecheckOutcome, ReportedEndReason, ReportedGame,
+use crate::local_game::{
+    add_local_game_in_config, remove_local_game_from_config, validate_game_id, LocalGameInput,
 };
+use crate::orchestrator::{
+    valid_game_id_token, valid_game_source_token, GameReport, GameSource, LiveConsole,
+    Orchestrator, OrchestratorError, RecheckOutcome, ReportedEndReason, ReportedGame,
+};
+use crate::pairing::{self, PairingError, PairingGate, PairingSlot};
 use crate::profile::validate_profile_for_config;
 use crate::providers::{GameProvider, GameSummary, ImageKind};
 use crate::registry::RegistryError;
@@ -35,6 +39,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -129,6 +134,7 @@ fn invalid_path() -> ApiError {
 pub struct Ctx {
     pub daemon: Arc<DaemonState>,
     pub scope: EventScope,
+    pairing: Arc<PairingGate>,
 }
 
 fn ensure_ready(ctx: &Ctx) -> Result<(), ApiError> {
@@ -240,6 +246,7 @@ pub fn build_admin_router(daemon: Arc<DaemonState>) -> Router {
     let ctx = Ctx {
         daemon,
         scope: EventScope::Admin,
+        pairing: Arc::new(PairingGate::new()),
     };
     Router::new()
         .route("/status", get(status))
@@ -256,11 +263,26 @@ pub fn build_admin_router(daemon: Arc<DaemonState>) -> Router {
         )
         .route("/consoles/{n}/launch", post(admin_launch))
         .route("/consoles/{n}/close-game", post(admin_close_game))
+        .route(
+            "/consoles/{n}/pairing/requests",
+            get(admin_pairing_requests),
+        )
+        .route("/consoles/{n}/pairing/pin", post(admin_pairing_pin))
+        .route(
+            "/consoles/{n}/devices",
+            get(admin_pairing_devices).delete(admin_pairing_unpair_all),
+        )
+        .route(
+            "/consoles/{n}/devices/{device}",
+            delete(admin_pairing_unpair),
+        )
         .route("/games", get(games))
         .route("/games/{source}/{id}", get(game_detail))
         .route("/games/{source}/{id}/images/{image}", get(game_image))
         .route("/config/reload", post(reload_config))
         .route("/config/profiles", post(config_add_profile))
+        .route("/config/games", post(config_add_game))
+        .route("/config/games/{id}", delete(config_remove_game))
         .route("/config/consoles", post(config_add_console))
         .route("/config/consoles/{n}", delete(config_remove_console))
         .route("/events", get(ws_events))
@@ -274,6 +296,7 @@ pub fn build_slot_router(daemon: Arc<DaemonState>, console: u32) -> Router {
     let ctx = Ctx {
         daemon,
         scope: EventScope::Slot(console),
+        pairing: Arc::new(PairingGate::new()),
     };
     Router::new()
         .route("/profiles", get(slot_profiles))
@@ -316,7 +339,13 @@ struct ImportSavesRequest {
     #[serde(alias = "game")]
     id: String,
     #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
     replace: bool,
+    /// PID of the CLI process that asked (internal, so its own shell/cwd
+    /// inside the source prefix is not mistaken for a game using it).
+    #[serde(default)]
+    client_pid: Option<u32>,
 }
 
 fn import_report_json(report: &crate::saves::ImportReport) -> Value {
@@ -360,8 +389,33 @@ async fn profile_import_saves(
     ensure_ready(&ctx)?;
     let request: ImportSavesRequest = parse_json(&body)?;
     let source = parse_source(&request.source)?;
-    let appid = crate::saves::parse_appid(&request.id).map_err(ApiError::from)?;
-    let game = appid.to_string();
+    let game = match source {
+        GameSource::Steam => {
+            if request.from.is_some() {
+                return Err(ApiError::bad_request(
+                    "'from' is only valid for local games",
+                ));
+            }
+            let appid = crate::saves::parse_appid(&request.id).map_err(ApiError::from)?;
+            appid.to_string()
+        }
+        GameSource::Local => {
+            validate_game_id(&request.id).map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_game_id",
+                    "invalid game id",
+                )
+            })?;
+            if request.from.is_none() {
+                return Err(ApiError::bad_request(
+                    "a local game import requires 'from' (the PC prefix directory)",
+                ));
+            }
+            request.id.clone()
+        }
+    };
+    let from = request.from.map(PathBuf::from);
     let orchestrator = ctx.daemon.orchestrator.clone();
     // Reserve synchronously before handing the copy to the blocking pool so
     // the profile is held from the moment the request is accepted.
@@ -371,8 +425,10 @@ async fn profile_import_saves(
     ctx.daemon.publish_state();
     let publish_daemon = ctx.daemon.clone();
     let replace = request.replace;
+    let client_pid = request.client_pid;
     let joined = tokio::task::spawn_blocking(move || {
-        let result = orchestrator.run_import_saves(reservation, source, &game, replace);
+        let result =
+            orchestrator.run_import_saves(reservation, source, &game, from, replace, client_pid);
         publish_daemon.publish_state();
         result
     })
@@ -447,6 +503,11 @@ fn parse_json<T: for<'de> Deserialize<'de>>(bytes: &Bytes) -> Result<T, ApiError
     })
 }
 
+fn parse_pairing_json<T: for<'de> Deserialize<'de>>(bytes: &Bytes) -> Result<T, ApiError> {
+    serde_json::from_slice(bytes)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_json", "invalid JSON body"))
+}
+
 #[derive(Deserialize)]
 struct ProfileRequest {
     #[serde(alias = "id")]
@@ -462,6 +523,7 @@ struct LaunchRequest {
 fn parse_source(source: &str) -> Result<GameSource, ApiError> {
     match source {
         "steam" => Ok(GameSource::Steam),
+        "local" => Ok(GameSource::Local),
         other => Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_game_source",
@@ -551,18 +613,17 @@ async fn admin_start(
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
     let console = parse_console(&n)?;
-    run_orchestrator(
+    let warnings = run_orchestrator(
         &ctx.daemon,
         console,
         false,
         RequestPriority::AdminLifecycle,
-        move |orch| {
-            orch.start_console(console)?;
-            Ok(())
-        },
+        move |orch| orch.start_console_with_warnings(console),
     )
     .await?;
-    Ok(Json(json!({"console": console, "running": true})))
+    Ok(Json(
+        json!({"console": console, "running": true, "warnings": warnings}),
+    ))
 }
 
 async fn admin_stop(
@@ -694,6 +755,18 @@ async fn admin_launch(
     let source = parse_source(&request.source)?;
     if request.id.is_empty() {
         return Err(ApiError::bad_request("game id must not be empty"));
+    }
+    if source == GameSource::Local {
+        validate_game_id(&request.id).map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_game_id",
+                format!(
+                    "invalid game id '{}'",
+                    crate::text::bounded_echo(&request.id, 32)
+                ),
+            )
+        })?;
     }
     let id = request.id.clone();
     if let Some(err) = ctx.daemon.orchestrator.closing_game_error(console) {
@@ -911,6 +984,18 @@ async fn slot_launch(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>,
     if request.id.is_empty() {
         return Err(ApiError::bad_request("game id must not be empty"));
     }
+    if source == GameSource::Local {
+        validate_game_id(&request.id).map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_game_id",
+                format!(
+                    "invalid game id '{}'",
+                    crate::text::bounded_echo(&request.id, 32)
+                ),
+            )
+        })?;
+    }
     let id = request.id.clone();
     if let Some(err) = ctx.daemon.orchestrator.closing_game_error(console) {
         return Err(slot_orchestrator_error(&ctx.daemon, console, err));
@@ -930,12 +1015,20 @@ async fn slot_launch(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>,
 
 async fn games(State(ctx): State<Ctx>) -> Result<Response, ApiError> {
     ensure_ready(&ctx)?;
-    let body = ctx
-        .daemon
-        .games_cache
-        .get(ctx.daemon.orchestrator.clone())
-        .await
-        .map_err(|message| library_error(&ctx, message))?;
+    let body = if matches!(ctx.scope, EventScope::Slot(_)) {
+        ctx.daemon
+            .games_cache
+            .get_listing(ctx.daemon.orchestrator.clone())
+            .await
+            .map_err(|message| library_error(&ctx, message))?
+            .slot_body
+    } else {
+        ctx.daemon
+            .games_cache
+            .get(ctx.daemon.orchestrator.clone())
+            .await
+            .map_err(|message| library_error(&ctx, message))?
+    };
     let mut response = Response::new(Body::from(body));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -1061,6 +1154,14 @@ async fn game_detail(
         object.insert(
             "fully_installed".to_string(),
             Value::Bool(summary.fully_installed),
+        );
+        object.insert("state".to_string(), Value::String(summary.state.clone()));
+        object.insert(
+            "reason".to_string(),
+            match &summary.reason {
+                Some(reason) => Value::String(reason.clone()),
+                None => Value::Null,
+            },
         );
         if let Some(text) = lookup.text() {
             if let Some(description) = text.description.filter(|value| !value.is_empty()) {
@@ -1264,6 +1365,11 @@ fn config_validation_error(err: OcdError) -> ApiError {
         {
             ApiError::new(StatusCode::NOT_FOUND, "console_not_found", message)
         }
+        OcdError::Failure(_)
+            if message.starts_with("game ") && message.ends_with(" does not exist") =>
+        {
+            ApiError::new(StatusCode::NOT_FOUND, "game_not_found", message)
+        }
         OcdError::Failure(_) => ApiError::new(StatusCode::BAD_REQUEST, "invalid_config", message),
     }
 }
@@ -1273,6 +1379,81 @@ struct AddProfileRequest {
     id: String,
     name: String,
     home: String,
+}
+
+#[derive(Deserialize)]
+struct AddGameRequest {
+    id: String,
+    name: String,
+    dir: String,
+    exe: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    proton: Option<String>,
+    #[serde(default)]
+    no_conhost: bool,
+}
+
+async fn config_add_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, ApiError> {
+    let request: AddGameRequest = parse_json(&body)?;
+    let input = LocalGameInput {
+        id: request.id.clone(),
+        name: request.name.clone(),
+        dir: request.dir.clone(),
+        exe: request.exe.clone(),
+        args: request.args.clone(),
+        proton: request.proton.clone(),
+        no_conhost: request.no_conhost,
+    };
+    let value = run_config_task(&ctx.daemon, move |daemon| {
+        let path = daemon.config_path.clone();
+        let orchestrator = daemon.orchestrator.clone();
+        with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
+            let mut config = load_config(&path).map_err(ApiError::from)?;
+            let game =
+                add_local_game_in_config(&mut config, &input).map_err(config_validation_error)?;
+            let persist_path = path.clone();
+            let applied = orchestrator
+                .persist_and_reload_config(config, move |cfg| {
+                    write_config_atomic(&persist_path, cfg)?;
+                    crate::daemon::maybe_pause_after_config_write();
+                    Ok(())
+                })
+                .map_err(ApiError::from)?;
+            Ok((json!({"game": {"id": game.id, "name": game.name}}), applied))
+        })
+    })
+    .await?;
+    Ok(Json(value))
+}
+
+async fn config_remove_game(
+    State(ctx): State<Ctx>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    validate_game_id(&id)
+        .map_err(|message| ApiError::new(StatusCode::BAD_REQUEST, "invalid_game_id", message))?;
+    let value = run_config_task(&ctx.daemon, move |daemon| {
+        let path = daemon.config_path.clone();
+        let orchestrator = daemon.orchestrator.clone();
+        with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
+            let mut config = load_config(&path).map_err(ApiError::from)?;
+            let removed =
+                remove_local_game_from_config(&mut config, &id).map_err(config_validation_error)?;
+            let persist_path = path.clone();
+            let applied = orchestrator
+                .persist_and_reload_config(config, move |cfg| {
+                    write_config_atomic(&persist_path, cfg)?;
+                    crate::daemon::maybe_pause_after_config_write();
+                    Ok(())
+                })
+                .map_err(ApiError::from)?;
+            Ok((json!({"removed": {"id": removed}}), applied))
+        })
+    })
+    .await?;
+    Ok(Json(value))
 }
 
 #[derive(Deserialize)]
@@ -1421,6 +1602,229 @@ async fn reload_config(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> 
     })
     .await?;
     Ok(Json(value))
+}
+
+fn pairing_target(ctx: &Ctx, raw: &str) -> Result<LiveConsole, ApiError> {
+    let console = parse_console(raw)?;
+    match ctx.daemon.orchestrator.live_console(console) {
+        Ok(target) => Ok(target),
+        Err(OrchestratorError::UnknownConsole { .. }) => {
+            Err(ApiError::from(PairingError::UnknownConsole { console }))
+        }
+        Err(_) => Err(ApiError::from(PairingError::ConsoleNotRunning { console })),
+    }
+}
+
+async fn spawn_pairing<T, F>(
+    data_dir: std::path::PathBuf,
+    slot: Option<PairingSlot>,
+    operation: F,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Path) -> Result<T, PairingError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let held_slot = slot.is_some();
+        let _slot = slot;
+        if held_slot {
+            pairing::maybe_panic_for_test();
+        }
+        operation(&data_dir)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "pairing task failed",
+        )
+    })?
+    .map_err(ApiError::from)
+}
+
+fn acquire_pairing_slot(ctx: &Ctx, console: u32) -> Result<PairingSlot, ApiError> {
+    ctx.pairing
+        .try_acquire(console)
+        .ok_or_else(|| ApiError::from(PairingError::Busy { console }))
+}
+
+fn paired_device_json(device: &pairing::PairedDevice) -> Value {
+    json!({
+        "name": device.name,
+        "uuid": device.uuid,
+        "enabled": device.enabled,
+    })
+}
+
+async fn admin_pairing_requests(
+    State(ctx): State<Ctx>,
+    AxumPath(n): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    let target = pairing_target(&ctx, &n)?;
+    let console = target.console;
+    let port = target.port;
+    let orchestrator = ctx.daemon.orchestrator.clone();
+    let data_dir = orchestrator.data_dir();
+    let requests = spawn_pairing(data_dir, None, move |data_dir| {
+        let check = || orchestrator.live_console_matches(&target);
+        pairing::list_requests(data_dir, console, port, &check)
+    })
+    .await?;
+    Ok(Json(json!({
+        "console": console,
+        "requests": requests.iter().map(|request| json!({
+            "id": request.id,
+            "name": request.name,
+            "address": request.address,
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct PairingPinRequest {
+    pin: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, alias = "pairing_id")]
+    request: Option<String>,
+}
+
+async fn admin_pairing_pin(
+    State(ctx): State<Ctx>,
+    AxumPath(n): AxumPath<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    let request: PairingPinRequest = parse_pairing_json(&body)?;
+    if !pairing::valid_pin(&request.pin) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_pin",
+            "PIN must contain exactly 4 numeric digits",
+        ));
+    }
+    if let Some(name) = &request.name {
+        if !pairing::valid_client_name(name) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_client_name",
+                "client name must contain between 1 and 128 bytes",
+            ));
+        }
+    }
+    if let Some(id) = &request.request {
+        if !pairing::valid_pairing_id(id) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_pairing_request",
+                "pairing request id must contain exactly 32 hexadecimal characters",
+            ));
+        }
+    }
+    let target = pairing_target(&ctx, &n)?;
+    let console = target.console;
+    let port = target.port;
+    let slot = acquire_pairing_slot(&ctx, console)?;
+    let orchestrator = ctx.daemon.orchestrator.clone();
+    let data_dir = orchestrator.data_dir();
+    let pin = request.pin;
+    let name = request.name;
+    let request_id = request.request;
+    let outcome = spawn_pairing(data_dir, Some(slot), move |data_dir| {
+        let check = || orchestrator.live_console_matches(&target);
+        pairing::pair_device(
+            data_dir,
+            console,
+            port,
+            &pin,
+            name.as_deref(),
+            request_id.as_deref(),
+            &check,
+        )
+    })
+    .await?;
+    Ok(Json(json!({
+        "console": console,
+        "paired": paired_device_json(&outcome.device),
+        "previously_paired": !outcome.replaced.is_empty(),
+        "replaced": outcome.replaced.iter().map(|device| json!({
+            "name": device.name,
+            "uuid": device.uuid,
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+async fn admin_pairing_devices(
+    State(ctx): State<Ctx>,
+    AxumPath(n): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    let target = pairing_target(&ctx, &n)?;
+    let console = target.console;
+    let port = target.port;
+    let orchestrator = ctx.daemon.orchestrator.clone();
+    let data_dir = orchestrator.data_dir();
+    let devices = spawn_pairing(data_dir, None, move |data_dir| {
+        let check = || orchestrator.live_console_matches(&target);
+        pairing::list_devices(data_dir, console, port, &check)
+    })
+    .await?;
+    Ok(Json(json!({
+        "console": console,
+        "devices": devices.iter().map(paired_device_json).collect::<Vec<_>>(),
+    })))
+}
+
+async fn admin_pairing_unpair(
+    State(ctx): State<Ctx>,
+    AxumPath((n, device)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    if !pairing::valid_device_id(&device) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_device_id",
+            "device id must contain 1 to 64 ASCII letters, digits, '-' or '_'",
+        ));
+    }
+    let target = pairing_target(&ctx, &n)?;
+    let console = target.console;
+    let port = target.port;
+    let slot = acquire_pairing_slot(&ctx, console)?;
+    let orchestrator = ctx.daemon.orchestrator.clone();
+    let data_dir = orchestrator.data_dir();
+    let device_for_task = device.clone();
+    spawn_pairing(data_dir, Some(slot), move |data_dir| {
+        let check = || orchestrator.live_console_matches(&target);
+        pairing::unpair_device(data_dir, console, port, &device_for_task, &check)
+    })
+    .await?;
+    Ok(Json(json!({
+        "console": console,
+        "uuid": device,
+        "removed": true,
+    })))
+}
+
+async fn admin_pairing_unpair_all(
+    State(ctx): State<Ctx>,
+    AxumPath(n): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_ready(&ctx)?;
+    let target = pairing_target(&ctx, &n)?;
+    let console = target.console;
+    let port = target.port;
+    let slot = acquire_pairing_slot(&ctx, console)?;
+    let orchestrator = ctx.daemon.orchestrator.clone();
+    let data_dir = orchestrator.data_dir();
+    spawn_pairing(data_dir, Some(slot), move |data_dir| {
+        let check = || orchestrator.live_console_matches(&target);
+        pairing::unpair_all(data_dir, console, port, &check)
+    })
+    .await?;
+    Ok(Json(json!({"console": console, "unpaired": true})))
 }
 
 async fn ws_events(

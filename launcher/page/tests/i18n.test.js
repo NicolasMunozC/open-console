@@ -137,3 +137,22 @@ describe('i18n', () => {
     }
   });
 });
+
+describe('profile change failure text', () => {
+  it('maps release_failed to a text that says the profile could not be closed', () => {
+    expect(ERROR_CODES).toContain('release_failed');
+    expect(errorKeyFor('release_failed')).toBeTruthy();
+    const esMsg = formatError(es, 'release_failed');
+    const enMsg = formatError(en, 'release_failed');
+    expect(`${esMsg.title} ${esMsg.body}`).toMatch(/perfil/i);
+    expect(`${esMsg.title} ${esMsg.body}`).toMatch(/cerrar/i);
+    expect(`${enMsg.title} ${enMsg.body}`).toMatch(/profile/i);
+    expect(`${enMsg.title} ${enMsg.body}`).toMatch(/closed/i);
+    for (const msg of [esMsg, enMsg]) {
+      expect(msg.title).not.toBe(es.title ?? '');
+      expect(`${msg.title} ${msg.body}`).not.toBe(
+        `${getStrings('en').errors.generic.title} ${getStrings('en').errors.generic.body}`,
+      );
+    }
+  });
+});

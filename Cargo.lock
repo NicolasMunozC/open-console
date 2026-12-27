@@ -635,6 +635,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "oc-steam",
+ "rustls",
  "serde",
  "serde_json",
  "sha1",

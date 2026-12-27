@@ -1,0 +1,136 @@
+#!/bin/bash
+# Local game source adapter (T9). Runs as uid 1000 inside the profile's
+# namespaces. Reads the launch metadata mounted read-only at
+# /local-games/config/<id>, resolves the configured Proton tool (PC library
+# common/ or Steam root compatibilitytools.d) and its required Steam Linux
+# Runtime, then starts `runtime/_v2-entry-point --verb=run -- proton run` in
+# the background inside this adapter's session (launch.sh started it with
+# setsid). No Steam client or account is needed.
+set -u
+
+game=${1:-}
+[[ "$game" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || {
+    printf 'invalid local game id\n' >&2
+    exit 1
+}
+meta="/local-games/config/$game"
+if [ ! -f "$meta" ] || [ -L "$meta" ]; then
+    printf 'local game metadata is missing for %s\n' "$game" >&2
+    exit 1
+fi
+
+runner=""
+proton=""
+exe=""
+no_conhost=0
+args=()
+while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+    case "$key" in
+        runner) runner=$value ;;
+        proton) proton=$value ;;
+        exe) exe=$value ;;
+        no_conhost) no_conhost=$value ;;
+        arg) args+=("$value") ;;
+    esac
+done < "$meta"
+
+[ "$runner" = "proton" ] || {
+    printf 'unsupported local game runner %s\n' "${runner:-missing}" >&2
+    exit 1
+}
+if [ -z "$proton" ] || [ "$proton" = "-" ]; then
+    printf 'no Proton tool is configured for %s\n' "$game" >&2
+    exit 1
+fi
+case "$proton" in
+    .|..|*/*|*\\*|*:*|*,*)
+        printf 'invalid Proton tool %s\n' "$proton" >&2
+        exit 1
+        ;;
+esac
+case "$exe" in
+    ''|/*|..|../*|*/..|*/../*|*\\*) printf 'invalid game executable path\n' >&2; exit 1 ;;
+esac
+[ -d "/games/$game" ] || {
+    printf 'game folder is not mounted for %s\n' "$game" >&2
+    exit 1
+}
+prefix="/local-games/$game/compatdata"
+if [ ! -d "$prefix" ] || [ -L "$prefix" ]; then
+    printf 'game prefix is not mounted for %s\n' "$game" >&2
+    exit 1
+fi
+
+HOME="${HOME:-/home/player}"
+LOGDIR="$HOME/.local/state/open-console"
+mkdir -p "$HOME/.local/share/Steam" "$LOGDIR" 2>/dev/null || {
+    printf 'cannot create local game directories\n' >&2
+    exit 1
+}
+
+proton_dir=""
+if [ -x "/compat-tools/$proton/proton" ]; then
+    proton_dir="/compat-tools/$proton"
+elif [ -x "/library/steamapps/common/$proton/proton" ]; then
+    proton_dir="/library/steamapps/common/$proton"
+else
+    printf 'Proton tool %s is not installed\n' "$proton" >&2
+    exit 1
+fi
+manifest="$proton_dir/toolmanifest.vdf"
+appid=$(awk -F'"' '$2 == "require_tool_appid" { print $4; exit }' "$manifest" 2>/dev/null || true)
+case "$appid" in
+    ''|*[!0-9]*)
+        printf 'Proton tool %s does not declare require_tool_appid\n' "$proton" >&2
+        exit 1
+        ;;
+esac
+acf="/library/steamapps/appmanifest_$appid.acf"
+[ -f "$acf" ] || {
+    printf 'required runtime manifest %s is missing\n' "$appid" >&2
+    exit 1
+}
+installdir=$(awk -F'"' '$2 == "installdir" { print $4; exit }' "$acf" 2>/dev/null || true)
+case "$installdir" in
+    ''|.|..|*/*|*\\*)
+        printf 'required runtime manifest %s has no valid installdir\n' "$appid" >&2
+        exit 1
+        ;;
+esac
+runtime="/library/steamapps/common/$installdir"
+entry="$runtime/_v2-entry-point"
+[ -x "$entry" ] || {
+    printf 'Steam Linux Runtime %s is not installed\n' "$installdir" >&2
+    exit 1
+}
+
+log="$LOGDIR/local-$game.log"
+if [ -L "$log" ] || { [ -e "$log" ] && [ ! -f "$log" ]; }; then
+    printf 'refusing non-regular local game log\n' >&2
+    exit 1
+fi
+
+export STEAM_COMPAT_DATA_PATH="$prefix"
+export STEAM_COMPAT_CLIENT_INSTALL_PATH="$HOME/.local/share/Steam"
+export STEAM_COMPAT_LIBRARY_PATHS="/library"
+export STEAM_COMPAT_INSTALL_PATH="/games/$game"
+export STEAM_COMPAT_TOOL_PATHS="$proton_dir:$runtime"
+export STEAM_COMPAT_MOUNTS="/games:/local-games:/library:/compat-tools"
+export PRESSURE_VESSEL_VARIABLE_DIR="${PRESSURE_VESSEL_VARIABLE_DIR:-$HOME/.local/share/open-console/pressure-vessel}"
+# Opt-in per-game workaround: some console programs hang under Wine's conhost;
+# GUI games should keep the default so normal conhost handling is unchanged.
+if [ "$no_conhost" = "1" ]; then
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}conhost.exe=d"
+fi
+
+LOG_CAP=/usr/local/lib/oc-log-cap
+LOG_MAX_BYTES=1048576
+if [ -x "$LOG_CAP" ]; then
+    "$entry" --verb=run -- "$proton_dir/proton" run "/games/$game/$exe" "${args[@]}" \
+        </dev/null 2>&1 | "$LOG_CAP" "$log" "$LOG_MAX_BYTES" >/dev/null 2>&1 &
+else
+    "$entry" --verb=run -- "$proton_dir/proton" run "/games/$game/$exe" "${args[@]}" \
+        >>"$log" 2>&1 </dev/null &
+fi
+disown 2>/dev/null || true
+exit 0

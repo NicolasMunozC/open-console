@@ -730,7 +730,7 @@
             {#each menuItems as item, i (item.id)}
               <button
                 type="button"
-                class={`mitem${i === 0 ? ' primary' : ''}${i === menuFocus ? ' focused' : ''}`}
+                class={`mitem${i === menuFocus ? ' primary' : ''}${i === menuFocus ? ' focused' : ''}`}
                 data-menu-item={item.id}
                 onclick={() => activateMenuItem(i)}
               >
@@ -769,7 +769,7 @@
           {#each errorButtons as btn, i (btn.action)}
             <button
               type="button"
-              class={`btn${i === 0 ? ' primary' : ''}${i === errorFocusIndex ? ' focused' : ''}`}
+              class={`btn${i === errorFocusIndex ? ' primary' : ''}${i === errorFocusIndex ? ' focused' : ''}`}
               data-error-action={btn.action}
               onclick={() => activateError(i)}
             >{btn.label}</button>
@@ -796,13 +796,13 @@
           <div class="crow">
             <button
               type="button"
-              class={`btn primary${dialogFocus === 0 ? ' focused' : ''}`}
+              class={`btn${dialogFocus === 0 ? ' primary' : ''}${dialogFocus === 0 ? ' focused' : ''}`}
               data-dialog-action="cancel"
               onclick={() => activateDialogButton(0)}
             >{strings.confirmClose.cancel}</button>
             <button
               type="button"
-              class={`btn danger${dialogFocus === 1 ? ' focused' : ''}`}
+              class={`btn danger${dialogFocus === 1 ? ' primary' : ''}${dialogFocus === 1 ? ' focused' : ''}`}
               data-dialog-action="confirm"
               onclick={() => activateDialogButton(1)}
             >{dialog === 'confirmSwitch'
@@ -937,15 +937,15 @@
     max-width: 100%;
     overflow-wrap: anywhere;
   }
-  .btn.primary {
-    background: var(--accent);
-    color: var(--accent-ink);
-    border-color: var(--accent);
-  }
   .btn.danger {
     background: var(--danger-surface);
     color: var(--danger-text);
     border-color: var(--danger-edge);
+  }
+  .btn.primary {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-color: var(--accent);
   }
   .btn.focused {
     outline: var(--focus-ring) solid var(--focus);

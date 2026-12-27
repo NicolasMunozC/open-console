@@ -321,9 +321,18 @@ impl Flow {
         let _ = prev_game;
 
         if profile_changed {
-            self.pending_op = None;
+            let release_in_flight = matches!(
+                &self.pending_op,
+                Some(PendingOp {
+                    kind: PendingKind::LeaveProfile { accepted: false },
+                    ..
+                })
+            );
+            if !release_in_flight {
+                self.pending_op = None;
+                self.leave_after_game = false;
+            }
             self.cancel_requested = false;
-            self.leave_after_game = false;
             self.clear_games();
             if new_profile.is_none() {
                 self.game_ref = None;
@@ -433,7 +442,14 @@ impl Flow {
                             ..
                         })
                     );
-                    if !launch_in_flight {
+                    let close_in_flight = matches!(
+                        &self.pending_op,
+                        Some(PendingOp {
+                            kind: PendingKind::CloseGame { accepted: false },
+                            ..
+                        })
+                    );
+                    if !launch_in_flight && !close_in_flight {
                         self.game_ref = None;
                         self.pending_op = None;
                         self.cancel_requested = false;
@@ -444,11 +460,20 @@ impl Flow {
             },
             Screen::ClosingProfile => {
                 if self.active_profile().is_none() {
-                    self.pending_op = None;
-                    self.leave_after_game = false;
-                    self.cancel_requested = false;
-                    self.game_ref = None;
-                    self.screen = Screen::Profiles;
+                    let release_in_flight = matches!(
+                        &self.pending_op,
+                        Some(PendingOp {
+                            kind: PendingKind::LeaveProfile { accepted: false },
+                            ..
+                        })
+                    );
+                    if !release_in_flight {
+                        self.pending_op = None;
+                        self.leave_after_game = false;
+                        self.cancel_requested = false;
+                        self.game_ref = None;
+                        self.screen = Screen::Profiles;
+                    }
                 } else if self.pending_op.is_none() {
                     self.start_release_profile(emit);
                 }
@@ -848,8 +873,13 @@ impl Flow {
                 }
                 Err(failure) => {
                     self.pending_op = None;
-                    let code = operation_failure_code(&failure, ErrorCode::CloseFailed);
-                    self.set_error(code, true, Some(RetryTarget::Close));
+                    if self.leave_after_game {
+                        let code = operation_failure_code(&failure, ErrorCode::ReleaseFailed);
+                        self.set_error(code, true, Some(RetryTarget::Leave));
+                    } else {
+                        let code = operation_failure_code(&failure, ErrorCode::CloseFailed);
+                        self.set_error(code, true, Some(RetryTarget::Close));
+                    }
                 }
             },
         }
@@ -908,8 +938,37 @@ impl Flow {
             .as_ref()
             .map(|r| r.key.clone())
             .or_else(|| Some(make_game_key(source, id)));
+        let close_in_flight = matches!(
+            &self.pending_op,
+            Some(PendingOp {
+                kind: PendingKind::CloseGame { accepted: false },
+                ..
+            })
+        );
         self.session_game = None;
-        self.pending_op = None;
+        if close_in_flight {
+            // Our close request is still unanswered; keep waiting for its
+            // result before leaving games/profiles or sending the next
+            // console operation (ocd still holds the console until then).
+            self.cancel_requested = false;
+            self.failed_candidate = None;
+            if !matches!(
+                self.screen,
+                Screen::ClosingGame | Screen::ClosingProfile | Screen::Error
+            ) {
+                self.screen = Screen::ClosingGame;
+            }
+            return;
+        }
+        if !matches!(
+            &self.pending_op,
+            Some(PendingOp {
+                kind: PendingKind::LeaveProfile { .. } | PendingKind::Pick { .. },
+                ..
+            })
+        ) {
+            self.pending_op = None;
+        }
         self.cancel_requested = false;
         self.failed_candidate = None;
 

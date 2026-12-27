@@ -96,6 +96,8 @@ pub struct WindowPolicy {
     hold_hidden: bool,
     adopt_preexisting: bool,
     screen: FrontScreen,
+    game_source: Option<String>,
+    opening_new: HashSet<u64>,
     attention: bool,
     attention_dismissed: bool,
     source_request: bool,
@@ -126,6 +128,8 @@ impl WindowPolicy {
             hold_hidden: false,
             adopt_preexisting: false,
             screen: FrontScreen::Launcher,
+            game_source: None,
+            opening_new: HashSet::new(),
             attention: false,
             attention_dismissed: false,
             source_request: false,
@@ -179,6 +183,14 @@ impl WindowPolicy {
             .copied()
             .find(|id| self.non_launcher(*id) && self.eligible.contains(id))
             .or_else(|| self.newest_eligible())
+    }
+
+    fn newest_non_launcher_by_appearance(&self) -> Option<u64> {
+        self.appeared
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.non_launcher(*id))
     }
 
     /// Exception (b): the source window shown by an explicit request or
@@ -272,23 +284,46 @@ impl WindowPolicy {
         self.emit_sync(out);
     }
 
-    fn apply_session(&mut self, screen: FrontScreen, attention: bool) {
+    fn apply_session(&mut self, screen: FrontScreen, attention: bool, source: Option<&str>) {
         let first_session = !self.session_known;
         self.session_known = true;
         self.hold_hidden = false;
+        let previous_screen = self.screen;
+        let local_source = source == Some("local");
         if screen != self.screen {
             match screen {
                 FrontScreen::Playing => {
                     if first_session {
                         // Launcher restart during a running game: existing
-                        // game windows keep the front.
-                        for id in self.open_non_launcher() {
-                            self.eligible.insert(id);
+                        // game windows keep the front. A local game has no
+                        // source window to distinguish, so only the newest
+                        // window (normally the game, not a prepared Steam
+                        // that started earlier) is adopted.
+                        if local_source {
+                            if let Some(id) = self.newest_non_launcher_by_appearance() {
+                                self.eligible.insert(id);
+                            }
+                        } else {
+                            for id in self.open_non_launcher() {
+                                self.eligible.insert(id);
+                            }
                         }
                         if !self.started {
                             self.adopt_preexisting = true;
                         }
-                    } else if self.screen == FrontScreen::Opening {
+                    } else if previous_screen == FrontScreen::Opening {
+                        if local_source {
+                            // A local game has no source window: a window
+                            // that appeared while opening is its game window
+                            // and must be shown and focused now (Steam's
+                            // source window appears during opening too and
+                            // stays ineligible).
+                            for id in std::mem::take(&mut self.opening_new) {
+                                if self.non_launcher(id) {
+                                    self.eligible.insert(id);
+                                }
+                            }
+                        }
                         // Windows seen while opening stay ineligible; an
                         // explicit see/resume choice stays chosen.
                         self.source_request = false;
@@ -298,6 +333,7 @@ impl WindowPolicy {
                         // Error, Closing, Launcher) clears chosen windows.
                         self.eligible.clear();
                     }
+                    self.opening_new.clear();
                 }
                 FrontScreen::Opening => {
                     self.adopt_preexisting = false;
@@ -305,6 +341,7 @@ impl WindowPolicy {
                     self.source_request = false;
                     self.source_target = None;
                     self.attention_dismissed = false;
+                    self.opening_new.clear();
                 }
                 FrontScreen::Launcher
                 | FrontScreen::Menu
@@ -314,9 +351,16 @@ impl WindowPolicy {
                     self.eligible.clear();
                     self.source_request = false;
                     self.source_target = None;
+                    self.opening_new.clear();
                 }
             }
             self.screen = screen;
+        }
+        if source.map(str::to_string) != self.game_source {
+            if source.is_none() || self.game_source.is_some() {
+                self.opening_new.clear();
+            }
+            self.game_source = source.map(str::to_string);
         }
         if attention != self.attention {
             self.attention = attention;
@@ -404,8 +448,22 @@ impl WindowPolicy {
         attention: bool,
         intents: &[WindowIntent],
     ) -> Vec<WindowCommand> {
+        self.update_with_source(screen, attention, None, intents)
+    }
+
+    /// Like [`update`](Self::update), with the current session game source
+    /// (`steam`, `local`, ...) when one exists. Local games have no source
+    /// window: their own window must be shown and focused, while a prepared
+    /// Steam window in the same profile must never take the focus from it.
+    pub fn update_with_source(
+        &mut self,
+        screen: FrontScreen,
+        attention: bool,
+        source: Option<&str>,
+        intents: &[WindowIntent],
+    ) -> Vec<WindowCommand> {
         let mut commands = Vec::new();
-        self.apply_session(screen, attention);
+        self.apply_session(screen, attention, source);
         for intent in intents {
             self.apply_intent(*intent);
         }
@@ -437,6 +495,7 @@ impl WindowPolicy {
                 self.game_order.retain(|x| *x != id);
                 self.appeared.retain(|x| *x != id);
                 self.eligible.remove(&id);
+                self.opening_new.remove(&id);
                 if self.source_target == Some(id) {
                     self.source_target = None;
                     self.source_request = false;
@@ -481,10 +540,16 @@ impl WindowPolicy {
                     self.own_may_remap = false;
                 } else if !known {
                     self.appeared.push(id);
+                    if self.screen == FrontScreen::Opening {
+                        self.opening_new.insert(id);
+                    }
+                    let local_playing = self.screen == FrontScreen::Playing
+                        && self.game_source.as_deref() == Some("local");
                     if self.adopt_preexisting
                         || (self.started
                             && self.session_known
-                            && self.screen == FrontScreen::Playing)
+                            && self.screen == FrontScreen::Playing
+                            && (!local_playing || self.newest_eligible().is_none()))
                     {
                         self.eligible.insert(id);
                     }

@@ -7,6 +7,7 @@ import en from './en.js';
  */
 export const ERROR_CODE_MAP = {
   profile_in_use: 'profile_in_use',
+  release_failed: 'profile_close_failed',
   profile_may_be_in_use: 'profile_state',
   profile_home_missing: 'profile_missing',
   profile_not_found: 'profile_missing',

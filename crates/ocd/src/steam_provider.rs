@@ -153,6 +153,8 @@ impl GameProvider for SteamProvider {
                 id: game.appid.to_string(),
                 name: game.name,
                 fully_installed: game.fully_installed,
+                state: "ready".to_string(),
+                reason: None,
             })
             .collect())
     }

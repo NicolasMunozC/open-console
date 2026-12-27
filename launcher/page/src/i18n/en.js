@@ -163,6 +163,10 @@ export default {
       title: 'The profile needs preparing',
       body: 'It has data from an older version. Prepare it on the PC or choose another profile.',
     },
+    profile_close_failed: {
+      title: 'The profile could not be closed',
+      body: 'The profile was not closed on the console. Try again or choose another profile.',
+    },
     profile_busy: {
       title: 'The console is busy',
       body: 'Another operation is in progress. Wait a moment and try again.',
