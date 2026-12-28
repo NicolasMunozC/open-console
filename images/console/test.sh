@@ -6269,6 +6269,9 @@ sleep 0.3
 wait_state 'screen=games connection=ok profile=a game=-' 80
 wait_seen show 40
 wait_focus true 40
+# Z1/local stopped the profile above; pick it again for the synthetic windows'
+# profile namespace (the fake slot API still has profile a active).
+run_ok "$E2E_C" oc-profile pick a
 
 # --- resume defect: same-source Steam client is never the game --------------
 # A fake Steam client window (`steam`) plus a game window that iconifies
@@ -6345,6 +6348,10 @@ kill_testwin "$E2E_C" TERM
 sleep 0.3
 api_ctl "$E2E_CTL" '{"cmd":"end_game","reason":"exited"}' >/dev/null
 wait_state 'screen=games connection=ok profile=a game=-' 100
+# Leave the real profile stopped as the preceding Z1/local block did, so the
+# following blocks see the same state they saw before this block existed.
+run_ok "$E2E_C" oc-profile stop --timeout 10
+sleep 0.3
 wait_focus true 60
 pass "resume: three menu/resume cycles keep the game front and never pick the Steam client window"
 
