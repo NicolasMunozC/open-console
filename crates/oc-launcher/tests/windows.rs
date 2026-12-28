@@ -1474,3 +1474,29 @@ fn new_opening_clears_a_prompt_dismissed_in_the_previous_opening() {
         "stale dismissal hid the new opening's prompt"
     );
 }
+
+#[test]
+fn dismissal_is_cleared_after_cancel_and_reopen() {
+    let mut policy = base_with_launcher();
+    let _ = policy.update(FrontScreen::Opening, true, &[]);
+    let _ = top(&mut policy, 2, "steam", false);
+    let _ = policy.intent(WindowIntent::LauncherFront);
+    assert!(policy.launcher_should_be_front());
+    let _ = policy.update(FrontScreen::Closing, true, &[]);
+    assert!(policy.launcher_should_be_front());
+    let _ = policy.update(FrontScreen::Launcher, true, &[]);
+    assert!(policy.launcher_should_be_front());
+    let cmds = policy.update(FrontScreen::Opening, true, &[]);
+    assert_eq!(cmds, vec![WindowCommand::HideLauncher]);
+}
+
+#[test]
+fn dismissal_is_kept_within_one_opening() {
+    let mut policy = base_with_launcher();
+    let _ = policy.update(FrontScreen::Opening, true, &[]);
+    let _ = top(&mut policy, 2, "steam", false);
+    let _ = policy.intent(WindowIntent::LauncherFront);
+    assert!(policy.launcher_should_be_front());
+    let _ = policy.update(FrontScreen::Opening, true, &[]);
+    assert!(policy.launcher_should_be_front());
+}

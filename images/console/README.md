@@ -584,7 +584,11 @@ explicit on disk even for a client that already ran a game, so a client that
 restarts during the close becomes not listening again: the 1 s repeats resume,
 the new listening client gets the request again once it listens, and its
 listening allowance starts again from zero; every existing close bound stays
-unchanged. A sign of closing stops repeats:
+unchanged. A main client is recognised by the source rule's alive token
+(`a:-gamepadui` for Steam, never a source name), so the source's own
+`steam -shutdown` helper is never counted as a main client, and a restart
+means a genuinely new main process (a lingering child already present when
+the close started is not one). A sign of closing stops repeats:
 a partially gone client, all processes gone, or Steam's own accepted-shutdown
 log line (`Shutdown` in `bootstrap_log.txt`, read by the same profile-side log
 reader, also during a close that starts from `running`), so a normal 4-7 s

@@ -793,6 +793,14 @@ LAUNCH
             spawn_window
             console_log "ExecCommandLine: \"'/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'\""
             fi
+            if [ -f "$HOME/.oc-test-lingering-child" ]; then
+                # A real client keeps child processes; one lingering child
+                # carries the source's main token (-gamepadui) and outlives
+                # the old main briefly after it exits.
+                setsid bash -c 'while [ -f "$1/.oc-test/ready" ]; do sleep 0.05; done; sleep 0.4' \
+                    _ "$HOME" lingering -gamepadui >>"$HOME/.oc-test/lingering.log" 2>&1 </dev/null &
+                printf '%s\n' "$!" > "$HOME/.oc-test/lingering-child.pid"
+            fi
             if [ -f "$HOME/.oc-test-focus-ui" ]; then
                 ui_focus_loader >/dev/null 2>&1 </dev/null &
             fi
@@ -892,9 +900,24 @@ LAUNCH
             fi
             if [ -f "$HOME/.oc-test/daemon.pid" ]; then
                 dpid=$(cat "$HOME/.oc-test/daemon.pid" 2>/dev/null || true)
-                if [ -n "$dpid" ]; then kill -TERM "$dpid" 2>/dev/null || true; fi
+                if [ -n "$dpid" ]; then
+                    kill -TERM "$dpid" 2>/dev/null || true
+                    # Real shape: the shutdown helper outlives the client's
+                    # main process (the helper waits for it, then lingers a
+                    # little before exiting).
+                    for _ in $(seq 1 100); do
+                        [ -e "/proc/$dpid" ] || break
+                        st=$(awk '/^State:/{print $2; exit}' "/proc/$dpid/status" 2>/dev/null || true)
+                        [ "$st" = Z ] && break
+                        sleep 0.02
+                    done
+                fi
             fi
-            sleep 0.1
+            linger=$(timeout 1 cat -- "$HOME/.oc-test-shutdown-helper-linger" 2>/dev/null || true)
+            case "$linger" in ''|*[!0-9.]*|*.*.*) linger=0.4 ;; esac
+            if [ "$linger" != 0 ] && [ "$linger" != 0.0 ]; then
+                sleep "$linger"
+            fi
             exit 0
             ;;
         steam://rungameid/*)

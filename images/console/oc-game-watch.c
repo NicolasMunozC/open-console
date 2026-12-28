@@ -2701,19 +2701,15 @@ static bool proc_client_shape(const struct proc_info *p) {
     return false;
 }
 
-static bool proc_is_main_shape(const struct proc_info *p) {
+/* A main client is a process carrying the source rule's alive token (for
+ * Steam, `a:-gamepadui` in the rule written by oc-profile). Source-neutral:
+ * the watcher never hardcodes the source's process names here, so the
+ * source's own shutdown request (`steam -shutdown`) is never a main client. */
+static bool proc_is_main_shape(const struct proc_info *p,
+                               const struct rule_spec *spec) {
     if (!p->cmd || p->cmd_len == 0) return false;
-    size_t i = 0;
-    while (i < p->cmd_len) {
-        size_t start = i;
-        while (i < p->cmd_len && p->cmd[i] != '\0') i++;
-        size_t tlen = i - start;
-        const char *tok = p->cmd + start;
-        if (tlen == 10 && memcmp(tok, "-gamepadui", 10) == 0) return true;
-        if (token_basename_is(tok, tlen, "steam", false)) return true;
-        if (i < p->cmd_len) i++;
-    }
-    return false;
+    if (!spec || !spec->has_alive) return false;
+    return cmd_has_token(p->cmd, p->cmd_len, spec->alive);
 }
 
 static bool ctrack_alive(const struct ctrack *t) {
@@ -2725,14 +2721,16 @@ static bool ctrack_alive(const struct ctrack *t) {
     return start == t->start;
 }
 
-static int ctx_find(struct cstop_ctx *ctx, pid_t pid, unsigned long long start) {
+static int ctx_find(const struct cstop_ctx *ctx, pid_t pid,
+                    unsigned long long start) {
     for (int i = 0; i < ctx->ntr; i++) {
         if (ctx->tr[i].pid == pid && ctx->tr[i].start == start) return i;
     }
     return -1;
 }
 
-static int cscan_client(struct cstop_ctx *ctx) {
+static int cscan_client(struct cstop_ctx *ctx,
+                        const struct rule_spec *spec) {
     struct proc_info *procs = NULL;
     int n = collect_processes(&procs);
     struct cstop_ctx next;
@@ -2752,7 +2750,8 @@ static int cscan_client(struct cstop_ctx *ctx) {
             next.tr[idx].pid = procs[i].pid;
             next.tr[idx].start = procs[i].start;
             next.tr[idx].termed = 0;
-            next.tr[idx].main_client = proc_is_main_shape(&procs[i]) ? 1 : 0;
+            next.tr[idx].main_client =
+                proc_is_main_shape(&procs[i], spec) ? 1 : 0;
             added = true;
         }
         if (!added) break;
@@ -2776,6 +2775,8 @@ struct client_state {
     bool client_absent;
     bool updating;
     bool shutdown_seen;
+    bool has_spec;
+    struct rule_spec spec;
     unsigned long long run;
 };
 
@@ -2792,17 +2793,19 @@ static void read_client_state(struct client_state *out) {
         return;
     }
     char source[64] = {0}, id[128] = {0}, state[32] = {0}, stage[32] = {0};
+    char rule[256] = {0};
     int listening = -1, ever = 0, updating = 0;
     unsigned long long run = 0;
     char *save = NULL;
     char *line = strtok_r(buf, "\n", &save);
     while (line) {
-        char key[32] = {0}, value[128] = {0};
-        if (sscanf(line, "%31s %127s", key, value) == 2) {
+        char key[32] = {0}, value[256] = {0};
+        if (sscanf(line, "%31s %255s", key, value) == 2) {
             if (strcmp(key, "source") == 0) snprintf(source, sizeof source, "%s", value);
             else if (strcmp(key, "id") == 0) snprintf(id, sizeof id, "%s", value);
             else if (strcmp(key, "state") == 0) snprintf(state, sizeof state, "%s", value);
             else if (strcmp(key, "stage") == 0) snprintf(stage, sizeof stage, "%s", value);
+            else if (strcmp(key, "rule") == 0) snprintf(rule, sizeof rule, "%s", value);
             else if (strcmp(key, "attention_rule") == 0 && strcmp(value, "steam-log") == 0)
                 out->steam = true;
             else if (strcmp(key, "client_listening") == 0)
@@ -2829,6 +2832,10 @@ static void read_client_state(struct client_state *out) {
     out->run = run;
     out->listening = listening >= 0 ? (listening != 0) : (ever != 0);
     out->updating = updating != 0 || strcmp(stage, "updating_client") == 0;
+    if (rule[0]) {
+        parse_rule(rule, &out->spec);
+        out->has_spec = true;
+    }
 }
 
 static bool active_same(pid_t init_pid, unsigned long long init_start) {
@@ -3144,6 +3151,8 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
     memset(&ctx, 0, sizeof ctx);
     struct client_state cstate;
     read_client_state(&cstate);
+    struct rule_spec main_spec = g_spec;
+    if (cstate.valid && cstate.has_spec) main_spec = cstate.spec;
     unsigned long long run = cstate.valid ? cstate.run : 0;
     bool listening = cstate.valid ? cstate.listening : false;
     bool expect_client = cstate.valid && cstate.steam;
@@ -3163,7 +3172,7 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
         close_deadline = marker_deadline;
     int rc = 0;
     pid_t sd_pid = -1;
-    int nclient = cscan_client(&ctx);
+    int nclient = cscan_client(&ctx, &main_spec);
     bool saw_client = nclient > 0;
     bool marker_sent = have_marker && marker_state >= CM_SENT;
     if (nclient == 0 && !expect_client && !marker_sent) {
@@ -3188,7 +3197,7 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
             }
             msleep(50);
         }
-        nclient = cscan_client(&ctx);
+        nclient = cscan_client(&ctx, &main_spec);
         if (nclient > 0) saw_client = true;
     }
     long long gone_since = 0;
@@ -3202,6 +3211,7 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
         else if (listening) listening_requests = 1;
     }
     if (!listening) listening_requests = 0;
+    struct cstop_ctx start_ctx = ctx;
     pid_t main_pid = 0;
     unsigned long long main_start = 0;
     for (int i = 0; i < ctx.ntr; i++) {
@@ -3239,7 +3249,7 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
             pid_t r = waitpid(sd_pid, &st, WNOHANG);
             if (r == sd_pid || r < 0) sd_pid = -1;
         }
-        nclient = cscan_client(&ctx);
+        nclient = cscan_client(&ctx, &main_spec);
         long long now = now_ms();
         struct client_state cur_state;
         read_client_state(&cur_state);
@@ -3267,7 +3277,12 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
         }
         bool restart_run = false;
         if (cur_main_pid != 0) {
-            if (main_pid != 0 &&
+            /* A restart is a genuinely new main process, never a lingering
+             * child that was already present when the close started (even if
+             * it carries the source's main token). */
+            bool was_present =
+                ctx_find(&start_ctx, cur_main_pid, cur_main_start) >= 0;
+            if (main_pid != 0 && !was_present &&
                 (cur_main_pid != main_pid || cur_main_start != main_start))
                 restart_run = true;
             main_pid = cur_main_pid;

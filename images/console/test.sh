@@ -4314,7 +4314,10 @@ t11_cleanup() {
         "$HOME_A"/.oc-test/current-appid \
         "$HOME_A"/.oc-test-restart-on-shutdown \
         "$HOME_A"/.oc-test-restart-ready-delay "$HOME_A"/.oc-test-restarting \
-        "$HOME_A"/.oc-test/restart-ready 2>/dev/null || true
+        "$HOME_A"/.oc-test/restart-ready \
+        "$HOME_A"/.oc-test-lingering-child \
+        "$HOME_A"/.oc-test/lingering-child.pid "$HOME_A"/.oc-test/lingering.log \
+        2>/dev/null || true
     podman exec -u 0 "$C4" rm -f /run/oc-ctl/test-client-close-timeout-ms \
         /run/oc-ctl/test-source-gone-grace-ms \
         /run/oc-ctl/test-update-gone-grace-ms 2>/dev/null || true
@@ -5368,6 +5371,111 @@ if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[s]team -gamepadui"'; th
 fi
 t11_startup_reset
 pass "L126: a client that already ran a game and restarts during close is asked to shut down again once it listens"
+
+fi
+
+if [ -z "${OC_TEST_ONLY_L126_CASE:-}" ] || [ "${OC_TEST_ONLY_L126_CASE:-}" = "normal_close" ]; then
+
+# A normal close asks once and confirms in 1 s, also when the source's
+# shutdown helper outlives the client's main process.
+t11_startup_reset
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+run_ok "$C4" oc-profile launch steam 332374
+wait_game_state "$C4" steam 332374 running 200
+t0=$(date +%s%3N)
+run_ok "$C4" oc-profile close-game --timeout 2
+t1=$(date +%s%3N)
+elapsed=$((t1 - t0))
+assert_grep "$LAST_OUT" '^outcome=closed$' "L126 normal close: outcome"
+assert_eq "$(grep -c '^invoke -shutdown' "$HOME_A/fake-steam.log" || true)" "1" "L126 normal close: shutdown requests"
+printf '[test] T11: normal close elapsed %sms\n' "$elapsed"
+[ "$elapsed" -le 4500 ] || fail "L126 normal close took ${elapsed}ms, expected <= 4500ms"
+wait_game_absent "$C4" 120
+t11_startup_reset
+pass "L126: a normal close asks once and ends in <= 4500 ms with the shutdown helper outliving the client"
+
+fi
+
+if [ -z "${OC_TEST_ONLY_L126_CASE:-}" ] || [ "${OC_TEST_ONLY_L126_CASE:-}" = "cancel_startup" ]; then
+
+# Cancelling during start-up closes in its earlier ~6 s window, also when the
+# shutdown helper outlives the client's main process.
+t11_startup_reset
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+echo started > "$HOME/.oc-test/start-cancel-game"
+exec -a oc-start-cancel-game sleep 300
+GCMD
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+printf '0.8\n' > "$HOME_A/.oc-test-startup"
+printf '4.5\n' > "$HOME_A/.oc-test-startup-ready"
+: > "$HOME_A/.oc-test-startup-game-early"
+( podman exec -u 0 "$C4" oc-profile launch steam 332375 >"$TMP/l126-cancel-launch.out" 2>"$TMP/l126-cancel-launch.err"; echo $? >"$TMP/l126-cancel-launch.rc" ) &
+lp=$!
+wait_for_file "$HOME_A/.oc-test/startup-second" "L126 cancel: new pid did not start before cancel"
+sleep 0.05
+t0=$(date +%s%3N)
+run_ok "$C4" oc-profile close-game --timeout 2
+t1=$(date +%s%3N)
+elapsed=$((t1 - t0))
+assert_grep "$LAST_OUT" '^outcome=cancel_requested$' "L126 cancel: cancel_requested outcome"
+printf '[test] T11: cancel during start-up elapsed %sms\n' "$elapsed"
+[ "$elapsed" -le 8500 ] || fail "L126 cancel during start-up took ${elapsed}ms, expected about 6 s (<= 8500ms)"
+wait "$lp" 2>/dev/null || true
+assert_eq "$(cat "$TMP/l126-cancel-launch.rc")" "0" "L126 cancel: launch failed: $(cat "$TMP/l126-cancel-launch.err")"
+wait_game_absent "$C4" 120
+if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -qE "[s]team -gamepadui|[o]c-start-cancel-game"'; then
+    fail "L126 cancel: cancel during start-up left a client or late game process running"
+fi
+t11_startup_reset
+pass "L126: cancelling during start-up closes in about 6 s (${elapsed}ms)"
+
+fi
+
+if [ -z "${OC_TEST_ONLY_L126_CASE:-}" ] || [ "${OC_TEST_ONLY_L126_CASE:-}" = "lingering_child" ]; then
+
+# A lingering child of the old client carrying the main token is not a
+# restarted client: normal close still confirms in 1 s.
+t11_startup_reset
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+touch "$HOME_A/.oc-test-lingering-child"
+run_ok "$C4" oc-profile launch steam 332376
+wait_game_state "$C4" steam 332376 running 200
+wait_for_file "$HOME_A/.oc-test/lingering-child.pid" "L126 lingering child: child did not start"
+t0=$(date +%s%3N)
+run_ok "$C4" oc-profile close-game --timeout 2
+t1=$(date +%s%3N)
+elapsed=$((t1 - t0))
+assert_grep "$LAST_OUT" '^outcome=closed$' "L126 lingering child: outcome"
+assert_eq "$(grep -c '^invoke -shutdown' "$HOME_A/fake-steam.log" || true)" "1" "L126 lingering child: shutdown requests"
+printf '[test] T11: close with lingering child elapsed %sms\n' "$elapsed"
+[ "$elapsed" -le 4500 ] || fail "L126 lingering child close took ${elapsed}ms, expected <= 4500ms"
+wait_game_absent "$C4" 120
+if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[s]team -gamepadui"'; then
+    fail "L126 lingering child: a client process was left running"
+fi
+t11_startup_reset
+pass "L126: a lingering child carrying the main token is not a restarted client"
 
 fi
 
