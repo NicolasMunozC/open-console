@@ -574,67 +574,6 @@ fn cdi_spec_from_parts(
     }
 }
 
-fn parse_cdi_kind(text: &str) -> String {
-    text.lines()
-        .find_map(|line| {
-            let rest = line.trim().strip_prefix("kind:")?;
-            Some(rest.trim().trim_matches('"').trim_matches('\'').to_string())
-        })
-        .unwrap_or_default()
-}
-
-fn parse_cdi_devices(text: &str) -> BTreeSet<String> {
-    let mut devices = BTreeSet::new();
-    let mut in_devices = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        if indent == 0 {
-            in_devices = trimmed == "devices:";
-            continue;
-        }
-        if !in_devices {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("- name:") {
-            let name = rest.trim().trim_matches('"').trim_matches('\'');
-            if !name.is_empty() {
-                devices.insert(name.to_string());
-            }
-        }
-    }
-    devices
-}
-
-fn parse_yaml_host_paths(text: &str) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let entry = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim_start();
-        let Some(rest) = entry.strip_prefix("hostPath:") else {
-            continue;
-        };
-        let rest = rest.trim();
-        let value = if let Some(quoted) = rest.strip_prefix('"') {
-            quoted.split('"').next().unwrap_or("")
-        } else if let Some(quoted) = rest.strip_prefix('\'') {
-            quoted.split('\'').next().unwrap_or("")
-        } else {
-            rest.split_whitespace().next().unwrap_or("")
-        };
-        if !value.is_empty() {
-            let path = PathBuf::from(value);
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-    }
-    paths
-}
-
 fn collect_json_host_paths(value: &serde_json::Value, paths: &mut Vec<PathBuf>) {
     match value {
         serde_json::Value::Object(object) => {
@@ -657,8 +596,7 @@ fn collect_json_host_paths(value: &serde_json::Value, paths: &mut Vec<PathBuf>) 
     }
 }
 
-fn parse_json_cdi(text: &str) -> Result<(String, BTreeSet<String>, Vec<PathBuf>), String> {
-    let value: serde_json::Value = serde_json::from_str(text).map_err(|err| err.to_string())?;
+fn parse_cdi_value(value: &serde_json::Value) -> (String, BTreeSet<String>, Vec<PathBuf>) {
     let kind = value
         .get("kind")
         .and_then(|item| item.as_str())
@@ -673,8 +611,8 @@ fn parse_json_cdi(text: &str) -> Result<(String, BTreeSet<String>, Vec<PathBuf>)
         }
     }
     let mut host_paths = Vec::new();
-    collect_json_host_paths(&value, &mut host_paths);
-    Ok((kind, devices, host_paths))
+    collect_json_host_paths(value, &mut host_paths);
+    (kind, devices, host_paths)
 }
 
 fn collect_cdi_dir(dir: &Path, in_run: bool, specs: &mut Vec<CdiSpec>, errors: &mut Vec<CdiError>) {
@@ -704,24 +642,24 @@ fn collect_cdi_dir(dir: &Path, in_run: bool, specs: &mut Vec<CdiSpec>, errors: &
                 continue;
             }
         };
-        if extension == "json" {
-            match parse_json_cdi(&text) {
-                Ok((kind, devices, host_paths)) => {
-                    if kind == "nvidia.com/gpu" {
-                        specs.push(cdi_spec_from_parts(path, in_run, kind, devices, host_paths));
-                    }
-                }
-                Err(err) => errors.push(CdiError {
-                    path: path.clone(),
-                    message: format!("invalid CDI JSON in '{}': {err}", path.display()),
-                }),
-            }
+        let parsed: Result<serde_json::Value, String> = if extension == "json" {
+            serde_json::from_str(&text).map_err(|err| err.to_string())
         } else {
-            let kind = parse_cdi_kind(&text);
-            if kind == "nvidia.com/gpu" {
-                let devices = parse_cdi_devices(&text);
-                let host_paths = parse_yaml_host_paths(&text);
-                specs.push(cdi_spec_from_parts(path, in_run, kind, devices, host_paths));
+            serde_saphyr::from_str(&text).map_err(|err| err.to_string())
+        };
+        match parsed {
+            Ok(value) => {
+                let (kind, devices, host_paths) = parse_cdi_value(&value);
+                if kind == "nvidia.com/gpu" {
+                    specs.push(cdi_spec_from_parts(path, in_run, kind, devices, host_paths));
+                }
+            }
+            Err(err) => {
+                let format = extension.to_ascii_uppercase();
+                errors.push(CdiError {
+                    path: path.clone(),
+                    message: format!("invalid CDI {format} in '{}': {err}", path.display()),
+                });
             }
         }
     }

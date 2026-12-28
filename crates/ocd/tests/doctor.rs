@@ -1561,3 +1561,24 @@ fn doctor_reports_a_running_daemon_after_a_status_request() {
     assert_doctor(&fixture, &[], 0, &expected);
     handle.join().expect("join daemon server");
 }
+
+#[test]
+fn doctor_reads_yaml_cdi_edge_cases_and_reports_syntax_errors() {
+    let f = Fixture::new();
+    let cuda = f.env.temp.path().join("libcuda.so.620.85.02");
+    let encode = f.encode_lib.display().to_string();
+    let yaml = format!("kind: nvidia.com/gpu # kind\ncdiVersion: \"0.6.0\"\ncontainerEdits:\n  mounts:\n    - hostPath: \"{}\"\n      containerPath: /usr/lib/libcuda.so\ndevices:\n- containerEdits:\n    mounts:\n      - {{hostPath: '{}', containerPath: /wrong}}\n  name: \"all\" # name\n", cuda.display(), encode);
+    fs::write(&f.cdi_run_spec, yaml).unwrap();
+    assert_doctor(&f, &[], 0, &f.base_lines());
+    let f = Fixture::new();
+    let broken = f.cdi_etc.join("broken.yaml");
+    fs::write(&broken, "kind: nvidia.com/gpu\ndevices: [unclosed\n").unwrap();
+    let out = f.run(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout(&out);
+    let line = text.lines().find(|l| l.starts_with("fail\tcdi\t")).unwrap();
+    let prefix = format!("fail\tcdi\tinvalid CDI YAML in '{}':", broken.display());
+    assert!(line.starts_with(&prefix), "{line}");
+    assert_eq!(line.split('\t').count(), 4);
+    assert_eq!(stderr(&out), "ocd: doctor found 1 failing check\n");
+}
