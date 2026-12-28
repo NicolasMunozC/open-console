@@ -1,0 +1,1563 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open Console · Administración · Guía</title>
+<style>
+  :root {
+    /* Colours, type family, motion: design/system.md tokens, verbatim */
+    --bg: #0d1412;
+    --surface: #131d19;
+    --surface-2: #1b2823;
+    --surface-3: #24352d;
+    --edge: #2e4339;
+    --edge-soft: #35483e;
+    --text: #f7f2e7;
+    --muted: #b9c7bc;
+    --quiet: #9fb0a4;
+    --desc: #e3dccd;
+    --accent: #f4b860;
+    --accent-ink: #23180a;
+    --accent-sub: rgba(35, 24, 10, 0.78);
+    --focus: #ffe9c2;
+    --danger: #ffb3a3;
+    --danger-surface: #4d211c;
+    --danger-text: #ffd9d1;
+    --danger-edge: #6d3028;
+    --font: system-ui, "Segoe UI", Roboto, "Noto Sans", "DejaVu Sans", sans-serif;
+    --motion-fast: 140ms;
+    --motion-med: 280ms;
+    --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+    --r-panel: 12px;
+    --r-item: 9px;
+    --r-notice: 8px;
+    --r-pill: 999px;
+    --bw: 1px;
+    --fs-xs: 12px;
+    --fs-sm: 13px;
+    --fs-body: 14px;
+    --fs-h1: 26px;
+    --fs-h2: 18px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); }
+  body { color: var(--text); font-family: var(--font); font-size: var(--fs-body); line-height: 1.45; -webkit-font-smoothing: antialiased; overflow: hidden; }
+  [hidden] { display: none !important; }
+  h1, h2, h3, p, ul, ol { margin: 0; }
+  ul, ol { padding: 0; list-style: none; }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus { outline: none; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  code { font-family: ui-monospace, "DejaVu Sans Mono", "Liberation Mono", monospace; font-size: 12.5px; }
+
+  .review { height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 12px; background: #141a17; color: #9d9da6; font-size: 12px; border-bottom: 1px solid #2a332d; position: relative; z-index: 40; }
+  .review select, .review button { background: #1b2420; color: #dcdce2; border: 1px solid #33443b; border-radius: 6px; font-size: 12px; min-height: 24px; padding: 2px 8px; }
+  .review .note { margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .window { position: relative; height: calc(100vh - 34px); display: flex; flex-direction: column; min-height: 0; }
+  .topbar { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 0 26px; min-height: 56px; background: var(--surface); border-bottom: var(--bw) solid var(--edge); }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .mark { width: 30px; height: 30px; border-radius: 8px; background: var(--accent); color: var(--accent-ink); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 800; letter-spacing: .02em; flex: none; }
+  .brand-name { font-size: 15px; font-weight: 800; line-height: 1.15; }
+  .brand-sub { font-size: 11.5px; color: var(--quiet); }
+  .top-right { display: flex; align-items: center; gap: 14px; }
+  .daemon { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
+  .daemon .ver { color: var(--quiet); font-weight: 500; font-size: 12px; }
+
+  .content { flex: 1; min-height: 0; overflow-y: auto; padding: 24px 26px 34px; }
+  .wrap { max-width: 940px; margin: 0 auto; }
+  .wrap.narrow { max-width: 720px; }
+
+  .kicker { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; font-weight: 800; color: var(--accent); }
+  .kicker.danger { color: var(--danger); }
+  .lede { color: var(--muted); font-size: 13.5px; line-height: 1.5; max-width: 64ch; }
+  .muted { color: var(--muted); }
+  .quiet { color: var(--quiet); }
+  .small { font-size: 12.5px; }
+  h1 { font-size: var(--fs-h1); font-weight: 800; line-height: 1.15; margin-top: 3px; }
+  h2 { font-size: var(--fs-h2); font-weight: 800; line-height: 1.25; }
+
+  .state { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 700; line-height: 1.3; white-space: nowrap; }
+  .state .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+  .state.on .dot { background: var(--accent); }
+  .state.off .dot { border: 2px solid var(--quiet); width: 10px; height: 10px; }
+  .state.busy .dot { background: var(--accent); border-radius: 2px; }
+  .state.err { color: var(--danger); }
+  .state.err .dot { background: var(--danger); }
+
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 38px; padding: 8px 16px; border-radius: var(--r-pill); border: var(--bw) solid var(--quiet); background: var(--surface-2); color: var(--text); font-size: 14px; font-weight: 700; line-height: 1.2; text-align: center; text-decoration: none; transition: background var(--motion-fast) var(--ease), border-color var(--motion-fast) var(--ease); }
+  .btn:hover { background: var(--surface-3); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 800; }
+  .btn.primary:hover { box-shadow: inset 0 0 0 999px rgba(35, 24, 10, 0.1); }
+  .btn.danger { background: var(--danger-surface); border-color: var(--danger); color: var(--danger-text); font-weight: 800; }
+  .btn.small { min-height: 32px; padding: 5px 12px; font-size: 13px; }
+  .btn.large { min-height: 46px; padding: 10px 24px; font-size: 15px; }
+  .btn.link { border: 0; background: transparent; padding: 4px 6px; min-height: 32px; color: var(--muted); font-weight: 600; }
+  .btn.link:hover { background: var(--surface-2); color: var(--text); }
+  .btn[disabled], .btn[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+  .btn-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+
+  .panel { background: var(--surface); border: var(--bw) solid var(--edge); border-radius: var(--r-panel); padding: 18px 20px; }
+  .card-soft { background: var(--surface-2); border: var(--bw) solid var(--edge); border-radius: var(--r-notice); padding: 12px 14px; }
+  .notice { display: flex; gap: 10px; padding: 12px 14px; border-radius: var(--r-notice); background: var(--surface-2); border: var(--bw) solid var(--edge); font-size: 13.5px; line-height: 1.45; }
+  .notice .n-title { font-weight: 700; margin-bottom: 2px; }
+  .notice.ok { border-color: var(--accent); }
+  .notice.ok .n-title { color: var(--accent); }
+  .notice.err { background: var(--danger-surface); border-color: var(--danger-edge); }
+  .notice.err .n-title { color: var(--danger-text); font-weight: 800; }
+  .notice.err .n-body { color: var(--danger-text); }
+  .fix-label { margin-top: 8px; font-size: 12.5px; font-weight: 700; }
+  .cmd { display: block; margin-top: 4px; padding: 8px 10px; background: var(--bg); border: var(--bw) solid var(--edge); border-radius: var(--r-item); color: var(--desc); overflow-wrap: anywhere; }
+  .detail-line { margin-top: 8px; font-size: 12px; color: var(--quiet); }
+  .stack { display: flex; flex-direction: column; gap: 10px; }
+
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  .field label { font-size: 13px; font-weight: 700; }
+  .field .hint { font-size: 12.5px; color: var(--quiet); line-height: 1.4; }
+  .input { width: 100%; min-height: 38px; padding: 8px 12px; border-radius: var(--r-item); border: var(--bw) solid var(--quiet); background: var(--surface-2); color: var(--text); font-size: 14px; }
+  .input::placeholder { color: var(--quiet); }
+  .input:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; border-color: var(--focus); }
+  .input[aria-invalid="true"] { border-color: var(--danger); }
+  .field-error { display: flex; align-items: flex-start; gap: 6px; color: var(--danger); font-size: 13px; font-weight: 600; line-height: 1.4; }
+  .pin { max-width: 148px; letter-spacing: .38em; font-weight: 800; font-size: 18px; font-family: ui-monospace, "DejaVu Sans Mono", monospace; }
+
+  /* home */
+  .home-head { margin-bottom: 16px; }
+  .next-card { background: var(--surface); border: var(--bw) solid var(--accent); border-radius: var(--r-panel); padding: 18px 20px; display: flex; align-items: center; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+  .next-card h2 { font-size: 19px; margin-top: 4px; }
+  .next-card p { margin-top: 6px; }
+  .next-card .btn-row { flex: none; }
+  .home-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; margin-top: 16px; align-items: start; }
+  .section-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+  .section-title h2 { font-size: 16px; }
+  .section-title .btn { flex: none; }
+
+  .console-row { background: var(--surface); border: var(--bw) solid var(--edge); border-radius: var(--r-panel); padding: 14px 16px; margin-bottom: 10px; }
+  .console-row + .console-row { margin-top: 10px; }
+  .crow-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .cname { font-size: 16px; font-weight: 800; line-height: 1.25; }
+  .cport { font-size: 12px; color: var(--quiet); font-weight: 500; margin-left: 6px; }
+  .cmeta { margin-top: 6px; font-size: 13px; color: var(--muted); line-height: 1.45; }
+  .cmeta strong { color: var(--text); font-weight: 700; }
+  .cdev { margin-top: 10px; padding-top: 10px; border-top: var(--bw) solid var(--edge); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+  .avatar { width: 30px; height: 30px; border-radius: 50%; flex: none; background: var(--surface-3); color: var(--text); display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 13px; }
+  .who-line { display: flex; align-items: center; gap: 9px; margin-top: 8px; }
+
+  .todo-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; background: var(--surface); border: var(--bw) solid var(--edge); border-radius: var(--r-notice); margin-bottom: 8px; flex-wrap: wrap; }
+  .todo-row .t { font-size: 13.5px; font-weight: 700; }
+  .todo-row .s { font-size: 12.5px; color: var(--muted); margin-top: 1px; }
+
+  .shortcut { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 12px 14px; background: var(--surface); border: var(--bw) solid var(--edge); border-radius: var(--r-notice); margin-bottom: 8px; text-align: left; }
+  .shortcut:hover { background: var(--surface-2); }
+  .shortcut .t { font-size: 14px; font-weight: 700; }
+  .shortcut .s { font-size: 12.5px; color: var(--muted); margin-top: 1px; }
+  .shortcut .go { color: var(--accent); font-weight: 700; font-size: 13px; white-space: nowrap; }
+
+  /* flow step header */
+  .flow-head { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+  .flow-head .back { margin-left: -6px; }
+  .steps { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .step-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; color: var(--quiet); background: var(--surface-2); border: var(--bw) solid var(--edge); border-radius: var(--r-pill); padding: 3px 10px; }
+  .step-pill .n { width: 17px; height: 17px; border-radius: 50%; background: var(--surface-3); color: var(--muted); font-size: 11px; display: inline-flex; align-items: center; justify-content: center; font-weight: 800; }
+  .step-pill.current { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
+  .step-pill.current .n { background: var(--accent-ink); color: var(--accent); }
+  .step-pill.done { color: var(--text); border-color: var(--quiet); }
+  .step-pill.done .n { background: var(--accent); color: var(--accent-ink); }
+  .flow-card { background: var(--surface); border: var(--bw) solid var(--edge); border-radius: var(--r-panel); padding: 22px 24px; }
+  .flow-card h1 { font-size: 23px; margin-top: 3px; }
+  .flow-card .lede { margin-top: 8px; }
+  .flow-card .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 18px; }
+  .flow-foot { margin-top: 14px; font-size: 12.5px; color: var(--quiet); line-height: 1.5; }
+
+  .steps-ol { counter-reset: st; display: flex; flex-direction: column; gap: 7px; }
+  .steps-ol li { display: flex; gap: 9px; font-size: 13.5px; color: var(--desc); line-height: 1.45; }
+  .steps-ol li::before { counter-increment: st; content: counter(st); width: 20px; height: 20px; flex: none; border-radius: 50%; background: var(--surface-3); color: var(--text); font-size: 12px; font-weight: 800; display: inline-flex; align-items: center; justify-content: center; margin-top: 1px; }
+  .pair-wait { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--muted); }
+  .bar { height: 6px; border-radius: var(--r-pill); background: var(--surface-3); overflow: hidden; max-width: 320px; }
+  .bar > i { display: block; width: 40%; height: 100%; border-radius: var(--r-pill); background: var(--accent); }
+
+  /* lists (profiles, games) */
+  .list-row { background: var(--surface); border: var(--bw) solid var(--edge); border-radius: var(--r-panel); padding: 14px 16px; margin-bottom: 10px; }
+  .list-row .lr-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .list-row .name { font-size: 15px; font-weight: 700; }
+  .list-row .sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+  .save-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-top: var(--bw) solid var(--edge); flex-wrap: wrap; }
+  .save-row:first-child { border-top: 0; padding-top: 0; }
+  .game-summary { display: grid; grid-template-columns: auto 1fr; gap: 5px 14px; font-size: 13px; }
+  .game-summary dt { color: var(--quiet); }
+  .game-summary dd { margin: 0; color: var(--desc); overflow-wrap: anywhere; }
+
+  /* doctor */
+  .problem { margin-top: 12px; padding: 14px 16px; border-radius: var(--r-notice); border: var(--bw) solid var(--edge); background: var(--surface-2); }
+  .problem.warn { border-color: var(--accent); }
+  .problem.fail { background: var(--danger-surface); border-color: var(--danger-edge); }
+  .problem .p-badge { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); }
+  .problem.fail .p-badge { color: var(--danger-text); }
+  .problem h2 { font-size: 16px; font-weight: 800; margin-top: 4px; line-height: 1.3; }
+  .problem.fail h2 { color: var(--danger-text); }
+  .problem p { margin-top: 6px; font-size: 13.5px; line-height: 1.5; color: var(--desc); }
+  .problem.fail p { color: var(--danger-text); }
+  .problem .fix-label { margin-top: 10px; font-size: 12.5px; font-weight: 700; }
+  .ok-checks { margin-top: 16px; }
+  .ok-checks h3 { font-size: 11.5px; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip { font-size: 12px; color: var(--muted); background: var(--surface-2); border: var(--bw) solid var(--edge); border-radius: var(--r-pill); padding: 2px 9px; }
+  .doctor-note { margin-top: 16px; font-size: 12.5px; color: var(--quiet); line-height: 1.5; }
+
+  /* daemon */
+  .down { flex: 1; display: flex; align-items: center; justify-content: center; overflow-y: auto; padding: 28px; }
+  .down-card { width: 100%; max-width: 600px; background: var(--surface); border: var(--bw) solid var(--edge); border-radius: var(--r-panel); padding: 26px 28px; }
+  .down-card h1 { font-size: 26px; margin-top: 6px; }
+  .down-card p { margin-top: 10px; color: var(--muted); font-size: 14.5px; line-height: 1.55; }
+  .down-card .btn-row { margin-top: 18px; }
+
+  .overlay { position: absolute; inset: 0; z-index: 30; background: rgba(13, 20, 18, 0.84); display: flex; align-items: center; justify-content: center; padding: 24px; }
+  .dialog { width: min(540px, 100%); max-height: 100%; overflow-y: auto; background: var(--surface); border: var(--bw) solid var(--quiet); border-radius: var(--r-panel); padding: 22px; }
+  .dialog h2 { font-size: var(--fs-h2); font-weight: 800; line-height: 1.25; margin-top: 4px; }
+  .dialog p { margin-top: 8px; color: var(--muted); font-size: 14px; line-height: 1.5; }
+  .dialog .actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; flex-wrap: wrap; }
+
+  @media (max-width: 1080px) {
+    .home-grid { grid-template-columns: 1fr; }
+    .content { padding: 18px 16px 28px; }
+    .topbar { padding: 0 16px; }
+    .brand-sub { display: none; }
+    .daemon .ver { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+
+<div class="review" role="group" aria-label="Sólo revisión">
+  <span>Sólo revisión:</span>
+  <button type="button" id="prevBtn" aria-label="Estado anterior">‹</button>
+  <select id="scenario" aria-label="Elegir estado"></select>
+  <button type="button" id="nextBtn" aria-label="Estado siguiente">›</button>
+  <span class="note">Datos de ejemplo · cualquier PIN de 4 cifras empareja · 0000 da PIN incorrecto</span>
+</div>
+
+<div class="window" id="win"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var VIEWS = [
+    ['empty', 'Sin consolas todavía'],
+    ['daemon', 'Servicio parado'],
+    ['consoles', 'Inicio con estado del PC'],
+    ['starting', 'Consola arrancando'],
+    ['failed', 'Consola con fallo'],
+    ['create', 'Crear consola: paso 1'],
+    ['pair-wait', 'Emparejar: esperando dispositivo'],
+    ['pair-wrong', 'Emparejar: PIN incorrecto'],
+    ['pair-ok', 'Emparejar: listo'],
+    ['pair-replace', 'Emparejar: reemplazar dispositivo'],
+    ['profiles', 'Perfiles y partidas'],
+    ['profile-new', 'Nuevo perfil'],
+    ['import-replace', 'Importar: confirmar reemplazo'],
+    ['import-done', 'Importar: terminado'],
+    ['import-error', 'Importar: error'],
+    ['games', 'Juego: revisar y probar'],
+    ['game-testing', 'Juego: probando'],
+    ['game-ready', 'Juego: listo'],
+    ['game-failed', 'Juego: prueba fallida'],
+    ['doctor-ok', 'Doctor: todo bien'],
+    ['doctor-warn', 'Doctor: un aviso'],
+    ['doctor-fail', 'Doctor: un fallo']
+  ];
+
+  var DOCTOR_OK_NAMES = [
+    ['config', 'configuración'], ['profiles', 'perfiles'], ['library', 'biblioteca'], ['image', 'imagen'],
+    ['nvidia_driver', 'driver NVIDIA'], ['cdi', 'CDI'], ['stale_cdi', 'CDI antiguo'], ['lib32', 'lib32'],
+    ['gamepad_groups', 'grupos de mandos'], ['gamepad_subgid', 'subgid'], ['uhid', 'uhid'], ['udev_rule', 'regla udev'],
+    ['firewall_helper', 'ayuda de firewall'], ['firewall_policy', 'política de firewall'], ['firewall_ports', 'puertos del firewall'],
+    ['discovery', 'descubrimiento'], ['nvenc', 'NVENC'], ['disk_space', 'espacio en disco'], ['service', 'servicio'], ['daemon', 'daemon']
+  ];
+
+  var DOCTOR_PROBLEMS = {
+    warn: [{ status: 'warn', title: 'Queda un archivo antiguo de CDI', found: 'Hay un archivo antiguo en /etc/cdi/nvidia-old.yaml, pero no se usa porque /etc/cdi/nvidia.yaml es mejor. No impide usar las consolas.', fix: 'sudo rm /etc/cdi/nvidia-old.yaml' }],
+    fail: [{ status: 'fail', title: 'La GPU no está disponible para las consolas', found: 'El archivo /etc/cdi/nvidia.yaml está anticuado y Podman no puede usar la GPU con él. Sin esto las consolas no arrancan.', fix: 'sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml' }]
+  };
+
+  function baseState() {
+    return {
+      daemon: 'up', daemonBusy: false,
+      route: 'home',
+      consoles: [
+        { id: 1, name: 'TV comedor', port: 28989, status: 'on', profile: 'Ana', game: 'LEGO Worlds', device: 'Tablet del salón', failOnce: false, discovery: 'announced' },
+        { id: 2, name: 'TV estudio', port: 29089, status: 'off', profile: null, game: null, device: null, failOnce: true, discovery: 'idle' }
+      ],
+      selConsole: 2,
+      create: { step: 1, name: 'TV habitación', firewall: 'none', error: null, consoleId: null },
+      pair: { step: 'idle', auto: false, consoleId: null, request: null, pin: '', error: null, replace: false, pendingName: null, notice: null },
+      profiles: [
+        { id: 'ana', name: 'Ana', state: 'in_use', where: 'TV comedor' },
+        { id: 'leo', name: 'Leo', state: 'free' },
+        { id: 'carla', name: 'Carla', state: 'free' }
+      ],
+      selProfile: 'ana',
+      newProfile: { name: 'Amigos', home: '/home/ana/Perfiles/amigos', error: null },
+      saves: [
+        { id: '332310', name: 'LEGO Worlds', inProfile: true, size: '1,2 GB', pcHas: true, pcSize: '1,3 GB' },
+        { id: '249130', name: 'LEGO Marvel Super Heroes', inProfile: false, size: null, pcHas: true, pcSize: '840 MB' },
+        { id: '367520', name: 'Hollow Knight', inProfile: false, size: null, pcHas: false, pcSize: null }
+      ],
+      importFlow: { step: 'idle', gameId: null, profileId: null, error: null, result: null },
+      games: [
+        { id: 'graveyard-keeper', name: 'Graveyard Keeper', state: 'pending', dir: '/home/ana/Juegos/Graveyard Keeper', exe: 'Graveyard Keeper.exe', proton: 'ge11', source: 'Acceso directo de Steam', test: 'idle', failReason: null },
+        { id: 'stardew', name: 'Stardew Valley', state: 'ready', dir: '/home/ana/Juegos/Stardew Valley', exe: 'Stardew Valley.exe', proton: 'default', source: 'Añadido a mano' },
+        { id: 'slay', name: 'Slay the Spire', state: 'unavailable', dir: '/home/ana/Juegos/Slay the Spire', exe: 'SlayTheSpire.exe', proton: 'ge11', source: 'Acceso directo de Steam' }
+      ],
+      selGame: 'graveyard-keeper',
+      gameFlow: { step: 'datos', gameId: 'graveyard-keeper', error: null },
+      gameForm: { dir: '', exe: '', proton: 'ge11', error: null },
+      doctor: { mode: 'idle', result: null },
+      modal: null
+    };
+  }
+
+  var S = baseState();
+  var timer = null;
+
+  function schedule(ms, fn) {
+    if (timer) { clearTimeout(timer); }
+    timer = setTimeout(function () { timer = null; fn(); }, ms);
+  }
+  function esc(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+  function consoleById(id) { for (var i = 0; i < S.consoles.length; i++) { if (String(S.consoles[i].id) === String(id)) { return S.consoles[i]; } } return null; }
+  function profileById(id) { for (var i = 0; i < S.profiles.length; i++) { if (S.profiles[i].id === id) { return S.profiles[i]; } } return null; }
+  function selectedProfile() { return profileById(S.selProfile) || S.profiles[0]; }
+  function gameById(id) { for (var i = 0; i < S.games.length; i++) { if (S.games[i].id === id) { return S.games[i]; } } return null; }
+  function firstFreePort(index) { return 28989 + (index - 1) * 100; }
+  function nextConsoleIndex() { var max = 0; S.consoles.forEach(function (c) { if (c.id > max) { max = c.id; } }); return max + 1; }
+  function protonLabel(value) { if (value === 'default') { return 'El que use el PC por defecto'; } if (value === 'ge11') { return 'GE-Proton11-14'; } return 'GE-Proton10-26'; }
+  function gameName(id) { for (var i = 0; i < S.saves.length; i++) { if (S.saves[i].id === String(id)) { return S.saves[i].name; } } return 'este juego'; }
+
+  function notice(kind, title, body, extra) {
+    return '<div class="notice ' + kind + '" role="' + (kind === 'err' ? 'alert' : 'status') + '"><div><div class="n-title">' + title + '</div>' +
+      (body ? '<div class="n-body">' + body + '</div>' : '') + (extra || '') + '</div></div>';
+  }
+  function errorNotice(title, body, code, fixLabel, fix, actions) {
+    var extra = '';
+    if (fixLabel) { extra += '<div class="fix-label">' + fixLabel + '</div><code class="cmd">' + esc(fix) + '</code>'; }
+    if (actions) { extra += '<div class="btn-row" style="margin-top:12px">' + actions + '</div>'; }
+    if (code) { extra += '<div class="detail-line" style="color:var(--danger-text)">Detalle del servicio: ' + esc(code) + '</div>'; }
+    return notice('err', title, body, extra);
+  }
+
+  function consoleState(c) {
+    if (c.status === 'on') { return '<span class="state on"><span class="dot"></span>Encendida</span>'; }
+    if (c.status === 'starting') { return '<span class="state busy"><span class="dot"></span>Arrancando…</span>'; }
+    if (c.status === 'failed') { return '<span class="state err"><span class="dot"></span>No se pudo encender</span>'; }
+    return '<span class="state off"><span class="dot"></span>Apagada</span>';
+  }
+
+  function stepsHtml(title, steps, current) {
+    var h = '<div class="flow-head"><button type="button" class="btn link back" data-act="go-home">‹ Inicio</button>' +
+      '<span class="kicker">' + esc(title) + '</span><div class="steps" aria-label="Pasos">';
+    steps.forEach(function (label, i) {
+      var cls = i + 1 === current ? 'current' : (i + 1 < current ? 'done' : '');
+      h += '<span class="step-pill ' + cls + '"' + (i + 1 === current ? ' aria-current="step"' : '') + '><span class="n">' + (i + 1 < current ? '✓' : (i + 1)) + '</span>' + esc(label) + '</span>';
+    });
+    return h + '</div></div>';
+  }
+
+  /* ---------- home ---------- */
+  function homeView() {
+    var h = '<div class="wrap">';
+    if (S.consoles.length === 0) {
+      h += '<div class="home-head"><div class="kicker">Primera vez</div>' +
+        '<h1>Vamos a preparar tu primera consola</h1>' +
+        '<p class="lede">Open Console convierte un TV o monitor con Moonlight en una consola. Desde aquí lo dejas listo en unos pasos, sin terminal ni páginas web.</p></div>' +
+        '<div class="next-card"><div><div class="kicker">Siguiente paso</div>' +
+        '<h2>Crea tu primera consola</h2>' +
+        '<p class="lede">Elige un nombre, abre el firewall, enciéndela y empareja un solo dispositivo escribiendo el PIN que muestra Moonlight.</p>' +
+        '<div class="btn-row" style="margin-top:14px"><button type="button" class="btn primary large" data-act="create-open">Crear mi primera consola</button></div></div></div>' +
+        '<div class="home-grid"><div>' +
+        '<button type="button" class="shortcut" data-act="go-profiles"><span><span class="t" style="display:block">Perfiles</span><span class="s" style="display:block">Crea perfiles e importa las partidas del PC.</span></span><span class="go">Abrir ›</span></button>' +
+        '<button type="button" class="shortcut" data-act="go-games"><span><span class="t" style="display:block">Juegos añadidos a mano</span><span class="s" style="display:block">Confirma y prueba los juegos que no vienen de Steam.</span></span><span class="go">Abrir ›</span></button>' +
+        '<button type="button" class="shortcut" data-act="go-doctor"><span><span class="t" style="display:block">Doctor</span><span class="s" style="display:block">Revisa que el PC puede con las consolas.</span></span><span class="go">Abrir ›</span></button>' +
+        '</div><div class="card-soft"><strong class="small">Lo que puedes hacer en Open Console</strong>' +
+        '<ol class="steps-ol" style="margin-top:8px">' +
+        '<li>Encender y apagar cada consola y ver quién juega.</li>' +
+        '<li>Emparejar un dispositivo por consola escribiendo el PIN.</li>' +
+        '<li>Crear perfiles e importar partidas desde el PC.</li>' +
+        '<li>Confirmar y probar juegos que no son de Steam.</li>' +
+        '<li>Pasar el doctor y arreglar lo que impide jugar.</li>' +
+        '</ol></div></div>';
+      return h + '</div>';
+    }
+
+    var onCount = 0;
+    S.consoles.forEach(function (c) { if (c.status === 'on') { onCount++; } });
+    var pendingGames = S.games.filter(function (g) { return g.state === 'pending'; });
+    var unpaired = S.consoles.filter(function (c) { return !c.device; });
+    var failed = S.consoles.filter(function (c) { return c.status === 'failed'; });
+
+    // headline
+    var headline = 'Todo listo para usar consolas';
+    var subline = 'El servicio funciona y tus consolas están a la vista. Aquí tienes lo que queda por hacer, en orden.';
+    if (failed.length) { headline = 'Hay una consola con un fallo'; subline = 'Revisa el fallo y vuelve a intentarlo; el resto sigue funcionando.'; }
+    else if (pendingGames.length) { headline = 'Todo funciona; queda un juego por probar'; subline = 'Las consolas no verán los juegos añadidos a mano hasta que los confirmes y pruebes una vez.'; }
+
+    h += '<div class="home-head"><div class="kicker">Estado del PC</div><h1>' + esc(headline) + '</h1>' +
+      '<p class="lede">' + esc(subline) + '</p></div>';
+
+    // next step card
+    if (failed.length) {
+      var f = failed[0];
+      h += '<section class="next-card"><div><div class="kicker danger">Siguiente paso</div>' +
+        '<h2>' + esc(f.name) + ' no se pudo encender</h2>' +
+        '<p class="lede">' + (f.failReason || 'La imagen de la consola no coincide con la de Open Console. Reconstrúyela y vuelve a intentarlo.') + '</p>' +
+        '<div class="btn-row" style="margin-top:14px"><button type="button" class="btn primary large" data-act="power" data-id="' + f.id + '">Reintentar</button></div></div></section>';
+    } else if (unpaired.length) {
+      var u = unpaired[0];
+      h += '<section class="next-card"><div><div class="kicker">Siguiente paso</div>' +
+        '<h2>Empareja un dispositivo en ' + esc(u.name) + '</h2>' +
+        '<p class="lede">' + (u.status === 'on'
+          ? 'Abre Moonlight en el dispositivo, elige ' + esc(u.name) + ' y escribe aquí el PIN de 4 cifras que muestra.'
+          : u.status === 'starting'
+            ? esc(u.name) + ' está arrancando. En unos segundos podrás emparejar el dispositivo.'
+            : esc(u.name) + ' está apagada. Te guiamos para encenderla y emparejar el dispositivo.') + '</p>' +
+        '<div class="btn-row" style="margin-top:14px"><button type="button" class="btn primary large" data-act="pair-start" data-id="' + u.id + '">Emparejar un dispositivo</button></div></div></section>';
+    } else if (pendingGames.length) {
+      var pg = pendingGames[0];
+      h += '<section class="next-card"><div><div class="kicker">Siguiente paso</div>' +
+        '<h2>Confirma y prueba ' + esc(pg.name) + '</h2>' +
+        '<p class="lede">Se detectó en el PC como ' + esc(pg.source.toLowerCase()) + '. Revisa la carpeta, el ejecutable y el Proton, y pruébalo una vez. Solo entonces las consolas podrán abrirlo.</p>' +
+        '<div class="btn-row" style="margin-top:14px"><button type="button" class="btn primary large" data-act="game-open" data-id="' + pg.id + '">Revisar y probar</button></div></div></section>';
+    } else {
+      h += '<section class="next-card"><div><div class="kicker">Siguiente paso</div>' +
+        '<h2>Pasa el doctor para confirmar que todo está bien</h2>' +
+        '<p class="lede">El doctor revisa driver, GPU, mandos, firewall y espacio en disco, y te dice exactamente qué hacer si algo falla.</p>' +
+        '<div class="btn-row" style="margin-top:14px"><button type="button" class="btn primary large" data-act="go-doctor">Revisar el PC</button></div></div></section>';
+    }
+
+    h += '<div class="home-grid"><div>';
+    // consoles
+    h += '<div class="section-title"><h2>Tus consolas</h2>' +
+      '<button type="button" class="btn small" data-act="create-open">+ Nueva consola</button></div>';
+    S.consoles.forEach(function (c) { h += consoleRow(c); });
+
+    h += '</div><div>';
+    // pending todo
+    var todos = '';
+    if (pendingGames.length) {
+      todos += '<div class="todo-row"><div><div class="t">' + esc(pendingGames[0].name) + ' está pendiente</div>' +
+        '<div class="s">Juego añadido a mano: falta confirmarlo y probarlo.</div></div>' +
+        '<button type="button" class="btn small" data-act="game-open" data-id="' + pendingGames[0].id + '">Probar</button></div>';
+    }
+    var unavail = S.games.filter(function (g) { return g.state === 'unavailable'; });
+    if (unavail.length) {
+      todos += '<div class="todo-row"><div><div class="t">' + esc(unavail[0].name) + ' no está disponible</div>' +
+        '<div class="s">Su carpeta ya no está en el PC. Las consolas no lo listan.</div></div>' +
+        '<button type="button" class="btn small" data-act="go-games">Revisar</button></div>';
+    }
+    if (todos) {
+      h += '<div class="section-title"><h2>También pendiente</h2></div>' + todos;
+    }
+    // shortcuts
+    h += '<div class="section-title"><h2>Todo lo demás</h2></div>' +
+      '<button type="button" class="shortcut" data-act="go-profiles"><span><span class="t" style="display:block">Perfiles</span><span class="s" style="display:block">' + S.profiles.length + ' perfiles · importar partidas del PC</span></span><span class="go">Abrir ›</span></button>' +
+      '<button type="button" class="shortcut" data-act="go-games"><span><span class="t" style="display:block">Juegos añadidos a mano</span><span class="s" style="display:block">' + S.games.length + ' juegos · ' + pendingGames.length + ' pendiente' + (pendingGames.length === 1 ? '' : 's') + '</span></span><span class="go">Abrir ›</span></button>' +
+      '<button type="button" class="shortcut" data-act="go-doctor"><span><span class="t" style="display:block">Doctor</span><span class="s" style="display:block">' + (S.doctor.mode === 'result' ? 'Último resultado: ' + (S.doctor.result === 'ok' ? 'todo bien' : (S.doctor.result === 'warn' ? 'un aviso' : 'un fallo')) : 'Revisa el PC cuando quieras') + '</span></span><span class="go">Abrir ›</span></button>';
+    h += '</div></div>';
+    return h + '</div>';
+  }
+
+  function consoleRow(c) {
+    var h = '<article class="console-row">';
+    h += '<div class="crow-top"><div><div class="cname">' + esc(c.name) + '<span class="cport">puerto ' + c.port + '</span></div>' +
+      '<div style="margin-top:4px">' + consoleState(c) + '</div></div>' + powerButton(c) + '</div>';
+    if (c.status === 'on') {
+      if (c.game) {
+        h += '<div class="who-line"><span class="avatar" aria-hidden="true">' + esc(c.profile.charAt(0).toUpperCase()) + '</span>' +
+          '<div class="cmeta"><strong>' + esc(c.profile) + '</strong> está jugando a <strong>' + esc(c.game) + '</strong></div></div>';
+      } else {
+        h += '<div class="cmeta">Encendida y esperando en la pantalla de perfiles. Nadie está jugando.</div>';
+      }
+    } else if (c.status === 'starting') {
+      h += '<div class="cmeta" style="margin-top:12px">' + notice('ok', 'Arrancando ' + esc(c.name) + '…', 'Levantando la consola y preparando el perfil. Suele tardar unos segundos; no hace falta hacer nada.') + '</div>';
+    } else if (c.status === 'failed') {
+      h += '<div class="cmeta" style="margin-top:12px">' + errorNotice('No se pudo encender ' + esc(c.name),
+        'La imagen de la consola es de otra versión y no coincide con la de Open Console. Reconstruye la imagen en el PC y vuelve a intentarlo. La consola no arrancó y nadie quedó jugando.',
+        'image_contract_mismatch', 'Reconstruye la imagen con:',
+        'podman build -t localhost/open-console:dev -f images/console/Containerfile .', null) + '</div>';
+    } else {
+      h += '<div class="cmeta">Apagada. Cuando la enciendas, en el televisor aparecerá la elección de perfil.</div>';
+    }
+    // device line
+    h += '<div class="cdev">';
+    if (c.device) {
+      h += '<span>Dispositivo: <strong>' + esc(c.device) + '</strong> <span class="quiet">· solo este puede conectarse</span></span>' +
+        '<span class="btn-row">' +
+        '<button type="button" class="btn small" data-act="pair-start" data-id="' + c.id + '">Reemplazar…</button>' +
+        '<button type="button" class="btn small" data-act="unpair-open" data-id="' + c.id + '">Desemparejar</button>' +
+        '</span>';
+    } else {
+      var canPair = c.status === 'on';
+      var reason = c.status === 'starting' ? 'Espera a que termine de arrancar.'
+        : c.status === 'failed' ? 'Primero resuelve el fallo.'
+        : c.status === 'off' ? 'Se empareja con la consola encendida.' : '';
+      h += '<span>Sin dispositivo emparejado' + (reason ? ' <span class="quiet">· ' + reason + '</span>' : '') + '</span>' +
+        '<span class="btn-row"><button type="button" class="btn small" data-act="pair-start" data-id="' + c.id + '"' + (canPair ? '' : ' disabled') + '>Emparejar dispositivo</button></span>';
+    }
+    h += '</div></article>';
+    return h;
+  }
+
+  function powerButton(c) {
+    if (c.status === 'on') { return '<button type="button" class="btn" data-act="stop" data-id="' + c.id + '">Apagar</button>'; }
+    if (c.status === 'starting') { return '<button type="button" class="btn" disabled>Encendiendo…</button>'; }
+    if (c.status === 'failed') { return '<button type="button" class="btn primary" data-act="power" data-id="' + c.id + '">Reintentar</button>'; }
+    return '<button type="button" class="btn primary" data-act="power" data-id="' + c.id + '">Encender</button>';
+  }
+
+  /* ---------- create flow ---------- */
+  var CREATE_STEPS = ['Nombre', 'Firewall', 'Encender', 'Emparejar', 'Listo'];
+  function createFlowView() {
+    var c = S.create;
+    var h = '<div class="wrap narrow">' + stepsHtml('Nueva consola', CREATE_STEPS, c.step);
+    if (c.step === 1) {
+      var err = c.error ? '<div class="field-error" role="alert"><span aria-hidden="true">!</span><span>' + esc(c.error) + '</span></div>' : '';
+      var idx = nextConsoleIndex();
+      h += '<div class="flow-card">' +
+        '<div class="kicker">Crear consola</div><h1>Ponle un nombre</h1>' +
+        '<p class="lede">Una consola es un TV o monitor con un dispositivo conectado por Moonlight. El nombre es el que verás en Moonlight y cuando un perfil esté en uso.</p>' +
+        '<form data-form="create" class="stack" style="margin-top:16px" novalidate>' +
+        '<div class="field"><label for="cname">Nombre de la consola</label>' +
+        '<input class="input" id="cname" name="name" value="' + esc(c.name) + '" aria-invalid="' + (c.error ? 'true' : 'false') + '" data-autofocus="1" data-model="create-name">' + err + '</div>' +
+        '<div class="card-soft small"><strong>Se creará como Consola ' + idx + '</strong> en el puerto ' + firstFreePort(idx) + '. El puerto se elige solo: es el primero libre y no cambia después.</div>' +
+        '<div class="actions"><button type="submit" class="btn primary large">Crear consola</button>' +
+        '<button type="button" class="btn" data-act="go-home">Cancelar</button></div></form></div>';
+      h += '<p class="flow-foot">Después te guiamos para abrir el firewall, encender la consola y emparejar un solo dispositivo.</p>';
+      return h + '</div>';
+    }
+    var consoleObj = consoleById(c.consoleId) || S.consoles[S.consoles.length - 1];
+    if (c.step === 2) {
+      var body = 'Para que Moonlight vea ' + esc(consoleObj.name) + ' en la red, el firewall del PC tiene que dejar pasar sus puertos (' + consoleObj.port + '/tcp y ' + (consoleObj.port + 1) + '/udp). Te pedirá la contraseña de tu usuario; solo se abren los puertos de esta consola.';
+      var actions;
+      if (c.firewall === 'open') {
+        body = 'Firewall abierto: los puertos ' + consoleObj.port + '/tcp y ' + (consoleObj.port + 1) + '/udp quedaron abiertos para tu red local.';
+        actions = '<div class="actions"><button type="button" class="btn primary large" data-act="create-next">Continuar</button></div>';
+      } else if (c.firewall === 'skipped') {
+        body = 'La consola ya está creada, pero el firewall sigue cerrado y Moonlight no la verá. Puedes abrirlo ahora o más tarde con este comando.';
+        actions = '<code class="cmd">ocd console firewall ' + consoleObj.id + ' open</code>' +
+          '<div class="actions"><button type="button" class="btn primary large" data-act="firewall-open">Abrir el firewall</button>' +
+          '<button type="button" class="btn" data-act="create-next">Continuar sin abrirlo</button></div>';
+      } else {
+        actions = '<div class="actions"><button type="button" class="btn primary large" data-act="firewall-open">Abrir el firewall</button>' +
+          '<button type="button" class="btn" data-act="firewall-skip">Ahora no</button></div>';
+      }
+      h += '<div class="flow-card"><div class="kicker">Consola creada</div><h1>Abre el firewall</h1>' +
+        '<p class="lede">' + body + '</p>' + actions + '</div>';
+      h += '<p class="flow-foot">Si cancelas la ventana de la contraseña, la consola queda creada igualmente y podrás abrir el firewall más adelante desde este mismo paso.</p>';
+      return h + '</div>';
+    }
+    if (c.step === 3) {
+      h += '<div class="flow-card"><div class="kicker">' + esc(consoleObj.name) + '</div><h1>Enciende la consola</h1>' +
+        '<p class="lede">Enciende la consola para poder emparejar un dispositivo. Suele tardar unos segundos y la primera vez puede tardar un poco más.</p>' +
+        (consoleObj.status === 'starting'
+          ? notice('ok', 'Arrancando ' + esc(consoleObj.name) + '…', 'Levantando la consola y preparando el perfil. No hace falta hacer nada.') + '<div class="bar" aria-hidden="true" style="margin-top:10px"><i></i></div>'
+          : '<div class="actions"><button type="button" class="btn primary large" data-act="create-start">Encender consola</button>' +
+            '<button type="button" class="btn" data-act="create-later">Lo hago luego</button></div>') +
+        '</div>';
+      h += '<p class="flow-foot">Sin la consola encendida no se puede emparejar: el emparejamiento habla con la consola en marcha.</p>';
+      return h + '</div>';
+    }
+    if (c.step === 4) {
+      h += pairBody(consoleObj, false);
+      return h + '</div>';
+    }
+    // done step 5
+    h += '<div class="flow-card">' +
+      notice('ok', 'Consola lista: ' + esc(consoleObj.name),
+        'Firewall abierto, consola encendida y ' + esc(consoleObj.device || 'el dispositivo') + ' emparejado. Ya puedes elegir perfil en el televisor.') +
+      '<div class="actions">' +
+      '<button type="button" class="btn primary large" data-act="go-home">Ir al inicio</button>' +
+      '<button type="button" class="btn" data-act="go-profiles">Crear un perfil</button>' +
+      '</div></div>';
+    return h + '</div>';
+  }
+
+  /* ---------- pair flow ---------- */
+  var PAIR_STEPS = ['Encender', 'Esperar PIN', 'Escribir PIN', 'Listo'];
+  function pairFlowView() {
+    var p = S.pair;
+    var c = consoleById(p.consoleId) || S.consoles[0];
+    var stepNum = 2;
+    if (c.status !== 'on' && p.step === 'waiting') { stepNum = 1; }
+    else if (p.step === 'waiting') { stepNum = 2; }
+    else if (p.step === 'request') { stepNum = 3; }
+    else if (p.step === 'done') { stepNum = 4; }
+    else if (p.step === 'replace') { stepNum = 2; }
+    var h = '<div class="wrap narrow">' + stepsHtml('Emparejar dispositivo', PAIR_STEPS, stepNum);
+
+    if (c.status !== 'on' && p.step === 'waiting') {
+      h += '<div class="flow-card"><div class="kicker">' + esc(c.name) + '</div><h1>Enciende la consola para emparejar</h1>' +
+        '<p class="lede">El emparejamiento necesita la consola encendida. La encendemos y seguimos con el PIN.</p>' +
+        (c.status === 'starting'
+          ? notice('ok', 'Arrancando ' + esc(c.name) + '…', 'Levantando la consola y preparando el perfil. En cuanto esté lista seguimos.') + '<div class="bar" aria-hidden="true" style="margin-top:10px"><i></i></div>'
+          : '<div class="actions"><button type="button" class="btn primary large" data-act="pair-power">Encender y seguir</button>' +
+            '<button type="button" class="btn" data-act="go-home">Cancelar</button></div>') +
+        '</div>';
+      return h + '</div>';
+    }
+    if (p.step === 'replace') {
+      h += '<div class="flow-card"><div class="kicker danger">Un dispositivo por consola</div>' +
+        '<h1>¿Reemplazar el dispositivo de ' + esc(c.name) + '?</h1>' +
+        '<p class="lede">' + esc(c.name) + ' ya tiene emparejado <strong>' + esc(c.device) + '</strong>. Solo puede haber uno por consola: si emparejas otro, ' + esc(c.device) + ' se desempareja y deja de poder conectarse.</p>' +
+        '<div class="card-soft small" style="margin-top:12px">Tus perfiles, partidas y juegos no se tocan. Solo cambia qué dispositivo puede conectarse a esta consola.</div>' +
+        '<div class="actions"><button type="button" class="btn danger large" data-act="pair-replace-yes">Sí, reemplazar ' + esc(c.device) + '</button>' +
+        '<button type="button" class="btn" data-act="go-home">Cancelar</button></div></div>';
+      h += '<p class="flow-foot">El siguiente paso te pedirá el PIN que muestre Moonlight en el dispositivo nuevo.</p>';
+      return h + '</div>';
+    }
+    h += pairBody(c, p.replace);
+    return h + '</div>';
+  }
+
+  function pairBody(c, replace) {
+    var p = S.pair;
+    if (p.step === 'waiting') {
+      return '<div class="flow-card"><div class="kicker">Paso 2 · Esperar a Moonlight</div>' +
+        '<h1>Abre Moonlight en el dispositivo</h1>' +
+        '<p class="lede">En Moonlight elige <strong>' + esc(c.name) + '</strong> en la lista de hosts. Moonlight mostrará un PIN de 4 cifras.</p>' +
+        '<ol class="steps-ol" style="margin-top:14px">' +
+        '<li>¿No aparece ' + esc(c.name) + '? Espera unos segundos y vuelve a buscar hosts.</li>' +
+        '<li>Moonlight te pedirá un PIN de 4 cifras; no lo cierres.</li>' +
+        '<li>Aparecerá aquí en cuanto lo pida.</li>' +
+        '</ol>' +
+        '<div class="pair-wait" style="margin-top:16px"><span class="state busy" aria-hidden="true"><span class="dot"></span></span>Esperando a que Moonlight pida un PIN…</div>' +
+        '<div class="actions"><button type="button" class="btn" data-act="go-home">Cancelar</button></div></div>';
+    }
+    if (p.step === 'request') {
+      var deviceName = p.pendingName || 'Tablet del salón';
+      var err = p.error ? '<div class="field-error" role="alert"><span aria-hidden="true">!</span><span>' + esc(p.error.body) + '</span></div>' : '';
+      return '<div class="flow-card"><div class="kicker">Paso 3 · Escribir el PIN</div>' +
+        '<h1>Escribe el PIN que muestra Moonlight</h1>' +
+        '<p class="lede"><strong>' + esc(deviceName) + '</strong> quiere emparejarse con ' + esc(c.name) + '. Escribe las 4 cifras que salen en la pantalla del dispositivo.</p>' +
+        '<form data-form="pin" class="stack" style="margin-top:16px" novalidate>' +
+        '<div class="field"><label for="pinInput">PIN de 4 cifras</label>' +
+        '<input class="input pin" id="pinInput" name="pin" inputmode="numeric" autocomplete="off" maxlength="4" value="' + esc(p.pin) + '" aria-invalid="' + (p.error ? 'true' : 'false') + '"' + (p.error ? '' : ' data-autofocus="1"') + ' aria-describedby="pinHint">' +
+        '<div class="hint" id="pinHint">Solo números, sin espacios. Moonlight cambia el PIN cada vez que lo pides; si expira, pide uno nuevo en el dispositivo.</div>' + err + '</div>' +
+        '<div class="actions"><button type="submit" class="btn primary large">Emparejar</button>' +
+        '<button type="button" class="btn" data-act="go-home">Cancelar</button></div></form></div>';
+    }
+    if (p.step === 'done') {
+      return '<div class="flow-card">' +
+        notice('ok', esc(c.device) + ' ya puede conectarse a ' + esc(c.name),
+          (replace ? 'Emparejamiento hecho. El dispositivo anterior se desemparejó de esta consola y ya no puede conectarse. ' : 'Emparejamiento hecho. ') +
+          'Abre Moonlight en el dispositivo, elige ' + esc(c.name) + ' y aparecerá el host con la aplicación Open Console.') +
+        '<div class="actions">' +
+        '<button type="button" class="btn primary large" data-act="go-home">Ir al inicio</button>' +
+        '<button type="button" class="btn" data-act="go-profiles">Crear un perfil</button>' +
+        '</div></div>';
+    }
+    return '';
+  }
+
+  /* ---------- profiles ---------- */
+  function profilesView() {
+    var h = '<div class="wrap">' +
+      '<div class="flow-head"><button type="button" class="btn link back" data-act="go-home">‹ Inicio</button>' +
+      '<span class="kicker">Perfiles</span></div>' +
+      '<div class="section-title" style="align-items:flex-start"><div><h1>Perfiles y partidas</h1>' +
+      '<p class="lede" style="margin-top:6px">Cada perfil guarda sus cuentas, partidas y configuración por separado. Abre uno para ver sus partidas e importarlas del PC.</p></div>' +
+      '<button type="button" class="btn primary" data-act="profile-new-open">+ Nuevo perfil</button></div>';
+    S.profiles.forEach(function (p) {
+      var stateLine = (S.importFlow.step !== 'idle' && S.importFlow.profileId === p.id && S.importFlow.step === 'busy')
+        ? 'Importando partidas' : (p.state === 'in_use' ? 'En uso en ' + p.where : 'Libre');
+      h += '<div class="list-row"><div class="lr-top">' +
+        '<div style="display:flex;align-items:center;gap:10px"><span class="avatar" aria-hidden="true">' + esc(p.name.charAt(0).toUpperCase()) + '</span>' +
+        '<div><div class="name">' + esc(p.name) + '</div><div class="sub">' + esc(stateLine) + '</div></div></div>' +
+        '<button type="button" class="btn small" data-act="profile-open" data-id="' + p.id + '">Ver partidas</button></div></div>';
+    });
+    h += '<p class="small quiet" style="margin-top:12px">Un perfil que está en uso en una consola no se puede abrir en otra ni importar hasta que se libere.</p></div>';
+    return h;
+  }
+
+  function newProfileView() {
+    var np = S.newProfile;
+    var err = np.error ? '<div class="field-error" role="alert"><span aria-hidden="true">!</span><span>' + esc(np.error) + '</span></div>' : '';
+    return '<div class="wrap narrow">' +
+      '<div class="flow-head"><button type="button" class="btn link back" data-act="go-profiles">‹ Perfiles</button>' +
+      '<span class="kicker">Nuevo perfil</span></div>' +
+      '<div class="flow-card"><h1>Crea un perfil</h1>' +
+      '<p class="lede">Un perfil guarda las cuentas de Steam y las partidas de una persona o de un grupo. Cada perfil vive en su propia carpeta.</p>' +
+      '<form data-form="profile" class="stack" style="margin-top:16px" novalidate>' +
+      '<div class="field"><label for="pname">Nombre del perfil</label>' +
+      '<input class="input" id="pname" name="name" value="' + esc(np.name) + '" placeholder="Por ejemplo, Amigos" data-autofocus="1" data-model="profile-name">' +
+      '<div class="hint">Se verá en la pantalla de perfiles del televisor.</div></div>' +
+      '<div class="field"><label for="phome">Carpeta del perfil</label>' +
+      '<input class="input" id="phome" name="home" value="' + esc(np.home) + '" data-model="profile-home">' +
+      '<div class="hint">No puede ser tu carpeta personal ni la biblioteca de Steam.</div></div>' + err +
+      '<div class="actions"><button type="submit" class="btn primary large">Crear perfil</button>' +
+      '<button type="button" class="btn" data-act="go-profiles">Cancelar</button></div></form></div></div>';
+  }
+
+  function profileView() {
+    var p = selectedProfile();
+    var h = '<div class="wrap">' +
+      '<div class="flow-head"><button type="button" class="btn link back" data-act="go-profiles">‹ Perfiles</button>' +
+      '<span class="kicker">Perfil</span></div>';
+    h += '<div class="section-title" style="align-items:flex-start"><div><h1>' + esc(p.name) + '</h1>' +
+      '<p class="sub" style="margin-top:6px;font-size:13px;color:var(--muted)">' + (p.state === 'in_use' ? 'En uso en ' + esc(p.where) + ' · puedes preparar sus partidas, pero no abrirlo en otra consola hasta que se cierre la sesión.' : 'Libre') + '</p></div></div>';
+    h += '<div class="panel" style="margin-top:14px"><div class="small muted" style="font-weight:700;margin-bottom:6px">Partidas de este perfil</div>';
+    S.saves.forEach(function (s) {
+      var meta = s.inProfile
+        ? ('En el perfil: ' + s.size + (s.pcHas ? ' · En el PC: ' + s.pcSize : ' · En el PC: no hay partidas'))
+        : (s.pcHas ? ('Sin partidas en el perfil · En el PC: ' + s.pcSize) : 'Sin partidas en el perfil · En el PC: no hay partidas');
+      var action = s.pcHas
+        ? '<button type="button" class="btn small" data-act="import-start" data-id="' + s.id + '">' + (s.inProfile ? 'Importar del PC (reemplaza)' : 'Importar del PC') + '</button>'
+        : '<span class="small quiet">Nada que importar del PC</span>';
+      h += '<div class="save-row"><div><div class="name" style="font-size:14px;font-weight:700">' + esc(s.name) + '</div>' +
+        '<div class="sub">' + esc(meta) + '</div></div>' + action + '</div>';
+    });
+    h += '</div><p class="small quiet" style="margin-top:12px">Se copian las partidas de Steam del PC (la carpeta Proton del juego) a este perfil. Si el juego está abierto en el PC, la copia se rechaza hasta que lo cierres. La copia del PC no se modifica nunca.</p>';
+    return h + '</div>';
+  }
+
+  /* ---------- import flow ---------- */
+  function importFlowView() {
+    var f = S.importFlow;
+    var p = profileById(f.profileId) || selectedProfile();
+    var save = null;
+    S.saves.forEach(function (s) { if (s.id === String(f.gameId)) { save = s; } });
+    if (!save) { save = S.saves[0]; }
+    var h = '<div class="wrap narrow">';
+    if (f.step === 'confirm') {
+      h += '<div class="flow-head"><button type="button" class="btn link back" data-act="profile-open" data-id="' + p.id + '">‹ ' + esc(p.name) + '</button><span class="kicker">Importar partidas</span></div>' +
+        '<div class="flow-card"><div class="kicker">Antes de reemplazar</div>' +
+        '<h1>Ya hay partidas de ' + esc(save.name) + ' en el perfil de ' + esc(p.name) + '</h1>' +
+        '<p class="lede">Se reemplazarán por las que están en el PC (' + esc(save.pcSize) + '). La copia que ya hay en el perfil no se borra: se guarda como copia de seguridad.</p>' +
+        '<div class="card-soft small" style="margin-top:12px">La carpeta del PC no se toca. El perfil queda reservado mientras dura la copia y no se puede usar en una consola.</div>' +
+        '<div class="actions"><button type="button" class="btn primary large" data-act="import-yes" data-id="' + esc(save.id) + '">Sí, reemplazar partidas</button>' +
+        '<button type="button" class="btn" data-act="profile-open" data-id="' + p.id + '">Cancelar</button></div></div>';
+      return h + '</div>';
+    }
+    if (f.step === 'busy') {
+      h += '<div class="flow-head"><span class="kicker">Importar partidas</span></div>' +
+        '<div class="flow-card">' + notice('ok', 'Importando partidas de ' + esc(save.name) + '…',
+          'Copiando los archivos del PC al perfil de ' + esc(p.name) + '. Puede tardar unos minutos; la copia no se corta si cierras esta pantalla y el perfil queda reservado mientras dura.',
+          '<div class="bar" aria-hidden="true" style="margin-top:10px"><i></i></div>') + '</div>';
+      return h + '</div>';
+    }
+    if (f.step === 'error' && f.error) {
+      h += '<div class="flow-head"><button type="button" class="btn link back" data-act="profile-open" data-id="' + p.id + '">‹ ' + esc(p.name) + '</button><span class="kicker">Importar partidas</span></div>' +
+        '<div class="flow-card">' + errorNotice(esc(f.error.title), esc(f.error.body), f.error.code, null, null,
+          '<button type="button" class="btn primary" data-act="import-yes" data-id="' + esc(save.id) + '">Volver a intentar</button>' +
+          '<button type="button" class="btn" data-act="profile-open" data-id="' + p.id + '">Cerrar</button>') + '</div>';
+      return h + '</div>';
+    }
+    // done
+    var r = f.result;
+    var backup = r && r.backup ? ' La copia anterior no se borró: quedó guardada como ' + esc(r.backup) + '.' : '';
+    h += '<div class="flow-head"><button type="button" class="btn link back" data-act="profile-open" data-id="' + p.id + '">‹ ' + esc(p.name) + '</button><span class="kicker">Importar partidas</span></div>' +
+      '<div class="flow-card">' +
+      notice('ok', 'Partidas de ' + esc(r.name) + ' importadas al perfil de ' + esc(p.name),
+        r.files + ' archivos, ' + r.symlinks + ' enlaces y ' + esc(r.size) + ' copiados del PC.' + backup) +
+      '<div class="actions"><button type="button" class="btn primary large" data-act="profile-open" data-id="' + p.id + '">Volver al perfil</button>' +
+      '<button type="button" class="btn" data-act="go-home">Ir al inicio</button></div></div>';
+    return h + '</div>';
+  }
+
+  /* ---------- games ---------- */
+  var GAME_STEPS = ['Revisar datos', 'Probar', 'Resultado'];
+  function gamesListView() {
+    var h = '<div class="wrap">' +
+      '<div class="flow-head"><button type="button" class="btn link back" data-act="go-home">‹ Inicio</button><span class="kicker">Juegos</span></div>' +
+      '<div class="section-title" style="align-items:flex-start"><div><h1>Juegos añadidos a mano</h1>' +
+      '<p class="lede" style="margin-top:6px">Juegos instalados en el PC que no vienen de Steam. Confírmalos y pruébalos una vez; solo entonces las consolas los abren.</p></div></div>';
+    S.games.forEach(function (g) {
+      var stateText = g.state === 'ready' ? 'Listo · las consolas pueden abrirlo'
+        : g.state === 'pending' ? 'Pendiente · falta confirmar y probar' : 'No disponible';
+      var badge = g.state === 'ready' ? '<span class="state on"><span class="dot"></span>Listo</span>'
+        : g.state === 'pending' ? '<span class="state busy"><span class="dot"></span>Pendiente</span>'
+        : '<span class="state err"><span class="dot"></span>No disponible</span>';
+      h += '<div class="list-row"><div class="lr-top"><div><div class="name">' + esc(g.name) + '</div>' +
+        '<div class="sub">' + esc(stateText) + ' · ' + esc(g.source) + '</div></div>' +
+        '<div style="display:flex;align-items:center;gap:10px">' + badge +
+        '<button type="button" class="btn small" data-act="game-open" data-id="' + g.id + '">' + (g.state === 'ready' ? 'Ver' : 'Abrir') + '</button></div></div></div>';
+    });
+    h += '<p class="small quiet" style="margin-top:12px">Las consolas solo listan los juegos listos. Un juego que falla la prueba sigue pendiente con el motivo a la vista.</p></div>';
+    return h;
+  }
+
+  function gameFlowView() {
+    var g = gameById(S.gameFlow.gameId) || gameById(S.selGame) || S.games[0];
+    if (!g) { return gamesListView(); }
+    var step = S.gameFlow.step;
+    var stepNum = step === 'datos' ? 1 : (step === 'testing' ? 2 : 3);
+    var h = '<div class="wrap narrow">' + stepsHtml('Juego añadido a mano', GAME_STEPS, stepNum);
+    if (step === 'datos') {
+      h += '<div class="flow-card"><div class="kicker">' + esc(g.name) + '</div><h1>Revisa los datos detectados</h1>' +
+        '<p class="lede">Se detectó en el PC como ' + esc(g.source.toLowerCase()) + ', pero todavía no está confirmado. Revisa que estén bien y pruébalo una vez. Solo entonces las consolas podrán abrirlo.</p>' +
+        gameFormHtml(g) + '</div>';
+      h += '<p class="flow-foot">La prueba abre el juego una vez en el PC. Si falla, el juego sigue pendiente con el motivo a la vista y puedes corregir los datos y volver a probar.</p>';
+      h += otherGames(g);
+      return h + '</div>';
+    }
+    if (step === 'testing') {
+      h += '<div class="flow-card">' + notice('ok', 'Probando ' + esc(g.name) + '…',
+        'Se está abriendo una vez en el PC para comprobar que arranca. Puede tardar hasta un minuto. Las consolas todavía no lo ven.',
+        '<div class="bar" aria-hidden="true" style="margin-top:10px"><i></i></div>') +
+        '<div style="margin-top:16px">' + gameSummaryHtml(g) + '</div></div>';
+      return h + '</div>';
+    }
+    if (step === 'listo') {
+      h += '<div class="flow-card">' +
+        notice('ok', 'Listo: las consolas ya pueden abrir ' + esc(g.name),
+          'La prueba abrió el juego en el PC correctamente. A partir de ahora aparece en la lista de juegos del televisor.') +
+        '<div style="margin-top:14px"><div class="small muted" style="font-weight:700;margin-bottom:6px">Datos confirmados</div>' + gameSummaryHtml(g) + '</div>' +
+        '<div class="actions"><button type="button" class="btn primary large" data-act="go-home">Ir al inicio</button>' +
+        '<button type="button" class="btn" data-act="game-edit" data-id="' + g.id + '">Editar datos y volver a probar</button></div></div>';
+      return h + '</div>';
+    }
+    if (step === 'fallo') {
+      h += '<div class="flow-card">' + errorNotice('La prueba de ' + esc(g.name) + ' no salió bien',
+        esc(g.failReason || 'El juego no llegó a abrirse.') + ' Corrige lo que haga falta y vuelve a probar. El juego sigue pendiente y las consolas todavía no lo ven.',
+        'game_failed', null, null,
+        '<button type="button" class="btn primary" data-act="game-edit" data-id="' + g.id + '">Corregir datos y volver a probar</button>' +
+        '<button type="button" class="btn" data-act="go-home">Volver al inicio</button>') +
+        '<div style="margin-top:14px"><div class="small muted" style="font-weight:700;margin-bottom:6px">Datos que fallaron</div>' + gameSummaryHtml(g) + '</div></div>';
+      return h + '</div>';
+    }
+    // unavailable
+    h += '<div class="flow-card">' + errorNotice('Este juego no está disponible',
+      'La carpeta <strong>' + esc(g.dir) + '</strong> ya no está en el PC. Vuelve a conectar la carpeta o corrige la ruta, y después pruébalo otra vez. Las consolas no lo listan mientras tanto.',
+      'game_not_available', null, null,
+      '<button type="button" class="btn primary" data-act="game-edit" data-id="' + g.id + '">Corregir datos</button>' +
+      '<button type="button" class="btn danger" data-act="game-remove" data-id="' + g.id + '">Quitar de la lista</button>') +
+      '<div style="margin-top:14px">' + gameSummaryHtml(g) + '</div></div>';
+    return h + '</div>';
+  }
+
+  function otherGames(except) {
+    var rest = S.games.filter(function (g) { return g.id !== except.id; });
+    if (!rest.length) { return ''; }
+    var h = '<div class="flow-foot" style="margin-top:18px"><div style="font-weight:700;color:var(--muted);margin-bottom:6px">Otros juegos añadidos a mano</div>';
+    rest.forEach(function (g) {
+      var st = g.state === 'ready' ? 'Listo' : (g.state === 'pending' ? 'Pendiente' : 'No disponible');
+      h += '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 0;border-top:1px solid var(--edge)">' +
+        '<span>' + esc(g.name) + ' <span class="quiet">· ' + st + '</span></span>' +
+        '<button type="button" class="btn small" data-act="game-open" data-id="' + g.id + '">Abrir</button></div>';
+    });
+    return h + '</div>';
+  }
+
+  function gameFormHtml(g) {
+    var err = '';
+    if (S.gameForm.error) {
+      err = '<div class="field-error" role="alert"><span aria-hidden="true">!</span><span>' + esc(S.gameForm.error) + '</span></div>';
+    }
+    var f = S.gameForm;
+    var sel = function (val) { return f.proton === val ? ' selected' : ''; };
+    return '<form data-form="game" class="stack" style="margin-top:16px" novalidate>' +
+      '<div class="field"><label for="gdir">Carpeta del juego en el PC</label>' +
+      '<input class="input" id="gdir" name="dir" value="' + esc(f.dir) + '" data-model="game-dir" aria-describedby="gdirHint">' +
+      '<div class="hint" id="gdirHint">Una carpeta del PC que no sea tu carpeta personal ni la biblioteca de Steam.</div></div>' +
+      '<div class="field"><label for="gexe">Ejecutable dentro de la carpeta</label>' +
+      '<input class="input" id="gexe" name="exe" value="' + esc(f.exe) + '" data-model="game-exe">' +
+      '<div class="hint">El nombre del archivo .exe, sin la carpeta delante. Por ejemplo: Graveyard Keeper.exe</div></div>' +
+      '<div class="field"><label for="gproton">Proton para ejecutarlo</label>' +
+      '<select class="input" id="gproton" name="proton" data-model="game-proton">' +
+      '<option value="default"' + sel('default') + '>El que use el PC por defecto</option>' +
+      '<option value="ge11"' + sel('ge11') + '>GE-Proton11-14</option>' +
+      '<option value="ge10"' + sel('ge10') + '>GE-Proton10-26</option>' +
+      '</select><div class="hint">Si no sabes cuál, deja el del PC por defecto.</div></div>' + err +
+      '<div class="actions"><button type="submit" class="btn primary large">' + (g.state === 'pending' && !g.failReason ? 'Probar una vez' : 'Volver a probar') + '</button>' +
+      '<button type="button" class="btn" data-act="go-games">Cancelar</button></div></form>';
+  }
+
+  function gameSummaryHtml(g) {
+    return '<dl class="game-summary">' +
+      '<dt>Carpeta</dt><dd>' + esc(g.dir) + '</dd>' +
+      '<dt>Ejecutable</dt><dd>' + esc(g.exe) + '</dd>' +
+      '<dt>Proton</dt><dd>' + esc(protonLabel(g.proton)) + '</dd></dl>';
+  }
+
+  /* ---------- doctor ---------- */
+  function doctorView() {
+    var d = S.doctor;
+    var h = '<div class="wrap">' +
+      '<div class="flow-head"><button type="button" class="btn link back" data-act="go-home">‹ Inicio</button><span class="kicker">Doctor</span></div>';
+    if (d.mode === 'idle') {
+      h += '<div class="flow-card" style="text-align:left">' +
+        '<h1>¿Puede el PC con las consolas?</h1>' +
+        '<p class="lede">El doctor comprueba el driver frente a CDI, las librerías de 32 bits, los archivos antiguos de CDI, los mandos, el firewall, el descubrimiento, NVENC y el espacio en disco. Para cada problema dice qué está mal y el comando exacto que lo arregla.</p>' +
+        '<div class="card-soft small" style="margin-top:14px">No cambia nada en el PC, no pide contraseña y no cierra juegos ni consolas. Puedes revisarlo con consolas encendidas.</div>' +
+        '<div class="actions"><button type="button" class="btn primary large" data-act="doctor-run">Revisar el PC</button></div>' +
+        '<p class="doctor-note">Los arreglos que empiezan por sudo los ejecutas tú en el PC: el doctor solo te dice el comando exacto y después puedes volver a revisar.</p></div>';
+      return h + '</div>';
+    }
+    if (d.mode === 'running') {
+      h += '<div class="flow-card">' + notice('ok', 'Revisando el PC…',
+        'Comprobando el driver frente a CDI, las librerías de 32 bits, mandos, firewall, descubrimiento y espacio en disco. Tarda unos segundos.',
+        '<div class="bar" aria-hidden="true" style="margin-top:10px"><i></i></div>') + '</div>';
+      return h + '</div>';
+    }
+    var result = d.result || 'ok';
+    var problems = result === 'ok' ? [] : DOCTOR_PROBLEMS[result];
+    var okCount = DOCTOR_OK_NAMES.length - problems.length;
+    var okList = [];
+    DOCTOR_OK_NAMES.forEach(function (pair) {
+      var isProblem = problems.some(function (p) {
+        if (result === 'warn' && p.status === 'warn') { return pair[0] === 'stale_cdi'; }
+        if (result === 'fail' && p.status === 'fail') { return pair[0] === 'cdi'; }
+        return false;
+      });
+      if (!isProblem) { okList.push(pair[1]); }
+    });
+
+    h += '<div class="section-title" style="align-items:flex-start"><div><h1>Resultado de la revisión</h1></div>' +
+      '<button type="button" class="btn" data-act="doctor-run">Volver a revisar</button></div>' +
+      '<div class="flow-card">';
+    if (result === 'ok') {
+      h += notice('ok', 'Todo listo: ' + DOCTOR_OK_NAMES.length + ' comprobaciones correctas',
+        'No hay nada que impida usar las consolas. Puedes encenderlas y emparejar dispositivos cuando quieras.');
+    } else if (result === 'warn') {
+      h += notice('ok', 'Un aviso y ' + okCount + ' comprobaciones correctas',
+        'Puedes usar las consolas. Conviene arreglar el aviso cuando tengas un momento; no impide jugar.');
+    } else {
+      h += notice('err', 'Un fallo y ' + okCount + ' comprobaciones correctas',
+        'Esto impide usar las consolas. Arréglalo con el comando de abajo y vuelve a revisar.');
+    }
+    problems.forEach(function (p) {
+      h += '<article class="problem ' + p.status + '">' +
+        '<span class="p-badge">' + (p.status === 'fail' ? 'Fallo' : 'Aviso') + '</span>' +
+        '<h2>' + esc(p.title) + '</h2><p>' + esc(p.found) + '</p>' +
+        '<div class="fix-label">Arréglalo con este comando en el PC:</div>' +
+        '<code class="cmd">' + esc(p.fix) + '</code>' +
+        '<p style="margin-top:8px;font-size:12.5px">' + (p.status === 'fail'
+          ? 'Después pulsa «Volver a revisar» para comprobar que ya está resuelto.'
+          : 'No corre prisa: cuando lo hagas, pulsa «Volver a revisar».') + '</p></article>';
+    });
+    h += '<div class="ok-checks"><h3>' + (problems.length ? 'También está bien' : 'Comprobaciones') + '</h3><div class="chips">';
+    okList.forEach(function (name) { h += '<span class="chip">' + esc(name) + '</span>'; });
+    h += '</div></div>';
+    h += '<p class="doctor-note">' + (result === 'ok'
+      ? 'Puedes repetir la revisión cuando cambies algo del PC. Los arreglos con sudo los ejecutas tú.'
+      : 'El doctor terminó con ' + (result === 'fail' ? '1 fallo' : '1 aviso') + '. Cada línea del informe se puede volver a comprobar con «Volver a revisar».') + '</p>';
+    h += '</div></div>';
+    return h;
+  }
+
+  /* ---------- daemon ---------- */
+  function daemonDown() {
+    var busy = S.daemonBusy;
+    return '<header class="topbar"><div class="brand"><span class="mark" aria-hidden="true">OC</span>' +
+      '<div><div class="brand-name">Open Console</div><div class="brand-sub">Administración</div></div></div>' +
+      '<div class="top-right"><div class="daemon"><span class="state err"><span class="dot"></span>Servicio parado</span></div></div></header>' +
+      '<div class="down"><div class="down-card">' +
+      '<div class="kicker danger">Sin conexión</div>' +
+      '<h1>El servicio de Open Console no está en marcha</h1>' +
+      '<p>La app necesita el servicio del PC para ver y encender tus consolas. No se perdió nada: cuando arranque, tus consolas, perfiles y juegos vuelven a aparecer.</p>' +
+      '<div class="btn-row">' +
+      (busy ? '<button type="button" class="btn primary large" disabled>Comprobando…</button>'
+        : '<button type="button" class="btn primary large" data-act="daemon-retry">Reintentar conexión</button>') +
+      '</div>' +
+      (busy ? '<p class="small muted" style="margin-top:10px">Buscando el servicio en el PC…</p>' : '') +
+      '<div class="card-soft" style="margin-top:20px"><strong class="small">Si sigue sin volver, inicia el servicio con este comando:</strong>' +
+      '<code class="cmd">systemctl --user start ocd.service</code>' +
+      '<p class="small muted" style="margin-top:8px">El servicio también arranca solo cuando enciendes el PC y entras en tu sesión.</p></div>' +
+      '</div></div>';
+  }
+
+  /* ---------- modal (unpair / stop) ---------- */
+  function modalHtml() {
+    var m = S.modal;
+    if (!m) { return ''; }
+    if (m.type === 'unpair') {
+      var c = consoleById(m.consoleId);
+      return '<div class="overlay"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">' +
+        '<div class="kicker">Dispositivo</div>' +
+        '<h2 id="dlgTitle">¿Desemparejar ' + esc(c.device) + '?</h2>' +
+        '<p>Dejará de poder conectarse a ' + esc(c.name) + '. Cuando quieras usarlo otra vez tendrás que emparejarlo de nuevo con un PIN. Tus perfiles, partidas y juegos no se tocan.</p>' +
+        '<div class="actions"><button type="button" class="btn" data-act="modal-cancel" data-autofocus="1">Cancelar</button>' +
+        '<button type="button" class="btn danger" data-act="modal-unpair-yes" data-id="' + c.id + '">Sí, desemparejar</button></div></div></div>';
+    }
+    if (m.type === 'stop') {
+      var cs = consoleById(m.consoleId);
+      return '<div class="overlay"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">' +
+        '<div class="kicker danger">Apagar consola</div>' +
+        '<h2 id="dlgTitle">¿Apagar ' + esc(cs.name) + '?</h2>' +
+        '<p><strong>' + esc(cs.profile) + '</strong> está jugando a <strong>' + esc(cs.game) + '</strong>. Si apagas la consola se cerrará el juego y se perderá lo que no se haya guardado.</p>' +
+        '<div class="actions"><button type="button" class="btn" data-act="modal-cancel" data-autofocus="1">Cancelar</button>' +
+        '<button type="button" class="btn danger" data-act="modal-stop-yes" data-id="' + cs.id + '">Sí, apagar</button></div></div></div>';
+    }
+    return '';
+  }
+
+  function topbarHtml() {
+    var daemonUp = S.daemon === 'up';
+    return '<header class="topbar"><div class="brand"><span class="mark" aria-hidden="true">OC</span>' +
+      '<div><div class="brand-name">Open Console</div><div class="brand-sub">Administración guiada</div></div></div>' +
+      '<div class="top-right">' +
+      (S.route !== 'home' && S.route !== 'daemon' ? '<button type="button" class="btn link" data-act="go-home">Inicio</button>' : '') +
+      '<div class="daemon"><span class="state on"><span class="dot"></span>Servicio en marcha</span><span class="ver">ocd 0.1.0</span></div>' +
+      '</div></header>';
+  }
+
+  function mainHtml() {
+    if (S.route === 'create') { return createFlowView(); }
+    if (S.route === 'pair') { return pairFlowView(); }
+    if (S.route === 'profiles') { return profilesView(); }
+    if (S.route === 'profileNew') { return newProfileView(); }
+    if (S.route === 'profile') { return profileView(); }
+    if (S.route === 'import') { return importFlowView(); }
+    if (S.route === 'games') { return gamesListView(); }
+    if (S.route === 'game') { return gameFlowView(); }
+    if (S.route === 'doctor') { return doctorView(); }
+    return homeView();
+  }
+
+  function render() {
+    var win = document.getElementById('win');
+    if (S.daemon !== 'up') {
+      win.innerHTML = daemonDown();
+    } else {
+      win.innerHTML = topbarHtml() + '<main class="content">' + mainHtml() + '</main>' + modalHtml();
+    }
+    if (S.modal) {
+      Array.prototype.forEach.call(win.children, function (ch) {
+        if (!ch.classList.contains('overlay')) { ch.inert = true; }
+      });
+    }
+    var auto = win.querySelector('[data-autofocus="1"]');
+    if (auto) { try { auto.focus(); } catch (e) {} }
+  }
+
+  /* ---------- actions ---------- */
+  function prepareGameForm(g) {
+    S.gameForm = { dir: g.dir, exe: g.exe, proton: g.proton, error: null };
+  }
+  function openGameFlow(g, step) {
+    S.selGame = g.id;
+    S.route = 'game';
+    S.gameFlow = { step: step, gameId: g.id };
+    if (step === 'datos') { prepareGameForm(g); }
+  }
+  function runPower(c, then) {
+    c.status = 'starting'; c.game = null; c.profile = null;
+    render();
+    schedule(1100, function () {
+      if (c.failOnce) { c.failOnce = false; c.status = 'failed'; }
+      else { c.status = 'on'; }
+      if (typeof then === 'function') { then(); } else { render(); }
+    });
+  }
+  function startPair(c, replace) {
+    S.route = 'pair';
+    S.pair.step = 'waiting';
+    S.pair.auto = true;
+    S.pair.consoleId = c.id;
+    S.pair.replace = !!replace;
+    S.pair.pendingName = replace ? 'Teléfono de Leo' : 'Tablet del salón';
+    S.pair.error = null;
+    S.pair.pin = '';
+    S.pair.request = null;
+    S.pair.notice = null;
+    S.selConsole = c.id;
+    render();
+    schedule(1300, function () {
+      if (S.route === 'pair' && S.pair.step === 'waiting' && S.pair.auto) {
+        S.pair.step = 'request';
+        S.pair.request = { name: S.pair.pendingName };
+        render();
+      }
+    });
+  }
+  function startImport(gameId) {
+    var save = null;
+    S.saves.forEach(function (s) { if (s.id === String(gameId)) { save = s; } });
+    if (!save) { return; }
+    S.importFlow = { step: 'busy', gameId: save.id, profileId: S.selProfile, error: null, result: null };
+    S.route = 'import';
+    render();
+    schedule(1500, function () {
+      var had = S.importFlow.profileId === S.selProfile && save.inProfile;
+      save.inProfile = true;
+      save.size = save.pcSize || save.size || '0 MB';
+      S.importFlow = {
+        step: 'done', gameId: save.id, profileId: S.selProfile, error: null,
+        result: { name: save.name, files: 42, symlinks: 3, size: save.size, backup: had ? '332310.old-1798000000' : null }
+      };
+      render();
+    });
+  }
+  function runDoctor() {
+    S.route = 'doctor';
+    S.doctor.mode = 'running'; S.doctor.result = null;
+    render();
+    schedule(1100, function () {
+      S.doctor.mode = 'result'; S.doctor.result = 'warn';
+      render();
+    });
+  }
+
+  function onClick(ev) {
+    var el = ev.target.closest('[data-act]');
+    if (!el) { return; }
+    var act = el.getAttribute('data-act');
+    var id = el.getAttribute('data-id');
+
+    if (act === 'go-home') { S.route = 'home'; S.modal = null; S.pair.step = 'idle'; S.create.step = 1; render(); return; }
+    if (act === 'go-profiles') { S.route = 'profiles'; render(); return; }
+    if (act === 'go-games') { S.route = 'games'; render(); return; }
+    if (act === 'go-doctor') { S.route = 'doctor'; S.doctor.mode = 'idle'; render(); return; }
+
+    if (act === 'create-open') {
+      S.route = 'create';
+      S.create = { step: 1, name: S.consoles.length === 0 ? 'Mi primera consola' : 'TV habitación', firewall: 'none', error: null, consoleId: null };
+      render();
+      return;
+    }
+    if (act === 'firewall-open') {
+      S.create.firewall = 'open';
+      render();
+      return;
+    }
+    if (act === 'firewall-skip') {
+      S.create.firewall = 'skipped';
+      render();
+      return;
+    }
+    if (act === 'create-next') {
+      var cc = consoleById(S.create.consoleId) || S.consoles[S.consoles.length - 1];
+      S.create.step = 3;
+      S.create.firewall = S.create.firewall === 'none' ? 'none' : S.create.firewall;
+      render();
+      return;
+    }
+    if (act === 'create-start') {
+      var cs = consoleById(S.create.consoleId) || S.consoles[S.consoles.length - 1];
+      S.create.step = 3;
+      runPower(cs, function () {
+        S.create.step = 4;
+        S.pair.step = 'waiting';
+        S.pair.auto = true;
+        S.pair.consoleId = cs.id;
+        S.pair.replace = false;
+        S.pair.pendingName = 'Tablet del salón';
+        S.pair.error = null;
+        S.pair.pin = '';
+        S.pair.request = null;
+        render();
+        schedule(1300, function () {
+          if (S.route === 'create' && S.pair.step === 'waiting' && S.pair.auto) {
+            S.pair.step = 'request';
+            S.pair.request = { name: S.pair.pendingName };
+            render();
+          }
+        });
+      });
+      return;
+    }
+    if (act === 'create-later') {
+      S.route = 'home';
+      render();
+      return;
+    }
+
+    if (act === 'power') {
+      var c = consoleById(id);
+      if (c && c.status !== 'starting' && c.status !== 'on') { runPower(c); }
+      return;
+    }
+    if (act === 'stop') {
+      var c2 = consoleById(id);
+      if (!c2 || c2.status !== 'on') { return; }
+      if (c2.game) { S.modal = { type: 'stop', consoleId: c2.id }; render(); }
+      else { c2.status = 'off'; render(); }
+      return;
+    }
+    if (act === 'modal-cancel') { S.modal = null; render(); return; }
+    if (act === 'modal-unpair-yes') {
+      var c3 = consoleById(id);
+      var nm = c3.device;
+      c3.device = null;
+      S.modal = null;
+      S.pair.notice = null;
+      render();
+      return;
+    }
+    if (act === 'modal-stop-yes') {
+      var c4 = consoleById(id);
+      c4.status = 'off'; c4.profile = null; c4.game = null;
+      S.modal = null;
+      render();
+      return;
+    }
+    if (act === 'unpair-open') {
+      var c5 = consoleById(id);
+      if (c5 && c5.device) { S.modal = { type: 'unpair', consoleId: c5.id }; render(); }
+      return;
+    }
+
+    if (act === 'pair-start') {
+      var c6 = consoleById(id);
+      if (!c6) { return; }
+      if (c6.status !== 'on') {
+        // guided flow starts with turning it on
+        S.route = 'pair';
+        S.pair.step = 'waiting';
+        S.pair.auto = false;
+        S.pair.consoleId = c6.id;
+        S.pair.replace = false;
+        S.pair.error = null;
+        S.pair.pin = '';
+        S.pair.request = null;
+        S.pair.notice = null;
+        render();
+        return;
+      }
+      if (c6.device) {
+        S.route = 'pair';
+        S.pair.step = 'replace';
+        S.pair.auto = false;
+        S.pair.consoleId = c6.id;
+        S.pair.replace = true;
+        S.pair.error = null;
+        render();
+      } else {
+        startPair(c6, false);
+      }
+      return;
+    }
+    if (act === 'pair-power') {
+      var pc = consoleById(S.pair.consoleId) || S.consoles[0];
+      S.pair.auto = true;
+      runPower(pc, function () {
+        if (pc.status === 'on') {
+          S.pair.step = 'waiting';
+          S.pair.auto = true;
+          render();
+          schedule(1300, function () {
+            if (S.route === 'pair' && S.pair.step === 'waiting') {
+              S.pair.step = 'request';
+              S.pair.request = { name: S.pair.pendingName || 'Tablet del salón' };
+              render();
+            }
+          });
+        } else {
+          render();
+        }
+      });
+      return;
+    }
+    if (act === 'pair-replace-yes') {
+      var rc = consoleById(S.pair.consoleId) || S.consoles[0];
+      startPair(rc, true);
+      return;
+    }
+
+    if (act === 'profile-new-open') {
+      S.route = 'profileNew';
+      S.newProfile = { name: 'Amigos', home: '/home/ana/Perfiles/amigos', error: null };
+      render();
+      return;
+    }
+    if (act === 'profile-open') {
+      S.selProfile = id;
+      S.route = 'profile';
+      render();
+      return;
+    }
+    if (act === 'import-start') {
+      var sv = null;
+      S.saves.forEach(function (s) { if (s.id === String(id)) { sv = s; } });
+      if (!sv || !sv.pcHas) { return; }
+      if (sv.inProfile) {
+        S.importFlow = { step: 'confirm', gameId: sv.id, profileId: S.selProfile, error: null, result: null };
+        S.route = 'import';
+        render();
+      } else {
+        startImport(sv.id);
+      }
+      return;
+    }
+    if (act === 'import-yes') { startImport(String(id)); return; }
+
+    if (act === 'game-open') {
+      var g = gameById(id);
+      if (!g) { return; }
+      openGameFlow(g, g.state === 'pending' && !g.failReason ? 'datos'
+        : g.state === 'ready' ? 'listo'
+        : g.failReason ? 'fallo'
+        : g.state === 'unavailable' ? 'unavailable' : 'datos');
+      render();
+      return;
+    }
+    if (act === 'game-edit') {
+      var ge = gameById(id);
+      if (!ge) { return; }
+      ge.failReason = null;
+      openGameFlow(ge, 'datos');
+      render();
+      var dir = document.getElementById('gdir');
+      if (dir) { dir.focus(); }
+      return;
+    }
+    if (act === 'game-remove') {
+      var gi = S.games.findIndex(function (x) { return x.id === id; });
+      if (gi >= 0) { S.games.splice(gi, 1); }
+      S.route = 'games';
+      render();
+      return;
+    }
+
+    if (act === 'doctor-run') { runDoctor(); return; }
+    if (act === 'daemon-retry') {
+      if (S.daemonBusy) { return; }
+      S.daemonBusy = true;
+      render();
+      schedule(1000, function () {
+        S.daemonBusy = false; S.daemon = 'up'; S.route = 'home';
+        render();
+      });
+      return;
+    }
+  }
+
+  function onSubmit(ev) {
+    var form = ev.target;
+    var kind = form.getAttribute('data-form');
+    if (!kind) { return; }
+    ev.preventDefault();
+
+    if (kind === 'create') {
+      var name = (form.querySelector('[name="name"]').value || '').trim();
+      if (!name) { S.create.error = 'Escribe un nombre para la consola.'; render(); return; }
+      if (S.consoles.some(function (c) { return c.name.toLowerCase() === name.toLowerCase(); })) {
+        S.create.error = 'Ya existe una consola con ese nombre. Elige otro para no confundirlas en Moonlight.';
+        render();
+        return;
+      }
+      var idx = nextConsoleIndex();
+      var nc = { id: idx, name: name, port: firstFreePort(idx), status: 'off', profile: null, game: null, device: null, failOnce: false, discovery: 'idle' };
+      S.consoles.push(nc);
+      S.selConsole = nc.id;
+      S.create.step = 2;
+      S.create.consoleId = nc.id;
+      S.create.error = null;
+      S.create.firewall = 'none';
+      render();
+      return;
+    }
+
+    if (kind === 'pin') {
+      var inCreate = S.route === 'create';
+      var pc = inCreate ? (consoleById(S.create.consoleId) || S.consoles[S.consoles.length - 1]) : (consoleById(S.pair.consoleId) || S.consoles[0]);
+      var pin = (form.querySelector('[name="pin"]').value || '').trim();
+      S.pair.pin = pin;
+      if (!/^\d{4}$/.test(pin)) {
+        S.pair.error = { code: 'invalid_pin', body: 'Escribe las 4 cifras del PIN que muestra Moonlight. Solo números, sin espacios.' };
+        render();
+        return;
+      }
+      if (pin === '0000') {
+        S.pair.error = { code: 'pin_rejected', body: 'Ese PIN no vale. Moonlight cambia el PIN cada vez que lo pides: pide uno nuevo en el dispositivo y escríbelo aquí.' };
+        render();
+        return;
+      }
+      var old = pc.device;
+      pc.device = S.pair.pendingName || 'Tablet del salón';
+      var replaced = S.pair.replace && old;
+      S.pair.error = null;
+      S.pair.pin = '';
+      S.pair.request = null;
+      S.pair.replacedName = replaced ? old : null;
+      if (inCreate) {
+        S.create.step = 5;
+        render();
+      } else {
+        S.pair.step = 'done';
+        S.pair.replace = replaced;
+        render();
+      }
+      return;
+    }
+
+    if (kind === 'profile') {
+      var pname = (form.querySelector('[name="name"]').value || '').trim();
+      var phome = (form.querySelector('[name="home"]').value || '').trim();
+      if (!pname) { S.newProfile.error = 'Escribe un nombre para el perfil.'; render(); return; }
+      if (S.profiles.some(function (p) { return p.name.toLowerCase() === pname.toLowerCase(); })) {
+        S.newProfile.error = 'Ya hay un perfil con ese nombre. Elige otro para distinguirlos en el televisor.';
+        render();
+        return;
+      }
+      if (!phome) { S.newProfile.error = 'Escribe la carpeta del perfil, por ejemplo /home/ana/Perfiles/amigos.'; render(); return; }
+      if (phome === '/home/ana' || phome === '/home/ana/') {
+        S.newProfile.error = 'La carpeta del perfil no puede ser tu carpeta personal. Elige una carpeta propia, por ejemplo /home/ana/Perfiles/amigos.';
+        render();
+        return;
+      }
+      var pid = pname.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'perfil';
+      S.profiles.push({ id: pid, name: pname, state: 'free' });
+      S.selProfile = pid;
+      S.newProfile.error = null;
+      S.route = 'profile';
+      render();
+      return;
+    }
+
+    if (kind === 'game') {
+      var g = gameById(S.gameFlow.gameId) || S.games[0];
+      var dir = (form.querySelector('[name="dir"]').value || '').trim();
+      var exe = (form.querySelector('[name="exe"]').value || '').trim();
+      var proton = form.querySelector('[name="proton"]').value;
+      if (!dir || dir.charAt(0) !== '/') {
+        S.gameForm.error = 'La carpeta tiene que ser una ruta del PC que empiece por /, por ejemplo /home/ana/Juegos/Graveyard Keeper.';
+        render();
+        return;
+      }
+      if (!exe) {
+        S.gameForm.error = 'Escribe el nombre del ejecutable, por ejemplo Graveyard Keeper.exe.';
+        render();
+        return;
+      }
+      g.dir = dir; g.exe = exe; g.proton = proton;
+      g.failReason = null;
+      S.gameForm.error = null;
+      S.gameFlow.step = 'testing';
+      render();
+      schedule(1500, function () {
+        g.state = 'ready';
+        S.gameFlow.step = 'listo';
+        render();
+      });
+      return;
+    }
+  }
+
+  function onInput(ev) {
+    var t = ev.target;
+    var model = t.getAttribute('data-model');
+    if (!model) { return; }
+    if (model === 'create-name') { S.create.name = t.value; }
+    if (model === 'profile-name') { S.newProfile.name = t.value; }
+    if (model === 'profile-home') { S.newProfile.home = t.value; }
+    if (model === 'game-dir') { S.gameForm.dir = t.value; }
+    if (model === 'game-exe') { S.gameForm.exe = t.value; }
+    if (model === 'game-proton') { S.gameForm.proton = t.value; }
+  }
+
+  /* ---------- scenarios ---------- */
+  function applyScenario(name) {
+    if (timer) { clearTimeout(timer); timer = null; }
+    S = baseState();
+    var known = VIEWS.some(function (v) { return v[0] === name; });
+    if (!known) { name = 'consoles'; }
+
+    if (name === 'empty') { S.consoles = []; }
+    else if (name === 'daemon') { S.daemon = 'down'; }
+    else if (name === 'starting') { S.consoles[1].status = 'starting'; S.consoles[1].failOnce = false; }
+    else if (name === 'failed') {
+      S.consoles[1].status = 'failed'; S.consoles[1].failOnce = false;
+      S.consoles[1].failReason = '';
+    } else if (name === 'create') {
+      S.route = 'create';
+      S.create = { step: 1, name: 'TV habitación', firewall: 'none', error: null, consoleId: null };
+    } else if (name === 'pair-wait') {
+      S.consoles[1].status = 'on'; S.consoles[1].failOnce = false; S.consoles[1].discovery = 'announced';
+      S.route = 'pair';
+      S.pair = { step: 'waiting', auto: false, consoleId: 2, request: null, pin: '', error: null, replace: false, pendingName: 'Tablet del salón', notice: null };
+    } else if (name === 'pair-wrong') {
+      S.consoles[1].status = 'on'; S.consoles[1].failOnce = false;
+      S.route = 'pair';
+      S.pair = { step: 'request', auto: false, consoleId: 2, request: { name: 'Tablet del salón' }, pin: '0000', replace: false, pendingName: 'Tablet del salón', notice: null,
+        error: { code: 'pin_rejected', body: 'Ese PIN no vale. Moonlight cambia el PIN cada vez que lo pides: pide uno nuevo en el dispositivo y escríbelo aquí.' } };
+    } else if (name === 'pair-ok') {
+      S.consoles[1].status = 'on'; S.consoles[1].failOnce = false;
+      S.consoles[1].device = 'Tablet del salón'; S.consoles[1].discovery = 'announced';
+      S.route = 'pair';
+      S.pair = { step: 'done', auto: false, consoleId: 2, request: null, pin: '', error: null, replace: false, pendingName: 'Tablet del salón',
+        notice: 'Emparejamiento hecho. Abre Moonlight en el dispositivo, elige TV estudio y aparecerá el host con la aplicación Open Console.' };
+    } else if (name === 'pair-replace') {
+      S.route = 'pair';
+      S.pair = { step: 'replace', auto: false, consoleId: 1, request: null, pin: '', error: null, replace: true, pendingName: 'Teléfono de Leo', notice: null };
+    } else if (name === 'profiles') {
+      S.route = 'profiles';
+    } else if (name === 'profile-new') {
+      S.route = 'profileNew';
+      S.newProfile = { name: 'Amigos', home: '/home/ana/Perfiles/amigos', error: null };
+    } else if (name === 'import-replace') {
+      S.route = 'import'; S.selProfile = 'ana';
+      S.importFlow = { step: 'confirm', gameId: '332310', profileId: 'ana', error: null, result: null };
+    } else if (name === 'import-done') {
+      S.route = 'import'; S.selProfile = 'ana';
+      S.importFlow = { step: 'done', gameId: '332310', profileId: 'ana', error: null,
+        result: { name: 'LEGO Worlds', files: 42, symlinks: 3, size: '1,3 GB', backup: '332310.old-1798000000' } };
+    } else if (name === 'import-error') {
+      S.route = 'import'; S.selProfile = 'ana';
+      S.importFlow = { step: 'error', gameId: '249130', profileId: 'ana', result: null,
+        error: { code: 'game_running_on_pc', title: 'LEGO Marvel Super Heroes está abierto en el PC', body: 'Cierra el juego en el PC y vuelve a intentarlo: mientras esté en marcha, sus partidas no se pueden copiar. El perfil no cambió.' } };
+    } else if (name === 'games') {
+      S.selGame = 'graveyard-keeper';
+      S.route = 'game'; S.gameFlow = { step: 'datos', gameId: 'graveyard-keeper' };
+      prepareGameForm(gameById('graveyard-keeper'));
+    } else if (name === 'game-testing') {
+      S.selGame = 'graveyard-keeper';
+      S.route = 'game'; S.gameFlow = { step: 'testing', gameId: 'graveyard-keeper' };
+      prepareGameForm(gameById('graveyard-keeper'));
+    } else if (name === 'game-ready') {
+      S.selGame = 'graveyard-keeper';
+      var g2 = gameById('graveyard-keeper'); g2.state = 'ready';
+      S.route = 'game'; S.gameFlow = { step: 'listo', gameId: 'graveyard-keeper' };
+      prepareGameForm(g2);
+    } else if (name === 'game-failed') {
+      S.selGame = 'graveyard-keeper';
+      var g3 = gameById('graveyard-keeper'); g3.state = 'pending';
+      g3.failReason = 'El juego no llegó a abrirse. Comprueba que el ejecutable está dentro de la carpeta y que el Proton elegido funciona en este PC.';
+      S.route = 'game'; S.gameFlow = { step: 'fallo', gameId: 'graveyard-keeper' };
+      prepareGameForm(g3);
+    } else if (name === 'doctor-ok') { S.route = 'doctor'; S.doctor = { mode: 'result', result: 'ok' }; }
+    else if (name === 'doctor-warn') { S.route = 'doctor'; S.doctor = { mode: 'result', result: 'warn' }; }
+    else if (name === 'doctor-fail') { S.route = 'doctor'; S.doctor = { mode: 'result', result: 'fail' }; }
+
+    var sel = document.getElementById('scenario');
+    if (sel && sel.value !== name) { sel.value = name; }
+    render();
+  }
+
+  var select = document.getElementById('scenario');
+  VIEWS.forEach(function (v) {
+    var opt = document.createElement('option');
+    opt.value = v[0]; opt.textContent = v[1];
+    select.appendChild(opt);
+  });
+  select.addEventListener('change', function () { applyScenario(select.value); });
+  document.getElementById('prevBtn').addEventListener('click', function () {
+    var i = VIEWS.findIndex(function (v) { return v[0] === select.value; });
+    applyScenario(VIEWS[(i - 1 + VIEWS.length) % VIEWS.length][0]);
+  });
+  document.getElementById('nextBtn').addEventListener('click', function () {
+    var i = VIEWS.findIndex(function (v) { return v[0] === select.value; });
+    applyScenario(VIEWS[(i + 1) % VIEWS.length][0]);
+  });
+
+  document.addEventListener('click', onClick);
+  document.addEventListener('input', onInput);
+  document.addEventListener('submit', onSubmit);
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape' && S.modal) { S.modal = null; render(); }
+  });
+
+  var start = (location.hash || '').replace('#', '');
+  applyScenario(start || 'consoles');
+})();
+</script>
+</body>
+</html>

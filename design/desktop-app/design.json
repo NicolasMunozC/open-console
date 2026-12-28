@@ -1,0 +1,28 @@
+{
+  "title": "Open Console desktop app (first version)",
+  "brief": "Administration window for the owner at a desk with mouse and keyboard, 1280x800 usable down to about 960 px wide. Jobs in order: see each console and turn it on or off knowing who plays what; create one console per device and pair it by typing the PIN Moonlight shows (a second device replaces the first explicitly); profiles with saves imported from the PC and a confirmation before replacing; non-Steam games detected as pending, confirmed, tested once and only then usable by consoles; a doctor button that explains each problem and its fix. Spanish copy, design/system.md tokens (desk type scale and halved radii/borders), no pad hints, no local console, image quality or covers. Shared honest constraints: hover, focus, disabled and busy states are shown with text plus shape (never colour alone); interactive controls use --quiet borders because --edge alone is 1.76:1 on --bg; the design-only review strip sits above the product window.",
+  "feature": "odd/tasks/phase-2-desktop-app.md",
+  "artboards": [
+    {
+      "file": "01-lista-y-detalle.html",
+      "title": "Lista y detalle",
+      "tradeoff": "Persistent sections in a side bar with a list and a detail pane: fastest to scan several consoles and jump between profiles, games and doctor; at 960 px the detail pane narrows and buttons wrap, and a console's power, device and pairing are split across the list row and the detail pane instead of living on one card",
+      "width": 1280,
+      "height": 800
+    },
+    {
+      "file": "02-consolas-primero.html",
+      "title": "Consolas primero",
+      "tradeoff": "Consoles as large cards that hold power, who plays and device together, with profiles, games and doctor behind top tabs; no selection needed to see everything about a console, but the home grid needs vertical scrolling as soon as a card shows an error or a pairing form, and other sections are one tab away from the console you were looking at",
+      "width": 1280,
+      "height": 800
+    },
+    {
+      "file": "03-guia.html",
+      "title": "Guía",
+      "tradeoff": "Home states the whole system and one next step, and every task is a full-page step flow with a visible progress trail, which is the easiest for a non-expert to follow; on the other hand comparing two consoles takes more scrolling than the card grid, and every flow adds at least one screen before the form or the PIN is reached",
+      "width": 1280,
+      "height": 800
+    }
+  ]
+}

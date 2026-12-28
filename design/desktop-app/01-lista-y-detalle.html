@@ -1,0 +1,1787 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open Console · Administración · Lista y detalle</title>
+<style>
+  :root {
+    /* Colours, type family, motion: design/system.md tokens, verbatim */
+    --bg: #0d1412;
+    --surface: #131d19;
+    --surface-2: #1b2823;
+    --surface-3: #24352d;
+    --edge: #2e4339;
+    --edge-soft: #35483e;
+    --text: #f7f2e7;
+    --muted: #b9c7bc;
+    --quiet: #9fb0a4;
+    --desc: #e3dccd;
+    --accent: #f4b860;
+    --accent-ink: #23180a;
+    --accent-sub: rgba(35, 24, 10, 0.78);
+    --focus: #ffe9c2;
+    --danger: #ffb3a3;
+    --danger-surface: #4d211c;
+    --danger-text: #ffd9d1;
+    --danger-edge: #6d3028;
+    --font: system-ui, "Segoe UI", Roboto, "Noto Sans", "DejaVu Sans", sans-serif;
+    --motion-fast: 140ms;
+    --motion-med: 280ms;
+    --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+    /* Desk geometry: launcher radii and border widths halved for a 1280 px window */
+    --r-panel: 12px;
+    --r-item: 9px;
+    --r-notice: 8px;
+    --r-pill: 999px;
+    --bw: 1px;
+    /* Fixed desktop type scale (not the TV rem scale) */
+    --fs-xs: 12px;
+    --fs-sm: 13px;
+    --fs-body: 14px;
+    --fs-h1: 24px;
+    --fs-h2: 18px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); }
+  body {
+    color: var(--text); font-family: var(--font); font-size: var(--fs-body); line-height: 1.45;
+    -webkit-font-smoothing: antialiased; overflow: hidden;
+  }
+  [hidden] { display: none !important; }
+  h1, h2, h3, p, ul, ol { margin: 0; }
+  ul, ol { padding: 0; list-style: none; }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus { outline: none; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  code { font-family: ui-monospace, "DejaVu Sans Mono", "Liberation Mono", monospace; font-size: 12.5px; }
+
+  /* ---------- design-only review strip (outside the product window) ---------- */
+  .review {
+    height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 12px;
+    background: #141a17; color: #9d9da6; font-size: 12px; border-bottom: 1px solid #2a332d;
+    position: relative; z-index: 40;
+  }
+  .review select, .review button {
+    background: #1b2420; color: #dcdce2; border: 1px solid #33443b; border-radius: 6px;
+    font-size: 12px; min-height: 24px; padding: 2px 8px;
+  }
+  .review .note { margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* ---------- window shell ---------- */
+  .window {
+    position: relative; height: calc(100vh - 34px); display: flex; min-height: 0; background: var(--bg);
+  }
+  .side {
+    width: 212px; flex: none; display: flex; flex-direction: column; gap: 18px;
+    padding: 18px 12px 14px; border-right: var(--bw) solid var(--edge); background: var(--surface);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 0 6px; }
+  .mark {
+    width: 30px; height: 30px; border-radius: 8px; background: var(--accent); color: var(--accent-ink);
+    display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 800; letter-spacing: .02em; flex: none;
+  }
+  .brand-name { font-size: 15px; font-weight: 800; line-height: 1.15; }
+  .brand-sub { font-size: 11.5px; color: var(--quiet); }
+  .nav { display: flex; flex-direction: column; gap: 4px; }
+  .nav button {
+    display: flex; align-items: center; gap: 8px; width: 100%; min-height: 38px; padding: 8px 10px;
+    border: 0; border-radius: var(--r-item); background: transparent; color: var(--muted);
+    font-size: 14px; font-weight: 600; text-align: left;
+    transition: background var(--motion-fast) var(--ease), color var(--motion-fast) var(--ease);
+  }
+  .nav button:hover { background: var(--surface-2); color: var(--text); }
+  .nav button[aria-current="page"] { background: var(--surface-2); color: var(--text); box-shadow: inset 3px 0 0 var(--accent); }
+  .nav button[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+  .nav .count {
+    margin-left: auto; font-size: 11.5px; font-weight: 700; color: var(--quiet);
+    background: var(--surface-3); border-radius: var(--r-pill); padding: 1px 8px; min-width: 22px; text-align: center;
+  }
+  .nav .count.attn { color: var(--accent-ink); background: var(--accent); }
+  .side-foot { margin-top: auto; padding: 10px; border: var(--bw) solid var(--edge); border-radius: var(--r-item); background: var(--bg); }
+  .side-foot .state { font-size: 13px; }
+  .side-foot .ver { margin-top: 4px; font-size: 12px; color: var(--quiet); }
+
+  /* ---------- shared bits ---------- */
+  .main { flex: 1; min-width: 0; display: flex; min-height: 0; position: relative; }
+  .pane-list {
+    width: clamp(256px, 26vw, 320px); flex: none; display: flex; flex-direction: column; min-height: 0;
+    border-right: var(--bw) solid var(--edge); background: var(--surface);
+  }
+  .pane-head { padding: 18px 16px 12px; display: flex; flex-direction: column; gap: 8px; border-bottom: var(--bw) solid var(--edge); }
+  .pane-head h1 { font-size: 21px; font-weight: 800; line-height: 1.15; }
+  .pane-head .sub { font-size: 12.5px; color: var(--muted); }
+  .rows { overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+  .row {
+    display: flex; align-items: flex-start; gap: 10px; width: 100%; text-align: left; padding: 10px 10px;
+    border: var(--bw) solid transparent; border-radius: var(--r-item); background: transparent; color: var(--text);
+    transition: background var(--motion-fast) var(--ease), border-color var(--motion-fast) var(--ease);
+  }
+  .row:hover { background: var(--surface-2); }
+  .row[aria-current="true"] { background: var(--surface-2); border-color: var(--quiet); }
+  .row .rname { font-size: 14px; font-weight: 700; line-height: 1.3; }
+  .row .rsub { margin-top: 3px; font-size: 12.5px; color: var(--muted); line-height: 1.35; }
+  .row .rport { font-size: 12px; color: var(--quiet); margin-top: 2px; }
+  .pane-note { padding: 10px 16px 14px; font-size: 12.5px; color: var(--quiet); line-height: 1.45; border-top: var(--bw) solid var(--edge); }
+
+  .pane-detail { flex: 1; min-width: 0; overflow-y: auto; padding: 22px 26px 26px; }
+  .detail-wrap { max-width: 720px; }
+  .detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  .detail-title { font-size: var(--fs-h1); font-weight: 800; line-height: 1.15; margin-top: 2px; }
+  .detail-state { margin-top: 8px; }
+  .head-actions { display: flex; gap: 8px; padding-top: 4px; flex-wrap: wrap; }
+  .section { margin-top: 22px; }
+  .section > h3 {
+    font-size: 11.5px; letter-spacing: .07em; text-transform: uppercase; color: var(--muted);
+    font-weight: 700; margin-bottom: 8px;
+  }
+  .kicker { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; font-weight: 800; color: var(--accent); }
+  .kicker.danger { color: var(--danger); }
+  .lede { color: var(--muted); font-size: 13.5px; line-height: 1.5; max-width: 60ch; }
+  .muted { color: var(--muted); }
+  .quiet { color: var(--quiet); }
+  .small { font-size: 12.5px; }
+
+  .state { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 700; line-height: 1.3; }
+  .state .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+  .state.on .dot { background: var(--accent); }
+  .state.off .dot { border: 2px solid var(--quiet); width: 10px; height: 10px; }
+  .state.busy .dot { background: var(--accent); border-radius: 2px; }
+  .state.err { color: var(--danger); }
+  .state.err .dot { background: var(--danger); }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 38px;
+    padding: 8px 16px; border-radius: var(--r-pill); border: var(--bw) solid var(--quiet);
+    background: var(--surface-2); color: var(--text); font-size: 14px; font-weight: 700; line-height: 1.2;
+    text-align: center; text-decoration: none;
+    transition: background var(--motion-fast) var(--ease), border-color var(--motion-fast) var(--ease);
+  }
+  .btn:hover { background: var(--surface-3); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 800; }
+  .btn.primary:hover { box-shadow: inset 0 0 0 999px rgba(35, 24, 10, 0.1); }
+  .btn.danger { background: var(--danger-surface); border-color: var(--danger); color: var(--danger-text); font-weight: 800; }
+  .btn.small { min-height: 32px; padding: 5px 12px; font-size: 13px; }
+  .btn[disabled], .btn[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+  .btn-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+
+  .panel { background: var(--surface); border: var(--bw) solid var(--edge); border-radius: var(--r-panel); padding: 16px 18px; }
+  .card-soft { background: var(--surface-2); border: var(--bw) solid var(--edge); border-radius: var(--r-panel); padding: 14px 16px; }
+  .notice { display: flex; gap: 10px; padding: 12px 14px; border-radius: var(--r-notice); background: var(--surface-2); border: var(--bw) solid var(--edge); font-size: 13.5px; line-height: 1.45; }
+  .notice .n-title { font-weight: 700; margin-bottom: 2px; }
+  .notice.ok { border-color: var(--accent); }
+  .notice.ok .n-title { color: var(--accent); }
+  .notice.err { background: var(--danger-surface); border-color: var(--danger-edge); }
+  .notice.err .n-title { color: var(--danger-text); font-weight: 800; }
+  .notice.err .n-body { color: var(--danger-text); }
+  .notice .fix-label { margin-top: 8px; font-size: 12.5px; font-weight: 700; color: var(--text); }
+  .notice.err .fix-label { color: var(--danger-text); }
+  .cmd {
+    display: block; margin-top: 4px; padding: 8px 10px; background: var(--bg); border: var(--bw) solid var(--edge);
+    border-radius: var(--r-item); color: var(--desc); overflow-wrap: anywhere;
+  }
+  .detail-line { margin-top: 8px; font-size: 12px; color: var(--quiet); }
+  .stack { display: flex; flex-direction: column; gap: 10px; }
+  .stack-tight { display: flex; flex-direction: column; gap: 6px; }
+
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  .field label { font-size: 13px; font-weight: 700; }
+  .field .hint { font-size: 12.5px; color: var(--quiet); line-height: 1.4; }
+  .input {
+    width: 100%; min-height: 38px; padding: 8px 12px; border-radius: var(--r-item);
+    border: var(--bw) solid var(--quiet); background: var(--surface-2); color: var(--text); font-size: 14px;
+  }
+  .input::placeholder { color: var(--quiet); }
+  .input:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; border-color: var(--focus); }
+  .input[aria-invalid="true"] { border-color: var(--danger); }
+  .form-grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
+  .field-error { display: flex; align-items: flex-start; gap: 6px; color: var(--danger); font-size: 13px; font-weight: 600; line-height: 1.4; }
+
+  .who { display: flex; align-items: center; gap: 12px; }
+  .avatar {
+    width: 38px; height: 38px; border-radius: 50%; flex: none; background: var(--surface-3); color: var(--text);
+    display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 15px;
+  }
+  .who .line { font-size: 14px; }
+  .who .line strong { font-weight: 800; }
+
+  .device-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .device-name { font-size: 15px; font-weight: 700; }
+  .steps-ol { counter-reset: st; display: flex; flex-direction: column; gap: 6px; }
+  .steps-ol li { display: flex; gap: 8px; font-size: 13.5px; color: var(--desc); line-height: 1.4; }
+  .steps-ol li::before {
+    counter-increment: st; content: counter(st); width: 20px; height: 20px; flex: none; border-radius: 50%;
+    background: var(--surface-3); color: var(--text); font-size: 12px; font-weight: 800;
+    display: inline-flex; align-items: center; justify-content: center; margin-top: 1px;
+  }
+  .pin { max-width: 148px; letter-spacing: .38em; font-weight: 800; font-size: 18px; font-family: ui-monospace, "DejaVu Sans Mono", monospace; }
+  .pair-wait { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--muted); }
+
+  .meta-list { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; font-size: 13.5px; }
+  .meta-list dt { color: var(--quiet); }
+  .meta-list dd { margin: 0; color: var(--desc); }
+
+  /* empty */
+  .empty { flex: 1; overflow-y: auto; padding: 44px 32px; }
+  .empty-inner { max-width: 560px; }
+  .empty h2 { font-size: 26px; font-weight: 800; line-height: 1.15; margin-top: 6px; }
+  .empty p { margin-top: 10px; color: var(--muted); font-size: 14.5px; line-height: 1.55; }
+  .empty .btn-row { margin-top: 20px; }
+  .empty .what { margin-top: 22px; }
+
+  /* saves list */
+  .save-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-top: var(--bw) solid var(--edge); flex-wrap: wrap; }
+  .save-row:first-child { border-top: 0; padding-top: 2px; }
+  .save-name { font-size: 14px; font-weight: 700; }
+  .save-meta { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+
+  /* game form */
+  .game-summary { display: grid; grid-template-columns: auto 1fr; gap: 5px 14px; font-size: 13px; }
+  .game-summary dt { color: var(--quiet); }
+  .game-summary dd { margin: 0; color: var(--desc); overflow-wrap: anywhere; }
+  .bar { height: 6px; border-radius: var(--r-pill); background: var(--surface-3); overflow: hidden; max-width: 280px; }
+  .bar > i { display: block; width: 40%; height: 100%; border-radius: var(--r-pill); background: var(--accent); }
+
+  /* doctor */
+  .doctor { flex: 1; overflow-y: auto; padding: 26px 30px; }
+  .doctor-inner { max-width: 760px; }
+  .doctor-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  .doctor h1 { font-size: var(--fs-h1); font-weight: 800; line-height: 1.15; margin-top: 4px; }
+  .doctor .lede { margin-top: 8px; }
+  .problem { margin-top: 12px; padding: 14px 16px; border-radius: var(--r-notice); border: var(--bw) solid var(--edge); background: var(--surface-2); }
+  .problem.warn { border-color: var(--accent); }
+  .problem.fail { background: var(--danger-surface); border-color: var(--danger-edge); }
+  .problem .p-badge { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); }
+  .problem.fail .p-badge { color: var(--danger-text); }
+  .problem h2 { font-size: 16px; font-weight: 800; margin-top: 4px; line-height: 1.3; }
+  .problem.fail h2 { color: var(--danger-text); }
+  .problem p { margin-top: 6px; font-size: 13.5px; line-height: 1.5; color: var(--desc); }
+  .problem.fail p { color: var(--danger-text); }
+  .problem .fix-label { margin-top: 10px; font-size: 12.5px; font-weight: 700; }
+  .ok-checks { margin-top: 16px; }
+  .ok-checks h3 { font-size: 11.5px; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip { font-size: 12px; color: var(--muted); background: var(--surface-2); border: var(--bw) solid var(--edge); border-radius: var(--r-pill); padding: 2px 9px; }
+  .doctor-note { margin-top: 18px; font-size: 12.5px; color: var(--quiet); line-height: 1.5; }
+
+  /* daemon down */
+  .down { flex: 1; display: flex; align-items: center; overflow-y: auto; padding: 32px; }
+  .down-inner { max-width: 560px; }
+  .down h1 { font-size: 26px; font-weight: 800; line-height: 1.15; margin-top: 6px; }
+  .down p { margin-top: 10px; color: var(--muted); font-size: 14.5px; line-height: 1.55; }
+  .down .btn-row { margin-top: 18px; }
+  .down .retry-note { margin-top: 10px; }
+
+  /* modal */
+  .overlay {
+    position: absolute; inset: 0; z-index: 30; background: rgba(13, 20, 18, 0.84);
+    display: flex; align-items: center; justify-content: center; padding: 24px;
+  }
+  .dialog {
+    width: min(540px, 100%); max-height: 100%; overflow-y: auto; background: var(--surface);
+    border: var(--bw) solid var(--quiet); border-radius: var(--r-panel); padding: 22px;
+  }
+  .dialog h2 { font-size: var(--fs-h2); font-weight: 800; line-height: 1.25; margin-top: 4px; }
+  .dialog p { margin-top: 8px; color: var(--muted); font-size: 14px; line-height: 1.5; }
+  .dialog .actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; flex-wrap: wrap; }
+  .dialog .warn-line { margin-top: 10px; padding: 10px 12px; border-radius: var(--r-notice); background: var(--surface-2); border: var(--bw) solid var(--edge); font-size: 13px; color: var(--desc); line-height: 1.45; }
+
+  @media (max-width: 1080px) {
+    .side { width: 188px; padding: 14px 10px 12px; }
+    .pane-detail { padding: 18px 18px 22px; }
+    .doctor { padding: 20px 20px; }
+    .pane-head { padding: 14px 12px 10px; }
+  }
+  @media (max-width: 980px) {
+    .pane-list { width: 236px; }
+    .detail-title, .doctor h1, .down h1 { font-size: 22px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+
+<div class="review" role="group" aria-label="Sólo revisión">
+  <span>Sólo revisión:</span>
+  <button type="button" id="prevBtn" aria-label="Estado anterior">‹</button>
+  <select id="scenario" aria-label="Elegir estado"></select>
+  <button type="button" id="nextBtn" aria-label="Estado siguiente">›</button>
+  <span class="note">Datos de ejemplo · cualquier PIN de 4 cifras empareja · 0000 da PIN incorrecto</span>
+</div>
+
+<div class="window" id="win"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var VIEWS = [
+    ['empty', 'Sin consolas todavía'],
+    ['daemon', 'Servicio parado'],
+    ['consoles', 'Consolas (encendida y apagada)'],
+    ['starting', 'Consola arrancando'],
+    ['failed', 'Consola con fallo'],
+    ['create', 'Crear consola'],
+    ['pair-wait', 'Emparejar: esperando dispositivo'],
+    ['pair-wrong', 'Emparejar: PIN incorrecto'],
+    ['pair-ok', 'Emparejar: emparejado'],
+    ['pair-replace', 'Emparejar: reemplazar dispositivo'],
+    ['profiles', 'Perfiles y partidas'],
+    ['profile-new', 'Nuevo perfil'],
+    ['import-replace', 'Importar: confirmar reemplazo'],
+    ['import-done', 'Importar: terminado'],
+    ['import-error', 'Importar: error'],
+    ['games', 'Juegos añadidos a mano'],
+    ['game-testing', 'Juego: probando'],
+    ['game-ready', 'Juego: listo'],
+    ['game-failed', 'Juego: prueba fallida'],
+    ['doctor-ok', 'Doctor: todo bien'],
+    ['doctor-warn', 'Doctor: un aviso'],
+    ['doctor-fail', 'Doctor: un fallo']
+  ];
+
+  var DOCTOR_OK_NAMES = [
+    ['config', 'configuración'], ['profiles', 'perfiles'], ['library', 'biblioteca'], ['image', 'imagen'],
+    ['nvidia_driver', 'driver NVIDIA'], ['cdi', 'CDI'], ['stale_cdi', 'CDI antiguo'], ['lib32', 'lib32'],
+    ['gamepad_groups', 'grupos de mandos'], ['gamepad_subgid', 'subgid'], ['uhid', 'uhid'], ['udev_rule', 'regla udev'],
+    ['firewall_helper', 'ayuda de firewall'], ['firewall_policy', 'política de firewall'], ['firewall_ports', 'puertos del firewall'],
+    ['discovery', 'descubrimiento'], ['nvenc', 'NVENC'], ['disk_space', 'espacio en disco'], ['service', 'servicio'], ['daemon', 'daemon']
+  ];
+
+  function baseState() {
+    return {
+      daemon: 'up',
+      daemonBusy: false,
+      nav: 'consoles',
+      consoles: [
+        { id: 1, name: 'TV comedor', port: 28989, status: 'on', profile: 'Ana', game: 'LEGO Worlds', device: 'Tablet del salón', failOnce: false, discovery: 'announced' },
+        { id: 2, name: 'TV estudio', port: 29089, status: 'off', profile: null, game: null, device: null, failOnce: true, discovery: 'idle' }
+      ],
+      selConsole: 1,
+      create: { phase: 'idle', name: 'TV habitación', firewall: 'none', error: null },
+      pair: { phase: 'idle', auto: false, request: null, pin: '', error: null, replace: false, pendingName: null, replacedName: null, notice: null },
+      profiles: [
+        { id: 'ana', name: 'Ana', state: 'in_use', where: 'TV comedor' },
+        { id: 'leo', name: 'Leo', state: 'free' },
+        { id: 'carla', name: 'Carla', state: 'free' }
+      ],
+      selProfile: 'ana',
+      newProfile: { open: false, name: '', home: '', error: null },
+      saves: [
+        { id: '332310', name: 'LEGO Worlds', inProfile: true, size: '1,2 GB', pcHas: true, pcSize: '1,3 GB' },
+        { id: '249130', name: 'LEGO Marvel Super Heroes', inProfile: false, size: null, pcHas: true, pcSize: '840 MB' },
+        { id: '367520', name: 'Hollow Knight', inProfile: false, size: null, pcHas: false, pcSize: null }
+      ],
+      importState: { phase: 'idle', gameId: null, error: null, result: null },
+      games: [
+        { id: 'graveyard-keeper', name: 'Graveyard Keeper', state: 'pending', dir: '/home/ana/Juegos/Graveyard Keeper', exe: 'Graveyard Keeper.exe', proton: 'ge11', source: 'Acceso directo de Steam', test: 'idle', failReason: null },
+        { id: 'stardew', name: 'Stardew Valley', state: 'ready', dir: '/home/ana/Juegos/Stardew Valley', exe: 'Stardew Valley.exe', proton: 'default', source: 'Añadido a mano' },
+        { id: 'slay', name: 'Slay the Spire', state: 'unavailable', dir: '/home/ana/Juegos/Slay the Spire', exe: 'SlayTheSpire.exe', proton: 'ge11', source: 'Acceso directo de Steam' }
+      ],
+      selGame: 'graveyard-keeper',
+      gameForm: { dir: '', exe: '', proton: 'ge11', error: null },
+      doctor: { mode: 'idle', result: null },
+      modal: null
+    };
+  }
+
+  var S = baseState();
+  var timer = null;
+
+  function schedule(ms, fn) {
+    if (timer) { clearTimeout(timer); }
+    timer = setTimeout(function () { timer = null; fn(); }, ms);
+  }
+
+  function esc(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function consoleById(id) {
+    for (var i = 0; i < S.consoles.length; i++) { if (String(S.consoles[i].id) === String(id)) { return S.consoles[i]; } }
+    return null;
+  }
+  function selectedConsole() { return consoleById(S.selConsole); }
+  function profileById(id) {
+    for (var i = 0; i < S.profiles.length; i++) { if (S.profiles[i].id === id) { return S.profiles[i]; } }
+    return null;
+  }
+  function selectedProfile() { return profileById(S.selProfile) || S.profiles[0]; }
+  function gameById(id) {
+    for (var i = 0; i < S.games.length; i++) { if (S.games[i].id === id) { return S.games[i]; } }
+    return null;
+  }
+  function selectedGame() { return gameById(S.selGame); }
+  function firstFreePort(index) { return 28989 + (index - 1) * 100; }
+  function nextConsoleIndex() {
+    var max = 0;
+    S.consoles.forEach(function (c) { if (c.id > max) { max = c.id; } });
+    return max + 1;
+  }
+  function protonLabel(value) {
+    if (value === 'default') { return 'El que use el PC por defecto'; }
+    if (value === 'ge11') { return 'GE-Proton11-14'; }
+    return 'GE-Proton10-26';
+  }
+  function initialState(c) {
+    if (c.profile && c.profile.length) { return c.profile.charAt(0).toUpperCase(); }
+    return '?';
+  }
+
+  /* ---------- state badges ---------- */
+  function consoleState(c) {
+    if (c.status === 'on') {
+      return '<span class="state on"><span class="dot"></span>Encendida</span>';
+    }
+    if (c.status === 'starting') {
+      return '<span class="state busy"><span class="dot"></span>Arrancando…</span>';
+    }
+    if (c.status === 'failed') {
+      return '<span class="state err"><span class="dot"></span>No se pudo encender</span>';
+    }
+    return '<span class="state off"><span class="dot"></span>Apagada</span>';
+  }
+  function consoleSummary(c) {
+    if (c.status === 'on') {
+      if (c.game) { return c.profile + ' juega a ' + c.game; }
+      return 'Encendida, esperando en la pantalla de perfiles';
+    }
+    if (c.status === 'starting') { return 'Levantando la consola…'; }
+    if (c.status === 'failed') { return 'Revisa el fallo y vuelve a intentarlo'; }
+    if (c.device) { return 'Apagada · ' + c.device + ' emparejado'; }
+    return 'Sin dispositivo emparejado';
+  }
+
+  /* ---------- notifications ---------- */
+  function notice(kind, title, body, extra) {
+    return '<div class="notice ' + kind + '" role="' + (kind === 'err' ? 'alert' : 'status') + '">' +
+      '<div><div class="n-title">' + title + '</div>' +
+      (body ? '<div class="n-body">' + body + '</div>' : '') +
+      (extra || '') + '</div></div>';
+  }
+
+  function errorNotice(title, body, code, fixLabel, fix, actions) {
+    var extra = '';
+    if (fixLabel) {
+      extra += '<div class="fix-label">' + fixLabel + '</div><code class="cmd">' + esc(fix) + '</code>';
+    }
+    if (actions) { extra += '<div class="btn-row" style="margin-top:12px">' + actions + '</div>'; }
+    if (code) { extra += '<div class="detail-line" style="color:var(--danger-text)">Detalle del servicio: ' + esc(code) + '</div>'; }
+    return notice('err', title, body, extra);
+  }
+
+  /* ---------- sidebar ---------- */
+  function sideHtml() {
+    var pendingGames = 0;
+    S.games.forEach(function (g) { if (g.state === 'pending') { pendingGames++; } });
+    var daemonUp = S.daemon === 'up';
+    var navItems = [
+      ['consoles', 'Consolas', S.consoles.length ? String(S.consoles.length) : '', ''],
+      ['profiles', 'Perfiles', S.profiles.length ? String(S.profiles.length) : '', ''],
+      ['games', 'Juegos', pendingGames ? String(pendingGames) + ' por revisar' : '', pendingGames ? 'attn' : ''],
+      ['doctor', 'Doctor', '', '']
+    ];
+    var nav = '';
+    navItems.forEach(function (item) {
+      var current = (S.nav === item[0]) ? ' aria-current="page"' : '';
+      var disabled = daemonUp ? '' : ' aria-disabled="true" data-disabled="1"';
+      nav += '<button type="button" data-act="nav" data-nav="' + item[0] + '"' + current + disabled + '>' +
+        '<span>' + item[1] + '</span>' +
+        (item[2] ? '<span class="count ' + item[3] + '">' + item[2] + '</span>' : '') +
+        '</button>';
+    });
+    var foot = daemonUp
+      ? '<div class="state on"><span class="dot"></span>Servicio en marcha</div><div class="ver">ocd 0.1.0 · socket local</div>'
+      : '<div class="state err"><span class="dot"></span>Servicio parado</div><div class="ver">La app no puede leer el estado</div>';
+    return '<aside class="side">' +
+      '<div class="brand"><span class="mark" aria-hidden="true">OC</span>' +
+      '<div><div class="brand-name">Open Console</div><div class="brand-sub">Administración</div></div></div>' +
+      '<nav class="nav" aria-label="Secciones">' + nav + '</nav>' +
+      '<div class="side-foot">' + foot + '</div>' +
+      '</aside>';
+  }
+
+  /* ---------- consoles ---------- */
+  function powerButton(c) {
+    if (c.status === 'on') {
+      return '<button type="button" class="btn" data-act="stop" data-id="' + c.id + '">Apagar consola</button>';
+    }
+    if (c.status === 'starting') {
+      return '<button type="button" class="btn" aria-disabled="true" disabled>Encendiendo…</button>';
+    }
+    if (c.status === 'failed') {
+      return '<button type="button" class="btn primary" data-act="power" data-id="' + c.id + '">Reintentar</button>';
+    }
+    return '<button type="button" class="btn primary" data-act="power" data-id="' + c.id + '">Encender consola</button>';
+  }
+
+  function listPaneConsoles() {
+    var onCount = 0;
+    S.consoles.forEach(function (c) { if (c.status === 'on') { onCount++; } });
+    var head = '<div class="pane-head">' +
+      '<h1>Consolas</h1>' +
+      '<div class="sub">' + S.consoles.length + (S.consoles.length === 1 ? ' consola' : ' consolas') + ' · ' + onCount + ' encendida' + (onCount === 1 ? '' : 's') + '</div>' +
+      '<button type="button" class="btn small" data-act="create-open">+ Nueva consola</button>' +
+      '</div>';
+    var rows = '';
+    S.consoles.forEach(function (c) {
+      var current = (selectedConsole() && c.id === selectedConsole().id && S.create.phase !== 'form') ? 'true' : 'false';
+      rows += '<button type="button" class="row" data-act="sel-console" data-id="' + c.id + '" aria-current="' + current + '">' +
+        '<div style="min-width:0">' +
+        '<div class="rname">' + esc(c.name) + '</div>' +
+        '<div class="rsub">' + esc(consoleSummary(c)) + '</div>' +
+        '<div class="rport">Puerto ' + c.port + (c.device ? ' · ' + esc(c.device) : ' · sin dispositivo') + '</div>' +
+        '</div></button>';
+    });
+    return '<section class="pane-list" aria-label="Lista de consolas">' + head + '<div class="rows">' + rows + '</div>' +
+      '<div class="pane-note">Solo hay un dispositivo por consola. Si emparejas otro, el anterior deja de conectarse.</div></section>';
+  }
+
+  function whoSection(c) {
+    var h = '<div class="section"><h3>Quién juega</h3>';
+    if (c.status === 'on') {
+      if (c.game) {
+        h += '<div class="who"><span class="avatar" aria-hidden="true">' + esc(initialState(c)) + '</span>' +
+          '<div><div class="line"><strong>' + esc(c.profile) + '</strong> está jugando a <strong>' + esc(c.game) + '</strong></div>' +
+          '<div class="small muted">En juego en el televisor · perfil en uso en esta consola</div></div></div>';
+      } else {
+        h += '<p class="lede">La consola está encendida y esperando en la pantalla de perfiles. Nadie está jugando ahora mismo.</p>';
+      }
+    } else if (c.status === 'starting') {
+      h += '<p class="lede">En cuanto arranque aparecerá la elección de perfil en el televisor.</p>';
+    } else if (c.status === 'failed') {
+      h += '<p class="lede">La consola no llegó a arrancar, así que nadie está jugando.</p>';
+    } else {
+      h += '<p class="lede">Apagada. Cuando la enciendas, en el televisor aparecerá la elección de perfil.</p>';
+    }
+    return h + '</div>';
+  }
+
+  function pairPanel(c) {
+    var p = S.pair;
+    if (p.phase === 'idle') { return ''; }
+    var deviceName = p.pendingName || 'Tablet del salón';
+    if (p.phase === 'confirm-replace') {
+      return '<div class="card-soft stack" style="margin-top:10px">' +
+        '<div><div class="n-title" style="font-weight:800">Esta consola ya tiene un dispositivo</div>' +
+        '<p class="small muted" style="margin-top:4px">Solo puede haber uno por consola. Si emparejas otro, <strong>' + esc(c.device) + '</strong> se desempareja y deja de poder conectarse. Los perfiles y las partidas no se tocan.</p></div>' +
+        '<div class="btn-row">' +
+        '<button type="button" class="btn danger" data-act="pair-replace-yes">Reemplazar ' + esc(c.device) + '</button>' +
+        '<button type="button" class="btn" data-act="pair-cancel">Cancelar</button>' +
+        '</div></div>';
+    }
+    if (p.phase === 'waiting') {
+      return '<div class="card-soft stack" style="margin-top:10px">' +
+        '<div class="kicker">Emparejar dispositivo</div>' +
+        '<ol class="steps-ol">' +
+        '<li>Abre Moonlight en el dispositivo y elige <strong>' + esc(c.name) + '</strong>.</li>' +
+        '<li>Moonlight mostrará un PIN de 4 cifras.</li>' +
+        '<li>Escríbelo aquí cuando aparezca.</li>' +
+        '</ol>' +
+        '<div class="pair-wait"><span class="state busy" aria-hidden="true"><span class="dot"></span></span>Esperando a que Moonlight pida un PIN…</div>' +
+        '<p class="small quiet">En cuanto el dispositivo lo pida, aparecerá aquí. La consola tiene que seguir encendida.</p>' +
+        '<div class="btn-row"><button type="button" class="btn" data-act="pair-cancel">Cancelar</button></div>' +
+        '</div>';
+    }
+    if (p.phase === 'request') {
+      var err = p.error ? '<div class="field-error" role="alert"><span aria-hidden="true">!</span><span>' + esc(p.error.body) + '</span></div>' : '';
+      return '<div class="card-soft stack" style="margin-top:10px">' +
+        '<div class="kicker">Emparejar dispositivo</div>' +
+        '<p style="font-size:14px"><strong>' + esc(deviceName) + '</strong> quiere emparejarse con ' + esc(c.name) + '.</p>' +
+        '<form data-form="pin" class="stack" novalidate>' +
+        '<div class="field">' +
+        '<label for="pinInput">PIN de 4 cifras que muestra Moonlight</label>' +
+        '<input class="input pin" id="pinInput" name="pin" inputmode="numeric" autocomplete="off" maxlength="4" value="' + esc(p.pin) + '" aria-invalid="' + (p.error ? 'true' : 'false') + '"' + (p.error ? '' : ' data-autofocus="1"') + ' aria-describedby="pinHint">' +
+        '<div class="hint" id="pinHint">Solo los números que salen en la pantalla del dispositivo. Moonlight cambia el PIN cada vez que lo pides.</div>' +
+        err +
+        '</div>' +
+        '<div class="btn-row">' +
+        '<button type="submit" class="btn primary">Emparejar</button>' +
+        '<button type="button" class="btn" data-act="pair-cancel">Cancelar</button>' +
+        '</div></form></div>';
+    }
+    return '';
+  }
+
+  function deviceSection(c) {
+    var h = '<div class="section"><h3>Dispositivo</h3>';
+    if (c.device) {
+      h += '<div class="card-soft">' +
+        '<div class="device-row"><div><div class="device-name">' + esc(c.device) + '</div>' +
+        '<div class="small muted">Emparejado con esta consola · solo este dispositivo puede conectarse</div></div>' +
+        (S.pair.phase === 'idle'
+          ? '<div class="btn-row">' +
+            '<button type="button" class="btn small" data-act="unpair-open" data-id="' + c.id + '">Desemparejar</button>' +
+            '</div></div>' +
+            '<div class="small quiet" style="margin-top:10px">Para conectar otro dispositivo hay que reemplazarlo de forma explícita.</div>' +
+            '<div class="btn-row" style="margin-top:8px">' +
+            '<button type="button" class="btn small" data-act="pair-open" data-id="' + c.id + '">Reemplazar dispositivo…</button>' +
+            '</div>'
+          : '</div>') +
+        '</div>';
+    } else {
+      var canPair = (c.status === 'on');
+      var reason = '';
+      if (c.status === 'starting') { reason = 'Espera a que la consola termine de arrancar.'; }
+      else if (c.status === 'failed') { reason = 'Primero hay que resolver el fallo y encender la consola.'; }
+      else if (c.status === 'off') { reason = 'Enciende la consola: el emparejamiento necesita la consola encendida.'; }
+      h += '<div class="card-soft">' +
+        '<p class="small muted">Esta consola no tiene ningún dispositivo emparejado. Empareja el dispositivo desde el que vas a usar Moonlight.</p>' +
+        (S.pair.phase === 'idle'
+          ? '<div class="btn-row" style="margin-top:10px">' +
+            '<button type="button" class="btn small" data-act="pair-open" data-id="' + c.id + '"' + (canPair ? '' : ' disabled') + ' aria-describedby="pairReason' + c.id + '">Emparejar dispositivo</button>' +
+            '</div>' +
+            (reason ? '<div class="small quiet" id="pairReason' + c.id + '" style="margin-top:8px">' + reason + '</div>' : '')
+          : (reason ? '<div class="small quiet" style="margin-top:8px">' + reason + '</div>' : '')) +
+        '</div>';
+    }
+    if (S.pair.notice) {
+      h += '<div style="margin-top:10px">' + notice('ok', S.pair.notice.title, S.pair.notice.body) + '</div>';
+    }
+    h += pairPanel(c);
+    return h + '</div>';
+  }
+
+  function detailsSection(c) {
+    var h = '<div class="section"><h3>Detalles</h3><dl class="meta-list">' +
+      '<dt>Puerto</dt><dd>' + c.port + ' <span class="quiet">· Moonlight se conecta por aquí, no cambia</span></dd>' +
+      '<dt>Nombre en la red</dt><dd>';
+    if (c.status === 'on') {
+      h += 'Visible en la red como <strong>' + esc(c.name) + '</strong>';
+    } else {
+      h += '<span class="muted">Solo aparece en la red cuando la consola está encendida</span>';
+    }
+    h += '</dd></dl></div>';
+    return h;
+  }
+
+  function consoleDetail(c) {
+    if (!c) { return '<div class="pane-detail"><div class="detail-wrap"><p class="lede">Elige una consola de la lista.</p></div></div>'; }
+    var h = '<div class="pane-detail"><div class="detail-wrap">';
+    h += '<div class="detail-head"><div>' +
+      '<div class="kicker">Consola ' + c.id + '</div>' +
+      '<h2 class="detail-title">' + esc(c.name) + '</h2>' +
+      '<div class="detail-state">' + consoleState(c) + '<span class="small muted" style="margin-left:10px">' + esc(consoleSummary(c)) + '</span></div>' +
+      '</div><div class="head-actions">' + powerButton(c) + '</div></div>';
+
+    if (c.status === 'starting') {
+      h += '<div style="margin-top:16px">' + notice('ok', 'Arrancando ' + esc(c.name) + '…',
+        'Levantando la consola y preparando el perfil. Suele tardar unos segundos; no hace falta hacer nada.') + '</div>';
+    }
+    if (c.status === 'failed') {
+      h += '<div style="margin-top:16px">' + errorNotice(
+        'No se pudo encender ' + esc(c.name),
+        'La imagen de la consola es de otra versión y no coincide con la de Open Console. Reconstruye la imagen en el PC y vuelve a intentarlo. La consola no arrancó y nadie quedó suspendido.',
+        'image_contract_mismatch',
+        'Reconstruye la imagen con:',
+        'podman build -t localhost/open-console:dev -f images/console/Containerfile .',
+        null
+      ) + '</div>';
+    }
+    if (S.create.phase === 'created' && S.create.firewall !== 'none') {
+      h += '<div style="margin-top:16px">' + firewallPanel(c) + '</div>';
+    }
+    h += whoSection(c);
+    h += deviceSection(c);
+    h += detailsSection(c);
+    return h + '</div></div>';
+  }
+
+  function firewallPanel(c) {
+    if (S.create.firewall === 'pending') {
+      return notice('ok', 'Consola creada en el puerto ' + c.port,
+        'Para que Moonlight la vea en la red falta abrir el firewall del PC. Te pedirá la contraseña de tu usuario; solo se abren los puertos de esta consola.',
+        '<div class="btn-row" style="margin-top:10px">' +
+        '<button type="button" class="btn small" data-act="firewall-open" data-id="' + c.id + '">Abrir el firewall</button>' +
+        '<button type="button" class="btn small" data-act="firewall-skip" data-id="' + c.id + '">Ahora no</button>' +
+        '</div>');
+    }
+    if (S.create.firewall === 'open') {
+      return notice('ok', 'Firewall abierto para ' + c.name,
+        'Los puertos ' + c.port + '/tcp y ' + (c.port + 1) + '/udp quedaron abiertos para tu red local. Ya solo falta encender la consola y emparejar el dispositivo.',
+        '<div class="btn-row" style="margin-top:10px">' +
+        '<button type="button" class="btn small primary" data-act="power" data-id="' + c.id + '">Encender consola</button>' +
+        '</div>');
+    }
+    return notice('err', 'La consola está creada, pero el firewall sigue cerrado',
+      'Moonlight no la verá en la red hasta abrir sus puertos. Puedes abrirlos desde aquí cuando quieras con el botón, o con este comando.',
+      '<code class="cmd">ocd console firewall ' + c.id + ' open</code>' +
+      '<div class="btn-row" style="margin-top:10px">' +
+      '<button type="button" class="btn small" data-act="firewall-open" data-id="' + c.id + '">Abrir el firewall</button>' +
+      '</div>');
+  }
+
+  function createForm(c) {
+    var err = S.create.error ? '<div class="field-error" role="alert"><span aria-hidden="true">!</span><span>' + esc(S.create.error) + '</span></div>' : '';
+    var draftIndex = nextConsoleIndex();
+    var draftPort = firstFreePort(draftIndex);
+    return '<div class="pane-detail"><div class="detail-wrap">' +
+      '<div class="kicker">Consolas</div>' +
+      '<h2 class="detail-title">Nueva consola</h2>' +
+      '<p class="lede" style="margin-top:8px">Una consola es un TV o monitor con un dispositivo conectado (por ejemplo, un televisor con Moonlight). Cada consola tiene su propio dispositivo emparejado.</p>' +
+      '<form data-form="create" class="stack" style="margin-top:18px" novalidate>' +
+      '<div class="field">' +
+      '<label for="cname">Nombre de la consola</label>' +
+      '<input class="input" id="cname" name="name" value="' + esc(S.create.name) + '" aria-invalid="' + (S.create.error ? 'true' : 'false') + '" data-autofocus="1" data-model="create-name">' +
+      '<div class="hint">Es el nombre que verás en Moonlight y cuando un perfil esté en uso en esta consola.</div>' +
+      err +
+      '</div>' +
+      '<div class="card-soft small"><strong>Se creará como Consola ' + draftIndex + '</strong> en el puerto ' + draftPort +
+      '. El puerto se elige solo: es el primero libre y no cambia después.</div>' +
+      '<div class="btn-row">' +
+      '<button type="submit" class="btn primary">Crear consola</button>' +
+      '<button type="button" class="btn" data-act="create-cancel">Cancelar</button>' +
+      '</div></form></div></div>';
+  }
+
+  function emptyConsoles() {
+    return '<div class="empty"><div class="empty-inner">' +
+      '<div class="kicker">Primera vez</div>' +
+      '<h2>Todavía no hay consolas</h2>' +
+      '<p>Una consola es un TV o monitor con un dispositivo conectado por Moonlight. Desde aquí la creas, la enciendes y apagas, y ves quién está jugando.</p>' +
+      '<div class="btn-row"><button type="button" class="btn primary" data-act="create-open">Crear mi primera consola</button></div>' +
+      '<div class="card-soft what small"><strong>Lo que harás después</strong>' +
+      '<ol class="steps-ol" style="margin-top:8px">' +
+      '<li>Abrir el firewall para el puerto de la consola.</li>' +
+      '<li>Encenderla y emparejar un solo dispositivo escribiendo el PIN de Moonlight.</li>' +
+      '<li>Crear un perfil e importar las partidas de tus juegos.</li>' +
+      '</ol></div>' +
+      '</div></div>';
+  }
+
+  function consolesView() {
+    if (S.consoles.length === 0 && S.create.phase === 'form') {
+      return createForm();
+    }
+    if (S.consoles.length === 0) {
+      return emptyConsoles();
+    }
+    if (S.create.phase === 'form') {
+      return listPaneConsoles() + createForm();
+    }
+    return listPaneConsoles() + consoleDetail(selectedConsole());
+  }
+
+  /* ---------- profiles ---------- */
+  function profilesView() {
+    var selected = selectedProfile();
+    var head = '<div class="pane-head">' +
+      '<h1>Perfiles</h1>' +
+      '<div class="sub">Cada perfil guarda sus cuentas, partidas y configuración por separado.</div>' +
+      '<button type="button" class="btn small" data-act="profile-new-open">+ Nuevo perfil</button>' +
+      '</div>';
+    var rows = '';
+    S.profiles.forEach(function (p) {
+      var stateLine = p.state === 'in_use' ? ('En uso en ' + p.where) : (p.state === 'importing' ? 'Importando partidas' : 'Libre');
+      if (S.importState.phase === 'busy' && S.selProfile === p.id) { stateLine = 'Importando partidas'; }
+      var current = (p.id === S.selProfile && !S.newProfile.open) ? 'true' : 'false';
+      rows += '<button type="button" class="row" data-act="sel-profile" data-id="' + p.id + '" aria-current="' + current + '">' +
+        '<span class="avatar" aria-hidden="true" style="width:30px;height:30px;font-size:13px">' + esc(p.name.charAt(0).toUpperCase()) + '</span>' +
+        '<div style="min-width:0"><div class="rname">' + esc(p.name) + '</div><div class="rsub">' + esc(stateLine) + '</div></div></button>';
+    });
+    var listPane = '<section class="pane-list" aria-label="Lista de perfiles">' + head + '<div class="rows">' + rows + '</div>' +
+      '<div class="pane-note">Un perfil que está en uso en una consola no se puede abrir en otra ni importar hasta que se libere.</div></section>';
+
+    var detail = '';
+    if (S.newProfile.open) {
+      detail = newProfileForm();
+    } else if (selected) {
+      detail = profileDetail(selected);
+    }
+    return listPane + detail;
+  }
+
+  function newProfileForm() {
+    var np = S.newProfile;
+    var err = np.error ? '<div class="field-error" role="alert"><span aria-hidden="true">!</span><span>' + esc(np.error) + '</span></div>' : '';
+    return '<div class="pane-detail"><div class="detail-wrap">' +
+      '<div class="kicker">Perfiles</div>' +
+      '<h2 class="detail-title">Nuevo perfil</h2>' +
+      '<p class="lede" style="margin-top:8px">Un perfil guarda las cuentas de Steam y las partidas de una persona o de un grupo. Cada perfil vive en su propia carpeta.</p>' +
+      '<form data-form="profile" class="stack" style="margin-top:16px" novalidate>' +
+      '<div class="field"><label for="pname">Nombre del perfil</label>' +
+      '<input class="input" id="pname" name="name" value="' + esc(np.name) + '" placeholder="Por ejemplo, Amigos" data-autofocus="1" data-model="profile-name">' +
+      '<div class="hint">Se verá en la pantalla de perfiles del televisor.</div></div>' +
+      '<div class="field"><label for="phome">Carpeta del perfil</label>' +
+      '<input class="input" id="phome" name="home" value="' + esc(np.home) + '" placeholder="/home/ana/Perfiles/amigos" data-model="profile-home">' +
+      '<div class="hint">No puede ser tu carpeta personal ni la biblioteca de Steam. Si la carpeta no existe, se prepara sola al usarla.</div></div>' +
+      err +
+      '<div class="btn-row"><button type="submit" class="btn primary">Crear perfil</button>' +
+      '<button type="button" class="btn" data-act="profile-new-cancel">Cancelar</button></div>' +
+      '</form></div></div>';
+  }
+
+  function profileDetail(p) {
+    var busy = S.importState.phase === 'busy';
+    var imp = S.importState;
+    var h = '<div class="pane-detail"><div class="detail-wrap">';
+    h += '<div class="detail-head"><div>' +
+      '<div class="kicker">Perfil</div>' +
+      '<h2 class="detail-title">' + esc(p.name) + '</h2>' +
+      '<div class="detail-state">' + (p.state === 'in_use'
+        ? '<span class="state busy"><span class="dot"></span>En uso en ' + esc(p.where) + '</span>'
+        : '<span class="state off"><span class="dot"></span>Libre</span>') +
+      (busy ? '<span class="state busy" style="margin-left:12px"><span class="dot"></span>Importando partidas</span>' : '') +
+      '</div></div></div>';
+
+    if (p.state === 'in_use' && !busy) {
+      h += '<div style="margin-top:14px">' + notice('ok', esc(p.name) + ' está en uso en ' + esc(p.where),
+        'Puedes preparar sus partidas, pero no abrirlo en otra consola hasta que se cierre la sesión del televisor.') + '</div>';
+    }
+
+    if (imp.phase === 'busy') {
+      h += '<div style="margin-top:14px">' + notice('ok', 'Importando partidas de ' + esc(gameName(imp.gameId)) + '…',
+        'Copiando los archivos del PC al perfil de ' + esc(p.name) + '. Puede tardar unos minutos; la copia no se corta si cierras esta pantalla.',
+        '<div class="bar" aria-hidden="true" style="margin-top:10px"><i></i></div>') + '</div>';
+    }
+    if (imp.phase === 'done' && imp.result) {
+      var r = imp.result;
+      var backup = r.backup ? ' La copia anterior no se borró: quedó guardada como ' + esc(r.backup) + '.' : '';
+      h += '<div style="margin-top:14px">' + notice('ok', 'Partidas de ' + esc(r.name) + ' importadas al perfil de ' + esc(p.name),
+        r.files + ' archivos, ' + r.symlinks + ' enlaces y ' + esc(r.size) + ' copiados del PC.' + backup,
+        '<div class="btn-row" style="margin-top:10px"><button type="button" class="btn small" data-act="import-dismiss">Entendido</button></div>') + '</div>';
+    }
+    if (imp.phase === 'error' && imp.error) {
+      h += '<div style="margin-top:14px">' + errorNotice(esc(imp.error.title), esc(imp.error.body), imp.error.code, null, null,
+        '<button type="button" class="btn small primary" data-act="import-retry" data-id="' + esc(imp.gameId) + '">Volver a intentar</button>' +
+        '<button type="button" class="btn small" data-act="import-dismiss">Cerrar</button>') + '</div>';
+    }
+
+    h += '<div class="section"><h3>Partidas de este perfil</h3>' +
+      '<div class="card-soft" style="padding-top:4px;padding-bottom:4px">';
+    S.saves.forEach(function (s) {
+      var meta = s.inProfile
+        ? ('En el perfil: ' + s.size + (s.pcHas ? ' · En el PC: ' + s.pcSize : ' · En el PC: no hay partidas'))
+        : (s.pcHas ? ('Sin partidas en el perfil · En el PC: ' + s.pcSize) : 'Sin partidas en el perfil · En el PC: no hay partidas');
+      var action = '';
+      if (s.pcHas) {
+        var label = s.inProfile ? 'Importar del PC (reemplaza)' : 'Importar del PC';
+        action = '<button type="button" class="btn small" data-act="import-open" data-id="' + s.id + '"' +
+          (busy ? ' aria-disabled="true"' : '') + '>' + label + '</button>';
+      } else {
+        action = '<span class="small quiet">Nada que importar del PC</span>';
+      }
+      h += '<div class="save-row"><div style="min-width:0"><div class="save-name">' + esc(s.name) + '</div>' +
+        '<div class="save-meta">' + esc(meta) + '</div></div>' + action + '</div>';
+    });
+    h += '</div>';
+    if (busy) {
+      h += '<p class="small quiet" style="margin-top:8px">Espera a que termine la importación para lanzar otra: el perfil queda reservado mientras copia.</p>';
+    }
+    h += '</div>';
+
+    h += '<div class="section"><h3>Cómo funciona la importación</h3>' +
+      '<p class="lede small">Se copian las partidas de Steam del PC (la carpeta Proton del juego) a este perfil. Si el juego está abierto en el PC, la copia se rechaza hasta que lo cierres. La copia del PC no se modifica nunca.</p></div>';
+
+    h += '</div></div>';
+    return h;
+  }
+
+  function gameName(id) {
+    for (var i = 0; i < S.saves.length; i++) { if (S.saves[i].id === String(id)) { return S.saves[i].name; } }
+    return 'este juego';
+  }
+
+  /* ---------- games ---------- */
+  function gamesView() {
+    var head = '<div class="pane-head">' +
+      '<h1>Juegos</h1>' +
+      '<div class="sub">Juegos instalados en el PC que no vienen de Steam.</div>' +
+      '</div>';
+    var rows = '';
+    S.games.forEach(function (g) {
+      var line = g.state === 'ready' ? 'Listo · las consolas pueden abrirlo'
+        : g.state === 'pending' ? 'Pendiente · falta confirmar y probar'
+        : 'No disponible';
+      var current = (g.id === S.selGame) ? 'true' : 'false';
+      rows += '<button type="button" class="row" data-act="sel-game" data-id="' + g.id + '" aria-current="' + current + '">' +
+        '<div style="min-width:0"><div class="rname">' + esc(g.name) + '</div>' +
+        '<div class="rsub">' + esc(line) + '</div></div></button>';
+    });
+    var listPane = '<section class="pane-list" aria-label="Lista de juegos">' + head + '<div class="rows">' + rows + '</div>' +
+      '<div class="pane-note">Un juego añadido a mano solo aparece en las consolas cuando lo pruebas una vez y la prueba funciona.</div></section>';
+    return listPane + gameDetail(selectedGame());
+  }
+
+  function gameSummary(g) {
+    return '<dl class="game-summary">' +
+      '<dt>Carpeta</dt><dd>' + esc(g.dir) + '</dd>' +
+      '<dt>Ejecutable</dt><dd>' + esc(g.exe) + '</dd>' +
+      '<dt>Proton</dt><dd>' + esc(protonLabel(g.proton)) + '</dd>' +
+      '</dl>';
+  }
+
+  function gameDetail(g) {
+    if (!g) { return '<div class="pane-detail"><div class="detail-wrap"><p class="lede">Elige un juego de la lista.</p></div></div>'; }
+    var h = '<div class="pane-detail"><div class="detail-wrap">';
+    h += '<div class="detail-head"><div>' +
+      '<div class="kicker' + (g.state === 'unavailable' ? ' danger' : '') + '">Juego añadido a mano</div>' +
+      '<h2 class="detail-title">' + esc(g.name) + '</h2>' +
+      '<div class="detail-state">' +
+      (g.state === 'ready' ? '<span class="state on"><span class="dot"></span>Listo</span>'
+        : g.state === 'pending' ? '<span class="state busy"><span class="dot"></span>Pendiente</span>'
+        : '<span class="state err"><span class="dot"></span>No disponible</span>') +
+      '<span class="small muted" style="margin-left:10px">Origen: ' + esc(g.source) + '</span>' +
+      '</div></div></div>';
+
+    if (g.editing) {
+      h += gameForm(g, g.failReason ? 'La prueba no salió bien' : null);
+      return h + '</div></div>';
+    }
+
+    if (g.state === 'unavailable') {
+      h += '<div style="margin-top:16px">' + errorNotice(
+        'Este juego no está disponible',
+        'La carpeta ' + '<strong>' + esc(g.dir) + '</strong> ya no está en el PC. Vuelve a conectar la carpeta o corrige la ruta, y después pruébalo otra vez. Las consolas no lo listan mientras tanto.',
+        'game_not_available',
+        null, null,
+        '<button type="button" class="btn small primary" data-act="game-edit" data-id="' + g.id + '">Corregir datos</button>' +
+        '<button type="button" class="btn small danger" data-act="game-remove" data-id="' + g.id + '">Quitar de la lista</button>'
+      ) + '</div>';
+      h += '<div class="section"><h3>Datos detectados</h3>' + gameSummary(g) +
+        '<p class="small quiet" style="margin-top:8px">Quitar de la lista solo borra la configuración: no borra el juego ni tus partidas.</p></div>';
+      return h + '</div></div>';
+    }
+
+    if (g.state === 'ready') {
+      h += '<div style="margin-top:16px">' + notice('ok', 'Listo: las consolas ya pueden abrir ' + esc(g.name),
+        'La prueba abrió el juego en el PC correctamente. A partir de ahora aparece en la lista de juegos del televisor.',
+        '<div class="btn-row" style="margin-top:10px">' +
+        '<button type="button" class="btn small" data-act="game-edit" data-id="' + g.id + '">Editar datos y volver a probar</button>' +
+        '</div>') + '</div>';
+      h += '<div class="section"><h3>Datos confirmados</h3>' + gameSummary(g) + '</div>';
+      return h + '</div></div>';
+    }
+
+    if (g.test === 'testing') {
+      h += '<div style="margin-top:16px">' + notice('ok', 'Probando ' + esc(g.name) + '…',
+        'Se está abriendo una vez en el PC para comprobar que arranca. Puede tardar hasta un minuto. Las consolas todavía no lo ven.',
+        '<div class="bar" aria-hidden="true" style="margin-top:10px"><i></i></div>') + '</div>';
+      h += '<div class="section"><h3>Datos que se están probando</h3>' + gameSummary(g) + '</div>';
+      return h + '</div></div>';
+    }
+
+    if (g.failReason) {
+      h += '<div style="margin-top:16px">' + errorNotice(
+        'La prueba de ' + esc(g.name) + ' no salió bien',
+        esc(g.failReason) + ' Corrige lo que haga falta y vuelve a probar. El juego sigue pendiente y las consolas todavía no lo ven.',
+        'game_failed',
+        null, null,
+        '<button type="button" class="btn small primary" data-act="game-edit" data-id="' + g.id + '">Corregir datos y volver a probar</button>'
+      ) + '</div>';
+      h += '<div class="section"><h3>Datos que fallaron</h3>' + gameSummary(g) + '</div>';
+      return h + '</div></div>';
+    }
+
+    h += gameForm(g, null);
+    return h + '</div></div>';
+  }
+
+  function gameForm(g, errorTitle) {
+    var err = '';
+    if (S.gameForm.error) {
+      err = '<div class="field-error" role="alert"><span aria-hidden="true">!</span><span>' + esc(S.gameForm.error) + '</span></div>';
+    } else if (errorTitle) {
+      err = '<div class="field-error" role="alert"><span aria-hidden="true">!</span><span>' + esc(errorTitle) + '. Revisa la carpeta, el ejecutable y el Proton.</span></div>';
+    }
+    var f = S.gameForm;
+    var sel = function (val) { return f.proton === val ? ' selected' : ''; };
+    var lede = g.state === 'ready'
+      ? 'Cambia los datos y vuelve a probar: hasta que la prueba funcione otra vez, las consolas no lo verán.'
+      : g.state === 'unavailable'
+        ? 'Corrige la carpeta o el ejecutable y vuelve a probar. Las consolas lo verán cuando la prueba funcione.'
+        : 'Se detectó en el PC, pero todavía no está confirmado. Revisa los datos, pruébalo una vez y solo entonces las consolas podrán abrirlo.';
+    var submitLabel = g.state === 'pending' && !g.failReason ? 'Probar una vez' : 'Volver a probar';
+    var cancel = g.editing ? '<button type="button" class="btn" data-act="game-edit-cancel">Cancelar</button>' : '';
+    return '<p class="lede" style="margin-top:10px">' + lede + '</p>' +
+      '<form data-form="game" class="stack" style="margin-top:16px" novalidate>' +
+      '<div class="field"><label for="gdir">Carpeta del juego en el PC</label>' +
+      '<input class="input" id="gdir" name="dir" value="' + esc(f.dir) + '" data-model="game-dir" aria-describedby="gdirHint">' +
+      '<div class="hint" id="gdirHint">Tiene que ser una carpeta del PC que no sea tu carpeta personal ni la biblioteca de Steam.</div></div>' +
+      '<div class="field"><label for="gexe">Ejecutable dentro de la carpeta</label>' +
+      '<input class="input" id="gexe" name="exe" value="' + esc(f.exe) + '" data-model="game-exe">' +
+      '<div class="hint">El nombre del archivo .exe, sin la carpeta delante. Por ejemplo: Graveyard Keeper.exe</div></div>' +
+      '<div class="field"><label for="gproton">Proton para ejecutarlo</label>' +
+      '<select class="input" id="gproton" name="proton" data-model="game-proton">' +
+      '<option value="default"' + sel('default') + '>El que use el PC por defecto</option>' +
+      '<option value="ge11"' + sel('ge11') + '>GE-Proton11-14</option>' +
+      '<option value="ge10"' + sel('ge10') + '>GE-Proton10-26</option>' +
+      '</select><div class="hint">Si no sabes cuál, deja el del PC por defecto.</div></div>' +
+      err +
+      '<div class="info-line small muted">La prueba abre el juego una vez en el PC. Solo tienes que hacerlo esta vez: si funciona, el juego queda listo para todas las consolas.</div>' +
+      '<div class="btn-row"><button type="submit" class="btn primary">' + submitLabel + '</button>' + cancel + '</div>' +
+      '</form>';
+  }
+
+  /* ---------- doctor ---------- */
+  var DOCTOR_PROBLEMS = {
+    warn: [{
+      status: 'warn',
+      title: 'Queda un archivo antiguo de CDI',
+      found: 'Hay un archivo antiguo en /etc/cdi/nvidia-old.yaml, pero no se usa porque /etc/cdi/nvidia.yaml es mejor. No impide usar las consolas.',
+      fix: 'sudo rm /etc/cdi/nvidia-old.yaml'
+    }],
+    fail: [{
+      status: 'fail',
+      title: 'La GPU no está disponible para las consolas',
+      found: 'El archivo /etc/cdi/nvidia.yaml está anticuado y Podman no puede usar la GPU con él. Sin esto las consolas no arrancan.',
+      fix: 'sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml'
+    }]
+  };
+
+  function doctorView() {
+    var d = S.doctor;
+    var h = '<div class="doctor"><div class="doctor-inner">';
+    h += '<div class="doctor-head"><div>' +
+      '<div class="kicker">Doctor</div>' +
+      '<h1>Revisar que el PC puede con las consolas</h1>' +
+      '<p class="lede">Comprueba driver, CDI, mandos, red, firewall y espacio en disco. Para cada problema dice qué está mal y qué comando lo arregla. No cambia nada en el PC ni te pide contraseña.</p>' +
+      '</div><div class="head-actions">' +
+      (d.mode === 'idle'
+        ? '<button type="button" class="btn primary" data-act="doctor-run">Revisar el PC</button>'
+        : '<button type="button" class="btn" data-act="doctor-run">Volver a revisar</button>') +
+      '</div></div>';
+
+    if (d.mode === 'idle') {
+      h += '<div class="card-soft" style="margin-top:22px"><p class="small muted">La revisión tarda unos segundos y puedes hacerla cuando quieras, con consolas encendidas o apagadas. No cierra juegos ni toca tus partidas.</p></div>';
+      return h + '<p class="doctor-note">Los arreglos que empiezan por sudo los ejecutas tú en el PC: el doctor solo te dice el comando exacto.</p></div></div>';
+    }
+
+    if (d.mode === 'running') {
+      h += '<div style="margin-top:20px">' + notice('ok', 'Revisando el PC…',
+        'Comprobando el driver frente a CDI, las librerías de 32 bits, los mandos, el firewall, el descubrimiento y el espacio en disco. Tarda unos segundos.',
+        '<div class="bar" aria-hidden="true" style="margin-top:10px"><i></i></div>') + '</div>';
+      return h + '</div></div>';
+    }
+
+    var result = d.result || 'ok';
+    var problems = result === 'ok' ? [] : DOCTOR_PROBLEMS[result];
+    var okCount = DOCTOR_OK_NAMES.length - problems.length;
+    var okList = [];
+    DOCTOR_OK_NAMES.forEach(function (pair) {
+      var isProblem = problems.some(function (p) {
+        if (result === 'warn' && p.status === 'warn') { return pair[0] === 'stale_cdi'; }
+        if (result === 'fail' && p.status === 'fail') { return pair[0] === 'cdi'; }
+        return false;
+      });
+      if (!isProblem) { okList.push(pair[1]); }
+    });
+
+    if (result === 'ok') {
+      h += '<div style="margin-top:20px">' + notice('ok', 'Todo listo: ' + DOCTOR_OK_NAMES.length + ' comprobaciones correctas',
+        'No hay nada que impida usar las consolas. Puedes encenderlas y emparejar dispositivos cuando quieras.') + '</div>';
+    } else if (result === 'warn') {
+      h += '<div style="margin-top:20px">' + notice('ok', 'Un aviso y ' + okCount + ' comprobaciones correctas',
+        'Puedes usar las consolas. Conviene arreglar el aviso cuando tengas un momento; no impide jugar.') + '</div>';
+    } else {
+      h += '<div style="margin-top:20px">' + notice('err', 'Un fallo y ' + okCount + ' comprobaciones correctas',
+        'Esto impide usar las consolas. Arréglalo con el comando de abajo y vuelve a revisar.') + '</div>';
+    }
+
+    problems.forEach(function (p) {
+      h += '<article class="problem ' + p.status + '">' +
+        '<span class="p-badge">' + (p.status === 'fail' ? 'Fallo' : 'Aviso') + '</span>' +
+        '<h2>' + esc(p.title) + '</h2>' +
+        '<p>' + esc(p.found) + '</p>' +
+        '<div class="fix-label">Arréglalo con este comando en el PC:</div>' +
+        '<code class="cmd">' + esc(p.fix) + '</code>' +
+        '<p style="margin-top:8px;font-size:12.5px">' + (p.status === 'fail'
+          ? 'Después pulsa «Volver a revisar» para comprobar que ya está resuelto.'
+          : 'No corre prisa: cuando lo hagas, pulsa «Volver a revisar».') + '</p>' +
+        '</article>';
+    });
+
+    h += '<div class="ok-checks"><h3>' + (problems.length ? 'También está bien' : 'Comprobaciones') + '</h3><div class="chips">';
+    okList.forEach(function (name) { h += '<span class="chip">' + esc(name) + '</span>'; });
+    h += '</div></div>';
+
+    if (result !== 'ok') {
+      h += '<p class="doctor-note">El doctor terminó con ' + (result === 'fail' ? '1 fallo' : '1 aviso') + '. Cada línea del informe se puede volver a comprobar con «Volver a revisar».</p>';
+    } else {
+      h += '<p class="doctor-note">Puedes repetir la revisión cuando cambies algo del PC. Los arreglos con sudo los ejecutas tú.</p>';
+    }
+    return h + '</div></div>';
+  }
+
+  /* ---------- daemon down ---------- */
+  function daemonDown() {
+    var busy = S.daemonBusy;
+    var h = '<div class="down"><div class="down-inner">' +
+      '<div class="kicker danger">Sin conexión</div>' +
+      '<h1>El servicio de Open Console no está en marcha</h1>' +
+      '<p>La app necesita el servicio del PC para ver y encender tus consolas. No se perdió nada: cuando arranque, tus consolas, perfiles y juegos vuelven a aparecer.</p>' +
+      '<div class="btn-row">' +
+      (busy
+        ? '<button type="button" class="btn primary" aria-disabled="true" disabled>Comprobando…</button>'
+        : '<button type="button" class="btn primary" data-act="daemon-retry">Reintentar conexión</button>') +
+      '</div>' +
+      (busy ? '<p class="small muted retry-note">Buscando el servicio en el PC…</p>' : '') +
+      '<div class="card-soft" style="margin-top:20px"><strong class="small">Si sigue sin volver, inicia el servicio con este comando:</strong>' +
+      '<code class="cmd">systemctl --user start ocd.service</code>' +
+      '<p class="small muted" style="margin-top:8px">El servicio también arranca solo cuando enciendes el PC y entras en tu sesión.</p></div>' +
+      '</div></div>';
+    return h;
+  }
+
+  /* ---------- modal ---------- */
+  function modalHtml() {
+    var m = S.modal;
+    if (!m) { return ''; }
+    if (m.type === 'unpair') {
+      var c = consoleById(m.consoleId);
+      return '<div class="overlay"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">' +
+        '<div class="kicker">Dispositivo</div>' +
+        '<h2 id="dlgTitle">¿Desemparejar ' + esc(c.device) + '?</h2>' +
+        '<p>Dejará de poder conectarse a ' + esc(c.name) + '. Cuando quieras usarlo otra vez tendrás que emparejarlo de nuevo con un PIN. Tus perfiles, partidas y juegos no se tocan.</p>' +
+        '<div class="actions">' +
+        '<button type="button" class="btn" data-act="modal-cancel" data-autofocus="1">Cancelar</button>' +
+        '<button type="button" class="btn danger" data-act="modal-unpair-yes" data-id="' + c.id + '">Sí, desemparejar</button>' +
+        '</div></div></div>';
+    }
+    if (m.type === 'stop') {
+      var cs = consoleById(m.consoleId);
+      return '<div class="overlay"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">' +
+        '<div class="kicker danger">Apagar consola</div>' +
+        '<h2 id="dlgTitle">¿Apagar ' + esc(cs.name) + '?</h2>' +
+        '<p><strong>' + esc(cs.profile) + '</strong> está jugando a <strong>' + esc(cs.game) + '</strong>. Si apagas la consola se cerrará el juego y se perderá lo que no se haya guardado.</p>' +
+        '<div class="actions">' +
+        '<button type="button" class="btn" data-act="modal-cancel" data-autofocus="1">Cancelar</button>' +
+        '<button type="button" class="btn danger" data-act="modal-stop-yes" data-id="' + cs.id + '">Sí, apagar</button>' +
+        '</div></div></div>';
+    }
+    if (m.type === 'import-replace') {
+      var save = null;
+      S.saves.forEach(function (s) { if (s.id === m.gameId) { save = s; } });
+      var p = selectedProfile();
+      return '<div class="overlay"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">' +
+        '<div class="kicker">Importar partidas</div>' +
+        '<h2 id="dlgTitle">Ya hay partidas de ' + esc(save.name) + ' en el perfil de ' + esc(p.name) + '</h2>' +
+        '<p>Se reemplazarán por las que están en el PC (' + esc(save.pcSize) + '). La copia que ya hay en el perfil no se borra: se guarda como copia de seguridad.</p>' +
+        '<div class="warn-line">La carpeta del PC no se toca. El perfil queda reservado mientras dura la copia y no se puede usar en una consola.</div>' +
+        '<div class="actions">' +
+        '<button type="button" class="btn" data-act="modal-cancel" data-autofocus="1">Cancelar</button>' +
+        '<button type="button" class="btn primary" data-act="modal-import-yes" data-id="' + esc(save.id) + '">Sí, reemplazar partidas</button>' +
+        '</div></div></div>';
+    }
+    return '';
+  }
+
+  /* ---------- view switch ---------- */
+  function mainHtml() {
+    if (S.nav === 'profiles') { return profilesView(); }
+    if (S.nav === 'games') { return gamesView(); }
+    if (S.nav === 'doctor') { return doctorView(); }
+    return consolesView();
+  }
+
+  function render() {
+    var win = document.getElementById('win');
+    if (S.daemon !== 'up') {
+      win.innerHTML = sideHtml() + daemonDown();
+    } else {
+      win.innerHTML = sideHtml() + '<main class="main">' + mainHtml() + '</main>' + modalHtml();
+    }
+    if (S.modal) {
+      Array.prototype.forEach.call(win.children, function (ch) {
+        if (!ch.classList.contains('overlay')) { ch.inert = true; }
+      });
+    }
+    var auto = win.querySelector('[data-autofocus="1"]');
+    if (auto) { try { auto.focus(); } catch (e) {} }
+  }
+
+  /* ---------- actions ---------- */
+  function startPairing(c, replace) {
+    S.pair.phase = 'waiting';
+    S.pair.error = null;
+    S.pair.pin = '';
+    S.pair.replace = !!replace;
+    S.pair.pendingName = replace ? 'Teléfono de Leo' : 'Tablet del salón';
+    S.pair.request = null;
+    S.pair.notice = null;
+    render();
+    schedule(1300, function () {
+      if (S.pair.phase === 'waiting' && S.pair.auto) {
+        S.pair.phase = 'request';
+        S.pair.request = { name: S.pair.pendingName };
+        render();
+      }
+    });
+  }
+
+  function doImport(gameId) {
+    var save = null;
+    S.saves.forEach(function (s) { if (s.id === gameId) { save = s; } });
+    if (!save) { return; }
+    S.importState = { phase: 'busy', gameId: gameId, error: null, result: null };
+    S.modal = null;
+    render();
+    schedule(1500, function () {
+      var had = save.inProfile;
+      var size = save.pcSize || save.size || '0 MB';
+      save.inProfile = true;
+      save.size = size;
+      S.importState = {
+        phase: 'done',
+        gameId: gameId,
+        error: null,
+        result: { name: save.name, files: 42, symlinks: 3, size: size, backup: had ? ('332310.old-1798000000') : null }
+      };
+      render();
+    });
+  }
+
+  function runPower(c) {
+    c.status = 'starting';
+    c.game = null;
+    c.profile = null;
+    render();
+    schedule(1100, function () {
+      if (c.failOnce) {
+        c.failOnce = false;
+        c.status = 'failed';
+      } else {
+        c.status = 'on';
+      }
+      render();
+    });
+  }
+
+  function runDoctor() {
+    S.doctor.mode = 'running';
+    S.doctor.result = null;
+    render();
+    schedule(1100, function () {
+      S.doctor.mode = 'result';
+      S.doctor.result = 'warn';
+      render();
+    });
+  }
+
+  function onClick(ev) {
+    var el = ev.target.closest('[data-act]');
+    if (!el) { return; }
+    var act = el.getAttribute('data-act');
+    var id = el.getAttribute('data-id');
+
+    if (act === 'nav') {
+      if (el.getAttribute('aria-disabled') === 'true') { return; }
+      S.nav = el.getAttribute('data-nav');
+      S.create.phase = 'idle';
+      S.pair.phase = 'idle';
+      S.newProfile.open = false;
+      S.modal = null;
+      if (S.nav === 'games') { prepareGameForm(); }
+      render();
+      return;
+    }
+    if (act === 'sel-console') {
+      S.selConsole = Number(id);
+      S.create.phase = 'idle';
+      S.pair.phase = 'idle';
+      S.pair.notice = null;
+      render();
+      return;
+    }
+    if (act === 'create-open') {
+      S.nav = 'consoles';
+      S.create.phase = 'form';
+      S.create.error = null;
+      S.create.name = S.consoles.length === 0 ? 'Mi primera consola' : 'TV habitación';
+      S.create.firewall = 'none';
+      S.pair.phase = 'idle';
+      render();
+      return;
+    }
+    if (act === 'create-cancel') {
+      S.create.phase = 'idle';
+      render();
+      return;
+    }
+    if (act === 'power') {
+      var c = consoleById(id);
+      if (c && c.status !== 'starting' && c.status !== 'on') {
+        if (S.create.phase === 'created') { S.create.phase = 'idle'; S.create.firewall = 'none'; }
+        S.create.phase = 'idle';
+        S.pair.phase = 'idle';
+        runPower(c);
+      }
+      return;
+    }
+    if (act === 'stop') {
+      var c2 = consoleById(id);
+      if (!c2 || c2.status !== 'on') { return; }
+      if (c2.game) {
+        S.modal = { type: 'stop', consoleId: c2.id };
+        render();
+      } else {
+        c2.status = 'off';
+        render();
+      }
+      return;
+    }
+    if (act === 'firewall-open') {
+      var c3 = consoleById(id);
+      S.create.firewall = 'open';
+      S.selConsole = c3 ? c3.id : S.selConsole;
+      render();
+      return;
+    }
+    if (act === 'firewall-skip') {
+      S.create.firewall = 'skipped';
+      render();
+      return;
+    }
+    if (act === 'pair-open') {
+      var c4 = consoleById(id);
+      if (!c4 || c4.status !== 'on') { return; }
+      if (c4.device) {
+        S.pair.phase = 'confirm-replace';
+        S.pair.notice = null;
+        render();
+      } else {
+        S.pair.auto = true;
+        startPairing(c4, false);
+      }
+      return;
+    }
+    if (act === 'pair-replace-yes') {
+      var c5 = selectedConsole();
+      S.pair.auto = true;
+      startPairing(c5, true);
+      return;
+    }
+    if (act === 'pair-cancel') {
+      S.pair.phase = 'idle';
+      S.pair.error = null;
+      render();
+      return;
+    }
+    if (act === 'unpair-open') {
+      var c6 = consoleById(id);
+      if (!c6 || !c6.device) { return; }
+      S.modal = { type: 'unpair', consoleId: c6.id };
+      render();
+      return;
+    }
+    if (act === 'modal-cancel') {
+      S.modal = null;
+      render();
+      return;
+    }
+    if (act === 'modal-unpair-yes') {
+      var c7 = consoleById(id);
+      var name = c7.device;
+      c7.device = null;
+      S.modal = null;
+      S.pair.notice = { title: name + ' se desemparejó de ' + c7.name, body: 'Ya no puede conectarse a esta consola. Cuando quieras usarlo otra vez, empareja de nuevo con un PIN.' };
+      render();
+      return;
+    }
+    if (act === 'modal-stop-yes') {
+      var c8 = consoleById(id);
+      c8.status = 'off';
+      c8.profile = null;
+      c8.game = null;
+      S.modal = null;
+      render();
+      return;
+    }
+    if (act === 'profile-new-open') {
+      S.nav = 'profiles';
+      S.newProfile = { open: true, name: '', home: '/home/ana/Perfiles/', error: null };
+      render();
+      return;
+    }
+    if (act === 'profile-new-cancel') {
+      S.newProfile.open = false;
+      S.newProfile.error = null;
+      render();
+      return;
+    }
+    if (act === 'sel-profile') {
+      S.selProfile = id;
+      S.newProfile.open = false;
+      S.importState = { phase: 'idle', gameId: null, error: null, result: null };
+      render();
+      return;
+    }
+    if (act === 'import-open') {
+      var s2 = null;
+      S.saves.forEach(function (s) { if (s.id === String(id)) { s2 = s; } });
+      if (!s2 || !s2.pcHas) { return; }
+      if (s2.inProfile) {
+        S.modal = { type: 'import-replace', gameId: s2.id };
+        render();
+      } else {
+        doImport(s2.id);
+      }
+      return;
+    }
+    if (act === 'modal-import-yes') {
+      doImport(String(id));
+      return;
+    }
+    if (act === 'import-retry') {
+      doImport(String(id));
+      return;
+    }
+    if (act === 'import-dismiss') {
+      S.importState = { phase: 'idle', gameId: null, error: null, result: null };
+      render();
+      return;
+    }
+    if (act === 'sel-game') {
+      S.selGame = id;
+      prepareGameForm();
+      render();
+      return;
+    }
+    if (act === 'game-edit') {
+      var g = gameById(id);
+      g.editing = true;
+      g.failReason = null;
+      prepareGameForm(g);
+      render();
+      var dir = document.getElementById('gdir');
+      if (dir) { dir.focus(); }
+      return;
+    }
+    if (act === 'game-edit-cancel') {
+      var ge = selectedGame();
+      ge.editing = false;
+      render();
+      return;
+    }
+    if (act === 'game-remove') {
+      var gi = S.games.findIndex(function (x) { return x.id === id; });
+      if (gi >= 0) {
+        S.games.splice(gi, 1);
+        S.selGame = S.games.length ? S.games[0].id : null;
+        prepareGameForm();
+      }
+      render();
+      return;
+    }
+    if (act === 'doctor-run') {
+      runDoctor();
+      return;
+    }
+    if (act === 'daemon-retry') {
+      if (S.daemonBusy) { return; }
+      S.daemonBusy = true;
+      render();
+      schedule(1000, function () {
+        S.daemonBusy = false;
+        S.daemon = 'up';
+        S.nav = 'consoles';
+        render();
+      });
+      return;
+    }
+  }
+
+  function prepareGameForm(g) {
+    var gm = g || selectedGame();
+    if (!gm) { return; }
+    if (S.gameForm.gameId !== gm.id) {
+      S.gameForm = { dir: gm.dir, exe: gm.exe, proton: gm.proton, error: null, edited: false, gameId: gm.id };
+    }
+  }
+
+  function onSubmit(ev) {
+    var form = ev.target;
+    var kind = form.getAttribute('data-form');
+    if (!kind) { return; }
+    ev.preventDefault();
+
+    if (kind === 'create') {
+      var name = (form.querySelector('[name="name"]').value || '').trim();
+      if (!name) {
+        S.create.error = 'Escribe un nombre para la consola.';
+        render();
+        var el = document.getElementById('cname');
+        if (el) { el.focus(); }
+        return;
+      }
+      if (S.consoles.some(function (c) { return c.name.toLowerCase() === name.toLowerCase(); })) {
+        S.create.error = 'Ya existe una consola con ese nombre. Elige otro para no confundirlas en Moonlight.';
+        render();
+        return;
+      }
+      var idx = nextConsoleIndex();
+      var nc = { id: idx, name: name, port: firstFreePort(idx), status: 'off', profile: null, game: null, device: null, failOnce: false, discovery: 'idle' };
+      S.consoles.push(nc);
+      S.selConsole = nc.id;
+      S.create.phase = 'created';
+      S.create.firewall = 'pending';
+      S.create.error = null;
+      S.pair.phase = 'idle';
+      S.pair.notice = null;
+      render();
+      return;
+    }
+
+    if (kind === 'pin') {
+      var c = selectedConsole();
+      var pin = (form.querySelector('[name="pin"]').value || '').trim();
+      S.pair.pin = pin;
+      if (!/^\d{4}$/.test(pin)) {
+        S.pair.error = { code: 'invalid_pin', body: 'Escribe las 4 cifras del PIN que muestra Moonlight. Solo números, sin espacios.' };
+        render();
+        return;
+      }
+      if (pin === '0000') {
+        S.pair.error = { code: 'pin_rejected', body: 'Ese PIN no vale. Moonlight cambia el PIN cada vez que lo pides: pide uno nuevo en el dispositivo y escríbelo aquí.' };
+        render();
+        return;
+      }
+      var old = c.device;
+      c.device = S.pair.pendingName || 'Tablet del salón';
+      if (S.pair.replace && old) {
+        S.pair.notice = {
+          title: c.device + ' ya puede conectarse a ' + c.name,
+          body: 'Emparejamiento hecho. ' + old + ' se desemparejó de esta consola y ya no puede conectarse. Los perfiles y partidas no se tocan.'
+        };
+      } else {
+        S.pair.notice = {
+          title: c.device + ' ya puede conectarse a ' + c.name,
+          body: 'Emparejamiento hecho. Abre Moonlight en el dispositivo y elige ' + c.name + '; aparecerá en la lista de hosts.'
+        };
+      }
+      S.pair.phase = 'idle';
+      S.pair.error = null;
+      S.pair.request = null;
+      S.pair.pin = '';
+      S.pair.replace = false;
+      render();
+      return;
+    }
+
+    if (kind === 'profile') {
+      var pname = (form.querySelector('[name="name"]').value || '').trim();
+      var phome = (form.querySelector('[name="home"]').value || '').trim();
+      if (!pname) {
+        S.newProfile.error = 'Escribe un nombre para el perfil.';
+        render();
+        return;
+      }
+      if (S.profiles.some(function (p) { return p.name.toLowerCase() === pname.toLowerCase(); })) {
+        S.newProfile.error = 'Ya hay un perfil con ese nombre. Elige otro para distinguirlos en el televisor.';
+        render();
+        return;
+      }
+      if (!phome) {
+        S.newProfile.error = 'Escribe la carpeta del perfil, por ejemplo /home/ana/Perfiles/amigos.';
+        render();
+        return;
+      }
+      if (phome === '/home/ana' || phome === '/home/ana/') {
+        S.newProfile.error = 'La carpeta del perfil no puede ser tu carpeta personal. Elige una carpeta propia, por ejemplo /home/ana/Perfiles/amigos.';
+        render();
+        return;
+      }
+      var pid = pname.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'perfil';
+      S.profiles.push({ id: pid, name: pname, state: 'free' });
+      S.selProfile = pid;
+      S.newProfile.open = false;
+      S.newProfile.error = null;
+      render();
+      return;
+    }
+
+    if (kind === 'game') {
+      var g = selectedGame();
+      var dir = (form.querySelector('[name="dir"]').value || '').trim();
+      var exe = (form.querySelector('[name="exe"]').value || '').trim();
+      var proton = form.querySelector('[name="proton"]').value;
+      if (!dir || dir.charAt(0) !== '/') {
+        S.gameForm.error = 'La carpeta tiene que ser una ruta del PC que empiece por /, por ejemplo /home/ana/Juegos/Graveyard Keeper.';
+        render();
+        return;
+      }
+      if (!exe) {
+        S.gameForm.error = 'Escribe el nombre del ejecutable, por ejemplo Graveyard Keeper.exe.';
+        render();
+        return;
+      }
+      g.dir = dir;
+      g.exe = exe;
+      g.proton = proton;
+      g.editing = false;
+      g.failReason = null;
+      g.test = 'testing';
+      render();
+      schedule(1500, function () {
+        g.test = 'idle';
+        g.state = 'ready';
+        g.failReason = null;
+        render();
+      });
+      return;
+    }
+  }
+
+  function onInput(ev) {
+    var t = ev.target;
+    var model = t.getAttribute('data-model');
+    if (!model) { return; }
+    if (model === 'create-name') { S.create.name = t.value; }
+    if (model === 'profile-name') { S.newProfile.name = t.value; }
+    if (model === 'profile-home') { S.newProfile.home = t.value; }
+    if (model === 'game-dir') { S.gameForm.dir = t.value; S.gameForm.edited = true; }
+    if (model === 'game-exe') { S.gameForm.exe = t.value; S.gameForm.edited = true; }
+    if (model === 'game-proton') { S.gameForm.proton = t.value; S.gameForm.edited = true; }
+  }
+
+  /* ---------- scenarios ---------- */
+  function applyScenario(name) {
+    if (timer) { clearTimeout(timer); timer = null; }
+    S = baseState();
+    var known = VIEWS.some(function (v) { return v[0] === name; });
+    if (!known) { name = 'consoles'; }
+
+    if (name === 'empty') {
+      S.consoles = [];
+      S.selConsole = null;
+    } else if (name === 'daemon') {
+      S.daemon = 'down';
+    } else if (name === 'starting') {
+      S.selConsole = 2;
+      S.consoles[1].status = 'starting';
+      S.consoles[1].failOnce = false;
+    } else if (name === 'failed') {
+      S.selConsole = 2;
+      S.consoles[1].status = 'failed';
+      S.consoles[1].failOnce = false;
+    } else if (name === 'create') {
+      S.create.phase = 'form';
+      S.create.name = 'TV habitación';
+      S.selConsole = 1;
+    } else if (name === 'pair-wait') {
+      S.nav = 'consoles';
+      S.selConsole = 2;
+      S.consoles[1].status = 'on';
+      S.consoles[1].failOnce = false;
+      S.consoles[1].discovery = 'announced';
+      S.pair.phase = 'waiting';
+      S.pair.auto = false;
+    } else if (name === 'pair-wrong') {
+      S.selConsole = 2;
+      S.consoles[1].status = 'on';
+      S.consoles[1].failOnce = false;
+      S.pair.phase = 'request';
+      S.pair.auto = false;
+      S.pair.request = { name: 'Tablet del salón' };
+      S.pair.pendingName = 'Tablet del salón';
+      S.pair.pin = '0000';
+      S.pair.error = { code: 'pin_rejected', body: 'Ese PIN no vale. Moonlight cambia el PIN cada vez que lo pides: pide uno nuevo en el dispositivo y escríbelo aquí.' };
+    } else if (name === 'pair-ok') {
+      S.selConsole = 2;
+      S.consoles[1].status = 'on';
+      S.consoles[1].failOnce = false;
+      S.consoles[1].device = 'Tablet del salón';
+      S.consoles[1].discovery = 'announced';
+      S.pair.notice = { title: 'Tablet del salón ya puede conectarse a TV estudio', body: 'Emparejamiento hecho. Abre Moonlight en el dispositivo y elige TV estudio; aparecerá en la lista de hosts.' };
+    } else if (name === 'pair-replace') {
+      S.selConsole = 1;
+      S.pair.phase = 'confirm-replace';
+    } else if (name === 'profiles') {
+      S.nav = 'profiles';
+      S.selProfile = 'ana';
+    } else if (name === 'profile-new') {
+      S.nav = 'profiles';
+      S.newProfile = { open: true, name: 'Amigos', home: '/home/ana/Perfiles/amigos', error: null };
+    } else if (name === 'import-replace') {
+      S.nav = 'profiles';
+      S.selProfile = 'ana';
+      S.modal = { type: 'import-replace', gameId: '332310' };
+    } else if (name === 'import-done') {
+      S.nav = 'profiles';
+      S.selProfile = 'ana';
+      S.importState = { phase: 'done', gameId: '332310', error: null, result: { name: 'LEGO Worlds', files: 42, symlinks: 3, size: '1,3 GB', backup: '332310.old-1798000000' } };
+    } else if (name === 'import-error') {
+      S.nav = 'profiles';
+      S.selProfile = 'ana';
+      S.importState = { phase: 'error', gameId: '249130', result: null, error: {
+        code: 'game_running_on_pc',
+        title: 'LEGO Marvel Super Heroes está abierto en el PC',
+        body: 'Cierra el juego en el PC y vuelve a intentarlo: mientras esté en marcha, sus partidas no se pueden copiar. El perfil no cambió.'
+      } };
+    } else if (name === 'games') {
+      S.nav = 'games';
+      S.selGame = 'graveyard-keeper';
+      prepareGameForm(gameById('graveyard-keeper'));
+    } else if (name === 'game-testing') {
+      S.nav = 'games';
+      S.selGame = 'graveyard-keeper';
+      var g1 = gameById('graveyard-keeper');
+      g1.test = 'testing';
+      prepareGameForm(g1);
+    } else if (name === 'game-ready') {
+      S.nav = 'games';
+      S.selGame = 'graveyard-keeper';
+      var g2 = gameById('graveyard-keeper');
+      g2.state = 'ready';
+      g2.test = 'idle';
+      prepareGameForm(g2);
+    } else if (name === 'game-failed') {
+      S.nav = 'games';
+      S.selGame = 'graveyard-keeper';
+      var g3 = gameById('graveyard-keeper');
+      g3.state = 'pending';
+      g3.test = 'idle';
+      g3.failReason = 'El juego no llegó a abrirse. Comprueba que el ejecutable está dentro de la carpeta y que el Proton elegido funciona en este PC.';
+      prepareGameForm(g3);
+    } else if (name === 'doctor-ok') {
+      S.nav = 'doctor';
+      S.doctor = { mode: 'result', result: 'ok' };
+    } else if (name === 'doctor-warn') {
+      S.nav = 'doctor';
+      S.doctor = { mode: 'result', result: 'warn' };
+    } else if (name === 'doctor-fail') {
+      S.nav = 'doctor';
+      S.doctor = { mode: 'result', result: 'fail' };
+    }
+
+    var sel = document.getElementById('scenario');
+    if (sel && sel.value !== name) { sel.value = name; }
+    render();
+  }
+
+  /* ---------- wire up ---------- */
+  var select = document.getElementById('scenario');
+  VIEWS.forEach(function (v) {
+    var opt = document.createElement('option');
+    opt.value = v[0];
+    opt.textContent = v[1];
+    select.appendChild(opt);
+  });
+  select.addEventListener('change', function () { applyScenario(select.value); });
+  document.getElementById('prevBtn').addEventListener('click', function () {
+    var i = VIEWS.findIndex(function (v) { return v[0] === select.value; });
+    applyScenario(VIEWS[(i - 1 + VIEWS.length) % VIEWS.length][0]);
+  });
+  document.getElementById('nextBtn').addEventListener('click', function () {
+    var i = VIEWS.findIndex(function (v) { return v[0] === select.value; });
+    applyScenario(VIEWS[(i + 1) % VIEWS.length][0]);
+  });
+
+  document.addEventListener('click', onClick);
+  document.addEventListener('input', onInput);
+  document.addEventListener('submit', onSubmit);
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape' && S.modal) { S.modal = null; render(); }
+  });
+
+  var start = (location.hash || '').replace('#', '');
+  applyScenario(start || 'consoles');
+})();
+</script>
+</body>
+</html>
