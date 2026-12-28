@@ -796,6 +796,54 @@ impl PodmanRuntime {
         format!("{}{console}", self.config.container_name_prefix)
     }
 
+    /// Verify the configured image exists and carries this binary's contract.
+    /// Uses the same commands and messages as a console start.
+    pub(crate) fn check_image_contract(&self) -> Result<(), RuntimeError> {
+        let image = &self.config.image;
+        let image_args = vec!["image".to_string(), "exists".to_string(), image.clone()];
+        let image_result = self.run_podman(&image_args)?;
+        if image_result.code == Some(1) {
+            return Err(RuntimeError::MissingImage {
+                image: image.clone(),
+            });
+        }
+        if image_result.code != Some(0) {
+            return Err(RuntimeError::PodmanFailed {
+                command: display_command(&self.config.podman, &image_args),
+                code: image_result.code,
+                stderr: image_result.stderr,
+            });
+        }
+        let inspect_args = vec![
+            "image".to_string(),
+            "inspect".to_string(),
+            "--format".to_string(),
+            "{{index .Config.Labels \"open-console.contract\"}}".to_string(),
+            image.clone(),
+        ];
+        let inspect_result = self.run_podman(&inspect_args)?;
+        if inspect_result.code != Some(0) {
+            return Err(RuntimeError::PodmanFailed {
+                command: display_command(&self.config.podman, &inspect_args),
+                code: inspect_result.code,
+                stderr: inspect_result.stderr,
+            });
+        }
+        let found_contract = inspect_result.stdout.trim().to_string();
+        if found_contract != CONTAINER_CONTRACT_VERSION {
+            return Err(RuntimeError::ImageContractMismatch {
+                image: image.clone(),
+                expected: CONTAINER_CONTRACT_VERSION.to_string(),
+                found: if found_contract.is_empty() {
+                    "missing".to_string()
+                } else {
+                    found_contract
+                },
+            });
+        }
+        Ok(())
+    }
+
     pub fn start(
         &self,
         console: &Console,
@@ -941,41 +989,7 @@ impl PodmanRuntime {
         self.prepare_host_layout(console.index, &existing_profiles)?;
         self.write_local_game_metadata(&metadata_dir, &existing_games)?;
 
-        let image = &self.config.image;
-        let image_args = vec!["image".to_string(), "exists".to_string(), image.clone()];
-        let image_result = self.run_podman(&image_args)?;
-        if image_result.code != Some(0) {
-            return Err(RuntimeError::MissingImage {
-                image: image.clone(),
-            });
-        }
-        let inspect_args = vec![
-            "image".to_string(),
-            "inspect".to_string(),
-            "--format".to_string(),
-            "{{index .Config.Labels \"open-console.contract\"}}".to_string(),
-            image.clone(),
-        ];
-        let inspect_result = self.run_podman(&inspect_args)?;
-        if inspect_result.code != Some(0) {
-            return Err(RuntimeError::PodmanFailed {
-                command: display_command(&self.config.podman, &inspect_args),
-                code: inspect_result.code,
-                stderr: inspect_result.stderr,
-            });
-        }
-        let found_contract = inspect_result.stdout.trim().to_string();
-        if found_contract != CONTAINER_CONTRACT_VERSION {
-            return Err(RuntimeError::ImageContractMismatch {
-                image: image.clone(),
-                expected: CONTAINER_CONTRACT_VERSION.to_string(),
-                found: if found_contract.is_empty() {
-                    "missing".to_string()
-                } else {
-                    found_contract
-                },
-            });
-        }
+        self.check_image_contract()?;
 
         let args = self.run_args(
             console,
@@ -2108,7 +2122,7 @@ impl PodmanRuntime {
         Ok(())
     }
 
-    fn resolve_user(&self) -> Result<(String, u32, u32), RuntimeError> {
+    pub(crate) fn resolve_user(&self) -> Result<(String, u32, u32), RuntimeError> {
         if let Ok(text) = fs::read_to_string(&self.config.passwd_file) {
             if let Some((uid, gid)) = parse_passwd(&text, &self.config.user) {
                 return Ok((self.config.user.clone(), uid, gid));
@@ -2169,7 +2183,7 @@ impl PodmanRuntime {
         Ok(value.to_string())
     }
 
-    fn resolve_container_gid(&self, console: u32) -> Result<u32, RuntimeError> {
+    pub(crate) fn host_group_gid(&self, console: u32) -> Result<(String, u32), RuntimeError> {
         let group_name = format!("oc-console-{console}");
         let group_text = fs::read_to_string(&self.config.group_file).map_err(|_| {
             RuntimeError::MissingHostGroup {
@@ -2185,7 +2199,21 @@ impl PodmanRuntime {
                 path: self.config.group_file.clone(),
             });
         };
-        let (username, uid, primary_gid) = self.resolve_user()?;
+        Ok((group_name, host_gid))
+    }
+
+    pub(crate) fn resolve_container_gid(&self, console: u32) -> Result<u32, RuntimeError> {
+        let user = self.resolve_user()?;
+        self.resolve_container_gid_with_user(console, &user)
+    }
+
+    pub(crate) fn resolve_container_gid_with_user(
+        &self,
+        console: u32,
+        user: &(String, u32, u32),
+    ) -> Result<u32, RuntimeError> {
+        let (group_name, host_gid) = self.host_group_gid(console)?;
+        let (username, uid, primary_gid) = (user.0.clone(), user.1, user.2);
         if host_gid == primary_gid {
             return Err(RuntimeError::InvalidSubgid {
                 console,
@@ -2258,7 +2286,7 @@ impl PodmanRuntime {
         })
     }
 
-    fn discover_lib32_binds(&self) -> Result<Vec<PathBuf>, RuntimeError> {
+    pub(crate) fn discover_lib32_binds(&self) -> Result<Vec<PathBuf>, RuntimeError> {
         let args = vec!["-Qlq".to_string(), "lib32-nvidia-utils".to_string()];
         let result = match run_timed(Path::new("pacman"), &args, self.config.command_timeout) {
             Ok(result) => result,
@@ -2268,18 +2296,45 @@ impl PodmanRuntime {
         if result.code != Some(0) {
             return Ok(Vec::new());
         }
-        let mut binds = Vec::new();
-        for line in result.stdout.lines() {
-            let line = line.trim();
-            if !line.starts_with("/usr/lib32/") || line.ends_with('/') {
-                continue;
+        Ok(lib32_paths_from_pacman(&result.stdout))
+    }
+
+    /// Like [`Self::discover_lib32_binds`], but reports pacman failures so
+    /// `ocd doctor` never mistakes a broken or timed-out pacman for missing
+    /// 32-bit libraries.
+    pub(crate) fn discover_lib32_binds_checked(&self) -> Result<Vec<PathBuf>, Lib32CheckError> {
+        let args = vec!["-Qlq".to_string(), "lib32-nvidia-utils".to_string()];
+        let result = run_timed_with_env(
+            Path::new("pacman"),
+            &args,
+            self.config.command_timeout,
+            &[("LC_ALL", "C")],
+        )
+        .map_err(|err| match err {
+            RuntimeError::Timeout { after, .. } => {
+                Lib32CheckError::Failed(format!("pacman timed out after {}ms", after.as_millis()))
             }
-            let path = PathBuf::from(line);
-            if path.exists() {
-                binds.push(path);
+            RuntimeError::Spawn { .. } => Lib32CheckError::Failed("cannot run pacman".to_string()),
+            other => Lib32CheckError::Failed(other.to_string()),
+        })?;
+        if result.code != Some(0) {
+            let code = result
+                .code
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "signal".to_string());
+            let detail = result.stderr.trim();
+            if result.code == Some(1)
+                && detail.contains("error: package 'lib32-nvidia-utils' was not found")
+            {
+                return Err(Lib32CheckError::NotInstalled);
             }
+            return Err(Lib32CheckError::Failed(if detail.is_empty() {
+                format!("pacman failed (exit {code})")
+            } else {
+                format!("pacman failed (exit {code}): {detail}")
+            }));
         }
-        Ok(binds)
+        Ok(lib32_listed_paths_from_pacman(&result.stdout))
     }
 
     fn run_podman(&self, args: &[String]) -> Result<CommandResult, RuntimeError> {
@@ -2312,7 +2367,7 @@ impl PodmanRuntime {
         timeout: Duration,
         policy: ParentDeathPolicy,
     ) -> Result<CommandResult, RuntimeError> {
-        run_timed_with_policy(&self.config.podman, args, timeout, policy)
+        run_timed_with_policy(&self.config.podman, args, timeout, policy, &[])
     }
 }
 
@@ -2408,6 +2463,25 @@ fn ensure_private_dir(path: &Path) -> Result<(), RuntimeError> {
         })?;
     }
     Ok(())
+}
+
+fn lib32_listed_paths_from_pacman(stdout: &str) -> Vec<PathBuf> {
+    let mut binds = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if !line.starts_with("/usr/lib32/") || line.ends_with('/') {
+            continue;
+        }
+        binds.push(PathBuf::from(line));
+    }
+    binds
+}
+
+fn lib32_paths_from_pacman(stdout: &str) -> Vec<PathBuf> {
+    lib32_listed_paths_from_pacman(stdout)
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect()
 }
 
 fn parse_group_gid(text: &str, group: &str) -> Option<u32> {
@@ -2572,10 +2646,16 @@ fn publish_ports(base: u16) -> Vec<String> {
     ports
 }
 
-struct CommandResult {
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
+pub(crate) struct CommandResult {
+    pub(crate) code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Lib32CheckError {
+    NotInstalled,
+    Failed(String),
 }
 
 /// Whether this child should be killed when the daemon dies.
@@ -2635,12 +2715,33 @@ fn capture_file() -> Result<fs::File, RuntimeError> {
     })
 }
 
-fn run_timed(
+pub(crate) fn run_timed(
     program: &Path,
     args: &[String],
     timeout: Duration,
 ) -> Result<CommandResult, RuntimeError> {
-    run_timed_with_policy(program, args, timeout, ParentDeathPolicy::KillWithParent)
+    run_timed_with_policy(
+        program,
+        args,
+        timeout,
+        ParentDeathPolicy::KillWithParent,
+        &[],
+    )
+}
+
+pub(crate) fn run_timed_with_env(
+    program: &Path,
+    args: &[String],
+    timeout: Duration,
+    env: &[(&str, &str)],
+) -> Result<CommandResult, RuntimeError> {
+    run_timed_with_policy(
+        program,
+        args,
+        timeout,
+        ParentDeathPolicy::KillWithParent,
+        env,
+    )
 }
 
 fn run_timed_with_policy(
@@ -2648,10 +2749,14 @@ fn run_timed_with_policy(
     args: &[String],
     timeout: Duration,
     policy: ParentDeathPolicy,
+    env: &[(&str, &str)],
 ) -> Result<CommandResult, RuntimeError> {
     let display = display_command(program, args);
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null());
+    for (key, value) in env {
+        command.env(key, value);
+    }
     let (mut stdout_file, mut stderr_file) = match policy {
         ParentDeathPolicy::KillWithParent => {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
