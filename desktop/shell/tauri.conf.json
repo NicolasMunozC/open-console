@@ -1,0 +1,29 @@
+{
+  "productName": "open-console-desktop",
+  "version": "0.1.0",
+  "identifier": "io.github.nicolasmunozc.open-console-desktop",
+  "build": { "frontendDist": "../page/dist" },
+  "app": {
+    "withGlobalTauri": false,
+    "enableGTKAppId": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Open Console",
+        "width": 1024,
+        "height": 720,
+        "resizable": true,
+        "visible": true,
+        "focus": true,
+        "create": false,
+        "devtools": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": false
+  }
+}

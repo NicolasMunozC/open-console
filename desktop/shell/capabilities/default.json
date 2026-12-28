@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Desktop admin page: only listen to admin host events and call allow-listed admin commands; it has no filesystem, shell, dialog or window commands.",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}
