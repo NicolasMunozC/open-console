@@ -7,3 +7,7 @@ spikes/.state/
 # Launcher page (T6c2)
 launcher/page/node_modules/
 launcher/page/dist/
+
+# Desktop page (T2)
+desktop/page/node_modules/
+desktop/page/dist/

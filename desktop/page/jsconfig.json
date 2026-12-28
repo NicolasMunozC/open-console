@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "moduleResolution": "bundler",
+    "baseUrl": ".",
+    "paths": { "#bridge-impl": ["./src/bridge.tauri.js"] },
+    "target": "ES2022",
+    "module": "ESNext",
+    "types": []
+  },
+  "include": ["src/**/*.js", "src/**/*.svelte"]
+}
