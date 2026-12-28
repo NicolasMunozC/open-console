@@ -599,11 +599,15 @@ fn collect_json_host_paths(value: &serde_json::Value, paths: &mut Vec<PathBuf>) 
     }
 }
 
-fn parse_cdi_value(value: &serde_json::Value) -> (String, BTreeSet<String>, Vec<PathBuf>) {
+fn parse_cdi_value(
+    value: &serde_json::Value,
+) -> Result<(String, BTreeSet<String>, Vec<PathBuf>), String> {
     let kind = value
         .get("kind")
         .and_then(|item| item.as_str())
-        .unwrap_or("")
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+        .ok_or_else(|| "expected an object with a non-empty string kind".to_string())?
         .to_string();
     let mut devices = BTreeSet::new();
     if let Some(entries) = value.get("devices").and_then(|item| item.as_array()) {
@@ -615,7 +619,7 @@ fn parse_cdi_value(value: &serde_json::Value) -> (String, BTreeSet<String>, Vec<
     }
     let mut host_paths = Vec::new();
     collect_json_host_paths(value, &mut host_paths);
-    (kind, devices, host_paths)
+    Ok((kind, devices, host_paths))
 }
 
 fn collect_cdi_dir(dir: &Path, in_run: bool, specs: &mut Vec<CdiSpec>, errors: &mut Vec<CdiError>) {
@@ -651,12 +655,17 @@ fn collect_cdi_dir(dir: &Path, in_run: bool, specs: &mut Vec<CdiSpec>, errors: &
             serde_saphyr::from_str(&text).map_err(|err| err.to_string())
         };
         match parsed {
-            Ok(value) => {
-                let (kind, devices, host_paths) = parse_cdi_value(&value);
-                if kind == "nvidia.com/gpu" {
-                    specs.push(cdi_spec_from_parts(path, in_run, kind, devices, host_paths));
+            Ok(value) => match parse_cdi_value(&value) {
+                Ok((kind, devices, host_paths)) => {
+                    if kind == "nvidia.com/gpu" {
+                        specs.push(cdi_spec_from_parts(path, in_run, kind, devices, host_paths));
+                    }
                 }
-            }
+                Err(err) => errors.push(CdiError {
+                    path: path.clone(),
+                    message: format!("invalid CDI spec '{}': {err}", path.display()),
+                }),
+            },
             Err(err) => {
                 let format = extension.to_ascii_uppercase();
                 errors.push(CdiError {

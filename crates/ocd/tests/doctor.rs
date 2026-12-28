@@ -1755,3 +1755,104 @@ fn doctor_reads_yaml_cdi_edge_cases_and_reports_syntax_errors() {
     assert_eq!(line.split('\t').count(), 4);
     assert_eq!(stderr(&out), "ocd: doctor found 1 failing check\n");
 }
+
+#[test]
+fn doctor_warns_on_cdi_specs_that_parse_but_are_not_valid_cdi() {
+    let cases = [
+        ("empty.yaml", ""),
+        ("comments.yaml", "# only a comment\n"),
+        ("null.yaml", "null\n"),
+        ("object.yaml", "{}\n"),
+        ("scalar.yaml", "hello\n"),
+        ("no-kind.yaml", "devices: []\n"),
+    ];
+    for (name, content) in cases {
+        let fixture = Fixture::new();
+        let bad = fixture.cdi_etc.join(name);
+        fs::write(&bad, content).expect("write invalid cdi shape");
+        let out = fixture.run(&[]);
+        assert_eq!(out.status.code(), Some(0), "case {name}: {}", stderr(&out));
+        let text = stdout(&out);
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("warn\tstale_cdi\t"))
+            .unwrap_or_else(|| panic!("case {name}: no warning line:\n{text}"));
+        assert!(
+            line.contains(&bad.display().to_string()),
+            "case {name}: {line}"
+        );
+        assert_eq!(line.split('\t').count(), 4, "case {name}: {line:?}");
+        assert!(
+            line.ends_with(&format!("\tfix or remove '{}'", bad.display())),
+            "case {name}: {line}"
+        );
+        assert!(
+            text.lines().any(|entry| entry.starts_with("ok\tcdi\t")),
+            "case {name}: cdi should be ok:\n{text}"
+        );
+        assert_eq!(stderr(&out), "", "case {name}");
+    }
+
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.cdi_etc.join("other-vendor.yaml"),
+        "kind: example.com/other\ndevices: []\n",
+    )
+    .expect("write other vendor spec");
+    let expected = fixture.base_lines();
+    assert_doctor(&fixture, &[], 0, &expected);
+
+    let fixture = Fixture::new();
+    let empty_run = fixture.env.temp.path().join("empty-cdi-run");
+    fs::create_dir_all(&empty_run).expect("create empty cdi run dir");
+    let bad = fixture.cdi_etc.join("bad.yaml");
+    fs::write(&bad, "{}\n").expect("write bad cdi");
+    let empty_text = empty_run.display().to_string();
+    let out = fixture.run_with(&[], &[("OCD_TEST_CDI_RUN_DIR", empty_text.as_str())]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout(&out);
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("fail\tcdi\t"))
+        .expect("cdi failure line");
+    assert!(line.contains(&bad.display().to_string()), "{line}");
+    assert_eq!(line.split('\t').count(), 4, "{line:?}");
+    assert_eq!(stderr(&out), "ocd: doctor found 1 failing check\n");
+}
+
+#[test]
+fn doctor_reports_a_lib32_file_missing_when_pacman_lists_it() {
+    let fixture = Fixture::new();
+    let fake_dir = fixture.env.temp.path().join("fake-pacman-missing-file");
+    let control = fake_dir.join("control");
+    fs::create_dir_all(&control).expect("create fake pacman control");
+    let script = fake_dir.join("pacman");
+    let tool_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake-firewall-tool.sh");
+    symlink(&tool_fixture, &script).expect("symlink fake pacman");
+    fs::write(
+        control.join("stdout"),
+        "/usr/lib32/oc-doctor-does-not-exist.so.620.85.02\n",
+    )
+    .expect("fake pacman stdout");
+    fs::write(control.join("require-lc-all-c"), "").expect("require LC_ALL=C");
+    let path = format!("{}:/usr/bin:/bin", fake_dir.display());
+    let path_text = path.as_str();
+    let mut expected = fixture.base_lines();
+    set_check(
+        &mut expected,
+        "lib32",
+        "fail\tlib32\t32-bit NVIDIA library file is missing: '/usr/lib32/oc-doctor-does-not-exist.so.620.85.02'\tinstall them with: sudo pacman -S lib32-nvidia-utils",
+    );
+    let out = fixture.run_with(&["OCD_LIB32_BINDS"], &[("PATH", path_text)]);
+    assert!(!stdout(&out).contains("not installed"), "{}", stdout(&out));
+    assert_doctor_with(
+        &fixture,
+        &["OCD_LIB32_BINDS"],
+        &[("PATH", path_text)],
+        1,
+        &expected,
+    );
+}

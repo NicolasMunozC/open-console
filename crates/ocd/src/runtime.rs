@@ -2334,7 +2334,7 @@ impl PodmanRuntime {
                 format!("pacman failed (exit {code}): {detail}")
             }));
         }
-        Ok(lib32_paths_from_pacman(&result.stdout))
+        Ok(lib32_listed_paths_from_pacman(&result.stdout))
     }
 
     fn run_podman(&self, args: &[String]) -> Result<CommandResult, RuntimeError> {
@@ -2465,19 +2465,23 @@ fn ensure_private_dir(path: &Path) -> Result<(), RuntimeError> {
     Ok(())
 }
 
-fn lib32_paths_from_pacman(stdout: &str) -> Vec<PathBuf> {
+fn lib32_listed_paths_from_pacman(stdout: &str) -> Vec<PathBuf> {
     let mut binds = Vec::new();
     for line in stdout.lines() {
         let line = line.trim();
         if !line.starts_with("/usr/lib32/") || line.ends_with('/') {
             continue;
         }
-        let path = PathBuf::from(line);
-        if path.exists() {
-            binds.push(path);
-        }
+        binds.push(PathBuf::from(line));
     }
     binds
+}
+
+fn lib32_paths_from_pacman(stdout: &str) -> Vec<PathBuf> {
+    lib32_listed_paths_from_pacman(stdout)
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect()
 }
 
 fn parse_group_gid(text: &str, group: &str) -> Option<u32> {

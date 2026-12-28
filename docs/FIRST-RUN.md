@@ -440,9 +440,11 @@ make Podman fail to resolve it, so `cdi` fails naming both files. A stale spec
 that a valid higher-priority spec overrides is a `warn` with the `sudo rm
 <file>` fix, so doctor still exits `0`; a stale effective spec is a `fail`
 whose fix regenerates the spec in the directory that actually wins; a stale
-spec that only names other devices is at most a `warn`. An unreadable or
-invalid other CDI spec is a `warn` (naming the file) when a valid spec still
-provides `nvidia.com/gpu=all`, and a `fail` only when no valid spec remains.
+spec that only names other devices is at most a `warn`. An unreadable, invalid or non-CDI
+other spec (empty, comments only, `null`, `{}`, a scalar or no `kind`) is a
+`warn` naming the file when a valid spec still provides `nvidia.com/gpu=all`,
+and a `fail` only when no valid spec remains; a valid spec of another kind is
+ignored.
 `uhid` checks real read/write access to `/dev/uhid`; if it fails, its fix
 installs `images/console/host/71-open-console-uhid.rules` (not yet tried on a
 real host), or, when the installed rule already matches the shipped one, says
@@ -456,7 +458,8 @@ the loaded driver and that real encoding is not tested by doctor; it never
 claims encoding was exercised. `daemon` reports a stopped daemon as a warning
 instead of failing. `image` distinguishes a missing image from missing or
 broken Podman; `lib32` reports a missing `lib32-nvidia-utils` package as not
-installed and keeps other pacman failures as cannot check; and `service` treats
+installed, a pacman-listed but missing file as a failure naming it, and keeps
+other pacman failures as cannot check; and `service` treats
 an unreachable user bus as a warning saying cannot check.
 
 ## e. Start the console and pair Moonlight
