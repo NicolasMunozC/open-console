@@ -1,0 +1,1986 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1440, initial-scale=1">
+<title>Open Console · Design system</title>
+<style>
+  :root {
+    --bg: #0d1412;
+    --surface: #131d19;
+    --surface-2: #1b2823;
+    --surface-3: #24352d;
+    --edge: #2e4339;
+    --edge-soft: #35483e;
+    --text: #f7f2e7;
+    --muted: #b9c7bc;
+    --quiet: #9fb0a4;
+    --accent: #f4b860;
+    --accent-ink: #23180a;
+    --accent-sub: rgba(35, 24, 10, 0.78);
+    --focus: #ffe9c2;
+    --danger: #ffb3a3;
+    --danger-surface: #4d211c;
+    --danger-text: #ffd9d1;
+    --danger-edge: #6d3028;
+    --cover-bg: #141d19;
+    --avatar-bg: #1a2622;
+    --avatar-ink: #f7f2e7;
+    --lock-badge-bg: #15201c;
+    --profile-name: #cfd9cf;
+    --profile-name-focused: #fff8ea;
+    --profile-name-locked: #9fb0a4;
+    --desc: #e3dccd;
+    --brand-ink: rgba(247, 242, 231, 0.5);
+    --cue-off: rgba(247, 242, 231, 0.26);
+    --hero-veil: rgba(9, 14, 12, 0.8);
+    --atmos-glow-1: rgba(244, 184, 96, 0.17);
+    --atmos-glow-2: rgba(86, 150, 128, 0.22);
+    --atmos-glow-3: rgba(40, 70, 60, 0.5);
+    --atmos-layer-1: 13rem 7.6rem at 16% 6%;
+    --atmos-layer-2: 12rem 8.2rem at 84% 94%;
+    --atmos-layer-3: 10rem 6.8rem at 52% 54%;
+    --ls-tight-1: -0.006rem;
+    --ls-tight-2: -0.004rem;
+    --ls-tight-3: -0.005rem;
+    --ls-tight-profile: -0.01rem;
+    --ls-clock: 0.01rem;
+    --ls-glyph: 0.005rem;
+    --g-up-min: 0.16rem;
+    --foot-right-reserve: 9.4rem;
+    --foot-gap: 0.04rem;
+    --pad-note-pad: 0.02rem 0.12rem;
+    --title-max-h: 1rem;
+    --logo-max-w: 3.8rem;
+    --src-max-w: 6rem;
+    --glyph-pill-pad: 0 0.12rem;
+    --lock-offset: -0.04rem;
+    --top-profile-gap: 0.12rem;
+    --top-main-gap: 0.2rem;
+    --notice-pad: 0.02rem 0.14rem;
+    --cue-chev-w: 0.2rem;
+    --avatar-ring-size: 0.12rem;
+    --hero-fade-0: rgba(13, 20, 18, 0.92);
+    --hero-fade-1: rgba(13, 20, 18, 0.62);
+    --hero-fade-2: rgba(13, 20, 18, 0);
+    --hero-fade-3: rgba(13, 20, 18, 0.5);
+    --glyph-a-bg: #74cf62;
+    --glyph-a-ink: #0d1f14;
+    --glyph-b-bg: #f07f6b;
+    --glyph-b-ink: #2a0a06;
+    --glyph-key-bg: #d7dde3;
+    --glyph-key-ink: #16181a;
+    --cover-shadow-color: rgba(8, 12, 10, 0.9);
+    --pal0-g1: #1f3b34;
+    --pal0-g2: #2f5a4a;
+    --pal0-ac: #f0c26a;
+    --pal0-ink: #f6efdf;
+    --pal1-g1: #2c2a4a;
+    --pal1-g2: #494078;
+    --pal1-ac: #f2a36b;
+    --pal1-ink: #f6efdf;
+    --pal2-g1: #3a2a22;
+    --pal2-g2: #6a4630;
+    --pal2-ac: #f4b860;
+    --pal2-ink: #fbf1dc;
+    --pal3-g1: #163246;
+    --pal3-g2: #2c5674;
+    --pal3-ac: #ffd166;
+    --pal3-ink: #eef7f8;
+    --pal4-g1: #3d2436;
+    --pal4-g2: #6b3550;
+    --pal4-ac: #f0b8de;
+    --pal4-ink: #fbe9f6;
+    --pal5-g1: #243b2e;
+    --pal5-g2: #3e5f45;
+    --pal5-ac: #e8e3c9;
+    --pal5-ink: #f7f2e7;
+    --av-0: #2f4a3a;
+    --av-1: #2a3350;
+    --av-2: #20362e;
+    --av-3: #4a2f45;
+    --av-4: #213c44;
+    --av-5: #1f3a4a;
+    --av-6: #3a4a55;
+    --av-7: #4b3a2a;
+    --mx: 0.96rem;
+    --my: 0.42rem;
+    --screen-pad-bottom: 0.16rem;
+    --safe-bottom: 0.62rem;
+    --top-h: 0.52rem;
+    --top-gap: 0.12rem;
+    --top-right-gap: 0.28rem;
+    --brand-bottom: 0.2rem;
+    --hints-bottom: 0.2rem;
+    --hints-h: 0.42rem;
+    --hints-gap: 0.34rem;
+    --hint-gap: 0.1rem;
+    --glyph-size: 0.38rem;
+    --glyph-wide: 0.58rem;
+    --glyph-radius: 0.1rem;
+    --glyph-key-radius: 0.09rem;
+    --pill-radius: 9.99rem;
+    --mini-size: 0.5rem;
+    --notice-gap: 0.06rem;
+    --profile-w: 2rem;
+    --profile-focused-w: 2.76rem;
+    --profile-gap: 0.26rem;
+    --av-wrap-h: 2.5rem;
+    --avatar-size: 1.5rem;
+    --avatar-focused: 2.08rem;
+    --avatar-ring-gap: 0.08rem;
+    --avatar-ring: 0.19rem;
+    --lock-badge: 0.46rem;
+    --lock-icon: 0.24rem;
+    --pname-mt: 0.1rem;
+    --pstate-mt: 0.04rem;
+    --pstate-gap: 0.06rem;
+    --prow-pad-y: 0.08rem;
+    --pnotice-h: 0.86rem;
+    --pnotice-pad: 0.1rem 0.22rem;
+    --pnotice-max-w: 15rem;
+    --pnotice-radius: 0.16rem;
+    --profiles-top-pad: 0.92rem;
+    --profiles-bottom-pad: 0.58rem;
+    --welcome-gap: 0.22rem;
+    --greet-mb: 0.04rem;
+    --games-top-pad: 0.96rem;
+    --game-w: 1.3rem;
+    --game-focused-w: 1.8rem;
+    --game-h: 1.95rem;
+    --game-focused-h: 2.7rem;
+    --game-gap: 0.26rem;
+    --game-pad: 0.15rem;
+    --row-pad-x: 0.16rem;
+    --cover-radius: 0.12rem;
+    --cover-ring-gap: 0.06rem;
+    --cover-ring: 0.07rem;
+    --cover-shadow-size: 0.06rem;
+    --info-mt: 0.1rem;
+    --info-max-w: 10.4rem;
+    --title-h: 0.56rem;
+    --title-lh: 1.04;
+    --desc-max-w: 10rem;
+    --desc-mt: 0.03rem;
+    --desc-min-h: 0.72rem;
+    --desc-lh: 1.33;
+    --meta-mt: 0.04rem;
+    --meta-min-h: 0.32rem;
+    --meta-gap: 0.12rem;
+    --source-pad: 0.01rem 0.12rem;
+    --source-radius: 0.12rem;
+    --source-border: 0.03rem;
+    --hero-h: 58vh;
+    --derived-cover-w: 2.9rem;
+    --derived-cover-h: 4.35rem;
+    --derived-cover-right: 10%;
+    --derived-cover-top: 0.6rem;
+    --derived-cover-radius: 0.16rem;
+    --center-pad: 0.88rem var(--mx) 0.82rem;
+    --center-gap: 0.14rem;
+    --center-h1-max-w: 15rem;
+    --center-p-max-w: 11.2rem;
+    --center-p-lh: 1.4;
+    --bar-w: 5.2rem;
+    --bar-h: 0.11rem;
+    --bar-fill: 40%;
+    --btn-pad: 0.12rem 0.32rem;
+    --btn-border: 0.03rem;
+    --btn-row-gap: 0.18rem;
+    --btn-row-mt: 0.04rem;
+    --launch-cover-w: 1.36rem;
+    --launch-cover-h: 2.04rem;
+    --mark-size: 0.72rem;
+    --mark-border: 0.03rem;
+    --over-pad: 0.8rem var(--mx);
+    --panel-w: 7.8rem;
+    --confirm-w: 8.2rem;
+    --panel-radius: 0.24rem;
+    --panel-border: 0.03rem;
+    --panel-pad: 0.28rem 0.32rem 0.32rem;
+    --confirm-pad: 0.34rem 0.38rem 0.36rem;
+    --panel-h2-mt: 0.06rem;
+    --mstack-mt: 0.2rem;
+    --mstack-gap: 0.12rem;
+    --mitem-pad: 0.13rem 0.22rem;
+    --mitem-radius: 0.18rem;
+    --mitem-gap: 0.02rem;
+    --crow-mt: 0.2rem;
+    --crow-gap: 0.18rem;
+    --confirm-p-mt: 0.1rem;
+    --elapsed-gap: 0.06rem;
+    --focus-ring: 0.06rem;
+    --focus-offset: 0.04rem;
+    --profile-ring: 0.08rem;
+    --profile-ring-offset: 0.19rem;
+    --qr-focus-ring: 0.03rem;
+    --qr-focus-radius: 0.06rem;
+    --qr-focus-pad: 0.03rem 0.08rem;
+    --font: system-ui, 'Segoe UI', Roboto, 'Noto Sans', 'DejaVu Sans', sans-serif;
+    --fs-body: 0.28rem;
+    --fs-top: 0.28rem;
+    --fs-tag: 0.25rem;
+    --fs-mini: 0.24rem;
+    --fs-profile: 0.42rem;
+    --fs-state: 0.24rem;
+    --fs-notice: 0.26rem;
+    --fs-welcome: 0.36rem;
+    --fs-h1: 0.68rem;
+    --fs-center-h1: 0.52rem;
+    --fs-desc: 0.27rem;
+    --fs-title: 0.46rem;
+    --fs-meta: 0.26rem;
+    --fs-source: 0.24rem;
+    --fs-hint: 0.27rem;
+    --fs-glyph: 0.24rem;
+    --fs-kicker: 0.24rem;
+    --fs-clock: 0.3rem;
+    --fs-brand: 0.24rem;
+    --fs-elapsed: 0.24rem;
+    --fs-btn: 0.3rem;
+    --fs-panel-h2: 0.42rem;
+    --fs-menu-label: 0.34rem;
+    --fs-menu-sub: 0.24rem;
+    --fs-confirm-body: 0.27rem;
+    --fs-mark: 0.4rem;
+    --fs-gen-cover: 0.92rem;
+    --fs-gen-hero: 3.4rem;
+    --fs-avatar: 0.7rem;
+    --fs-detail: 0.24rem;
+    --lh-body: 1.3;
+    --ls-tag: 0.03rem;
+    --ls-brand: 0.04rem;
+    --ls-source: 0.012rem;
+    --motion-fast: 140ms;
+    --motion-med: 280ms;
+    --ease-standard: cubic-bezier(0.2, 0.7, 0.2, 1);
+  }
+
+  * { box-sizing: border-box; }
+  html {
+    background: var(--bg);
+    font-size: 100px; /* launcher reference: 1rem = 100px at 1920x1080 */
+  }
+  body {
+    width: 1440px;
+    margin: 0 auto;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 16px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  h1, h2, h3, h4, p, ul, ol, dl, dd, figure, table { margin: 0; padding: 0; }
+  ul, ol { list-style: none; }
+  a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+  a:focus-visible, button:focus-visible, .toggle:focus-visible + .motion-control {
+    outline: var(--focus-ring) solid var(--focus);
+    outline-offset: var(--focus-offset);
+  }
+  button { font-family: var(--font); }
+
+  .board {
+    width: 1440px;
+    padding: 56px 64px 96px;
+  }
+  .sec { margin-top: 72px; }
+  .masthead { padding-top: 8px; }
+
+  .eyebrow {
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+  h1 {
+    margin-top: 10px;
+    font-size: 56px;
+    line-height: 1.04;
+    letter-spacing: -0.02em;
+    font-weight: 800;
+    max-width: 1080px;
+  }
+  .lede {
+    margin-top: 18px;
+    max-width: 1040px;
+    font-size: 20px;
+    line-height: 1.5;
+    color: var(--muted);
+  }
+  .inline-code {
+    font-weight: 700;
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+  .chip-row {
+    margin-top: 24px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .chip {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--muted);
+    background: var(--surface);
+    border: 1px solid var(--edge);
+    border-radius: var(--pill-radius);
+    padding: 6px 14px;
+  }
+  .toc {
+    margin-top: 30px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding-top: 22px;
+    border-top: 1px solid var(--edge);
+  }
+  .toc a {
+    display: inline-block;
+    padding: 8px 16px;
+    border-radius: var(--pill-radius);
+    background: var(--surface-2);
+    border: 1px solid var(--edge);
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 600;
+    text-decoration: none;
+  }
+
+  .sec-head h2 {
+    margin-top: 6px;
+    font-size: 36px;
+    line-height: 1.1;
+    letter-spacing: -0.01em;
+    font-weight: 800;
+  }
+  .sec-note {
+    margin-top: 10px;
+    max-width: 1080px;
+    font-size: 16px;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+
+  .group-title {
+    margin-top: 28px;
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .group-note {
+    margin-top: 8px;
+    margin-bottom: 14px;
+    max-width: 1040px;
+    font-size: 14px;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+  .group-title + .swatch-grid { margin-top: 12px; }
+
+  /* Colour swatches */
+  .swatch-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 14px 16px;
+  }
+  .swatch { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .swatch-chip {
+    display: block;
+    height: 44px;
+    border: 1px solid var(--edge);
+    border-radius: 10px;
+    background: var(--bg);
+    overflow: hidden;
+  }
+  .swatch-chip i { display: block; width: 100%; height: 100%; }
+  .swatch.round .swatch-chip {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+  }
+  .swatch-name {
+    font-size: 12px;
+    line-height: 1.3;
+    font-weight: 700;
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+  .swatch-value {
+    font-size: 11px;
+    line-height: 1.3;
+    color: var(--quiet);
+    overflow-wrap: anywhere;
+  }
+
+  /* Typography */
+  .font-card {
+    margin-top: 22px;
+    background: var(--surface);
+    border: 1px solid var(--edge);
+    border-radius: var(--panel-radius);
+    padding: 28px;
+  }
+  .font-specimen {
+    margin-top: 10px;
+    font-size: 44px;
+    line-height: 1.1;
+    font-weight: 800;
+    color: var(--text);
+  }
+  .font-card .tok { margin-top: 16px; }
+  .tok {
+    display: block;
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1.3;
+    color: var(--accent);
+    overflow-wrap: anywhere;
+  }
+  .val {
+    display: block;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--quiet);
+    overflow-wrap: anywhere;
+  }
+  .use {
+    display: block;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .type-row {
+    display: grid;
+    grid-template-columns: 232px minmax(0, 1fr);
+    gap: 24px;
+    align-items: baseline;
+    padding: 14px 0;
+    border-top: 1px solid var(--edge);
+  }
+  .type-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .type-specimen {
+    min-width: 0;
+    max-width: 100%;
+    color: var(--text);
+    font-weight: 700;
+    line-height: 1.12;
+    overflow-wrap: anywhere;
+  }
+  .type-specimen.huge { line-height: 1; max-height: 360px; overflow: hidden; }
+  .tok-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 12px;
+  }
+  .tok-table caption {
+    text-align: left;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text);
+    padding-bottom: 8px;
+  }
+  .tok-table th, .tok-table td {
+    text-align: left;
+    vertical-align: top;
+    padding: 8px 12px 8px 0;
+    border-top: 1px solid var(--edge);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .tok-table th {
+    font-weight: 700;
+    color: var(--text);
+  }
+  .tok-table td { color: var(--muted); }
+  .tok-table .tok { font-size: 13px; }
+  .weight-list { display: grid; gap: 10px; margin-top: 12px; }
+  .weight-item {
+    display: grid;
+    grid-template-columns: 300px minmax(0, 1fr);
+    gap: 20px;
+    align-items: baseline;
+    padding-top: 10px;
+    border-top: 1px solid var(--edge);
+  }
+  .weight-sample { font-size: 30px; line-height: 1.2; color: var(--text); }
+  .w800 { font-weight: 800; }
+  .w700 { font-weight: 700; }
+  .w600 { font-weight: 600; }
+  .w500 { font-weight: 500; }
+
+  /* Spacing */
+  .spacing-single {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px 40px;
+  }
+  .space-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-height: 30px;
+    padding: 4px 0;
+    border-top: 1px solid var(--edge);
+  }
+  .space-meta {
+    flex: none;
+    width: 172px;
+    min-width: 0;
+  }
+  .space-bar {
+    display: block;
+    height: 12px;
+    min-width: 2px;
+    max-width: 100%;
+    flex: none;
+    background: var(--accent);
+    border-radius: 3px;
+  }
+  .pad-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+    margin-top: 12px;
+    align-items: start;
+  }
+  .pad-item { min-width: 0; }
+  .pad-demo {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 78px;
+    background: var(--surface);
+    border: 1px solid var(--edge);
+    border-radius: 10px;
+  }
+  .pad-demo i {
+    display: block;
+    width: 64px;
+    height: 24px;
+    background: var(--accent);
+    border-radius: 4px;
+  }
+  .pad-item .space-meta { width: auto; margin-top: 6px; }
+
+  /* Sizing */
+  .demo-card {
+    margin-top: 24px;
+    background: var(--surface);
+    border: 1px solid var(--edge);
+    border-radius: var(--panel-radius);
+    padding: 28px;
+  }
+  .demo-title { font-size: 18px; font-weight: 700; color: var(--text); }
+  .demo-note {
+    margin-top: 6px;
+    margin-bottom: 20px;
+    font-size: 14px;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+  .size-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 40px;
+  }
+  .size-fig { display: flex; flex-direction: column; gap: 10px; }
+  .size-cover {
+    position: relative;
+    border-radius: var(--cover-radius);
+    overflow: hidden;
+    background: var(--cover-bg);
+  }
+  .size-cover.unfocused { width: var(--game-w); height: var(--game-h); }
+  .size-cover.focused {
+    width: var(--game-focused-w);
+    height: var(--game-focused-h);
+    box-shadow: 0 0 0 var(--cover-shadow-size) var(--cover-shadow-color);
+    outline: var(--cover-ring) solid var(--focus);
+    outline-offset: var(--cover-ring-gap);
+  }
+  .profile-widths { display: flex; align-items: flex-end; gap: 26px; }
+  .pw {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+  .pw-box {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 150px;
+    border: 1px solid var(--edge);
+    border-radius: var(--mitem-radius);
+    background: var(--surface-2);
+    color: var(--quiet);
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .pw-box.unfocused { width: var(--profile-w); }
+  .pw-box.focused { width: var(--profile-focused-w); }
+  .width-bars { display: grid; gap: 14px; margin-top: 8px; }
+  .width-row { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 16px; align-items: center; }
+  .width-meta { min-width: 0; }
+  .width-bar {
+    height: 16px;
+    flex: none;
+    max-width: 100%;
+    background: var(--surface-2);
+    border: 1px solid var(--edge);
+    border-radius: 4px;
+  }
+
+  /* Radius */
+  .radius-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+    margin-top: 20px;
+  }
+  .radius-tile {
+    background: var(--surface);
+    border: 1px solid var(--edge);
+    border-radius: 10px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .radius-row { display: flex; align-items: center; gap: 16px; }
+  .radius-box {
+    width: 112px;
+    height: 64px;
+    flex: none;
+    background: var(--surface-2);
+    border: 2px solid var(--edge);
+  }
+  .radius-box.circle {
+    width: 64px;
+    border-radius: 50%;
+  }
+
+  /* Shadows and focus */
+  .specimen-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px;
+    margin-top: 20px;
+  }
+  .specimen {
+    background: var(--bg);
+    border: 1px solid var(--edge);
+    border-radius: var(--mitem-radius);
+    padding: 30px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+  }
+  .specimen-copy { display: flex; flex-direction: column; gap: 2px; text-align: center; }
+  .ring-avatar {
+    width: var(--avatar-focused);
+    height: var(--avatar-focused);
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--av, var(--avatar-bg));
+    color: var(--avatar-ink);
+    font-size: var(--fs-avatar);
+    font-weight: 800;
+    box-shadow: 0 0 0 var(--profile-ring) var(--bg), 0 0 0 var(--profile-ring-offset) var(--focus);
+  }
+  .focus-targets { display: flex; flex-wrap: wrap; align-items: center; gap: 40px; margin-top: 8px; }
+  .focus-item { display: flex; flex-direction: column; gap: 12px; align-items: flex-start; }
+  .focus-menu-item {
+    display: flex;
+    flex-direction: column;
+    gap: var(--mitem-gap);
+    padding: var(--mitem-pad);
+    border-radius: var(--mitem-radius);
+    background: var(--accent);
+    color: var(--accent-ink);
+    outline: var(--focus-ring) solid var(--focus);
+    outline-offset: var(--focus-offset);
+    min-width: 460px;
+  }
+  .focus-menu-item .fmi-label { font-size: var(--fs-menu-label); font-weight: 800; line-height: 1.12; }
+  .focus-menu-item .fmi-sub { font-size: var(--fs-menu-sub); font-weight: 500; color: var(--accent-sub); }
+  .focus-cover {
+    position: relative;
+    width: var(--game-focused-w);
+    height: var(--game-focused-h);
+    border-radius: var(--cover-radius);
+    overflow: hidden;
+    box-shadow: 0 0 0 var(--cover-shadow-size) var(--cover-shadow-color);
+    outline: var(--cover-ring) solid var(--focus);
+    outline-offset: var(--cover-ring-gap);
+  }
+
+  /* Generated art, copied token-only from tokens.css */
+  .palette-0 { --g1: var(--pal0-g1); --g2: var(--pal0-g2); --ac: var(--pal0-ac); --ink: var(--pal0-ink); }
+  .palette-1 { --g1: var(--pal1-g1); --g2: var(--pal1-g2); --ac: var(--pal1-ac); --ink: var(--pal1-ink); }
+  .palette-2 { --g1: var(--pal2-g1); --g2: var(--pal2-g2); --ac: var(--pal2-ac); --ink: var(--pal2-ink); }
+  .palette-3 { --g1: var(--pal3-g1); --g2: var(--pal3-g2); --ac: var(--pal3-ac); --ink: var(--pal3-ink); }
+  .palette-4 { --g1: var(--pal4-g1); --g2: var(--pal4-g2); --ac: var(--pal4-ac); --ink: var(--pal4-ink); }
+  .palette-5 { --g1: var(--pal5-g1); --g2: var(--pal5-g2); --ac: var(--pal5-ac); --ink: var(--pal5-ink); }
+  .gen-cover {
+    position: relative;
+    display: block;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: linear-gradient(155deg, var(--g1) 0%, var(--g2) 100%);
+  }
+  .gen-cover .gen-band {
+    position: absolute;
+    right: -0.16rem;
+    top: -20%;
+    width: 0.4rem;
+    height: 140%;
+    background: var(--ac);
+    opacity: 0.34;
+    transform: rotate(22deg);
+  }
+  .gen-cover .gen-letter {
+    position: absolute;
+    left: 0.12rem;
+    bottom: 0.12rem;
+    font-size: var(--fs-gen-cover);
+    font-weight: 800;
+    line-height: 0.8;
+    letter-spacing: -0.04rem;
+    color: var(--ink);
+  }
+  .hero-art {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    background: linear-gradient(120deg, var(--g1), var(--g2));
+  }
+  .hero-art .hero-band {
+    position: absolute;
+    top: -10%;
+    bottom: -10%;
+    left: 58%;
+    width: 1rem;
+    background: var(--ac);
+    opacity: 0.3;
+    transform: skewX(-14deg);
+  }
+  .hero-art .hero-letter {
+    position: absolute;
+    right: 9%;
+    top: -0.5rem;
+    font-size: var(--fs-gen-hero);
+    font-weight: 800;
+    line-height: 1;
+    letter-spacing: -0.18rem;
+    color: var(--ink);
+    opacity: 0.18;
+  }
+
+  /* Product components at launcher reference scale */
+  .btn {
+    border-radius: var(--pill-radius);
+    padding: var(--btn-pad);
+    font-size: var(--fs-btn);
+    font-weight: 800;
+    background: var(--surface-2);
+    color: var(--text);
+    border: var(--btn-border) solid var(--edge);
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+  .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .btn.danger { background: var(--danger-surface); color: var(--danger-text); border-color: var(--danger-edge); }
+  .btn.focused { outline: var(--focus-ring) solid var(--focus); outline-offset: var(--focus-offset); }
+  .btn:focus-visible { outline: var(--focus-ring) solid var(--focus); outline-offset: var(--focus-offset); }
+
+  .demo-row { display: flex; flex-wrap: wrap; align-items: center; gap: 28px; }
+  .demo-note + .demo-row { margin-top: 4px; }
+
+  .hero-stage {
+    position: relative;
+    overflow: hidden;
+    border-radius: var(--mitem-radius);
+    background: var(--bg);
+    padding: 40px;
+    display: flex;
+    justify-content: center;
+  }
+  .hero-veil { position: absolute; inset: 0; background: var(--hero-veil); }
+  .panel {
+    position: relative;
+    z-index: 1;
+    width: var(--panel-w);
+    max-width: 100%;
+    background: var(--surface);
+    border: var(--panel-border) solid var(--edge);
+    border-radius: var(--panel-radius);
+    padding: var(--panel-pad);
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .panel h2 {
+    margin-top: var(--panel-h2-mt);
+    font-size: var(--fs-panel-h2);
+    line-height: 1.08;
+    font-weight: 800;
+    letter-spacing: var(--ls-tight-2);
+    overflow-wrap: anywhere;
+    color: var(--text);
+  }
+  .panel.confirm {
+    width: var(--confirm-w);
+    align-items: center;
+    text-align: center;
+    padding: var(--confirm-pad);
+  }
+  .panel.confirm p {
+    margin-top: var(--confirm-p-mt);
+    font-size: var(--fs-confirm-body);
+    line-height: var(--center-p-lh);
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .kicker {
+    font-size: var(--fs-kicker);
+    letter-spacing: var(--ls-tag);
+    text-transform: uppercase;
+    color: var(--accent);
+    font-weight: 800;
+  }
+  .mstack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--mstack-gap);
+    margin-top: var(--mstack-mt);
+  }
+  .mitem {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--mitem-gap);
+    text-align: left;
+    padding: var(--mitem-pad);
+    border-radius: var(--mitem-radius);
+    background: var(--surface-2);
+    color: var(--text);
+    border: 0;
+    cursor: pointer;
+  }
+  .mitem .mlabel { font-size: var(--fs-menu-label); font-weight: 800; line-height: 1.12; }
+  .mitem .msub { font-size: var(--fs-menu-sub); font-weight: 500; color: var(--muted); }
+  .mitem.primary { background: var(--accent); color: var(--accent-ink); }
+  .mitem.primary .msub { color: var(--accent-sub); }
+  .mitem.focused { outline: var(--focus-ring) solid var(--focus); outline-offset: var(--focus-offset); }
+  .crow {
+    display: flex;
+    gap: var(--crow-gap);
+    justify-content: center;
+    margin-top: var(--crow-mt);
+    flex-wrap: wrap;
+  }
+
+  /* Profiles demo */
+  .profiles-demo {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--welcome-gap);
+    padding: 12px 0 4px;
+  }
+  .profiles-demo .greet {
+    font-size: var(--fs-welcome);
+    font-weight: 500;
+    color: var(--muted);
+    margin-bottom: var(--greet-mb);
+  }
+  .profiles-demo .picker-h1 {
+    margin: 0;
+    font-size: var(--fs-h1);
+    line-height: 1.04;
+    letter-spacing: var(--ls-tight-profile);
+    font-weight: 800;
+    color: var(--text);
+  }
+  .profiles-demo .prow {
+    display: flex;
+    gap: var(--profile-gap);
+    align-items: flex-start;
+    padding: var(--prow-pad-y) 0;
+  }
+  .profiles-demo .pitem {
+    width: var(--profile-w);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+  .profiles-demo .pitem.focused { width: var(--profile-focused-w); }
+  .profiles-demo .av-wrap {
+    height: var(--av-wrap-h);
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .profiles-demo .av-box {
+    position: relative;
+    width: var(--avatar-size);
+    height: var(--avatar-size);
+    border-radius: 50%;
+  }
+  .profiles-demo .pitem.focused .av-box {
+    width: var(--avatar-focused);
+    height: var(--avatar-focused);
+    box-shadow: 0 0 0 var(--profile-ring) var(--bg), 0 0 0 var(--profile-ring-offset) var(--focus);
+  }
+  .profiles-demo .avatar {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--av, var(--avatar-bg));
+    color: var(--avatar-ink);
+    font-size: var(--fs-avatar);
+    font-weight: 800;
+    overflow: hidden;
+  }
+  .profiles-demo .pitem.locked .avatar { opacity: 0.4; }
+  .profiles-demo .lock-badge {
+    position: absolute;
+    right: var(--lock-offset);
+    bottom: var(--lock-offset);
+    width: var(--lock-badge);
+    height: var(--lock-badge);
+    border-radius: 50%;
+    background: var(--lock-badge-bg);
+    color: var(--danger);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .profiles-demo .lock-badge svg { width: var(--lock-icon); height: var(--lock-icon); }
+  .profiles-demo .pname {
+    margin-top: var(--pname-mt);
+    font-size: var(--fs-profile);
+    font-weight: 700;
+    line-height: 1.1;
+    color: var(--profile-name);
+  }
+  .profiles-demo .pitem.focused .pname { color: var(--profile-name-focused); }
+  .profiles-demo .pitem.locked .pname { color: var(--profile-name-locked); }
+  .profiles-demo .pstate {
+    margin-top: var(--pstate-mt);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--pstate-gap);
+    font-size: var(--fs-state);
+    line-height: 1.2;
+    font-weight: 600;
+    color: var(--danger);
+  }
+  .profiles-demo .pstate svg { width: var(--lock-icon); height: var(--lock-icon); flex: none; }
+  .profiles-demo .pnotice { margin-top: 6px; }
+  .profiles-demo .pnotice span {
+    display: inline-block;
+    background: var(--surface-2);
+    border: var(--btn-border) solid var(--edge);
+    border-radius: var(--pnotice-radius);
+    padding: var(--pnotice-pad);
+    font-size: var(--fs-notice);
+    font-weight: 600;
+    max-width: var(--pnotice-max-w);
+    text-align: center;
+    line-height: var(--lh-body);
+    color: var(--text);
+  }
+
+  /* Top bar, hints, progress, game info, error */
+  .topbar-demo {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--top-main-gap);
+    height: var(--top-h);
+    padding: 0 16px;
+    background: var(--bg);
+    border: 1px solid var(--edge);
+    border-radius: 10px;
+  }
+  .tb-left { display: flex; align-items: center; gap: var(--top-gap); font-size: var(--fs-top); font-weight: 600; color: var(--muted); }
+  .tb-profile { display: flex; align-items: center; gap: var(--top-profile-gap); }
+  .tb-avatar { width: var(--mini-size); height: var(--mini-size); display: flex; flex: none; }
+  .tb-avatar .avatar {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--av, var(--avatar-bg));
+    color: var(--avatar-ink);
+    font-size: var(--fs-mini);
+    font-weight: 800;
+  }
+  .tb-right { display: flex; align-items: center; gap: var(--top-right-gap); }
+  .tb-cue {
+    display: flex;
+    align-items: center;
+    gap: var(--notice-gap);
+    font-size: var(--fs-mini);
+    font-weight: 600;
+    color: var(--quiet);
+  }
+  .tb-chev { width: var(--cue-chev-w); text-align: center; font-size: var(--fs-clock); line-height: 1; color: var(--text); }
+  .tb-clock { font-size: var(--fs-clock); font-weight: 700; letter-spacing: var(--ls-clock); color: var(--text); }
+
+  .hints-demo {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--hints-gap);
+    font-size: var(--fs-hint);
+    font-weight: 600;
+    color: var(--text);
+  }
+  .hints-demo + .hints-demo { margin-top: 18px; }
+  .hint { display: flex; align-items: center; gap: var(--hint-gap); }
+  .glyph {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: var(--glyph-size);
+    height: var(--glyph-size);
+    border-radius: 50%;
+    font-size: var(--fs-glyph);
+    font-weight: 800;
+    color: var(--glyph-a-ink);
+    background: var(--glyph-a-bg);
+    flex: none;
+  }
+  .glyph.b { background: var(--glyph-b-bg); color: var(--glyph-b-ink); }
+  .glyph.shoulder { width: var(--glyph-wide); border-radius: var(--glyph-radius); background: var(--glyph-key-bg); color: var(--glyph-key-ink); }
+  .glyph.arrow { border-radius: var(--glyph-key-radius); background: var(--glyph-key-bg); color: var(--glyph-key-ink); }
+  .glyph.pill { width: auto; border-radius: var(--glyph-radius); background: var(--glyph-key-bg); color: var(--glyph-key-ink); padding: var(--glyph-pill-pad); letter-spacing: var(--ls-glyph); }
+
+  .notice-row { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; }
+  .connection-notice {
+    font-size: var(--fs-notice);
+    font-weight: 600;
+    color: var(--accent);
+    background: var(--surface-2);
+    border: var(--btn-border) solid var(--edge);
+    border-radius: var(--pill-radius);
+    padding: var(--notice-pad);
+    line-height: 1.25;
+  }
+  .pad-note {
+    font-size: var(--fs-detail);
+    font-weight: 600;
+    color: var(--muted);
+    background: var(--surface-2);
+    border: var(--btn-border) solid var(--edge);
+    border-radius: var(--pnotice-radius);
+    padding: var(--pad-note-pad);
+    line-height: 1.25;
+  }
+  .progress-block { margin-top: 28px; display: flex; flex-direction: column; align-items: flex-start; gap: var(--elapsed-gap); }
+  .bar {
+    width: var(--bar-w);
+    max-width: 100%;
+    height: var(--bar-h);
+    border-radius: var(--pill-radius);
+    background: var(--surface-2);
+    overflow: hidden;
+    flex: none;
+  }
+  .bar > i { display: block; width: var(--bar-fill); height: 100%; border-radius: var(--pill-radius); background: var(--accent); }
+  .stage-line { margin-top: 10px; font-size: var(--fs-elapsed); color: var(--text); font-weight: 700; letter-spacing: var(--ls-tight-3); }
+  .stage-hint { font-size: var(--fs-detail); line-height: var(--center-p-lh); color: var(--quiet); }
+  .elapsed { font-size: var(--fs-elapsed); color: var(--muted); font-variant-numeric: tabular-nums; }
+  .profile-notice {
+    display: inline-block;
+    margin-top: 24px;
+    background: var(--surface-2);
+    border: var(--btn-border) solid var(--edge);
+    border-radius: var(--pnotice-radius);
+    padding: var(--pnotice-pad);
+    font-size: var(--fs-notice);
+    font-weight: 600;
+    max-width: var(--pnotice-max-w);
+    text-align: center;
+    line-height: var(--lh-body);
+    color: var(--text);
+  }
+
+  .ginfo-demo { max-width: var(--info-max-w); display: flex; flex-direction: column; align-items: flex-start; text-align: left; }
+  .gtitle-text { font-size: var(--fs-title); font-weight: 800; letter-spacing: var(--ls-tight-3); line-height: var(--title-lh); color: var(--text); }
+  .gdesc {
+    margin-top: var(--desc-mt);
+    max-width: var(--desc-max-w);
+    font-size: var(--fs-desc);
+    line-height: var(--desc-lh);
+    color: var(--desc);
+    font-weight: 500;
+  }
+  .gmeta {
+    margin-top: var(--meta-mt);
+    display: flex;
+    align-items: center;
+    gap: var(--meta-gap);
+    font-size: var(--fs-meta);
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .src {
+    font-size: var(--fs-source);
+    letter-spacing: var(--ls-source);
+    text-transform: uppercase;
+    color: var(--quiet);
+    border: var(--source-border) solid var(--edge-soft);
+    border-radius: var(--pill-radius);
+    padding: var(--source-pad);
+    font-weight: 700;
+  }
+
+  .error-demo {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: var(--center-gap);
+    padding: 8px 0 4px;
+  }
+  .mark {
+    width: var(--mark-size);
+    height: var(--mark-size);
+    border-radius: 50%;
+    background: var(--surface-2);
+    border: var(--mark-border) solid var(--edge);
+    color: var(--danger);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: var(--fs-mark);
+    font-weight: 800;
+    flex: none;
+  }
+  .err-h {
+    font-size: var(--fs-center-h1);
+    line-height: 1.06;
+    letter-spacing: var(--ls-tight-1);
+    font-weight: 800;
+    max-width: var(--center-h1-max-w);
+    color: var(--text);
+  }
+  .err-p {
+    max-width: var(--center-p-max-w);
+    font-size: var(--fs-desc);
+    line-height: var(--center-p-lh);
+    color: var(--muted);
+  }
+  .btn-row {
+    display: flex;
+    gap: var(--btn-row-gap);
+    margin-top: var(--btn-row-mt);
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  /* Motion samples */
+  .motion-grid {
+    display: grid;
+    grid-template-columns: 300px minmax(0, 1fr);
+    gap: 28px;
+    align-items: start;
+    margin-top: 22px;
+  }
+  .easing-card {
+    background: var(--surface);
+    border: 1px solid var(--edge);
+    border-radius: var(--panel-radius);
+    padding: 22px;
+  }
+  .easing-card .val { margin-top: 8px; }
+  .svg-panel { fill: var(--surface-2); stroke: var(--edge); stroke-width: 2; }
+  .svg-axis { fill: none; stroke: var(--edge); stroke-width: 2; }
+  .svg-curve { fill: none; stroke: var(--accent); stroke-width: 5; stroke-linecap: round; }
+  .svg-dot { fill: var(--focus); }
+  .motion-samples { display: grid; gap: 18px; }
+  .motion-control {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    cursor: pointer;
+  }
+  .motion-track {
+    position: relative;
+    display: block;
+    height: 88px;
+    border-radius: var(--mitem-radius);
+    background: var(--surface-2);
+    border: 1px solid var(--edge);
+    overflow: hidden;
+  }
+  .motion-layer {
+    position: absolute;
+    inset: 0;
+    background: var(--accent);
+    opacity: 0;
+    transition: opacity var(--motion-med) var(--ease-standard);
+  }
+  .toggle {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .toggle:checked + .motion-control .motion-layer { opacity: 1; }
+  .motion-samples .fast .motion-layer { transition-duration: var(--motion-fast); }
+  .toggle:focus-visible + .motion-control { outline: var(--focus-ring) solid var(--focus); outline-offset: var(--focus-offset); }
+  .motion-caption { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; }
+  .motion-caption .hint-action {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--accent);
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+  }
+
+  footer.board-footer {
+    margin-top: 72px;
+    padding-top: 24px;
+    border-top: 1px solid var(--edge);
+    font-size: 14px;
+    line-height: 1.6;
+    color: var(--muted);
+  }
+  footer.board-footer .tok { margin-top: 8px; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      transition: none !important;
+      animation: none !important;
+    }
+  }
+</style>
+</head>
+<body>
+<main class="board">
+
+  <header class="masthead">
+    <p class="eyebrow">OPEN CONSOLE · DESIGN SYSTEM</p>
+    <h1>Tokens and components from the console launcher</h1>
+    <p class="lede">Synced read-only from <span class="inline-code">launcher/page/src/styles/tokens.css</span> and the Svelte components that consume it. Token specimens render at the launcher reference scale, where 1rem = 100px at 1920×1080; this board's own chrome uses fixed pixels. The palette is dark-only, the font is the system stack only, and the desktop administration window still has no styles of its own.</p>
+    <ul class="chip-row" aria-label="Design system facts">
+      <li class="chip">248 custom properties</li>
+      <li class="chip">Dark theme only</li>
+      <li class="chip">1rem = 100px at 1920×1080</li>
+      <li class="chip">System UI font stack</li>
+      <li class="chip">Source: launcher/page/src/styles/tokens.css</li>
+    </ul>
+    <nav class="toc" aria-label="Artboard sections">
+      <a href="#colours">Colours</a>
+      <a href="#typography">Typography</a>
+      <a href="#spacing">Spacing</a>
+      <a href="#sizing">Sizing and layout</a>
+      <a href="#radius">Radius</a>
+      <a href="#shadows">Shadows</a>
+      <a href="#motion">Motion</a>
+      <a href="#components">Components</a>
+    </nav>
+  </header>
+
+  <section id="colours" class="sec" aria-labelledby="colours-title">
+    <header class="sec-head">
+      <p class="eyebrow">01 · Colour</p>
+      <h2 id="colours-title">Colours</h2>
+      <p class="sec-note">73 custom properties. There is no light theme, no <span class="inline-code">[data-theme]</span> and no <span class="inline-code">@theme</span> in the sources. Translucent swatches are shown over <span class="inline-code">--bg</span>; labels sit outside the swatches so every label uses readable text tokens.</p>
+    </header>
+    <h3 class="group-title">Core surfaces and text</h3>
+<ul class="swatch-grid">
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--bg);"></i></span><span class="swatch-name">--bg</span><span class="swatch-value">#0d1412</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--surface);"></i></span><span class="swatch-name">--surface</span><span class="swatch-value">#131d19</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--surface-2);"></i></span><span class="swatch-name">--surface-2</span><span class="swatch-value">#1b2823</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--surface-3);"></i></span><span class="swatch-name">--surface-3</span><span class="swatch-value">#24352d</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--edge);"></i></span><span class="swatch-name">--edge</span><span class="swatch-value">#2e4339</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--edge-soft);"></i></span><span class="swatch-name">--edge-soft</span><span class="swatch-value">#35483e</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--text);"></i></span><span class="swatch-name">--text</span><span class="swatch-value">#f7f2e7</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--muted);"></i></span><span class="swatch-name">--muted</span><span class="swatch-value">#b9c7bc</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--quiet);"></i></span><span class="swatch-name">--quiet</span><span class="swatch-value">#9fb0a4</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--desc);"></i></span><span class="swatch-name">--desc</span><span class="swatch-value">#e3dccd</span></li>
+</ul>
+<h3 class="group-title">Accent, focus and state</h3>
+<ul class="swatch-grid">
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--accent);"></i></span><span class="swatch-name">--accent</span><span class="swatch-value">#f4b860</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--accent-ink);"></i></span><span class="swatch-name">--accent-ink</span><span class="swatch-value">#23180a</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--accent-sub);"></i></span><span class="swatch-name">--accent-sub</span><span class="swatch-value">rgba(35, 24, 10, 0.78)</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--focus);"></i></span><span class="swatch-name">--focus</span><span class="swatch-value">#ffe9c2</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--danger);"></i></span><span class="swatch-name">--danger</span><span class="swatch-value">#ffb3a3</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--danger-surface);"></i></span><span class="swatch-name">--danger-surface</span><span class="swatch-value">#4d211c</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--danger-text);"></i></span><span class="swatch-name">--danger-text</span><span class="swatch-value">#ffd9d1</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--danger-edge);"></i></span><span class="swatch-name">--danger-edge</span><span class="swatch-value">#6d3028</span></li>
+</ul>
+<h3 class="group-title">Media, avatars and profiles</h3>
+<ul class="swatch-grid">
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--cover-bg);"></i></span><span class="swatch-name">--cover-bg</span><span class="swatch-value">#141d19</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--avatar-bg);"></i></span><span class="swatch-name">--avatar-bg</span><span class="swatch-value">#1a2622</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--avatar-ink);"></i></span><span class="swatch-name">--avatar-ink</span><span class="swatch-value">#f7f2e7</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--lock-badge-bg);"></i></span><span class="swatch-name">--lock-badge-bg</span><span class="swatch-value">#15201c</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--profile-name);"></i></span><span class="swatch-name">--profile-name</span><span class="swatch-value">#cfd9cf</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--profile-name-focused);"></i></span><span class="swatch-name">--profile-name-focused</span><span class="swatch-value">#fff8ea</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--profile-name-locked);"></i></span><span class="swatch-name">--profile-name-locked</span><span class="swatch-value">#9fb0a4</span></li>
+</ul>
+<h3 class="group-title">Overlays, veils and atmosphere</h3>
+<p class="group-note">Translucent overlays and glows are composited over --bg.</p>
+<ul class="swatch-grid">
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--brand-ink);"></i></span><span class="swatch-name">--brand-ink</span><span class="swatch-value">rgba(247, 242, 231, 0.5)</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--cue-off);"></i></span><span class="swatch-name">--cue-off</span><span class="swatch-value">rgba(247, 242, 231, 0.26)</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--hero-veil);"></i></span><span class="swatch-name">--hero-veil</span><span class="swatch-value">rgba(9, 14, 12, 0.8)</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--atmos-glow-1);"></i></span><span class="swatch-name">--atmos-glow-1</span><span class="swatch-value">rgba(244, 184, 96, 0.17)</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--atmos-glow-2);"></i></span><span class="swatch-name">--atmos-glow-2</span><span class="swatch-value">rgba(86, 150, 128, 0.22)</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--atmos-glow-3);"></i></span><span class="swatch-name">--atmos-glow-3</span><span class="swatch-value">rgba(40, 70, 60, 0.5)</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--hero-fade-0);"></i></span><span class="swatch-name">--hero-fade-0</span><span class="swatch-value">rgba(13, 20, 18, 0.92)</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--hero-fade-1);"></i></span><span class="swatch-name">--hero-fade-1</span><span class="swatch-value">rgba(13, 20, 18, 0.62)</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--hero-fade-2);"></i></span><span class="swatch-name">--hero-fade-2</span><span class="swatch-value">rgba(13, 20, 18, 0)</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--hero-fade-3);"></i></span><span class="swatch-name">--hero-fade-3</span><span class="swatch-value">rgba(13, 20, 18, 0.5)</span></li>
+</ul>
+<h3 class="group-title">Controller glyphs</h3>
+<ul class="swatch-grid">
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--glyph-a-bg);"></i></span><span class="swatch-name">--glyph-a-bg</span><span class="swatch-value">#74cf62</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--glyph-a-ink);"></i></span><span class="swatch-name">--glyph-a-ink</span><span class="swatch-value">#0d1f14</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--glyph-b-bg);"></i></span><span class="swatch-name">--glyph-b-bg</span><span class="swatch-value">#f07f6b</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--glyph-b-ink);"></i></span><span class="swatch-name">--glyph-b-ink</span><span class="swatch-value">#2a0a06</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--glyph-key-bg);"></i></span><span class="swatch-name">--glyph-key-bg</span><span class="swatch-value">#d7dde3</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--glyph-key-ink);"></i></span><span class="swatch-name">--glyph-key-ink</span><span class="swatch-value">#16181a</span></li>
+</ul>
+<h3 class="group-title">Generated art palettes</h3>
+<p class="group-note">Six palettes (g1, g2, ac, ink) selected by hashing the game name in src/lib/art.js.</p>
+<ul class="swatch-grid">
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal0-g1);"></i></span><span class="swatch-name">--pal0-g1</span><span class="swatch-value">#1f3b34</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal0-g2);"></i></span><span class="swatch-name">--pal0-g2</span><span class="swatch-value">#2f5a4a</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal0-ac);"></i></span><span class="swatch-name">--pal0-ac</span><span class="swatch-value">#f0c26a</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal0-ink);"></i></span><span class="swatch-name">--pal0-ink</span><span class="swatch-value">#f6efdf</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal1-g1);"></i></span><span class="swatch-name">--pal1-g1</span><span class="swatch-value">#2c2a4a</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal1-g2);"></i></span><span class="swatch-name">--pal1-g2</span><span class="swatch-value">#494078</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal1-ac);"></i></span><span class="swatch-name">--pal1-ac</span><span class="swatch-value">#f2a36b</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal1-ink);"></i></span><span class="swatch-name">--pal1-ink</span><span class="swatch-value">#f6efdf</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal2-g1);"></i></span><span class="swatch-name">--pal2-g1</span><span class="swatch-value">#3a2a22</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal2-g2);"></i></span><span class="swatch-name">--pal2-g2</span><span class="swatch-value">#6a4630</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal2-ac);"></i></span><span class="swatch-name">--pal2-ac</span><span class="swatch-value">#f4b860</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal2-ink);"></i></span><span class="swatch-name">--pal2-ink</span><span class="swatch-value">#fbf1dc</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal3-g1);"></i></span><span class="swatch-name">--pal3-g1</span><span class="swatch-value">#163246</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal3-g2);"></i></span><span class="swatch-name">--pal3-g2</span><span class="swatch-value">#2c5674</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal3-ac);"></i></span><span class="swatch-name">--pal3-ac</span><span class="swatch-value">#ffd166</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal3-ink);"></i></span><span class="swatch-name">--pal3-ink</span><span class="swatch-value">#eef7f8</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal4-g1);"></i></span><span class="swatch-name">--pal4-g1</span><span class="swatch-value">#3d2436</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal4-g2);"></i></span><span class="swatch-name">--pal4-g2</span><span class="swatch-value">#6b3550</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal4-ac);"></i></span><span class="swatch-name">--pal4-ac</span><span class="swatch-value">#f0b8de</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal4-ink);"></i></span><span class="swatch-name">--pal4-ink</span><span class="swatch-value">#fbe9f6</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal5-g1);"></i></span><span class="swatch-name">--pal5-g1</span><span class="swatch-value">#243b2e</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal5-g2);"></i></span><span class="swatch-name">--pal5-g2</span><span class="swatch-value">#3e5f45</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal5-ac);"></i></span><span class="swatch-name">--pal5-ac</span><span class="swatch-value">#e8e3c9</span></li>
+  <li class="swatch"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--pal5-ink);"></i></span><span class="swatch-name">--pal5-ink</span><span class="swatch-value">#f7f2e7</span></li>
+</ul>
+<h3 class="group-title">Profile avatar colours</h3>
+<p class="group-note">Eight avatar colours selected by hashing the profile id in src/lib/art.js; initial text uses --avatar-ink.</p>
+<ul class="swatch-grid">
+  <li class="swatch round"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--av-0);"></i></span><span class="swatch-name">--av-0</span><span class="swatch-value">#2f4a3a</span></li>
+  <li class="swatch round"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--av-1);"></i></span><span class="swatch-name">--av-1</span><span class="swatch-value">#2a3350</span></li>
+  <li class="swatch round"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--av-2);"></i></span><span class="swatch-name">--av-2</span><span class="swatch-value">#20362e</span></li>
+  <li class="swatch round"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--av-3);"></i></span><span class="swatch-name">--av-3</span><span class="swatch-value">#4a2f45</span></li>
+  <li class="swatch round"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--av-4);"></i></span><span class="swatch-name">--av-4</span><span class="swatch-value">#213c44</span></li>
+  <li class="swatch round"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--av-5);"></i></span><span class="swatch-name">--av-5</span><span class="swatch-value">#1f3a4a</span></li>
+  <li class="swatch round"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--av-6);"></i></span><span class="swatch-name">--av-6</span><span class="swatch-value">#3a4a55</span></li>
+  <li class="swatch round"><span class="swatch-chip" aria-hidden="true"><i style="background: var(--av-7);"></i></span><span class="swatch-name">--av-7</span><span class="swatch-value">#4b3a2a</span></li>
+</ul>
+  </section>
+
+  <section id="typography" class="sec" aria-labelledby="typography-title">
+    <header class="sec-head">
+      <p class="eyebrow">02 · Type</p>
+      <h2 id="typography-title">Typography</h2>
+      <p class="sec-note">44 tokens: one font family, 30 sizes, four line heights and nine letter-spacing values. Font weights and a few line-height/letter-spacing literals are component values, not custom properties.</p>
+    </header>
+
+    <div class="font-card">
+      <p class="group-title" style="margin-top: 0;">Font family</p>
+      <p class="font-specimen">Who is playing?</p>
+      <p class="tok">--font</p>
+      <p class="val">system-ui, 'Segoe UI', Roboto, 'Noto Sans', 'DejaVu Sans', sans-serif</p>
+      <p class="use">Only family declared in the product; no @font-face and no font file. The page CSP sets font-src 'self'.</p>
+    </div>
+
+    <h3 class="group-title">Type scale</h3>
+    <p class="group-note">All 30 <span class="inline-code">--fs-*</span> tokens rendered with English product copy. Pixel values are the token's rem value at the 1920×1080 reference (1rem = 100px); they scale down together on smaller viewports.</p>
+    <div class="type-row"><div class="type-meta"><span class="tok">--fs-body</span><span class="val">0.28rem · 28px</span><span class="use">Default body text size (body rule).</span></div><div class="type-specimen w500" style="font-size: var(--fs-body);">Preparing the session and your profiles.</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-top</span><span class="val">0.28rem · 28px</span><span class="use">Top bar profile name and left label.</span></div><div class="type-specimen w600" style="font-size: var(--fs-top);">Alex</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-tag</span><span class="val">0.25rem · 25px</span><span class="use">Console tag in the top bar (uppercase).</span></div><div class="type-specimen w700" style="font-size: var(--fs-tag);">LIVING ROOM</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-mini</span><span class="val">0.24rem · 24px</span><span class="use">Cue position in the top bar and mini avatar initial.</span></div><div class="type-specimen w600" style="font-size: var(--fs-mini);">3 of 12</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-profile</span><span class="val">0.42rem · 42px</span><span class="use">Profile name under the avatar.</span></div><div class="type-specimen w700" style="font-size: var(--fs-profile);">Alex</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-state</span><span class="val">0.24rem · 24px</span><span class="use">Profile state text.</span></div><div class="type-specimen w600" style="font-size: var(--fs-state);">In use on Lounge TV</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-notice</span><span class="val">0.26rem · 26px</span><span class="use">Profile notice and reconnecting notice.</span></div><div class="type-specimen w600" style="font-size: var(--fs-notice);">Connection to the console lost. Retrying…</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-welcome</span><span class="val">0.36rem · 36px</span><span class="use">Greeting line above the profile heading.</span></div><div class="type-specimen w500" style="font-size: var(--fs-welcome);">Good evening</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-h1</span><span class="val">0.68rem · 68px</span><span class="use">Profile picker heading.</span></div><div class="type-specimen w800" style="font-size: var(--fs-h1);">Who is playing?</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-center-h1</span><span class="val">0.52rem · 52px</span><span class="use">Heading of centered screens and empty-games heading.</span></div><div class="type-specimen w800" style="font-size: var(--fs-center-h1);">Opening Hollow Knight…</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-desc</span><span class="val">0.27rem · 27px</span><span class="use">Body copy of centered screens and empty profile state.</span></div><div class="type-specimen w500" style="font-size: var(--fs-desc);">Choose a profile to start playing.</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-title</span><span class="val">0.46rem · 46px</span><span class="use">Focused game title in GameInfo.</span></div><div class="type-specimen w800" style="font-size: var(--fs-title);">Hollow Knight</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-meta</span><span class="val">0.26rem · 26px</span><span class="use">Game meta line (genres and developer).</span></div><div class="type-specimen w600" style="font-size: var(--fs-meta);">Metroidvania · Team Cherry</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-source</span><span class="val">0.24rem · 24px</span><span class="use">Source pill label (uppercase).</span></div><div class="type-specimen w700" style="font-size: var(--fs-source);">STEAM</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-hint</span><span class="val">0.27rem · 27px</span><span class="use">Controller hint text at the bottom right.</span></div><div class="type-specimen w600" style="font-size: var(--fs-hint);">Play</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-glyph</span><span class="val">0.24rem · 24px</span><span class="use">Glyph letter inside controller badges.</span></div><div class="type-specimen w800" style="font-size: var(--fs-glyph);">A</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-kicker</span><span class="val">0.24rem · 24px</span><span class="use">Uppercase kicker above centered headings.</span></div><div class="type-specimen w800" style="font-size: var(--fs-kicker);">ONE MOMENT</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-clock</span><span class="val">0.3rem · 30px</span><span class="use">Clock digits and cue chevrons in the top bar.</span></div><div class="type-specimen w700" style="font-size: var(--fs-clock);">21:40</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-brand</span><span class="val">0.24rem · 24px</span><span class="use">Brand line text.</span></div><div class="type-specimen w700" style="font-size: var(--fs-brand);">OPEN CONSOLE</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-elapsed</span><span class="val">0.24rem · 24px</span><span class="use">Elapsed seconds and stage status line.</span></div><div class="type-specimen w600" style="font-size: var(--fs-elapsed);">12 s elapsed</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-btn</span><span class="val">0.3rem · 30px</span><span class="use">Button labels.</span></div><div class="type-specimen w800" style="font-size: var(--fs-btn);">Yes, close game</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-panel-h2</span><span class="val">0.42rem · 42px</span><span class="use">Panel heading (menu and confirmation).</span></div><div class="type-specimen w800" style="font-size: var(--fs-panel-h2);">Close the game?</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-menu-label</span><span class="val">0.34rem · 34px</span><span class="use">Menu item label.</span></div><div class="type-specimen w800" style="font-size: var(--fs-menu-label);">Keep playing</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-menu-sub</span><span class="val">0.24rem · 24px</span><span class="use">Menu item sub-label.</span></div><div class="type-specimen w500" style="font-size: var(--fs-menu-sub);">Go back to the game without closing it</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-confirm-body</span><span class="val">0.27rem · 27px</span><span class="use">Confirmation dialog body text.</span></div><div class="type-specimen w500" style="font-size: var(--fs-confirm-body);">Hollow Knight will close and you will return to the launcher.</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-mark</span><span class="val">0.4rem · 40px</span><span class="use">Error mark glyph.</span></div><div class="type-specimen w800" style="font-size: var(--fs-mark);">!</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-gen-cover</span><span class="val">0.92rem · 92px</span><span class="use">Generated cover initial letter.</span></div><div class="type-specimen huge w800" style="font-size: var(--fs-gen-cover);">V</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-gen-hero</span><span class="val">3.4rem · 340px</span><span class="use">Generated hero backdrop letter.</span></div><div class="type-specimen huge w800" style="font-size: var(--fs-gen-hero);">H</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-avatar</span><span class="val">0.7rem · 70px</span><span class="use">Avatar initial letter in the profile picker.</span></div><div class="type-specimen w800" style="font-size: var(--fs-avatar);">A</div></div>
+<div class="type-row"><div class="type-meta"><span class="tok">--fs-detail</span><span class="val">0.24rem · 24px</span><span class="use">Stage hint, combo note and pad-disconnected note.</span></div><div class="type-specimen w500" style="font-size: var(--fs-detail);">This happens the first time or after a driver update.</div></div>
+
+    <table class="tok-table">
+<caption>Line heights</caption>
+<thead><tr><th scope="col">Token</th><th scope="col">Value</th><th scope="col">Usage</th></tr></thead>
+<tbody>
+<tr><th scope="row"><span class="tok">--lh-body</span></th><td>1.3</td><td>Line height of notices and the pad note.</td></tr>
+<tr><th scope="row"><span class="tok">--title-lh</span></th><td>1.04</td><td>Line height of the focused game title.</td></tr>
+<tr><th scope="row"><span class="tok">--desc-lh</span></th><td>1.33</td><td>Line height of the game description.</td></tr>
+<tr><th scope="row"><span class="tok">--center-p-lh</span></th><td>1.4</td><td>Line height of centered body copy and confirmation body text.</td></tr>
+</tbody></table>
+<table class="tok-table">
+<caption>Letter spacing</caption>
+<thead><tr><th scope="col">Token</th><th scope="col">Value</th><th scope="col">Usage</th></tr></thead>
+<tbody>
+<tr><th scope="row"><span class="tok">--ls-tight-1</span></th><td>-0.006rem</td><td>Centered screen headings and empty-games heading.</td></tr>
+<tr><th scope="row"><span class="tok">--ls-tight-2</span></th><td>-0.004rem</td><td>Panel headings.</td></tr>
+<tr><th scope="row"><span class="tok">--ls-tight-3</span></th><td>-0.005rem</td><td>Game title and stage status line.</td></tr>
+<tr><th scope="row"><span class="tok">--ls-tight-profile</span></th><td>-0.01rem</td><td>Profile picker heading.</td></tr>
+<tr><th scope="row"><span class="tok">--ls-clock</span></th><td>0.01rem</td><td>Clock digits.</td></tr>
+<tr><th scope="row"><span class="tok">--ls-glyph</span></th><td>0.005rem</td><td>Pill glyphs (SELECT/START).</td></tr>
+<tr><th scope="row"><span class="tok">--ls-tag</span></th><td>0.03rem</td><td>Uppercase labels: console tag and kickers.</td></tr>
+<tr><th scope="row"><span class="tok">--ls-brand</span></th><td>0.04rem</td><td>Brand line.</td></tr>
+<tr><th scope="row"><span class="tok">--ls-source</span></th><td>0.012rem</td><td>Uppercase source pill label.</td></tr>
+</tbody></table>
+
+    <h3 class="group-title">Weights and treatments found in components</h3>
+    <p class="group-note">These are literals in the Svelte styles, not custom properties. All use the same <span class="inline-code">--font</span> family.</p>
+    <ul class="weight-list">
+      <li class="weight-item"><span class="weight-sample w800">Keep playing</span><span class="use">font-weight: 800 — headings, buttons, menu labels, glyphs, avatar initials</span></li>
+      <li class="weight-item"><span class="weight-sample w700">OPEN CONSOLE</span><span class="use">font-weight: 700 — console tag, clock, stage, brand line, profile name, source pill</span></li>
+      <li class="weight-item"><span class="weight-sample w600">Play · Change profile · Move</span><span class="use">font-weight: 600 — top bar, hints, meta, notices, profile state</span></li>
+      <li class="weight-item"><span class="weight-sample w500">Go back to the game without closing it</span><span class="use">font-weight: 500 — greeting, game description, menu sub-label</span></li>
+    </ul>
+  </section>
+
+  <section id="spacing" class="sec" aria-labelledby="spacing-title">
+    <header class="sec-head">
+      <p class="eyebrow">03 · Spacing</p>
+      <h2 id="spacing-title">Spacing</h2>
+      <p class="sec-note">57 tokens for margins, gaps, paddings and border widths. Bars and padding boxes render at 1rem = 100px; the token name and value are printed beside each sample. Negative offsets are shown as their absolute length.</p>
+    </header>
+    <h3 class="group-title">Lengths, gaps and margins</h3>
+<p class="group-note">Bars show each token length at 1rem = 100px. Border widths appear at the end of the list; the negative lock offset is shown at its absolute length.</p>
+<ul class="spacing-single">
+  <li class="space-row"><span class="space-meta"><span class="tok">--foot-gap</span><span class="val">0.04rem · 4px</span></span><span class="space-bar" style="width: var(--foot-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--top-profile-gap</span><span class="val">0.12rem · 12px</span></span><span class="space-bar" style="width: var(--top-profile-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--top-main-gap</span><span class="val">0.2rem · 20px</span></span><span class="space-bar" style="width: var(--top-main-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--mx</span><span class="val">0.96rem · 96px</span></span><span class="space-bar" style="width: var(--mx);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--my</span><span class="val">0.42rem · 42px</span></span><span class="space-bar" style="width: var(--my);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--screen-pad-bottom</span><span class="val">0.16rem · 16px</span></span><span class="space-bar" style="width: var(--screen-pad-bottom);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--safe-bottom</span><span class="val">0.62rem · 62px</span></span><span class="space-bar" style="width: var(--safe-bottom);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--top-gap</span><span class="val">0.12rem · 12px</span></span><span class="space-bar" style="width: var(--top-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--top-right-gap</span><span class="val">0.28rem · 28px</span></span><span class="space-bar" style="width: var(--top-right-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--brand-bottom</span><span class="val">0.2rem · 20px</span></span><span class="space-bar" style="width: var(--brand-bottom);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--hints-bottom</span><span class="val">0.2rem · 20px</span></span><span class="space-bar" style="width: var(--hints-bottom);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--hints-gap</span><span class="val">0.34rem · 34px</span></span><span class="space-bar" style="width: var(--hints-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--hint-gap</span><span class="val">0.1rem · 10px</span></span><span class="space-bar" style="width: var(--hint-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--notice-gap</span><span class="val">0.06rem · 6px</span></span><span class="space-bar" style="width: var(--notice-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--profile-gap</span><span class="val">0.26rem · 26px</span></span><span class="space-bar" style="width: var(--profile-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--pname-mt</span><span class="val">0.1rem · 10px</span></span><span class="space-bar" style="width: var(--pname-mt);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--pstate-mt</span><span class="val">0.04rem · 4px</span></span><span class="space-bar" style="width: var(--pstate-mt);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--pstate-gap</span><span class="val">0.06rem · 6px</span></span><span class="space-bar" style="width: var(--pstate-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--prow-pad-y</span><span class="val">0.08rem · 8px</span></span><span class="space-bar" style="width: var(--prow-pad-y);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--profiles-top-pad</span><span class="val">0.92rem · 92px</span></span><span class="space-bar" style="width: var(--profiles-top-pad);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--profiles-bottom-pad</span><span class="val">0.58rem · 58px</span></span><span class="space-bar" style="width: var(--profiles-bottom-pad);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--welcome-gap</span><span class="val">0.22rem · 22px</span></span><span class="space-bar" style="width: var(--welcome-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--greet-mb</span><span class="val">0.04rem · 4px</span></span><span class="space-bar" style="width: var(--greet-mb);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--games-top-pad</span><span class="val">0.96rem · 96px</span></span><span class="space-bar" style="width: var(--games-top-pad);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--game-gap</span><span class="val">0.26rem · 26px</span></span><span class="space-bar" style="width: var(--game-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--game-pad</span><span class="val">0.15rem · 15px</span></span><span class="space-bar" style="width: var(--game-pad);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--row-pad-x</span><span class="val">0.16rem · 16px</span></span><span class="space-bar" style="width: var(--row-pad-x);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--info-mt</span><span class="val">0.1rem · 10px</span></span><span class="space-bar" style="width: var(--info-mt);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--desc-mt</span><span class="val">0.03rem · 3px</span></span><span class="space-bar" style="width: var(--desc-mt);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--meta-mt</span><span class="val">0.04rem · 4px</span></span><span class="space-bar" style="width: var(--meta-mt);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--meta-gap</span><span class="val">0.12rem · 12px</span></span><span class="space-bar" style="width: var(--meta-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--source-border</span><span class="val">0.03rem · 3px</span></span><span class="space-bar" style="width: var(--source-border);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--center-gap</span><span class="val">0.14rem · 14px</span></span><span class="space-bar" style="width: var(--center-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--btn-border</span><span class="val">0.03rem · 3px</span></span><span class="space-bar" style="width: var(--btn-border);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--btn-row-gap</span><span class="val">0.18rem · 18px</span></span><span class="space-bar" style="width: var(--btn-row-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--btn-row-mt</span><span class="val">0.04rem · 4px</span></span><span class="space-bar" style="width: var(--btn-row-mt);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--mark-border</span><span class="val">0.03rem · 3px</span></span><span class="space-bar" style="width: var(--mark-border);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--panel-border</span><span class="val">0.03rem · 3px</span></span><span class="space-bar" style="width: var(--panel-border);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--panel-h2-mt</span><span class="val">0.06rem · 6px</span></span><span class="space-bar" style="width: var(--panel-h2-mt);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--mstack-mt</span><span class="val">0.2rem · 20px</span></span><span class="space-bar" style="width: var(--mstack-mt);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--mstack-gap</span><span class="val">0.12rem · 12px</span></span><span class="space-bar" style="width: var(--mstack-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--mitem-gap</span><span class="val">0.02rem · 2px</span></span><span class="space-bar" style="width: var(--mitem-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--crow-mt</span><span class="val">0.2rem · 20px</span></span><span class="space-bar" style="width: var(--crow-mt);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--crow-gap</span><span class="val">0.18rem · 18px</span></span><span class="space-bar" style="width: var(--crow-gap);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--confirm-p-mt</span><span class="val">0.1rem · 10px</span></span><span class="space-bar" style="width: var(--confirm-p-mt);" aria-hidden="true"></span></li>
+  <li class="space-row"><span class="space-meta"><span class="tok">--elapsed-gap</span><span class="val">0.06rem · 6px</span></span><span class="space-bar" style="width: var(--elapsed-gap);" aria-hidden="true"></span></li>
+</ul>
+<h3 class="group-title">Composite padding tokens</h3>
+<p class="group-note">Each box is padded with the token value; the inner accent bar is the padded content.</p>
+<ul class="pad-grid">
+  <li class="pad-item"><div class="pad-demo" style="padding: var(--pad-note-pad);" aria-hidden="true"><i></i></div><span class="space-meta"><span class="tok">--pad-note-pad</span><span class="val">0.02rem 0.12rem</span></span></li>
+  <li class="pad-item"><div class="pad-demo" style="padding: var(--glyph-pill-pad);" aria-hidden="true"><i></i></div><span class="space-meta"><span class="tok">--glyph-pill-pad</span><span class="val">0 0.12rem</span></span></li>
+  <li class="pad-item"><div class="pad-demo" style="padding: var(--notice-pad);" aria-hidden="true"><i></i></div><span class="space-meta"><span class="tok">--notice-pad</span><span class="val">0.02rem 0.14rem</span></span></li>
+  <li class="pad-item"><div class="pad-demo" style="padding: var(--pnotice-pad);" aria-hidden="true"><i></i></div><span class="space-meta"><span class="tok">--pnotice-pad</span><span class="val">0.1rem 0.22rem</span></span></li>
+  <li class="pad-item"><div class="pad-demo" style="padding: var(--source-pad);" aria-hidden="true"><i></i></div><span class="space-meta"><span class="tok">--source-pad</span><span class="val">0.01rem 0.12rem</span></span></li>
+  <li class="pad-item"><div class="pad-demo" style="padding: var(--center-pad);" aria-hidden="true"><i></i></div><span class="space-meta"><span class="tok">--center-pad</span><span class="val">0.88rem var(--mx) 0.82rem</span></span></li>
+  <li class="pad-item"><div class="pad-demo" style="padding: var(--btn-pad);" aria-hidden="true"><i></i></div><span class="space-meta"><span class="tok">--btn-pad</span><span class="val">0.12rem 0.32rem</span></span></li>
+  <li class="pad-item"><div class="pad-demo" style="padding: var(--over-pad);" aria-hidden="true"><i></i></div><span class="space-meta"><span class="tok">--over-pad</span><span class="val">0.8rem var(--mx)</span></span></li>
+  <li class="pad-item"><div class="pad-demo" style="padding: var(--panel-pad);" aria-hidden="true"><i></i></div><span class="space-meta"><span class="tok">--panel-pad</span><span class="val">0.28rem 0.32rem 0.32rem</span></span></li>
+  <li class="pad-item"><div class="pad-demo" style="padding: var(--confirm-pad);" aria-hidden="true"><i></i></div><span class="space-meta"><span class="tok">--confirm-pad</span><span class="val">0.34rem 0.38rem 0.36rem</span></span></li>
+  <li class="pad-item"><div class="pad-demo" style="padding: var(--mitem-pad);" aria-hidden="true"><i></i></div><span class="space-meta"><span class="tok">--mitem-pad</span><span class="val">0.13rem 0.22rem</span></span></li>
+</ul>
+  </section>
+
+  <section id="sizing" class="sec" aria-labelledby="sizing-title">
+    <header class="sec-head">
+      <p class="eyebrow">04 · Sizing and layout</p>
+      <h2 id="sizing-title">Sizing and layout</h2>
+      <p class="sec-note">48 tokens for widths, heights, growth pairs and gradient geometry. Dimensions below use the tokens directly at the 100px reference root.</p>
+    </header>
+
+    <div class="demo-card">
+      <h3 class="demo-title">Game covers and profile growth</h3>
+      <p class="demo-note">Unfocused and focused sizes are separate tokens; the focused cover adds the flat shadow and focus ring from the Games row rules.</p>
+      <div class="size-row">
+        <figure class="size-fig">
+          <div class="size-cover unfocused">
+            <span class="gen-cover palette-1" aria-hidden="true"><span class="gen-band"></span><span class="gen-letter">V</span></span>
+          </div>
+          <figcaption>
+            <span class="tok">--game-w × --game-h</span>
+            <span class="val">1.3rem × 1.95rem · 130 × 195px</span>
+          </figcaption>
+        </figure>
+        <figure class="size-fig">
+          <div class="size-cover focused">
+            <span class="gen-cover palette-1" aria-hidden="true"><span class="gen-band"></span><span class="gen-letter">V</span></span>
+          </div>
+          <figcaption>
+            <span class="tok">--game-focused-w × --game-focused-h</span>
+            <span class="val">1.8rem × 2.7rem · 180 × 270px</span>
+          </figcaption>
+        </figure>
+        <div class="profile-widths">
+          <figure class="pw">
+            <div class="pw-box unfocused">200px</div>
+            <figcaption>
+              <span class="tok">--profile-w</span>
+              <span class="val">2rem · 200px</span>
+            </figcaption>
+          </figure>
+          <figure class="pw">
+            <div class="pw-box focused">276px</div>
+            <figcaption>
+              <span class="tok">--profile-focused-w</span>
+              <span class="val">2.76rem · 276px</span>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </div>
+
+    <div class="demo-card">
+      <h3 class="demo-title">Panel, confirmation and progress widths</h3>
+      <p class="demo-note">These tokens fix the widths of the overlay panel, confirmation dialog and progress bar. Bars wider than the card are clamped to the available width; the printed token value is exact.</p>
+      <div class="width-bars">
+        <div class="width-row">
+          <span class="width-meta"><span class="tok">--panel-w</span><span class="val">7.8rem · 780px</span></span>
+          <span class="width-bar" style="width: var(--panel-w);" aria-hidden="true"></span>
+        </div>
+        <div class="width-row">
+          <span class="width-meta"><span class="tok">--confirm-w</span><span class="val">8.2rem · 820px</span></span>
+          <span class="width-bar" style="width: var(--confirm-w);" aria-hidden="true"></span>
+        </div>
+        <div class="width-row">
+          <span class="width-meta"><span class="tok">--bar-w × --bar-h</span><span class="val">5.2rem × 0.11rem · 520 × 11px</span></span>
+          <span class="width-bar" style="width: var(--bar-w); height: var(--bar-h);" aria-hidden="true"></span>
+        </div>
+        <div class="width-row">
+          <span class="width-meta"><span class="tok">--center-h1-max-w</span><span class="val">15rem · 1500px</span></span>
+          <span class="width-bar" style="width: var(--center-h1-max-w);" aria-hidden="true"></span>
+        </div>
+        <div class="width-row">
+          <span class="width-meta"><span class="tok">--center-p-max-w</span><span class="val">11.2rem · 1120px</span></span>
+          <span class="width-bar" style="width: var(--center-p-max-w);" aria-hidden="true"></span>
+        </div>
+        <div class="width-row">
+          <span class="width-meta"><span class="tok">--info-max-w</span><span class="val">10.4rem · 1040px</span></span>
+          <span class="width-bar" style="width: var(--info-max-w);" aria-hidden="true"></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="radius" class="sec" aria-labelledby="radius-title">
+    <header class="sec-head">
+      <p class="eyebrow">05 · Radius</p>
+      <h2 id="radius-title">Radius</h2>
+      <p class="sec-note">Nine radius tokens. Perfect circles (avatars, lock badge, error mark and base glyph) use the literal <span class="inline-code">border-radius: 50%</span> in components instead of a token.</p>
+    </header>
+    <ul class="radius-grid">
+  <li class="radius-tile"><div class="radius-row"><span class="radius-box" style="border-radius: var(--glyph-radius);" aria-hidden="true"></span><span class="space-meta"><span class="tok">--glyph-radius</span><span class="val">0.1rem · 10px</span></span></div></li>
+  <li class="radius-tile"><div class="radius-row"><span class="radius-box" style="border-radius: var(--glyph-key-radius);" aria-hidden="true"></span><span class="space-meta"><span class="tok">--glyph-key-radius</span><span class="val">0.09rem · 9px</span></span></div></li>
+  <li class="radius-tile"><div class="radius-row"><span class="radius-box" style="border-radius: var(--pill-radius);" aria-hidden="true"></span><span class="space-meta"><span class="tok">--pill-radius</span><span class="val">9.99rem · 999px</span></span></div></li>
+  <li class="radius-tile"><div class="radius-row"><span class="radius-box" style="border-radius: var(--pnotice-radius);" aria-hidden="true"></span><span class="space-meta"><span class="tok">--pnotice-radius</span><span class="val">0.16rem · 16px</span></span></div></li>
+  <li class="radius-tile"><div class="radius-row"><span class="radius-box" style="border-radius: var(--cover-radius);" aria-hidden="true"></span><span class="space-meta"><span class="tok">--cover-radius</span><span class="val">0.12rem · 12px</span></span></div></li>
+  <li class="radius-tile"><div class="radius-row"><span class="radius-box" style="border-radius: var(--source-radius);" aria-hidden="true"></span><span class="space-meta"><span class="tok">--source-radius</span><span class="val">0.12rem · 12px</span></span></div></li>
+  <li class="radius-tile"><div class="radius-row"><span class="radius-box" style="border-radius: var(--derived-cover-radius);" aria-hidden="true"></span><span class="space-meta"><span class="tok">--derived-cover-radius</span><span class="val">0.16rem · 16px</span></span></div></li>
+  <li class="radius-tile"><div class="radius-row"><span class="radius-box" style="border-radius: var(--panel-radius);" aria-hidden="true"></span><span class="space-meta"><span class="tok">--panel-radius</span><span class="val">0.24rem · 24px</span></span></div></li>
+  <li class="radius-tile"><div class="radius-row"><span class="radius-box" style="border-radius: var(--mitem-radius);" aria-hidden="true"></span><span class="space-meta"><span class="tok">--mitem-radius</span><span class="val">0.18rem · 18px</span></span></div></li>
+  <li class="radius-tile"><div class="radius-row"><span class="radius-box circle" aria-hidden="true"></span><span class="space-meta"><span class="tok">literal 50%</span><span class="val">avatar, lock badge, error mark, base glyph</span></span></div></li>
+</ul>
+  </section>
+
+  <section id="shadows" class="sec" aria-labelledby="shadows-title">
+    <header class="sec-head">
+      <p class="eyebrow">06 · Shadows</p>
+      <h2 id="shadows-title">Shadows</h2>
+      <p class="sec-note">Two shadow tokens, both for the flat spread under the focused cover. There are no blurred elevation shadows in the sources; the focused profile avatar reuses ring and focus tokens as a two-layer flat box-shadow.</p>
+    </header>
+    <div class="specimen-grid">
+      <div class="specimen">
+        <div class="size-cover focused">
+          <span class="gen-cover palette-2" aria-hidden="true"><span class="gen-band"></span><span class="gen-letter">S</span></span>
+        </div>
+        <div class="specimen-copy">
+          <span class="tok">--cover-shadow-color · --cover-shadow-size</span>
+          <span class="val">rgba(8, 12, 10, 0.9) · 0.06rem (6px)</span>
+          <span class="use">box-shadow: 0 0 0 var(--cover-shadow-size) var(--cover-shadow-color)</span>
+        </div>
+      </div>
+      <div class="specimen">
+        <div class="ring-avatar" style="--av: var(--av-0);" aria-hidden="true">A</div>
+        <div class="specimen-copy">
+          <span class="tok">--profile-ring · --profile-ring-offset</span>
+          <span class="val">0.08rem (8px) --bg, 0.19rem (19px) --focus · no blur</span>
+          <span class="use">box-shadow: 0 0 0 var(--profile-ring) var(--bg), 0 0 0 var(--profile-ring-offset) var(--focus)</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="motion" class="sec" aria-labelledby="motion-title">
+    <header class="sec-head">
+      <p class="eyebrow">07 · Motion</p>
+      <h2 id="motion-title">Motion</h2>
+      <p class="sec-note">Only the hero layer and hero fade animate, cross-fading opacity with --motion-med and --ease-standard. No stagger, no keyframes and no infinite animation exist in the sources.</p>
+    </header>
+    <div class="motion-grid">
+      <div class="easing-card">
+        <p class="group-title" style="margin-top: 0;">--ease-standard</p>
+        <p class="val">cubic-bezier(0.2, 0.7, 0.2, 1)</p>
+        <svg viewBox="0 0 240 150" width="240" height="150" role="img" aria-label="Easing curve cubic-bezier 0.2, 0.7, 0.2, 1 from bottom left to top right" style="margin-top: 14px;">
+          <rect class="svg-panel" x="1" y="1" width="238" height="148" rx="12"></rect>
+          <path class="svg-axis" d="M40 20 H220 M40 130 H220 M40 20 V130"></path>
+          <path class="svg-curve" d="M40 130 C 76 53, 76 20, 220 20"></path>
+          <circle class="svg-dot" cx="40" cy="130" r="5"></circle>
+          <circle class="svg-dot" cx="220" cy="20" r="5"></circle>
+        </svg>
+        <p class="use">Time runs left to right, progress runs bottom to top. Used with --motion-med on opacity transitions.</p>
+      </div>
+      <div class="motion-samples">
+        <div>
+          <input class="toggle" type="checkbox" id="motion-med-toggle">
+          <label class="motion-control" for="motion-med-toggle">
+            <span class="motion-track" aria-hidden="true"><span class="motion-layer"></span></span>
+            <span class="motion-caption">
+              <span class="tok">--motion-med · 280ms</span>
+              <span class="val">opacity cross-fade, the only transition in the sources</span>
+              <span class="hint-action">Toggle preview</span>
+            </span>
+          </label>
+        </div>
+        <div class="fast">
+          <input class="toggle" type="checkbox" id="motion-fast-toggle">
+          <label class="motion-control" for="motion-fast-toggle">
+            <span class="motion-track" aria-hidden="true"><span class="motion-layer"></span></span>
+            <span class="motion-caption">
+              <span class="tok">--motion-fast · 140ms</span>
+              <span class="val">declared in tokens.css, unused by any component</span>
+              <span class="hint-action">Toggle preview</span>
+            </span>
+          </label>
+        </div>
+        <p class="group-note" style="margin: 0;">Under <span class="inline-code">prefers-reduced-motion: reduce</span> the source removes every transition and animation with <span class="inline-code">none !important</span>; this board does the same, so the previews switch state without motion.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="components" class="sec" aria-labelledby="components-title">
+    <header class="sec-head">
+      <p class="eyebrow">08 · Components</p>
+      <h2 id="components-title">Components</h2>
+      <p class="sec-note">The core components from App.svelte and the launcher components, rendered with English product copy from i18n/en.js and the mock library names used in development. Sizes and spacing are the real tokens at the 1920×1080 reference.</p>
+    </header>
+
+    <div class="demo-card">
+      <h3 class="demo-title">Buttons</h3>
+      <p class="demo-note">Default, primary, focused and danger states from the <span class="inline-code">.btn</span> rules. The focus ring uses --focus with --focus-ring and --focus-offset.</p>
+      <div class="demo-row">
+        <button type="button" class="btn">Back to games</button>
+        <button type="button" class="btn primary">Try again</button>
+        <button type="button" class="btn focused">See what’s happening</button>
+        <button type="button" class="btn danger">Yes, close game</button>
+      </div>
+    </div>
+
+    <div class="demo-card">
+      <h3 class="demo-title">Game menu panel</h3>
+      <p class="demo-note">A panel over the generated hero and its veil, with a kicker, heading and menu stack. The focused item is primary with the focus outline; its sub-label uses --accent-sub.</p>
+      <div class="hero-stage">
+        <div class="hero-art palette-3" aria-hidden="true">
+          <span class="hero-band"></span>
+          <span class="hero-letter">H</span>
+        </div>
+        <div class="hero-veil" aria-hidden="true"></div>
+        <div class="panel">
+          <div class="kicker">Game running</div>
+          <h2>Hollow Knight</h2>
+          <div class="mstack">
+            <button type="button" class="mitem primary focused">
+              <span class="mlabel">Keep playing</span>
+              <span class="msub">Go back to the game without closing it</span>
+            </button>
+            <button type="button" class="mitem">
+              <span class="mlabel">Close game</span>
+              <span class="msub">Close the game and return to the launcher</span>
+            </button>
+            <button type="button" class="mitem">
+              <span class="mlabel">Change profile</span>
+              <span class="msub">Close the game and choose another profile</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="demo-card">
+      <h3 class="demo-title">Confirmation panel</h3>
+      <p class="demo-note">The <span class="inline-code">.panel.confirm</span> variant: centred, narrower copy, cancel focused by default and the destructive action in the danger colours.</p>
+      <div class="panel confirm" role="group" aria-labelledby="confirm-demo-title" style="margin: 0 auto;">
+        <h2 id="confirm-demo-title">Close the game?</h2>
+        <p>Hollow Knight will close and you will return to the launcher. Any recent progress that was not saved will be lost.</p>
+        <div class="crow">
+          <button type="button" class="btn primary focused">Cancel</button>
+          <button type="button" class="btn danger">Yes, close game</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="demo-card">
+      <h3 class="demo-title">Profile picker</h3>
+      <p class="demo-note">Avatar colours come from the --av-N hash palette; the focused profile grows from --avatar-size to --avatar-focused and draws the two-layer ring. Locked profiles dim their avatar, show the lock badge and state line, and the notice explains why.</p>
+      <div class="profiles-demo">
+        <div>
+          <div class="greet">Good evening</div>
+          <p class="picker-h1">Who is playing?</p>
+        </div>
+        <div class="prow">
+          <div class="pitem focused">
+            <span class="av-wrap">
+              <span class="av-box">
+                <span class="avatar" style="--av: var(--av-0);" aria-hidden="true">A</span>
+              </span>
+            </span>
+            <span class="pname">Alex</span>
+          </div>
+          <div class="pitem locked">
+            <span class="av-wrap">
+              <span class="av-box">
+                <span class="avatar" style="--av: var(--av-3);" aria-hidden="true">B</span>
+                <span class="lock-badge" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                    <circle cx="12" cy="12" r="9"></circle>
+                    <rect x="8.5" y="11" width="7" height="5.6" rx="1.4" fill="currentColor" stroke="none"></rect>
+                    <path d="M10 11 V9.4 A2 2 0 0 1 14 9.4 V11"></path>
+                  </svg>
+                </span>
+              </span>
+            </span>
+            <span class="pname">Bea</span>
+            <span class="pstate">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true">
+                <rect x="4.5" y="10.5" width="15" height="10" rx="2.5"></rect>
+                <path d="M8 10.5 V7.5 A4 4 0 0 1 16 7.5 V10.5"></path>
+              </svg>
+              <span>In use on Lounge TV</span>
+            </span>
+          </div>
+          <div class="pitem locked">
+            <span class="av-wrap">
+              <span class="av-box">
+                <span class="avatar" style="--av: var(--av-6);" aria-hidden="true">C</span>
+                <span class="lock-badge" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                    <circle cx="12" cy="12" r="9"></circle>
+                    <rect x="8.5" y="11" width="7" height="5.6" rx="1.4" fill="currentColor" stroke="none"></rect>
+                    <path d="M10 11 V9.4 A2 2 0 0 1 14 9.4 V11"></path>
+                  </svg>
+                </span>
+              </span>
+            </span>
+            <span class="pname">Ciro</span>
+            <span class="pstate">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true">
+                <rect x="4.5" y="10.5" width="15" height="10" rx="2.5"></rect>
+                <path d="M8 10.5 V7.5 A4 4 0 0 1 16 7.5 V10.5"></path>
+              </svg>
+              <span>Unavailable</span>
+            </span>
+          </div>
+        </div>
+        <div class="pnotice">
+          <span>Bea is in use on Lounge TV. Choose another profile; to free it, close that session.</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="demo-card">
+      <h3 class="demo-title">Top bar</h3>
+      <p class="demo-note">Mini avatar and profile name on the left; cue position and clock on the right. The enabled cue uses --text; the disabled --cue-off state is a non-text swatch on this board because its ratio is below AA.</p>
+      <div class="topbar-demo">
+        <div class="tb-left">
+          <span class="tb-profile">
+            <span class="tb-avatar"><span class="avatar" style="--av: var(--av-0);" aria-hidden="true">A</span></span>
+            <span>Alex</span>
+          </span>
+        </div>
+        <div class="tb-right">
+          <span class="tb-cue">
+            <span class="tb-chev" aria-hidden="true">‹</span>
+            <span class="tb-chev" aria-hidden="true">›</span>
+            <span>3 of 12</span>
+          </span>
+          <span class="tb-clock">21:40</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="demo-card">
+      <h3 class="demo-title">Controller hints and glyphs</h3>
+      <p class="demo-note">A button uses --glyph-a-bg / --glyph-a-ink, B uses the B pair, shoulder, arrow and pill glyphs use the key pair. Labels are the English hint copy.</p>
+      <div class="hints-demo">
+        <span class="hint"><span class="glyph" aria-hidden="true">A</span>Play</span>
+        <span class="hint"><span class="glyph b" aria-hidden="true">B</span>Change profile</span>
+        <span class="hint"><span class="glyph shoulder" aria-hidden="true">LB</span><span class="glyph shoulder" aria-hidden="true">RB</span>Move</span>
+        <span class="hint"><span class="glyph pill" aria-hidden="true">SELECT</span><span class="glyph pill" aria-hidden="true">START</span>Game menu</span>
+      </div>
+      <div class="hints-demo">
+        <span class="hint"><span class="glyph arrow" aria-hidden="true">←</span><span class="glyph arrow" aria-hidden="true">→</span>Switch</span>
+        <span class="hint"><span class="glyph" aria-hidden="true">A</span>Choose</span>
+        <span class="hint"><span class="glyph b" aria-hidden="true">B</span>Cancel</span>
+      </div>
+    </div>
+
+    <div class="demo-card">
+      <h3 class="demo-title">Notices, progress and game information</h3>
+      <p class="demo-note">Reconnecting notice, pad notice, source pill, progress bar with stage text, and the GameInfo block for Hollow Knight.</p>
+      <div class="notice-row">
+        <span class="connection-notice">Connection to the console lost. Retrying…</span>
+        <span class="pad-note">No controller connected: connect a controller to play.</span>
+        <span class="src">STEAM</span>
+      </div>
+      <div class="progress-block">
+        <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="82" aria-label="Preparing graphics"><i style="width: 82%;"></i></div>
+        <p class="stage-line">Preparing graphics</p>
+        <p class="stage-hint">This happens the first time or after a driver update.</p>
+        <p class="elapsed">82%</p>
+      </div>
+      <div class="ginfo-demo" style="margin-top: 34px;">
+        <span class="gtitle-text">Hollow Knight</span>
+        <p class="gdesc">Forge your own path in an action adventure through a vast ruined kingdom of insects and heroes.</p>
+        <div class="gmeta">
+          <span class="src">STEAM</span>
+          <span>Metroidvania · Team Cherry</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="demo-card">
+      <h3 class="demo-title">Focus rings</h3>
+      <p class="demo-note">Buttons and menu items use an outline; the avatar uses two flat rings; the cover uses the flat shadow plus an outline. Every focused element keeps a visible ring.</p>
+      <div class="focus-targets">
+        <div class="focus-item">
+          <button type="button" class="btn focused">See what’s happening</button>
+          <span class="val">--focus · --focus-ring · --focus-offset</span>
+        </div>
+        <div class="focus-item">
+          <div class="focus-menu-item">
+            <span class="fmi-label">Keep playing</span>
+            <span class="fmi-sub">Go back to the game without closing it</span>
+          </div>
+          <span class="val">focused menu item · outline</span>
+        </div>
+        <div class="focus-item">
+          <div class="ring-avatar" style="--av: var(--av-1);" aria-hidden="true">A</div>
+          <span class="val">--profile-ring · --profile-ring-offset</span>
+        </div>
+        <div class="focus-item">
+          <div class="focus-cover">
+            <span class="gen-cover palette-0" aria-hidden="true"><span class="gen-band"></span><span class="gen-letter">S</span></span>
+          </div>
+          <span class="val">--cover-ring · --cover-ring-gap · --cover-shadow-*</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="demo-card">
+      <h3 class="demo-title">Centered error screen</h3>
+      <p class="demo-note">Centered layout tokens, error mark, kicker, heading, body and button row with English error copy.</p>
+      <div class="error-demo">
+        <div class="mark" aria-hidden="true">!</div>
+        <div class="kicker">Could not continue</div>
+        <h2 class="err-h">Something did not work as expected</h2>
+        <p class="err-p">Try again or go back to the previous screen.</p>
+        <div class="btn-row">
+          <button type="button" class="btn primary focused">Try again</button>
+          <button type="button" class="btn">Go back</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="board-footer">
+    <p>All colour and font-family values on this board come from the tokens of <span class="inline-code">launcher/page/src/styles/tokens.css</span>; components mirror the rules in <span class="inline-code">App.svelte</span> and the launcher components. The desktop administration window has no styles in the sources yet: the palette and system font transfer, while the viewport rem scale, pad focus growth, glyphs and hero chrome are console-view specific.</p>
+    <p class="tok">--bg · --surface · --text · --accent · --focus · --danger</p>
+  </footer>
+</main>
+</body>
+</html>
