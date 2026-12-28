@@ -544,6 +544,51 @@ fn local_preconditions_refuse_before_any_podman_command() {
 }
 
 #[test]
+fn image_exists_exit_125_is_podman_failure_and_exit_1_is_missing() {
+    let env = TestEnv::new();
+    let (config, fake, console, profiles) = fixture(&env);
+    fake.set("image.rc", "125");
+    fake.set("image.stderr", "podman storage broken\n");
+    let rt = runtime(config);
+    let err = rt.start(&console, &profiles).expect_err("podman failure");
+    assert!(
+        matches!(
+            err,
+            RuntimeError::PodmanFailed {
+                code: Some(125),
+                ..
+            }
+        ),
+        "{err}"
+    );
+    let calls = fake.invocations();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0][0], "image");
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.first().map(String::as_str) == Some("run")),
+        "{calls:?}"
+    );
+
+    let env = TestEnv::new();
+    let (config, fake, console, profiles) = fixture(&env);
+    fake.set("image.rc", "1");
+    let rt = runtime(config);
+    let err = rt.start(&console, &profiles).expect_err("missing image");
+    assert_eq!(
+        err,
+        RuntimeError::MissingImage {
+            image: "localhost/open-console:dev".into()
+        }
+    );
+    assert!(!fake
+        .invocations()
+        .iter()
+        .any(|call| call.first().map(String::as_str) == Some("run")));
+}
+
+#[test]
 fn start_timeout_kills_the_child_and_cleans_up_the_container() {
     let env = TestEnv::new();
     let (mut config, fake, console, profiles) = fixture(&env);

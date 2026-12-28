@@ -7,4 +7,8 @@
 # seat user through logind's uaccess ACL without hard-coding a user name, and
 # handles the static misc device node. The file name sorts before
 # 73-seat-late.rules, which applies the uaccess ACL.
+#
+# After installing it, a reboot may be needed when the uhid module is not
+# loaded. Access exists only while the user has an active local session, so a
+# console started before login (linger) or only over SSH has no controllers.
 KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"

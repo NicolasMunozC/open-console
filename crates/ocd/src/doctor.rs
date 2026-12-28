@@ -12,7 +12,7 @@ use crate::discovery;
 use crate::error::OcdError;
 use crate::firewall;
 use crate::runtime::{
-    self, PodmanRuntime, RuntimeConfig, RuntimeError, CONTAINER_CONTRACT_VERSION,
+    self, Lib32CheckError, PodmanRuntime, RuntimeConfig, RuntimeError, CONTAINER_CONTRACT_VERSION,
 };
 use crate::saves;
 use crate::test_overrides;
@@ -41,6 +41,9 @@ const NVIDIA_FIX: &str =
     "install the NVIDIA driver and load it (for example: sudo modprobe nvidia)";
 const LIB32_INSTALL: &str = "install them with: sudo pacman -S lib32-nvidia-utils";
 const UHID_RULE_INSTALL: &str = "sudo install -m 644 images/console/host/71-open-console-uhid.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=misc --sysname-match=uhid";
+const UHID_ALREADY_INSTALLED_FIX: &str = "the uhid rule is installed; access exists only during an active local session: log in locally on the PC or reboot, then run: ocd doctor";
+const SHIPPED_UHID_RULE: &str =
+    include_str!("../../../images/console/host/71-open-console-uhid.rules");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -706,9 +709,6 @@ fn analyze_cdi<'a>(
         superseded: Vec::new(),
         other_stale: Vec::new(),
     };
-    if !scan.errors.is_empty() {
-        return analysis;
-    }
     let Some(request) = request else {
         return analysis;
     };
@@ -770,21 +770,6 @@ fn check_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
             "configure the GPU device or run on the PC with the NVIDIA GPU",
         );
     };
-    if !analysis.errors.is_empty() {
-        let found = analysis
-            .errors
-            .iter()
-            .map(|error| error.message.clone())
-            .collect::<Vec<_>>()
-            .join("; ");
-        let fix = analysis
-            .errors
-            .iter()
-            .map(|error| format!("fix or remove '{}'", error.path.display()))
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Check::fail("cdi", found, fix);
-    }
     if !analysis.conflicts.is_empty() {
         let mut found = Vec::new();
         let mut fixes = Vec::new();
@@ -826,6 +811,21 @@ fn check_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
         return Check::fail("cdi", found.join("; "), fixes.join("; "));
     }
     let Some(selected) = analysis.selected else {
+        if !analysis.errors.is_empty() {
+            let found = analysis
+                .errors
+                .iter()
+                .map(|error| error.message.clone())
+                .collect::<Vec<_>>()
+                .join("; ");
+            let fix = analysis
+                .errors
+                .iter()
+                .map(|error| format!("fix or remove '{}'", error.path.display()))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Check::fail("cdi", found, fix);
+        }
         return Check::fail(
             "cdi",
             format!(
@@ -881,14 +881,14 @@ fn check_stale_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
             "configure the GPU device or run on the PC with the NVIDIA GPU",
         );
     };
-    if !analysis.errors.is_empty() || !analysis.conflicts.is_empty() {
+    if !analysis.conflicts.is_empty() {
         return Check::skip(
             "stale_cdi",
             "the effective CDI spec has a problem; see the cdi check",
             "fix the cdi check first",
         );
     }
-    if analysis.specs.is_empty() {
+    if analysis.specs.is_empty() && analysis.errors.is_empty() {
         return Check::skip(
             "stale_cdi",
             "no CDI specs found",
@@ -911,6 +911,10 @@ fn check_stale_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
     }
     let mut warnings = Vec::new();
     let mut fixes = Vec::new();
+    for error in analysis.errors {
+        warnings.push(error.message.clone());
+        fixes.push(format!("fix or remove '{}'", error.path.display()));
+    }
     for (old, new) in &analysis.superseded {
         if !spec_matches(old, driver) {
             let versions = if old.versions.is_empty() {
@@ -965,7 +969,7 @@ fn check_stale_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
     Check::ok("stale_cdi", "no stale or conflicting CDI specs")
 }
 
-fn lib32_binds(runtime: &PodmanRuntime) -> Result<Vec<PathBuf>, String> {
+fn lib32_binds(runtime: &PodmanRuntime) -> Result<Vec<PathBuf>, Lib32CheckError> {
     match &runtime.config().lib32_binds {
         Some(binds) => Ok(binds.clone()),
         None => runtime.discover_lib32_binds_checked(),
@@ -975,7 +979,14 @@ fn lib32_binds(runtime: &PodmanRuntime) -> Result<Vec<PathBuf>, String> {
 fn check_lib32(runtime: &PodmanRuntime, driver: Option<&str>) -> Check {
     let binds = match lib32_binds(runtime) {
         Ok(binds) => binds,
-        Err(err) => {
+        Err(Lib32CheckError::NotInstalled) => {
+            return Check::fail(
+                "lib32",
+                "32-bit NVIDIA libraries are not installed",
+                LIB32_INSTALL,
+            )
+        }
+        Err(Lib32CheckError::Failed(err)) => {
             return Check::fail(
                 "lib32",
                 format!("cannot check 32-bit NVIDIA libraries: {err}"),
@@ -1080,8 +1091,22 @@ fn check_gamepad_subgid(runtime: &PodmanRuntime, groups_ok: bool) -> Check {
             "fix the gamepad_groups check first",
         );
     }
+    let user = match runtime.resolve_user() {
+        Ok(user) => user,
+        Err(err) => {
+            let user = runtime.config().user.clone();
+            let subgid = runtime.config().subgid_file.display();
+            return Check::fail(
+                "gamepad_subgid",
+                err.to_string(),
+                format!(
+                    "add the subgid range for user '{user}' to '{subgid}' (see images/console/host/README.md)"
+                ),
+            );
+        }
+    };
     for console in 1..=MAX_CONSOLE_INDEX {
-        if let Err(err) = runtime.resolve_container_gid(console) {
+        if let Err(err) = runtime.resolve_container_gid_with_user(console, &user) {
             let user = runtime.config().user.clone();
             let subgid = runtime.config().subgid_file.display();
             return Check::fail(
@@ -1109,6 +1134,11 @@ fn path_accessible_rw(path: &Path) -> bool {
     unsafe { libc::access(c_path.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
 }
 
+fn uhid_rule_path() -> PathBuf {
+    test_overrides::path("OCD_TEST_UHID_RULE_PATH")
+        .unwrap_or_else(|| PathBuf::from("/etc/udev/rules.d/71-open-console-uhid.rules"))
+}
+
 fn check_uhid(runtime: &PodmanRuntime) -> Check {
     let Some(path) = &runtime.config().uhid else {
         return Check::ok("uhid", "not required (disabled)");
@@ -1130,13 +1160,20 @@ fn check_uhid(runtime: &PodmanRuntime) -> Check {
             format!("'{}' is readable and writable", path.display()),
         )
     } else {
+        let rule_installed =
+            fs::read_to_string(uhid_rule_path()).is_ok_and(|text| text == SHIPPED_UHID_RULE);
+        let fix = if rule_installed {
+            UHID_ALREADY_INSTALLED_FIX
+        } else {
+            UHID_RULE_INSTALL
+        };
         Check::fail(
             "uhid",
             format!(
                 "uhid device '{}' is not readable and writable by the current user",
                 path.display()
             ),
-            UHID_RULE_INSTALL,
+            fix,
         )
     }
 }
@@ -1535,21 +1572,16 @@ fn systemd_unit_candidates() -> Vec<PathBuf> {
             .collect();
     }
     let mut candidates = Vec::new();
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        let path = PathBuf::from(&xdg);
-        if !xdg.is_empty() && path.is_absolute() {
-            candidates.push(path.join("systemd").join("user").join("ocd.service"));
-        }
-    } else if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() {
-            candidates.push(
-                PathBuf::from(home)
-                    .join(".config")
-                    .join("systemd")
-                    .join("user")
-                    .join("ocd.service"),
-            );
-        }
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty() && path.is_absolute());
+    let base = xdg.or_else(|| {
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| PathBuf::from(home).join(".config"))
+    });
+    if let Some(base) = base {
+        candidates.push(base.join("systemd").join("user").join("ocd.service"));
     }
     candidates.push(PathBuf::from("/usr/lib/systemd/user/ocd.service"));
     candidates.push(PathBuf::from("/etc/systemd/user/ocd.service"));

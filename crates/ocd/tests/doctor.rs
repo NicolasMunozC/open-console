@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 const SHIPPED_UDEV_RULE: &str =
     include_str!("../../../images/console/host/72-open-console-console-input.rules");
+const SHIPPED_UHID_RULE: &str =
+    include_str!("../../../images/console/host/71-open-console-uhid.rules");
+const UHID_ALREADY_INSTALLED_FIX: &str = "the uhid rule is installed; access exists only during an active local session: log in locally on the PC or reboot, then run: ocd doctor";
 const INSTALL_FIREWALL: &str = "cargo build --release -p oc-firewall && sudo install -Dm755 target/release/oc-firewall /usr/lib/open-console/oc-firewall && sudo install -Dm644 packaging/polkit/io.github.nicolasmunozc.open-console.firewall.policy /usr/share/polkit-1/actions/io.github.nicolasmunozc.open-console.firewall.policy";
 const INSTALL_POLICY: &str = "sudo install -Dm644 packaging/polkit/io.github.nicolasmunozc.open-console.firewall.policy /usr/share/polkit-1/actions/io.github.nicolasmunozc.open-console.firewall.policy";
 const INSTALL_UDEV: &str = "sudo install -m 644 images/console/host/72-open-console-console-input.rules /etc/udev/rules.d/ && sudo udevadm control --reload";
@@ -28,6 +31,7 @@ struct Fixture {
     profile_home: PathBuf,
     library: PathBuf,
     uhid: PathBuf,
+    uhid_rule: PathBuf,
     nvidia_file: PathBuf,
     cdi_etc: PathBuf,
     cdi_run: PathBuf,
@@ -64,6 +68,7 @@ impl Fixture {
             .expect("write passwd file");
         let uhid = host.join("uhid");
         fs::write(&uhid, "").expect("write uhid");
+        let uhid_rule = env.temp.path().join("71-open-console-uhid.rules");
         let lib32_dir = env.temp.path().join("lib32");
         fs::create_dir_all(&lib32_dir).expect("create lib32 dir");
         let lib32_file = lib32_dir.join("libnvidia-glcore.so.620.85.02");
@@ -123,6 +128,7 @@ impl Fixture {
                 "/nonexistent/ocd-doctor-test-id".to_string(),
             ),
             ("OCD_UHID", uhid.display().to_string()),
+            ("OCD_TEST_UHID_RULE_PATH", uhid_rule.display().to_string()),
             ("OCD_LIB32_BINDS", lib32_file.display().to_string()),
             (
                 "OCD_TEST_NVIDIA_VERSION_FILE",
@@ -148,6 +154,7 @@ impl Fixture {
             profile_home,
             library,
             uhid,
+            uhid_rule,
             nvidia_file,
             cdi_etc,
             cdi_run,
@@ -321,8 +328,13 @@ fn set_check(lines: &mut [String], name: &str, line: &str) {
     lines[position] = line.to_string();
 }
 
-fn assert_doctor(fixture: &Fixture, extra: &[(&str, &str)], failing: usize, expected: &[String]) {
-    assert_doctor_with(fixture, &[], extra, failing, expected);
+fn assert_doctor(
+    fixture: &Fixture,
+    extra: &[(&str, &str)],
+    failing: usize,
+    expected: &[String],
+) -> Output {
+    assert_doctor_with(fixture, &[], extra, failing, expected)
 }
 
 fn assert_doctor_with(
@@ -331,7 +343,7 @@ fn assert_doctor_with(
     extra: &[(&str, &str)],
     failing: usize,
     expected: &[String],
-) {
+) -> Output {
     let out = fixture.run_with(unset, extra);
     let code = if failing == 0 { 0 } else { 1 };
     assert_eq!(
@@ -367,6 +379,7 @@ fn assert_doctor_with(
             format!("ocd: doctor found {failing} failing {word}\n")
         );
     }
+    out
 }
 
 #[test]
@@ -1236,20 +1249,45 @@ fn doctor_warns_on_a_stale_cdi_spec_for_other_devices_only() {
 
 #[test]
 fn doctor_reports_unreadable_or_invalid_cdi_specs() {
-    let fixture = Fixture::new();
-    let broken = fixture.cdi_etc.join("broken.json");
-    fs::write(&broken, "{").expect("write broken json");
-    let detail = sanitize_test(
+    let broken_detail = sanitize_test(
         &serde_json::from_str::<serde_json::Value>("{")
             .expect_err("invalid json")
             .to_string(),
     );
+    for in_run in [false, true] {
+        let fixture = Fixture::new();
+        let dir = if in_run {
+            fixture.cdi_run.clone()
+        } else {
+            fixture.cdi_etc.clone()
+        };
+        let broken = dir.join("other.json");
+        fs::write(&broken, "{").expect("write broken json");
+        let mut expected = fixture.base_lines();
+        set_check(
+            &mut expected,
+            "stale_cdi",
+            &format!(
+                "warn\tstale_cdi\tinvalid CDI JSON in '{}': {broken_detail}\tfix or remove '{}'",
+                broken.display(),
+                broken.display()
+            ),
+        );
+        assert_doctor(&fixture, &[], 0, &expected);
+    }
+
+    let fixture = Fixture::new();
+    let empty_run = fixture.env.temp.path().join("empty-cdi-run");
+    fs::create_dir_all(&empty_run).expect("create empty run dir");
+    let broken = fixture.cdi_etc.join("broken.json");
+    fs::write(&broken, "{").expect("write broken json");
+    let empty_text = empty_run.display().to_string();
     let mut expected = fixture.base_lines();
     set_check(
         &mut expected,
         "cdi",
         &format!(
-            "fail\tcdi\tinvalid CDI JSON in '{}': {detail}\tfix or remove '{}'",
+            "fail\tcdi\tinvalid CDI JSON in '{}': {broken_detail}\tfix or remove '{}'",
             broken.display(),
             broken.display()
         ),
@@ -1264,43 +1302,58 @@ fn doctor_reports_unreadable_or_invalid_cdi_specs() {
         "nvenc",
         "skip\tnvenc\tno valid NVIDIA CDI spec is available\tfix the cdi check first",
     );
-    assert_doctor(&fixture, &[], 1, &expected);
+    assert_doctor_with(
+        &fixture,
+        &[],
+        &[("OCD_TEST_CDI_RUN_DIR", empty_text.as_str())],
+        1,
+        &expected,
+    );
 
     let fixture = Fixture::new();
     let unreadable = fixture.cdi_etc.join("secret.yaml");
     fs::write(&unreadable, cdi_spec(&fixture.encode_lib, None)).expect("write unreadable spec");
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))
         .expect("chmod unreadable spec");
-    if fs::read_to_string(&unreadable).is_ok() {
-        return;
+    if fs::read_to_string(&unreadable).is_err() {
+        let mut expected = fixture.base_lines();
+        set_check(
+            &mut expected,
+            "stale_cdi",
+            &format!(
+                "warn\tstale_cdi\tcannot read CDI spec '{}': Permission denied (os error 13)\tfix or remove '{}'",
+                unreadable.display(),
+                unreadable.display()
+            ),
+        );
+        assert_doctor(&fixture, &[], 0, &expected);
     }
-    let mut expected = fixture.base_lines();
-    set_check(
-        &mut expected,
-        "cdi",
-        &format!(
-            "fail\tcdi\tcannot read CDI spec '{}': Permission denied (os error 13)\tfix or remove '{}'",
-            unreadable.display(),
-            unreadable.display()
-        ),
-    );
-    set_check(
-        &mut expected,
-        "stale_cdi",
-        "skip\tstale_cdi\tthe effective CDI spec has a problem; see the cdi check\tfix the cdi check first",
-    );
-    set_check(
-        &mut expected,
-        "nvenc",
-        "skip\tnvenc\tno valid NVIDIA CDI spec is available\tfix the cdi check first",
-    );
-    assert_doctor(&fixture, &[], 1, &expected);
 }
 
 #[test]
 fn doctor_fails_when_uhid_is_not_readable_and_writable() {
     let fixture = Fixture::new();
     fs::set_permissions(&fixture.uhid, fs::Permissions::from_mode(0o000)).expect("chmod uhid 000");
+    if fs::read_to_string(&fixture.uhid).is_err() {
+        let mut expected = fixture.base_lines();
+        set_check(
+            &mut expected,
+            "uhid",
+            &format!(
+                "fail\tuhid\tuhid device '{}' is not readable and writable by the current user\t{}",
+                fixture.uhid.display(),
+                INSTALL_UHID
+            ),
+        );
+        assert_doctor(&fixture, &[], 1, &expected);
+    }
+
+    let fixture = Fixture::new();
+    fs::write(&fixture.uhid_rule, SHIPPED_UHID_RULE).expect("write installed uhid rule");
+    fs::set_permissions(&fixture.uhid, fs::Permissions::from_mode(0o000)).expect("chmod uhid 000");
+    if fs::read_to_string(&fixture.uhid).is_ok() {
+        return;
+    }
     let mut expected = fixture.base_lines();
     set_check(
         &mut expected,
@@ -1308,7 +1361,7 @@ fn doctor_fails_when_uhid_is_not_readable_and_writable() {
         &format!(
             "fail\tuhid\tuhid device '{}' is not readable and writable by the current user\t{}",
             fixture.uhid.display(),
-            INSTALL_UHID
+            UHID_ALREADY_INSTALLED_FIX
         ),
     );
     assert_doctor(&fixture, &[], 1, &expected);
@@ -1433,6 +1486,123 @@ fn doctor_does_not_call_pacman_errors_missing_lib32() {
         1,
         &expected,
     );
+}
+
+#[test]
+fn doctor_reports_a_missing_lib32_package_from_pacman() {
+    let fixture = Fixture::new();
+    let fake_dir = fixture.env.temp.path().join("fake-pacman-missing");
+    let control = fake_dir.join("control");
+    fs::create_dir_all(&control).expect("create fake pacman control");
+    let script = fake_dir.join("pacman");
+    let tool_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake-firewall-tool.sh");
+    symlink(&tool_fixture, &script).expect("symlink fake pacman");
+    fs::write(control.join("exit"), "1\n").expect("fake pacman exit");
+    fs::write(
+        control.join("stderr"),
+        "error: package 'lib32-nvidia-utils' was not found\n",
+    )
+    .expect("fake pacman missing stderr");
+    fs::write(control.join("require-lc-all-c"), "").expect("require LC_ALL=C");
+    let path = format!("{}:/usr/bin:/bin", fake_dir.display());
+    let path_text = path.as_str();
+    let mut expected = fixture.base_lines();
+    set_check(
+        &mut expected,
+        "lib32",
+        "fail\tlib32\t32-bit NVIDIA libraries are not installed\tinstall them with: sudo pacman -S lib32-nvidia-utils",
+    );
+    let out = fixture.run_with(&["OCD_LIB32_BINDS"], &[("PATH", path_text)]);
+    assert!(!stdout(&out).contains("cannot check"), "{}", stdout(&out));
+    assert_doctor_with(
+        &fixture,
+        &["OCD_LIB32_BINDS"],
+        &[("PATH", path_text)],
+        1,
+        &expected,
+    );
+}
+
+#[test]
+fn doctor_falls_back_to_home_for_unit_when_xdg_config_home_is_empty_or_relative() {
+    let fixture = Fixture::new();
+    let home_config = fixture.env.home.join(".config/open-console/config.toml");
+    fs::create_dir_all(home_config.parent().unwrap()).expect("create home config dir");
+    fs::write(
+        &home_config,
+        base_config(&fixture.profile_home, &fixture.library, true),
+    )
+    .expect("write home config");
+    let home_unit = fixture.env.home.join(".config/systemd/user/ocd.service");
+    fs::create_dir_all(home_unit.parent().unwrap()).expect("create home unit dir");
+    fs::write(&home_unit, "[Unit]\nDescription=ocd\n").expect("write home unit");
+    let mut expected = fixture.base_lines();
+    set_check(
+        &mut expected,
+        "config",
+        &format!("ok\tconfig\tvalid ({})", home_config.display()),
+    );
+    set_check(
+        &mut expected,
+        "service",
+        &format!(
+            "ok\tservice\tinstalled and active ({})",
+            home_unit.display()
+        ),
+    );
+    for xdg in ["", "relative/config"] {
+        assert_doctor_with(
+            &fixture,
+            &["OCD_TEST_SYSTEMD_UNIT_PATH"],
+            &[("XDG_CONFIG_HOME", xdg)],
+            0,
+            &expected,
+        );
+    }
+}
+
+#[test]
+fn doctor_resolves_the_user_once_with_a_slow_id_command() {
+    let fixture = Fixture::new();
+    let id_dir = fixture.env.temp.path().join("slow-id");
+    fs::create_dir_all(&id_dir).expect("create fake id dir");
+    let fixture_id = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("fake-id.sh");
+    symlink(&fixture_id, id_dir.join("id")).expect("symlink fake id");
+    fs::write(id_dir.join("id-values"), "tester\n4242\n7777\n").expect("write id values");
+    fs::write(id_dir.join("id-sleep"), "0.25\n").expect("write id sleep");
+    fs::write(id_dir.join("id-count"), "").expect("create id count");
+    let passwd = fixture.env.temp.path().join("empty-passwd");
+    fs::write(&passwd, "").expect("write empty passwd");
+    let id_path = id_dir.join("id").display().to_string();
+    let passwd_path = passwd.display().to_string();
+    let expected = fixture.base_lines();
+    let started = Instant::now();
+    assert_doctor_with(
+        &fixture,
+        &[],
+        &[
+            ("OCD_ID_COMMAND", id_path.as_str()),
+            ("OCD_PASSWD_FILE", passwd_path.as_str()),
+        ],
+        0,
+        &expected,
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "doctor took {:?}",
+        started.elapsed()
+    );
+    let count = fs::read_to_string(id_dir.join("id-count"))
+        .expect("read id count")
+        .lines()
+        .count();
+    assert_eq!(count, 3, "id should be called once (3 flags)");
 }
 
 #[test]
@@ -1571,9 +1741,12 @@ fn doctor_reads_yaml_cdi_edge_cases_and_reports_syntax_errors() {
     fs::write(&f.cdi_run_spec, yaml).unwrap();
     assert_doctor(&f, &[], 0, &f.base_lines());
     let f = Fixture::new();
+    let empty_run = f.env.temp.path().join("empty-cdi-run");
+    fs::create_dir_all(&empty_run).unwrap();
     let broken = f.cdi_etc.join("broken.yaml");
     fs::write(&broken, "kind: nvidia.com/gpu\ndevices: [unclosed\n").unwrap();
-    let out = f.run(&[]);
+    let empty_text = empty_run.display().to_string();
+    let out = f.run_with(&[], &[("OCD_TEST_CDI_RUN_DIR", empty_text.as_str())]);
     assert_eq!(out.status.code(), Some(1));
     let text = stdout(&out);
     let line = text.lines().find(|l| l.starts_with("fail\tcdi\t")).unwrap();

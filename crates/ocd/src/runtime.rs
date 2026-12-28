@@ -2122,7 +2122,7 @@ impl PodmanRuntime {
         Ok(())
     }
 
-    fn resolve_user(&self) -> Result<(String, u32, u32), RuntimeError> {
+    pub(crate) fn resolve_user(&self) -> Result<(String, u32, u32), RuntimeError> {
         if let Ok(text) = fs::read_to_string(&self.config.passwd_file) {
             if let Some((uid, gid)) = parse_passwd(&text, &self.config.user) {
                 return Ok((self.config.user.clone(), uid, gid));
@@ -2203,8 +2203,17 @@ impl PodmanRuntime {
     }
 
     pub(crate) fn resolve_container_gid(&self, console: u32) -> Result<u32, RuntimeError> {
+        let user = self.resolve_user()?;
+        self.resolve_container_gid_with_user(console, &user)
+    }
+
+    pub(crate) fn resolve_container_gid_with_user(
+        &self,
+        console: u32,
+        user: &(String, u32, u32),
+    ) -> Result<u32, RuntimeError> {
         let (group_name, host_gid) = self.host_group_gid(console)?;
-        let (username, uid, primary_gid) = self.resolve_user()?;
+        let (username, uid, primary_gid) = (user.0.clone(), user.1, user.2);
         if host_gid == primary_gid {
             return Err(RuntimeError::InvalidSubgid {
                 console,
@@ -2293,29 +2302,37 @@ impl PodmanRuntime {
     /// Like [`Self::discover_lib32_binds`], but reports pacman failures so
     /// `ocd doctor` never mistakes a broken or timed-out pacman for missing
     /// 32-bit libraries.
-    pub(crate) fn discover_lib32_binds_checked(&self) -> Result<Vec<PathBuf>, String> {
+    pub(crate) fn discover_lib32_binds_checked(&self) -> Result<Vec<PathBuf>, Lib32CheckError> {
         let args = vec!["-Qlq".to_string(), "lib32-nvidia-utils".to_string()];
-        let result =
-            run_timed(Path::new("pacman"), &args, self.config.command_timeout).map_err(|err| {
-                match err {
-                    RuntimeError::Timeout { after, .. } => {
-                        format!("pacman timed out after {}ms", after.as_millis())
-                    }
-                    RuntimeError::Spawn { .. } => "cannot run pacman".to_string(),
-                    other => other.to_string(),
-                }
-            })?;
+        let result = run_timed_with_env(
+            Path::new("pacman"),
+            &args,
+            self.config.command_timeout,
+            &[("LC_ALL", "C")],
+        )
+        .map_err(|err| match err {
+            RuntimeError::Timeout { after, .. } => {
+                Lib32CheckError::Failed(format!("pacman timed out after {}ms", after.as_millis()))
+            }
+            RuntimeError::Spawn { .. } => Lib32CheckError::Failed("cannot run pacman".to_string()),
+            other => Lib32CheckError::Failed(other.to_string()),
+        })?;
         if result.code != Some(0) {
             let code = result
                 .code
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "signal".to_string());
             let detail = result.stderr.trim();
-            return Err(if detail.is_empty() {
+            if result.code == Some(1)
+                && detail.contains("error: package 'lib32-nvidia-utils' was not found")
+            {
+                return Err(Lib32CheckError::NotInstalled);
+            }
+            return Err(Lib32CheckError::Failed(if detail.is_empty() {
                 format!("pacman failed (exit {code})")
             } else {
                 format!("pacman failed (exit {code}): {detail}")
-            });
+            }));
         }
         Ok(lib32_paths_from_pacman(&result.stdout))
     }
@@ -2350,7 +2367,7 @@ impl PodmanRuntime {
         timeout: Duration,
         policy: ParentDeathPolicy,
     ) -> Result<CommandResult, RuntimeError> {
-        run_timed_with_policy(&self.config.podman, args, timeout, policy)
+        run_timed_with_policy(&self.config.podman, args, timeout, policy, &[])
     }
 }
 
@@ -2631,6 +2648,12 @@ pub(crate) struct CommandResult {
     pub(crate) stderr: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Lib32CheckError {
+    NotInstalled,
+    Failed(String),
+}
+
 /// Whether this child should be killed when the daemon dies.
 ///
 /// Decisions by command category:
@@ -2693,7 +2716,28 @@ pub(crate) fn run_timed(
     args: &[String],
     timeout: Duration,
 ) -> Result<CommandResult, RuntimeError> {
-    run_timed_with_policy(program, args, timeout, ParentDeathPolicy::KillWithParent)
+    run_timed_with_policy(
+        program,
+        args,
+        timeout,
+        ParentDeathPolicy::KillWithParent,
+        &[],
+    )
+}
+
+pub(crate) fn run_timed_with_env(
+    program: &Path,
+    args: &[String],
+    timeout: Duration,
+    env: &[(&str, &str)],
+) -> Result<CommandResult, RuntimeError> {
+    run_timed_with_policy(
+        program,
+        args,
+        timeout,
+        ParentDeathPolicy::KillWithParent,
+        env,
+    )
 }
 
 fn run_timed_with_policy(
@@ -2701,10 +2745,14 @@ fn run_timed_with_policy(
     args: &[String],
     timeout: Duration,
     policy: ParentDeathPolicy,
+    env: &[(&str, &str)],
 ) -> Result<CommandResult, RuntimeError> {
     let display = display_command(program, args);
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null());
+    for (key, value) in env {
+        command.env(key, value);
+    }
     let (mut stdout_file, mut stderr_file) = match policy {
         ParentDeathPolicy::KillWithParent => {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());

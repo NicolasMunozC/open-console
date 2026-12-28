@@ -40,7 +40,10 @@ This creates the eight console input groups and installs two udev rules: one
 keeps each console's virtual gamepad off the desktop, and one grants the PC's
 active desktop user read/write access to `/dev/uhid` for rootless Podman. The
 `/dev/uhid` rule (`71-open-console-uhid.rules`) has **not been tried on a real
-host yet**. Agents never run this: you do.
+host yet**. After installing it, a reboot may be needed when the `uhid` module
+is not loaded; access exists only while the user has an active local session,
+so a console started before login (linger) or only over SSH has no controllers.
+Agents never run this: you do.
 
 Check rootless Podman's subgid range first (expected: `<user>:100000:65536`):
 
@@ -437,19 +440,24 @@ make Podman fail to resolve it, so `cdi` fails naming both files. A stale spec
 that a valid higher-priority spec overrides is a `warn` with the `sudo rm
 <file>` fix, so doctor still exits `0`; a stale effective spec is a `fail`
 whose fix regenerates the spec in the directory that actually wins; a stale
-spec that only names other devices is at most a `warn`. `uhid` checks real
-read/write access to `/dev/uhid`; if it fails, its fix installs
-`images/console/host/71-open-console-uhid.rules` (not yet tried on a real
-host). `firewall_ports` reads the helper state without root; if it says it
-needs root, run `ocd console firewall 1 status`. The firewall port check stops
-after the first timeout and spends at most 5 seconds in total (default command
-timeout); the daemon probe is bounded by the same timeout and sends a real
-status request. `nvenc` reports that the library is present for the loaded
-driver and that real encoding is not tested by doctor; it never claims
-encoding was exercised. `daemon` reports a stopped daemon as a warning instead
-of failing. `image` distinguishes a missing image from missing or broken
-Podman; `lib32` does not call a pacman timeout or error missing libraries; and
-`service` treats an unreachable user bus as a warning saying cannot check.
+spec that only names other devices is at most a `warn`. An unreadable or
+invalid other CDI spec is a `warn` (naming the file) when a valid spec still
+provides `nvidia.com/gpu=all`, and a `fail` only when no valid spec remains.
+`uhid` checks real read/write access to `/dev/uhid`; if it fails, its fix
+installs `images/console/host/71-open-console-uhid.rules` (not yet tried on a
+real host), or, when the installed rule already matches the shipped one, says
+to log in locally on the PC or reboot (access exists only during an active
+local session). `firewall_ports` reads the helper state without root; if it
+says it needs root, run `ocd console firewall 1 status`. The firewall port
+check stops after the first timeout and spends at most 5 seconds in total
+(default command timeout); the daemon probe is bounded by the same timeout and
+sends a real status request. `nvenc` reports that the library is present for
+the loaded driver and that real encoding is not tested by doctor; it never
+claims encoding was exercised. `daemon` reports a stopped daemon as a warning
+instead of failing. `image` distinguishes a missing image from missing or
+broken Podman; `lib32` reports a missing `lib32-nvidia-utils` package as not
+installed and keeps other pacman failures as cannot check; and `service` treats
+an unreachable user bus as a warning saying cannot check.
 
 ## e. Start the console and pair Moonlight
 

@@ -101,7 +101,12 @@ sudo udevadm control --reload
 sudo udevadm trigger --subsystem-match=misc --sysname-match=uhid
 ```
 
-If the desktop session is not on an active local seat, `uaccess` may not apply.
+After installing the rule, a reboot may be needed when the `uhid` module is
+not loaded. Access exists only while the user has an active local session, so
+a console started before login (for example with linger) or only over SSH has
+no controllers. `ocd doctor` reports this: if the installed rule already
+matches the shipped one and access is still missing, its fix says to log in
+locally on the PC or reboot instead of reinstalling the rule.
 
 Optional undo (also keeps the spike rule file untouched):
 
