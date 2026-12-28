@@ -475,6 +475,7 @@ impl WindowPolicy {
                     self.eligible.clear();
                     self.source_request = false;
                     self.source_target = None;
+                    self.attention_dismissed = false;
                     self.opening_new.clear();
                     self.menu_new.clear();
                     self.menu_focus_budget = MENU_FOCUS_BUDGET;

@@ -1454,3 +1454,23 @@ fn window_mapped_after_menu_wins_resume_then_closed_falls_back() {
     assert!(c.contains(&WindowCommand::Activate(27)), "{c:?}");
     assert!(!c.contains(&WindowCommand::Activate(26)), "{c:?}");
 }
+
+#[test]
+fn new_opening_clears_a_prompt_dismissed_in_the_previous_opening() {
+    let mut policy = base_with_launcher();
+    let _ = policy.update(FrontScreen::Opening, true, &[]);
+    let _ = top(&mut policy, 2, "steam", false);
+    // The player dismisses the pending prompt with the chord.
+    let cmds = policy.intent(WindowIntent::LauncherFront);
+    assert!(cmds.contains(&WindowCommand::ShowLauncher), "{cmds:?}");
+    assert!(policy.launcher_should_be_front());
+    // A retry starts a new opening while attention is still pending: the
+    // dismissal belongs to the old opening and must not hide this prompt.
+    let _ = policy.update(FrontScreen::Error, true, &[]);
+    let cmds = policy.update(FrontScreen::Opening, true, &[]);
+    assert_eq!(
+        cmds,
+        vec![WindowCommand::HideLauncher],
+        "stale dismissal hid the new opening's prompt"
+    );
+}

@@ -314,7 +314,9 @@ text. Effects are API calls, games/details fetches and window intents.
   `ShowSource` shows the preferred window (hiding the launcher and keeping a
   previous chord dismissal for when it closes); `MenuOpened`, `GameEnded`,
   `LauncherFront` and launcher-owned screens clear chosen windows and show the
-  launcher. `LauncherFront` dismisses attention until it changes.
+  launcher. `LauncherFront` dismisses attention until it changes or a new
+  opening starts (entering `opening_game` clears the dismissal, so a prompt
+  dismissed in one opening cannot hide a retry's prompt).
 - Minimized state is tracked from the toplevel `state` events and activation
   always requests `unset_minimized` before `activate` in `wayland.rs`, so a
   Wine fullscreen game that minimized itself on focus loss is restored even
