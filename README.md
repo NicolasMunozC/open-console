@@ -11,6 +11,7 @@ Turn a Linux gaming PC into a console for the whole house. Each TV, phone or han
 - `docs/API.md`: the `ocd` local API (HTTP/1.1 + WebSocket over Unix sockets, exact schemas, error codes and events).
 - `docs/CONFIG.md`: `ocd` configuration format and port allocation.
 - `docs/FIRST-RUN.md`: first real run on the PC (host setup, install, firewall, Moonlight, launch); installs `packaging/systemd/ocd.service`, the systemd user unit for `ocd serve`.
+- `desktop/`: the desktop admin app (Tauri 2 + Svelte page); see `desktop/README.md`.
 - `AGENTS.md`: how to build, test and contribute.
 
 ## Build

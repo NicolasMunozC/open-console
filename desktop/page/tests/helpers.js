@@ -1,0 +1,109 @@
+import { mount, unmount, flushSync, tick } from 'svelte';
+import App from '../src/App.svelte';
+
+export const defaultResponses = {
+  status: { ready: true, rebuild_error: null, version: '0.1.0' },
+  profiles: {
+    profiles: [{ id: 'alex', name: 'Alex', state: 'free' }],
+  },
+  consoles: {
+    consoles: [{ index: 1, name: 'TV comedor', port: 28989, running: false, session: { state: 'idle' } }],
+  },
+  games: {
+    games: [{ source: 'steam', id: '332310', name: 'LEGO Worlds', fully_installed: true, state: 'ready', reason: null }],
+  },
+};
+
+export function makeManualBridge() {
+  let connectionCb = null;
+  let eventCb = null;
+  let currentConnection = 'connecting';
+  const requests = [];
+  const responses = new Map();
+  const failures = new Map();
+
+  function responseFor(op) {
+    const key = op.op;
+    if (responses.has(key)) {
+      const value = responses.get(key);
+      return typeof value === 'function' ? value(op) : value;
+    }
+    if (Object.hasOwn(defaultResponses, key)) return defaultResponses[key];
+    return {};
+  }
+
+  const bridge = {
+    requests,
+    setResponse(op, value) {
+      responses.set(op, value);
+    },
+    setFailure(op, error) {
+      failures.set(op, error);
+    },
+    emitConnection(state) {
+      currentConnection = state;
+      if (connectionCb) connectionCb(state);
+    },
+    emitEvent(event) {
+      if (eventCb) eventCb(event);
+    },
+    onConnection(cb) {
+      connectionCb = cb;
+      cb(currentConnection);
+      return () => {
+        if (connectionCb === cb) connectionCb = null;
+      };
+    },
+    onEvent(cb) {
+      eventCb = cb;
+      return () => {
+        if (eventCb === cb) eventCb = null;
+      };
+    },
+    request(op) {
+      requests.push(op);
+      const key = op.op;
+      if (failures.has(key)) {
+        const error = failures.get(key);
+        return Promise.reject(typeof error === 'function' ? error(op) : error);
+      }
+      return Promise.resolve(responseFor(op));
+    },
+    clearRequests() {
+      requests.length = 0;
+    },
+    emittedConnection() {
+      return currentConnection;
+    },
+  };
+  return bridge;
+}
+
+export function ops(requests) {
+  return requests.map((request) => request.op);
+}
+
+export async function settle(rounds = 8) {
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+}
+
+export async function mountApp(bridge) {
+  const target = document.createElement('div');
+  document.body.appendChild(target);
+  const app = mount(App, { target, props: { bridge } });
+  await tick();
+  return {
+    target,
+    app,
+    async sync(fn) {
+      flushSync(fn);
+      await tick();
+    },
+    async destroy() {
+      await unmount(app);
+      target.remove();
+    },
+  };
+}
+
+export const text = (root) => (root.textContent || '').replace(/\s+/g, ' ').trim();
