@@ -23,7 +23,7 @@ pub enum Value {
 /// lookups compare ASCII-case-insensitively.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Block {
-    entries: Vec<(String, Value)>,
+    pub(crate) entries: Vec<(String, Value)>,
 }
 
 impl Block {
