@@ -31,6 +31,10 @@ Configuration lives in `$XDG_CONFIG_HOME/open-console/config.toml` (default `~/.
 ocd serve
 ocd status
 
+# Read-only check of the PC and install (works with the daemon stopped; never
+# changes anything or asks for a password; exits 1 on any fail line).
+ocd doctor
+
 # Register an existing directory in place as a profile.
 ocd profile add <id> --name <name> --home <abs dir>
 ocd profile list
@@ -55,6 +59,10 @@ ocd session release <n>
 ocd session launch <n> <source> <id>
 ocd games
 ```
+
+### Doctor
+
+`ocd doctor` is a read-only diagnosis of the PC and the install, safe to run at any time (including with the daemon stopped): it never changes anything, never asks for a password, never starts Steam or a console and never touches a running console. It prints one tab-separated line per check, `<ok|warn|fail|skip>\t<check>\t<found>[\t<fix or check>]`, with stable check names, and exits `0` when there is no `fail` (warnings allowed) or `1` with one `ocd: ...` stderr line otherwise. It checks config and profiles, library path, console image contract, NVIDIA driver vs the effective CDI spec and 32-bit libraries, stale CDI files (a stale spec overridden by a valid one in the higher-priority directory is a warning, not a failure; only `.yaml`/`.json` files are read), host groups/subgid, `/dev/uhid`, the udev rule, firewall helper/policy and readable port state, discovery (Avahi/LAN), NVENC library presence (the line reports the library is present for the loaded driver and that real encoding is not tested by doctor), disk space and the user service. Each `fail`, `warn` and `skip` line carries the fix or the command to check it. See `docs/CONFIG.md` for the exact output and debug overrides.
 
 ### Firewall helper
 

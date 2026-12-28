@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::TestEnv;
+use common::{FakePodman, TestEnv};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -123,5 +123,54 @@ fn release_binary_ignores_firewall_overrides() {
     assert!(
         env.fake_firewall_helper.invocations().is_empty(),
         "release binary honored OCD_FIREWALL_HELPER"
+    );
+}
+
+#[test]
+#[ignore = "needs target/release/ocd from cargo build --release -p ocd"]
+fn release_binary_ignores_doctor_overrides() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates")
+        .parent()
+        .expect("repo root")
+        .to_path_buf();
+    let binary = root.join("target/release/ocd");
+    assert!(
+        binary.is_file(),
+        "missing {}; build with cargo build --release -p ocd",
+        binary.display()
+    );
+    let env = TestEnv::new();
+    let fake = FakePodman::new(env.temp.path());
+    let missing = env.temp.path().join("release-doctor-missing");
+    let missing_text = missing.to_str().expect("utf-8 missing path");
+    let mut cmd = env.command(&binary);
+    cmd.args(["doctor"])
+        .env("OCD_PODMAN", &fake.script)
+        .env("OCD_TEST_SYSTEMCTL", &env.fake_firewall_helper.script)
+        .env("OCD_TEST_NVIDIA_VERSION_FILE", missing_text)
+        .env("OCD_TEST_CDI_ETC_DIR", missing_text)
+        .env("OCD_TEST_CDI_RUN_DIR", missing_text)
+        .env("OCD_TEST_UDEV_RULE_PATH", missing_text)
+        .env("OCD_TEST_POLKIT_POLICY_PATH", missing_text)
+        .env("OCD_TEST_SYSTEMD_UNIT_PATH", missing_text)
+        .env("OCD_TEST_AVAHI_BUS_ADDRESS", env.dead_bus_address());
+    let out = cmd.output().expect("run release doctor");
+    assert!(
+        out.status.code().is_some(),
+        "release doctor did not exit normally"
+    );
+    assert!(
+        fake.invocations().is_empty(),
+        "release binary honored OCD_PODMAN"
+    );
+    assert!(
+        env.fake_pkexec.invocations().is_empty(),
+        "release binary honored OCD_PKEXEC"
+    );
+    assert!(
+        env.fake_firewall_helper.invocations().is_empty(),
+        "release binary honored OCD_TEST_SYSTEMCTL or OCD_FIREWALL_HELPER"
     );
 }

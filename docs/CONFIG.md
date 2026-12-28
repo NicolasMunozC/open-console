@@ -241,12 +241,20 @@ The following test/development overrides are honored only in debug builds (`carg
 | `OCD_DISCOVERY_TICK_MS`, `OCD_DISCOVERY_BACKOFF_MS` | Discovery reconcile tick and initial retry backoff in ms (defaults `5000` and `250`, minimum `10`) |
 | `OCD_TEST_AVAHI_BUS_ADDRESS`, `OCD_TEST_LAN_INTERFACES` | Debug-only discovery test overrides: private D-Bus address and comma-separated LAN ifindexes (release builds ignore them; tests always point at a private bus or a dead socket) |
 | `OCD_PKEXEC`, `OCD_FIREWALL_HELPER` | Debug-only paths for pkexec and the firewall helper (defaults `/usr/bin/pkexec` and `/usr/lib/open-console/oc-firewall`; release builds ignore them and tests always point at recording fakes) |
+| `OCD_TEST_NVIDIA_VERSION_FILE` | Debug-only path to a file in `/proc/driver/nvidia/version` format for `ocd doctor` |
+| `OCD_TEST_CDI_ETC_DIR`, `OCD_TEST_CDI_RUN_DIR` | Debug-only CDI spec directories for `ocd doctor` (defaults `/etc/cdi` and `/var/run/cdi`) |
+| `OCD_TEST_UDEV_RULE_PATH` | Debug-only installed udev rule path for `ocd doctor` |
+| `OCD_TEST_POLKIT_POLICY_PATH` | Debug-only installed polkit policy path for `ocd doctor` |
+| `OCD_TEST_SYSTEMD_UNIT_PATH`, `OCD_TEST_SYSTEMCTL` | Debug-only user service unit path and `systemctl` binary for `ocd doctor` |
+
+`ocd doctor` also honours the existing `OCD_PODMAN`, `OCD_IMAGE`, `OCD_UHID`, `OCD_GROUP_FILE`, `OCD_SUBGID_FILE`, `OCD_PASSWD_FILE`, `OCD_USER`, `OCD_ID_COMMAND`, `OCD_LIB32_BINDS`, `OCD_FIREWALL_HELPER`, `OCD_TEST_AVAHI_BUS_ADDRESS`, `OCD_TEST_LAN_INTERFACES` and `OCD_TEST_IMPORT_AVAILABLE_BYTES` overrides; release builds ignore all of them.
 
 ## Commands
 
 ```bash
 ocd serve
 ocd status
+ocd doctor
 ocd profile add <id> --name <name> --home <abs dir>
 ocd profile list
 ocd profile import-saves <profile> <source> <game> [--replace] [--from <dir>]
@@ -267,6 +275,7 @@ ocd session launch <n> <source> <id>
 ocd games
 ```
 
+- `doctor` takes no arguments and prints one tab-separated line per check: `<ok|warn|fail|skip>\t<check>\t<found>` plus a fourth field with the fix or check command for `warn`, `fail` and `skip`. Check names are stable: `config`, `profiles`, `library`, `image`, `nvidia_driver`, `cdi`, `stale_cdi`, `lib32`, `gamepad_groups`, `gamepad_subgid`, `uhid`, `udev_rule`, `firewall_helper`, `firewall_policy`, `firewall_ports`, `discovery`, `nvenc`, `disk_space`, `service`, `daemon`. All checks always run, even when the daemon is stopped or the config is invalid. It is read-only: it never changes anything, never asks for a password (never runs `pkexec`/`sudo`, so firewall port state is `skip` naming `ocd console firewall <n> status` when it needs root), never starts Steam or a console and never touches a running console. `cdi` judges the effective CDI spec by Podman's precedence: `/etc/cdi` is read first and `/var/run/cdi` later, so for the same device name the `/var/run/cdi` spec wins. Only files ending in `.yaml` or `.json` are read (backups such as `nvidia.yaml.bak-...` are ignored). When the effective spec is stale, `cdi` fails and its fix regenerates the output at that effective spec's path (so a stale `/var/run/cdi` spec is fixed in `/var/run/cdi`, not shadowed again from `/etc/cdi`); `stale_cdi` then skips pointing to `cdi` instead of adding a second failure. A stale spec in a lower-priority directory that a valid higher-priority spec overrides is only a `warn` (Podman uses the valid one for now) with the `sudo rm <file>` fix, so doctor still exits `0` if nothing else fails. `nvenc` only checks that the effective NVIDIA CDI spec includes an existing `libnvidia-encode.so`; its line reports that the library is present for the loaded driver and that real encoding is not tested by doctor, never claiming encoding works from library presence alone. It exits `0` when there is no `fail` (warnings and skips allowed) and `1` with one `ocd: doctor found <n> failing check...` stderr line otherwise. External commands are bounded by short timeouts.
 - `profile list` prints tab-separated `id`, `name` and `home`.
 - `profile import-saves` prints `importing saves for profile ...` before waiting, then `imported <source>:<id> into profile ...` (and `previous data moved aside to <sibling>` on replace); skipped special files are warnings on stderr. `profile saves` prints tab-separated `name`, `source`, `id`, `size` and `yes`/`no` for PC import availability.
 - `game add` prints `added game '<id>'` and accepts `--no-conhost` (optional per-game conhost workaround); `game list` prints tab-separated `id`, `name`, canonical `dir`, `exe` and `proton` (`-` if unset), appending `unavailable` and a reason for entries that are not ready (including raw invalid `[[games]]` entries; entries without a usable id get a listed `invalid-<n>` handle); `game remove` prints `removed game '<id>'` and also removes an invalid raw entry (by its listed handle when it has no usable id). Validation failures exit 1 and leave `config.toml` byte-identical; a bad hand-edited entry never locks out `ocd` or console start. With a daemon running, `game add`/`game remove` go through the daemon (`/config/games`); removal is refused while a running console has the game mounted (`config_in_use`). `console start` prints `started console <n>` on stdout and any skipped-game warnings as `ocd: warning: ...` on stderr.

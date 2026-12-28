@@ -398,6 +398,39 @@ sudo ufw status numbered | grep -E '4928[0-9]|4929[0-9]|4930[0-9]|49310'
 Delete each matching line by its number with `sudo ufw delete NUMBER`. The
 product no longer uses those ports; leaving them open is unnecessary exposure.
 
+## Before step e: check the PC with `ocd doctor`
+
+After steps a–d, once the image is built, the user service is installed, and
+profiles and a console exist, run `ocd doctor` before starting the console.
+It is read-only and safe at any time, whether `ocd serve` is running or
+stopped: it never changes anything, never asks for a password, never starts
+Steam or a console and never touches a running console.
+
+```sh
+ocd doctor
+```
+
+Each line is tab-separated:
+`<ok|warn|fail|skip>\t<check>\t<what was found>` plus a fourth field with the
+exact fix or check command for `warn`, `fail` and `skip`. Check names are
+`config`, `profiles`, `library`, `image`, `nvidia_driver`, `cdi`, `stale_cdi`,
+`lib32`, `gamepad_groups`, `gamepad_subgid`, `uhid`, `udev_rule`,
+`firewall_helper`, `firewall_policy`, `firewall_ports`, `discovery`, `nvenc`,
+`disk_space`, `service`, `daemon`. Exit code `0` means no `fail` line
+(warnings and skips are allowed); exit `1` prints one `ocd: doctor found ...`
+stderr line. Fix each `fail` with the command in its fourth column and run
+`ocd doctor` again. `cdi` checks the effective CDI spec using Podman's order
+(`/etc/cdi`, then `/var/run/cdi`; the later directory wins for the same
+device name, and only `.yaml`/`.json` files are read). A stale spec that a
+valid higher-priority spec overrides is a `warn` with the `sudo rm <file>`
+fix, so doctor still exits `0`; a stale effective spec is a `fail` whose fix
+regenerates the spec in the directory that actually wins. `firewall_ports`
+reads the helper state without root; if it says it needs root, run
+`ocd console firewall 1 status`. `nvenc` reports that the library is present
+for the loaded driver and that real encoding is not tested by doctor; it
+never claims encoding was exercised. `daemon` reports a stopped daemon as a
+warning instead of failing.
+
 ## e. Start the console and pair Moonlight
 
 ```sh

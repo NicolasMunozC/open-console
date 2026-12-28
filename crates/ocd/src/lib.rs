@@ -8,6 +8,7 @@ mod console;
 mod daemon;
 mod details;
 mod discovery;
+mod doctor;
 mod error;
 mod firewall;
 mod games;
