@@ -21,12 +21,12 @@ Design: `design/<slug>/` (gentle-design); the screens for this first version are
 
 | ID | Specs | Route | Human needed | Risk | Status | Commit |
 | --- | --- | --- | --- | --- | --- | --- |
-| T1 | S1, S4, S6 | worker (design) + human | choose the design | none | pending | |
-| T2 | S1, S4 | worker | none | item 3 (contracts others consume) | pending | |
+| T1 | S1, S4, S6 | worker (design) + human | choose the design | none | in progress | |
+| T2 | S1, S4 | worker | none | item 3 (contracts others consume) | in progress | |
 | T3 | S1, S2, S3, S6 | worker | none | none | pending | |
 | T4 | S1, S2, S3, S7 | worker | none | item 2 (security) | pending | |
 | T5 | S1, S2, S8 | worker | none | items 1, 4 (data/irreversible, concurrency) | pending | |
-| T6 | S9 | worker | none | items 1, 3 (data/irreversible, contracts others consume) | pending | |
+| T6 | S9 | worker | none | items 1, 3 (data/irreversible, contracts others consume) | in progress | |
 | T7 | S1, S2, S9 | worker | none | none | pending | |
 | T8 | S1, S2, S10 | worker | none | item 2 (security) | pending | |
 | T9 | S5 | worker + human | install autostart; reboot/relogin check | item 5 (delivery/environment) | pending | |
@@ -46,3 +46,5 @@ Design: `design/<slug>/` (gentle-design); the screens for this first version are
 ## Log
 
 - L1 (owner request, 2026-12-27, L128): «Y la app de escritorio para cuando? Creo que es parte importante del producto como tal» and his «Si» to moving the first version right after phase 1 (2026-12-27, L128).
+- L2 (owner idea, 2026-12-28): the console launcher games menu in the style of his podstage menu (game card with cover, name and a short description or playtime, blurred horizontal game image behind, glassy button bar below, profile left and clock right kept with a glassy touch; not a priority). Future feature, not part of phase 2 and not for the desktop app; recorded in `plan.md`, «Futuras features».
+- L3 (parent decisions, 2026-12-28): the desktop app is written in Svelte, like `launcher/page` (one UI stack in the repository); it lives in `desktop/` (page and shell); T2 (scaffold and admin client) and T6 (pending manual games in the daemon) do not depend on the look, so they run in parallel with the design T1.
