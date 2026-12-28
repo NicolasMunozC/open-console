@@ -724,7 +724,7 @@ fn measure_source_tree(root: &Path) -> Result<u64, SavesError> {
     Ok(total)
 }
 
-fn available_space(path: &Path) -> Result<u64, SavesError> {
+pub(crate) fn available_space(path: &Path) -> Result<u64, SavesError> {
     if let Some(value) = test_overrides::var("OCD_TEST_IMPORT_AVAILABLE_BYTES")
         .and_then(|value| value.parse::<u64>().ok())
     {

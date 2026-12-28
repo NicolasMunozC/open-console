@@ -796,6 +796,47 @@ impl PodmanRuntime {
         format!("{}{console}", self.config.container_name_prefix)
     }
 
+    /// Verify the configured image exists and carries this binary's contract.
+    /// Uses the same commands and messages as a console start.
+    pub(crate) fn check_image_contract(&self) -> Result<(), RuntimeError> {
+        let image = &self.config.image;
+        let image_args = vec!["image".to_string(), "exists".to_string(), image.clone()];
+        let image_result = self.run_podman(&image_args)?;
+        if image_result.code != Some(0) {
+            return Err(RuntimeError::MissingImage {
+                image: image.clone(),
+            });
+        }
+        let inspect_args = vec![
+            "image".to_string(),
+            "inspect".to_string(),
+            "--format".to_string(),
+            "{{index .Config.Labels \"open-console.contract\"}}".to_string(),
+            image.clone(),
+        ];
+        let inspect_result = self.run_podman(&inspect_args)?;
+        if inspect_result.code != Some(0) {
+            return Err(RuntimeError::PodmanFailed {
+                command: display_command(&self.config.podman, &inspect_args),
+                code: inspect_result.code,
+                stderr: inspect_result.stderr,
+            });
+        }
+        let found_contract = inspect_result.stdout.trim().to_string();
+        if found_contract != CONTAINER_CONTRACT_VERSION {
+            return Err(RuntimeError::ImageContractMismatch {
+                image: image.clone(),
+                expected: CONTAINER_CONTRACT_VERSION.to_string(),
+                found: if found_contract.is_empty() {
+                    "missing".to_string()
+                } else {
+                    found_contract
+                },
+            });
+        }
+        Ok(())
+    }
+
     pub fn start(
         &self,
         console: &Console,
@@ -941,41 +982,7 @@ impl PodmanRuntime {
         self.prepare_host_layout(console.index, &existing_profiles)?;
         self.write_local_game_metadata(&metadata_dir, &existing_games)?;
 
-        let image = &self.config.image;
-        let image_args = vec!["image".to_string(), "exists".to_string(), image.clone()];
-        let image_result = self.run_podman(&image_args)?;
-        if image_result.code != Some(0) {
-            return Err(RuntimeError::MissingImage {
-                image: image.clone(),
-            });
-        }
-        let inspect_args = vec![
-            "image".to_string(),
-            "inspect".to_string(),
-            "--format".to_string(),
-            "{{index .Config.Labels \"open-console.contract\"}}".to_string(),
-            image.clone(),
-        ];
-        let inspect_result = self.run_podman(&inspect_args)?;
-        if inspect_result.code != Some(0) {
-            return Err(RuntimeError::PodmanFailed {
-                command: display_command(&self.config.podman, &inspect_args),
-                code: inspect_result.code,
-                stderr: inspect_result.stderr,
-            });
-        }
-        let found_contract = inspect_result.stdout.trim().to_string();
-        if found_contract != CONTAINER_CONTRACT_VERSION {
-            return Err(RuntimeError::ImageContractMismatch {
-                image: image.clone(),
-                expected: CONTAINER_CONTRACT_VERSION.to_string(),
-                found: if found_contract.is_empty() {
-                    "missing".to_string()
-                } else {
-                    found_contract
-                },
-            });
-        }
+        self.check_image_contract()?;
 
         let args = self.run_args(
             console,
@@ -2169,7 +2176,7 @@ impl PodmanRuntime {
         Ok(value.to_string())
     }
 
-    fn resolve_container_gid(&self, console: u32) -> Result<u32, RuntimeError> {
+    pub(crate) fn host_group_gid(&self, console: u32) -> Result<(String, u32), RuntimeError> {
         let group_name = format!("oc-console-{console}");
         let group_text = fs::read_to_string(&self.config.group_file).map_err(|_| {
             RuntimeError::MissingHostGroup {
@@ -2185,6 +2192,11 @@ impl PodmanRuntime {
                 path: self.config.group_file.clone(),
             });
         };
+        Ok((group_name, host_gid))
+    }
+
+    pub(crate) fn resolve_container_gid(&self, console: u32) -> Result<u32, RuntimeError> {
+        let (group_name, host_gid) = self.host_group_gid(console)?;
         let (username, uid, primary_gid) = self.resolve_user()?;
         if host_gid == primary_gid {
             return Err(RuntimeError::InvalidSubgid {
@@ -2258,7 +2270,7 @@ impl PodmanRuntime {
         })
     }
 
-    fn discover_lib32_binds(&self) -> Result<Vec<PathBuf>, RuntimeError> {
+    pub(crate) fn discover_lib32_binds(&self) -> Result<Vec<PathBuf>, RuntimeError> {
         let args = vec!["-Qlq".to_string(), "lib32-nvidia-utils".to_string()];
         let result = match run_timed(Path::new("pacman"), &args, self.config.command_timeout) {
             Ok(result) => result,
@@ -2572,10 +2584,10 @@ fn publish_ports(base: u16) -> Vec<String> {
     ports
 }
 
-struct CommandResult {
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
+pub(crate) struct CommandResult {
+    pub(crate) code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
 /// Whether this child should be killed when the daemon dies.
@@ -2635,7 +2647,7 @@ fn capture_file() -> Result<fs::File, RuntimeError> {
     })
 }
 
-fn run_timed(
+pub(crate) fn run_timed(
     program: &Path,
     args: &[String],
     timeout: Duration,

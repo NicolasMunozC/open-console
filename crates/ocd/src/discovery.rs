@@ -378,20 +378,46 @@ async fn entry_group_proxy<'a>(
     bounded("Avahi EntryGroup proxy", builder.build()).await
 }
 
-async fn connect_bus(
-    session_id: u64,
-    tx: mpsc::Sender<Event>,
-) -> Result<(zbus::Connection, Vec<JoinHandle<()>>), String> {
-    let builder = if let Some(address) = test_overrides::nonempty("OCD_TEST_AVAHI_BUS_ADDRESS") {
+fn discovery_bus_builder() -> Result<zbus::connection::Builder<'static>, String> {
+    if let Some(address) = test_overrides::nonempty("OCD_TEST_AVAHI_BUS_ADDRESS") {
         let parsed: zbus::Address = address
             .parse()
             .map_err(|err| format!("invalid discovery bus address: {err}"))?;
         zbus::connection::Builder::address(parsed)
-            .map_err(|err| format!("cannot connect to system D-Bus: {err}"))?
+            .map_err(|err| format!("cannot connect to system D-Bus: {err}"))
     } else {
         zbus::connection::Builder::system()
-            .map_err(|err| format!("cannot connect to system D-Bus: {err}"))?
+            .map_err(|err| format!("cannot connect to system D-Bus: {err}"))
+    }
+}
+
+/// Check Avahi on the system bus (or the debug test bus) for `ocd doctor`.
+pub(crate) async fn check_avahi_on_system_bus() -> Result<(), String> {
+    let builder = discovery_bus_builder()
+        .map_err(|err| format!("Avahi is not available on the system bus: {err}"))?;
+    let conn = match tokio::time::timeout(dbus_timeout(), builder.build()).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(err)) => return Err(format!("Avahi is not available on the system bus: {err}")),
+        Err(_) => {
+            return Err(format!(
+                "Avahi is not available on the system bus: timed out after {} ms",
+                dbus_timeout().as_millis()
+            ))
+        }
     };
+    check_avahi(&conn).await
+}
+
+/// Number of usable LAN interfaces for `ocd doctor`.
+pub(crate) fn lan_interface_count() -> usize {
+    lan_interfaces().len()
+}
+
+async fn connect_bus(
+    session_id: u64,
+    tx: mpsc::Sender<Event>,
+) -> Result<(zbus::Connection, Vec<JoinHandle<()>>), String> {
+    let builder = discovery_bus_builder()?;
     let conn = match tokio::time::timeout(dbus_timeout(), builder.build()).await {
         Ok(Ok(conn)) => conn,
         Ok(Err(err)) => return Err(format!("cannot connect to system D-Bus: {err}")),

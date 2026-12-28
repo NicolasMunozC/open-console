@@ -14,6 +14,8 @@ use std::process::{Command, Stdio};
 
 pub const PKEXEC_PATH: &str = "/usr/bin/pkexec";
 pub const HELPER_PATH: &str = "/usr/lib/open-console/oc-firewall";
+pub const POLKIT_POLICY_PATH: &str =
+    "/usr/share/polkit-1/actions/io.github.nicolasmunozc.open-console.firewall.policy";
 pub const INSTALL_INSTRUCTIONS: &str = "cargo build --release -p oc-firewall && sudo install -Dm755 target/release/oc-firewall /usr/lib/open-console/oc-firewall && sudo install -Dm644 packaging/polkit/io.github.nicolasmunozc.open-console.firewall.policy /usr/share/polkit-1/actions/io.github.nicolasmunozc.open-console.firewall.policy";
 
 const MAX_DETAIL_CHARS: usize = 400;
@@ -43,7 +45,7 @@ fn pkexec_path() -> PathBuf {
     crate::test_overrides::path("OCD_PKEXEC").unwrap_or_else(|| PathBuf::from(PKEXEC_PATH))
 }
 
-fn helper_path() -> PathBuf {
+pub(crate) fn helper_path() -> PathBuf {
     crate::test_overrides::path("OCD_FIREWALL_HELPER").unwrap_or_else(|| PathBuf::from(HELPER_PATH))
 }
 
