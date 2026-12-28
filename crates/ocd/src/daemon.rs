@@ -585,6 +585,29 @@ impl DaemonState {
         }
     }
 
+    pub fn publish_games_changed(&self, source: &str, id: &str) {
+        let mut inner = self.event_lock();
+        inner.next_seq += 1;
+        let seq = inner.next_seq;
+        let payload = json!({
+            "type": "games_changed",
+            "seq": seq,
+            "source": source,
+            "id": id,
+        })
+        .to_string();
+        let mut failed = Vec::new();
+        for (&sub_id, sub) in &inner.subscribers {
+            if sub.tx.try_send(payload.clone()).is_err() {
+                let _ = sub.cancel.send(true);
+                failed.push(sub_id);
+            }
+        }
+        for id in failed {
+            inner.subscribers.remove(&id);
+        }
+    }
+
     pub fn subscribe_events(self: &Arc<Self>, scope: EventScope) -> EventSubscription {
         let mut inner = self.event_lock();
         let seq = inner.next_seq;

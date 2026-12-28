@@ -7,7 +7,10 @@ use crate::console::{
 use crate::daemon::run_serve;
 use crate::error::OcdError;
 use crate::firewall::{self, FirewallVerb};
-use crate::local_game::{add_local_game, remove_local_game, validate_game_id, LocalGameInput};
+use crate::local_game::{
+    add_local_game, confirm_local_game, record_local_game_test_result, remove_local_game,
+    validate_game_id, LocalGameInput,
+};
 use crate::profile::add_profile;
 use serde_json::{json, Value};
 use std::io::Write;
@@ -30,9 +33,19 @@ commands:\n\
 \x20 profile saves <profile>\n\
 \x20             list profile lib-upper save data and PC import availability\n\
 \x20 game add <id> --name <name> --dir <dir> --exe <relative path>\n\
-\x20             [--proton <tool>] [--arg <a>]...\n\
-\x20             add a non-Steam game from a folder on the PC\n\
+\x20             [--proton <tool>] [--arg <a>]... [--no-conhost]\n\
+\x20             add a non-Steam game from a folder on the PC (ready now)\n\
+\x20 game confirm <id> --name <name> --dir <dir> --exe <relative path>\n\
+\x20             [--proton <tool>] [--arg <a>]... [--no-conhost]\n\
+\x20             confirm a detected game as pending until a test works\n\
 \x20 game list\n\
+\x20 game rescan\n\
+\x20             rescan Steam non-Steam shortcuts (read-only)\n\
+\x20 game test <id> --console <n> --profile <profile>\n\
+\x20             test launch a pending game on a running console\n\
+\x20 game test-ok <id>\n\
+\x20 game test-fail <id> [--reason <text>]\n\
+\x20             report the test launch result\n\
 \x20 game remove <id>\n\
 \x20 console add [--name <name>] [--no-firewall]\n\
 \x20 console list\n\
@@ -349,38 +362,42 @@ fn local_profile_saves(profile: &str) -> Result<Value, OcdError> {
 fn run_game(args: &[String]) -> Result<(), OcdError> {
     match args.first().map(String::as_str) {
         Some("add") => game_add(&args[1..]),
+        Some("confirm") => game_confirm(&args[1..]),
         Some("list") => {
             if args.len() != 1 {
                 return Err(OcdError::usage("game list takes no arguments"));
             }
             let path = config_path_from_env()?;
             let config = load_config(&path)?;
-            for game in &config.games {
-                let base = format!(
-                    "{}\t{}\t{}\t{}\t{}",
-                    game.id,
-                    game.name,
-                    game.dir.display(),
-                    game.exe,
-                    game.proton.as_deref().unwrap_or("-")
-                );
-                match crate::local_game::local_game_unavailable_reason(&config, game) {
-                    Some(reason) => {
-                        println!("{base}\tunavailable\t{}", reason.replace(['\n', '\r'], " "))
-                    }
-                    None => println!("{base}"),
-                }
-            }
-            for game in &config.invalid_games {
-                println!(
-                    "{}\t{}\t-\t-\t-\tunavailable\t{}",
-                    game.id,
-                    game.name,
-                    game.reason.replace(['\n', '\r'], " ")
-                );
+            for game in crate::local_provider::local_game_summaries(&config) {
+                print_local_summary(&game);
             }
             Ok(())
         }
+        Some("rescan") => {
+            if args.len() != 1 {
+                return Err(OcdError::usage("game rescan takes no arguments"));
+            }
+            if let Some(value) = admin_call_if_running("POST", "/games/rescan", None)? {
+                if let Some(games) = value.get("games").and_then(Value::as_array) {
+                    for game in games {
+                        if game.get("source").and_then(Value::as_str) == Some("local") {
+                            print_local_value(game);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            let path = config_path_from_env()?;
+            let config = load_config(&path)?;
+            for game in crate::local_provider::local_game_summaries(&config) {
+                print_local_summary(&game);
+            }
+            Ok(())
+        }
+        Some("test") => game_test(&args[1..]),
+        Some("test-ok") => game_test_result(&args[1..], true),
+        Some("test-fail") => game_test_result(&args[1..], false),
         Some("remove") => {
             if args.len() != 2 {
                 return Err(OcdError::usage("usage: ocd game remove <id>"));
@@ -403,7 +420,85 @@ fn run_game(args: &[String]) -> Result<(), OcdError> {
     }
 }
 
-fn game_add(args: &[String]) -> Result<(), OcdError> {
+fn sanitize_reason(reason: &str) -> String {
+    reason.replace(['\n', '\r'], " ")
+}
+
+struct LocalGameRow<'a> {
+    id: &'a str,
+    name: &'a str,
+    dir: &'a str,
+    exe: &'a str,
+    proton: &'a str,
+    state: &'a str,
+    reason: Option<&'a str>,
+    detected: bool,
+}
+
+fn print_local_row(row: LocalGameRow<'_>) {
+    let mut line = format!(
+        "{}\t{}\t{}\t{}\t{}",
+        row.id, row.name, row.dir, row.exe, row.proton
+    );
+    if row.state != "ready" {
+        line.push('\t');
+        line.push_str(row.state);
+        if let Some(reason) = row.reason {
+            line.push('\t');
+            line.push_str(&sanitize_reason(reason));
+        }
+    }
+    if row.detected {
+        line.push_str("\tdetected");
+    }
+    println!("{line}");
+}
+
+fn print_local_summary(game: &crate::providers::GameSummary) {
+    let dir = game
+        .dir
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let exe = game.exe.as_deref().unwrap_or("-");
+    let proton = game.proton.as_deref().unwrap_or("-");
+    print_local_row(LocalGameRow {
+        id: &game.id,
+        name: &game.name,
+        dir: &dir,
+        exe,
+        proton,
+        state: &game.state,
+        reason: game.reason.as_deref(),
+        detected: game.detected,
+    });
+}
+
+fn print_local_value(game: &Value) {
+    let id = game.get("id").and_then(Value::as_str).unwrap_or("");
+    let name = game.get("name").and_then(Value::as_str).unwrap_or("");
+    let dir = game.get("dir").and_then(Value::as_str).unwrap_or("-");
+    let exe = game.get("exe").and_then(Value::as_str).unwrap_or("-");
+    let proton = game.get("proton").and_then(Value::as_str).unwrap_or("-");
+    let state = game.get("state").and_then(Value::as_str).unwrap_or("ready");
+    let reason = game.get("reason").and_then(Value::as_str);
+    let detected = game
+        .get("detected")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    print_local_row(LocalGameRow {
+        id,
+        name,
+        dir,
+        exe,
+        proton,
+        state,
+        reason,
+        detected,
+    });
+}
+
+fn parse_local_game_input(args: &[String]) -> Result<LocalGameInput, OcdError> {
     let mut id: Option<String> = None;
     let mut name: Option<String> = None;
     let mut dir: Option<String> = None;
@@ -414,44 +509,43 @@ fn game_add(args: &[String]) -> Result<(), OcdError> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        let take_value = |label: &str, option: &str| -> Result<String, OcdError> {
+        let take_value = |option: &str| -> Result<String, OcdError> {
             let value = args
                 .get(i + 1)
                 .ok_or_else(|| OcdError::usage(format!("option '{option}' requires a value")))?;
-            let _ = label;
             Ok(value.clone())
         };
         match arg.as_str() {
             "--name" => {
-                let value = take_value("name", "--name")?;
+                let value = take_value("--name")?;
                 if name.replace(value).is_some() {
                     return Err(OcdError::usage("option '--name' given twice"));
                 }
                 i += 2;
             }
             "--dir" => {
-                let value = take_value("dir", "--dir")?;
+                let value = take_value("--dir")?;
                 if dir.replace(value).is_some() {
                     return Err(OcdError::usage("option '--dir' given twice"));
                 }
                 i += 2;
             }
             "--exe" => {
-                let value = take_value("exe", "--exe")?;
+                let value = take_value("--exe")?;
                 if exe.replace(value).is_some() {
                     return Err(OcdError::usage("option '--exe' given twice"));
                 }
                 i += 2;
             }
             "--proton" => {
-                let value = take_value("proton", "--proton")?;
+                let value = take_value("--proton")?;
                 if proton.replace(value).is_some() {
                     return Err(OcdError::usage("option '--proton' given twice"));
                 }
                 i += 2;
             }
             "--arg" => {
-                let value = take_value("arg", "--arg")?;
+                let value = take_value("--arg")?;
                 game_args.push(value);
                 i += 2;
             }
@@ -477,15 +571,20 @@ fn game_add(args: &[String]) -> Result<(), OcdError> {
     let name = name.ok_or_else(|| OcdError::usage("missing required option '--name'"))?;
     let dir = dir.ok_or_else(|| OcdError::usage("missing required option '--dir'"))?;
     let exe = exe.ok_or_else(|| OcdError::usage("missing required option '--exe'"))?;
-    let input = LocalGameInput {
-        id: id.clone(),
+    Ok(LocalGameInput {
+        id,
         name,
         dir,
         exe,
         args: game_args,
         proton,
         no_conhost,
-    };
+    })
+}
+
+fn game_add(args: &[String]) -> Result<(), OcdError> {
+    let input = parse_local_game_input(args)?;
+    let id = input.id.clone();
     let body = json!({
         "id": input.id,
         "name": input.name,
@@ -503,6 +602,161 @@ fn game_add(args: &[String]) -> Result<(), OcdError> {
     let path = config_path_from_env()?;
     let added = add_local_game(&path, input)?;
     println!("added game '{}'", added.id);
+    Ok(())
+}
+
+fn game_confirm(args: &[String]) -> Result<(), OcdError> {
+    let input = parse_local_game_input(args)?;
+    let id = input.id.clone();
+    let body = json!({
+        "id": input.id,
+        "name": input.name,
+        "dir": input.dir,
+        "exe": input.exe,
+        "args": input.args,
+        "proton": input.proton,
+        "no_conhost": input.no_conhost,
+    })
+    .to_string();
+    if admin_call_if_running("POST", "/config/games/confirm", Some(&body))?.is_some() {
+        println!("confirmed game '{id}' (pending test)");
+        return Ok(());
+    }
+    let path = config_path_from_env()?;
+    let confirmed = confirm_local_game(&path, input)?;
+    println!("confirmed game '{}' (pending test)", confirmed.id);
+    Ok(())
+}
+
+fn game_test(args: &[String]) -> Result<(), OcdError> {
+    let mut id: Option<String> = None;
+    let mut console: Option<String> = None;
+    let mut profile: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let take_value = |option: &str| -> Result<String, OcdError> {
+            let value = args
+                .get(i + 1)
+                .ok_or_else(|| OcdError::usage(format!("option '{option}' requires a value")))?;
+            Ok(value.clone())
+        };
+        match arg.as_str() {
+            "--console" => {
+                let value = take_value("--console")?;
+                if console.replace(value).is_some() {
+                    return Err(OcdError::usage("option '--console' given twice"));
+                }
+                i += 2;
+            }
+            "--profile" => {
+                let value = take_value("--profile")?;
+                if profile.replace(value).is_some() {
+                    return Err(OcdError::usage("option '--profile' given twice"));
+                }
+                i += 2;
+            }
+            _ if arg.starts_with("--") => {
+                return Err(OcdError::usage(format!("unknown option '{arg}'")));
+            }
+            _ => {
+                if id.replace(arg.clone()).is_some() {
+                    return Err(OcdError::usage(format!("unexpected argument '{arg}'")));
+                }
+                i += 1;
+            }
+        }
+    }
+    let id = id.ok_or_else(|| OcdError::usage("missing game id"))?;
+    let console_raw =
+        console.ok_or_else(|| OcdError::usage("missing required option '--console'"))?;
+    let console: u32 = console_raw
+        .parse()
+        .map_err(|_| OcdError::usage(format!("invalid console number '{console_raw}'")))?;
+    if console == 0 {
+        return Err(OcdError::usage("console number must be 1 or greater"));
+    }
+    let profile = profile.ok_or_else(|| OcdError::usage("missing required option '--profile'"))?;
+    validate_game_id(&id).map_err(OcdError::Failure)?;
+    let body = json!({ "profile": profile }).to_string();
+    let value = admin_call(
+        "POST",
+        &format!("/consoles/{console}/games/{id}/test"),
+        Some(&body),
+    )?;
+    let profile = value
+        .pointer("/test_launch/profile")
+        .and_then(Value::as_str)
+        .unwrap_or(&profile);
+    println!("started test launch for game '{id}' on console {console} with profile '{profile}'");
+    Ok(())
+}
+
+fn game_test_result(args: &[String], worked: bool) -> Result<(), OcdError> {
+    let mut id: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "--reason" if !worked => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| OcdError::usage("option '--reason' requires a value"))?;
+                if reason.replace(value.clone()).is_some() {
+                    return Err(OcdError::usage("option '--reason' given twice"));
+                }
+                i += 2;
+            }
+            _ if arg.starts_with("--") => {
+                return Err(OcdError::usage(format!("unknown option '{arg}'")));
+            }
+            _ => {
+                if id.replace(arg.clone()).is_some() {
+                    return Err(OcdError::usage(format!("unexpected argument '{arg}'")));
+                }
+                i += 1;
+            }
+        }
+    }
+    let id = id.ok_or_else(|| OcdError::usage("missing game id"))?;
+    validate_game_id(&id).map_err(OcdError::Failure)?;
+    let body = if worked {
+        json!({ "worked": true })
+    } else if let Some(reason) = &reason {
+        json!({ "worked": false, "reason": reason })
+    } else {
+        json!({ "worked": false })
+    }
+    .to_string();
+    if let Some(value) = admin_call_if_running(
+        "POST",
+        &format!("/games/local/{id}/test-result"),
+        Some(&body),
+    )? {
+        if worked {
+            println!("game '{id}' is ready");
+        } else {
+            let stored = value
+                .pointer("/game/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("the test launch did not work");
+            println!("game '{id}' stays pending: {stored}");
+        }
+        return Ok(());
+    }
+    let path = config_path_from_env()?;
+    let game = record_local_game_test_result(&path, &id, worked, reason)?;
+    if worked {
+        println!("game '{id}' is ready");
+    } else {
+        println!(
+            "game '{id}' stays pending: {}",
+            game.reason
+                .as_deref()
+                .unwrap_or("the test launch did not work")
+        );
+    }
     Ok(())
 }
 

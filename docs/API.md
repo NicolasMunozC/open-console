@@ -59,7 +59,7 @@ Every error response has the same shape:
 | 404 | `not_found`, `console_not_found`, `profile_not_found`, `saves_not_found`, `game_not_found`, `image_not_found`, `pairing_request_not_found`, `device_not_found` |
 | 405 | `method_not_allowed` |
 | 408 | `request_timeout` |
-| 409 | `console_busy`, `console_has_session`, `console_not_active`, `console_not_running`, `console_already_running`, `console_not_unknown`, `console_pending`, `profile_in_use`, `profile_may_be_in_use`, `profile_home_missing`, `profile_not_mounted`, `library_in_use`, `launch_requires_active`, `game_running`, `game_not_available`, `no_game`, `game_mismatch`, `contract_mismatch`, `update_not_available`, `stale_operation`, `rebuild_already_done`, `config_in_use`, `port_busy`, `path_overlap`, `container_conflict`, `invalid_saves_path`, `saves_already_present`, `game_running_on_pc`, `legacy_profile_layer`, `helper_usage_or_state`, `helper_profile_not_mounted`, `no_pairing_request`, `multiple_pairing_requests`, `pin_rejected`, `pairing_busy` |
+| 409 | `console_busy`, `console_has_session`, `console_not_active`, `console_not_running`, `console_already_running`, `console_not_unknown`, `console_pending`, `profile_in_use`, `profile_may_be_in_use`, `profile_home_missing`, `profile_not_mounted`, `library_in_use`, `launch_requires_active`, `game_running`, `game_not_available`, `game_not_ready`, `game_not_pending`, `test_not_started`, `no_game`, `game_mismatch`, `contract_mismatch`, `update_not_available`, `stale_operation`, `rebuild_already_done`, `config_in_use`, `port_busy`, `path_overlap`, `container_conflict`, `invalid_saves_path`, `saves_already_present`, `game_running_on_pc`, `legacy_profile_layer`, `helper_usage_or_state`, `helper_profile_not_mounted`, `no_pairing_request`, `multiple_pairing_requests`, `pin_rejected`, `pairing_busy` |
 | 413 | `body_too_large` |
 | 507 | `insufficient_space` |
 | 500 | `internal_error`, `config_write_failed`, `helper_setup_failed`, `helper_stray_state`, `helper_unexpected_exit`, `invalid_port_block`, `port_probe_failed`, `invalid_mount_path`, `subgid_invalid`, `io_error`, `user_lookup_failed`, `container_not_removed`, `stop_unconfirmed` |
@@ -108,7 +108,7 @@ Mapping lives in one place (`crates/ocd/src/api.rs`); adding a variant to `Orche
  "session":{"state":"active","profile":"a","access":"play"}}
 ```
 
-- Game: `{"source":"steam","id":"332310","name":"LEGO Worlds","fully_installed":true,"state":"ready","reason":null}`. Games are identified by `source` + `id`; other sources fit later. `state` is explicit and additive: `"ready"` or `"unavailable"`, with a human-readable `reason` when unavailable (for example a local folder that is missing, swapped for a symlink, overlaps HOME/profile/data/config/library/runtime/system paths, or an invalid hand-edited `[[games]]` entry). Admin listings include unavailable entries; slot listings only include ready games. Detail objects carry the same `state`/`reason` fields.
+- Game: `{"source":"steam","id":"332310","name":"LEGO Worlds","fully_installed":true,"state":"ready","reason":null}`. Games are identified by `source` + `id`; other sources fit later. `state` is explicit and additive: `"ready"`, `"pending"` or `"unavailable"`, with a human-readable `reason` when pending (last failed test) or unavailable (for example a local folder that is missing, swapped for a symlink, overlaps HOME/profile/data/config/library/runtime/system paths, an invalid hand-edited `[[games]]` entry, or a detected shortcut that fails strict validation). Admin listings include ready, pending, unavailable and detected-but-unconfirmed local games; slot listings only include ready games. Admin local game entries also carry `dir` (absolute folder), `exe` (relative executable) and `proton` when known, and detected unconfirmed candidates carry `"detected":true`; these fields are never present on slot answers. Detail objects carry the same `state`/`reason` fields (and the admin-only local fields on the admin socket). Detected candidates are read-only results of scanning the desktop Steam's non-Steam shortcuts; `ocd` never writes Steam files and never prints or stores a SteamID or account name.
 - Status: `{"ready":true,"rebuild_error":null,"version":"0.1.0","recheck_interval_ms":30000,"discovery":<discovery>}`. `discovery` is additive and admin-only (never present on a slot socket):
 
 ```json
@@ -207,7 +207,11 @@ Request: `{"profile":"a"}` (`{"id":"a"}` is accepted as an alias). Reserves the 
 
 ### `GET /games`
 
-`200 {"games":[<game>, ...]}` from the configured providers (`steam` and `local`). `503 library_unavailable` if no provider can be read; on the admin socket the message is the scan error, while the slot socket gets a safe source-neutral message without host paths. When several providers exist, games from working providers are still listed and an error is returned only if every provider fails. Scans are shared: at most one library scan runs at a time for all waiters (admin and slot), and the serialized JSON response is cached next to the scan result and invalidated by cheap metadata stamps of the library directories and `libraryfolders.vdf`, revalidated at most every 2 s, with a maximum cache age of 30 s so an in-place manifest edit is eventually seen even when the directory does not change. Cached requests reuse the immutable body bytes without re-cloning values or re-serializing. Waiting is async (never occupies the blocking pool); a disconnected client drops its wait while the shared scan still populates the cache for others.
+`200 {"games":[<game>, ...]}` from the configured providers (`steam` and `local`). On the admin socket, local detection (`oc-steam`) also reads the desktop Steam's `userdata/*/config/shortcuts.vdf` and `config/config.vdf` `CompatToolMapping` read-only on request: Windows `.exe` shortcuts not already configured (same executable) appear as pending (or unavailable with a reason) with deterministic ids, and non-Windows/unmappable shortcuts are left out. Malformed or oversized Steam files (input cap 16 MiB, bounded parser depth/entries/strings) are skipped and never break the listing; Steam account directories are not exposed. `503 library_unavailable` if no provider can be read; on the admin socket the message is the scan error, while the slot socket gets a safe source-neutral message without host paths. When several providers exist, games from working providers are still listed and an error is returned only if every provider fails. Scans are shared: at most one library scan runs at a time for all waiters (admin and slot), and the serialized JSON response is cached next to the scan result and invalidated by cheap metadata stamps of the library directories, `libraryfolders.vdf` and the Steam shortcut/config files, revalidated at most every 2 s, with a maximum cache age of 30 s so an in-place manifest or shortcut edit is eventually seen even when the directory does not change. Cached requests reuse the immutable body bytes without re-cloning values or re-serializing. Waiting is async (never occupies the blocking pool); a disconnected client drops its wait while the shared scan still populates the cache for others. Slot `GET /games` returns only games whose `state` is `ready`; pending, unavailable and detected entries are never listed on a slot socket.
+
+### `POST /games/rescan`
+
+Admin only (not on slot sockets: `404 not_found`). Drops the cached games listing, waits out any in-flight scan and scans again on request (used by `ocd game rescan`). Answers `200 {"games":[<game>, ...]}` in the same shape as admin `GET /games`; Steam shortcut detection runs as part of the scan.
 
 ### `GET /games/{source}/{id}`
 
@@ -238,7 +242,7 @@ Returns the resolved image bytes with the detected `Content-Type` (`image/jpeg`,
 
 ### `POST /consoles/{n}/launch`
 
-Request: `{"source":"steam","id":"332310"}` or `{"source":"local","id":"graveyard-keeper"}`. Requires an active profile. On success the session `game` becomes `opening`. A local game must be configured, ready and its folder mounted in this console (mounts are fixed at console start); otherwise launch is refused with `409 game_not_available` (or `404 game_not_found` when not configured), and the message says to restart the console. A local start is tracked by the processes that launch started (`source` adapter rule): the configured executable path inside `/games/<id>` or anything under that game folder, excluding Wine's own programs identified by full Windows/Proton paths (never bare names such as `start.exe`, and `rundll32.exe` does not keep a game running); never an unrelated Steam or an unrelated newer profile process, and a failed opening is tied to this launch's own session/process tree. A start failure before the game ran reports `failed` with `the game could not be opened`. The optional per-game `no_conhost` setting adds `conhost.exe=d` only for that game; conhost is not disabled by default and ending a game never depends on it. Launching the same source/id again while it is `opening` or `running` keeps the existing behaviour (the launch request is sent again); while a running game is `closing`, any launch (same or different game) is refused with `409 game_running`, naming the open game; launching a different game while one is `opening`, `running` or `closing` is also `409 game_running`. After a cancelled opening the game is absent, so launching the same game again is a new opening. If the source refuses or fails before the game ever ran, the game is cleared and a `game_ended` event with reason `failed` and a short safe message is published.
+Request: `{"source":"steam","id":"332310"}` or `{"source":"local","id":"graveyard-keeper"}`. Requires an active profile. On success the session `game` becomes `opening`. A local game must be configured, ready and its folder mounted in this console (mounts are fixed at console start); a configured local game in `pending` or `unavailable` state is refused with `409 game_not_ready` (on the slot socket the message is safe and path-free: `the game is pending confirmation on the PC` or `the game is not ready to launch`), and a ready game that was added after the console started is `409 game_not_available`, saying to restart the console (`404 game_not_found` when not configured). Admin tests of pending games use the separate admin-only test-launch route below, never this normal launch route. A local start is tracked by the processes that launch started (`source` adapter rule): the configured executable path inside `/games/<id>` or anything under that game folder, excluding Wine's own programs identified by full Windows/Proton paths (never bare names such as `start.exe`, and `rundll32.exe` does not keep a game running); never an unrelated Steam or an unrelated newer profile process, and a failed opening is tied to this launch's own session/process tree. A start failure before the game ran reports `failed` with `the game could not be opened`. The optional per-game `no_conhost` setting adds `conhost.exe=d` only for that game; conhost is not disabled by default and ending a game never depends on it. Launching the same source/id again while it is `opening` or `running` keeps the existing behaviour (the launch request is sent again); while a running game is `closing`, any launch (same or different game) is refused with `409 game_running`, naming the open game; launching a different game while one is `opening`, `running` or `closing` is also `409 game_running`. After a cancelled opening the game is absent, so launching the same game again is a new opening. If the source refuses or fails before the game ever ran, the game is cleared and a `game_ended` event with reason `failed` and a short safe message is published.
 
 ```json
 // 200
@@ -267,6 +271,31 @@ Admin equivalent of the slot `POST /session/close-game`. Ends the launched game 
 - `closed`: the running game's process(es) ended after the request. `cancel_requested`: the opening was cancelled as far as the source allows and ended at once for the player; if the source starts it late, the watcher guard closes it unseen. These are the only outcomes.
 - While a close operation is in flight, another operation on the console (including a second close) is `409 console_busy` until it ends. A `closing` state restored after a daemon restart (with its `stage`/`progress` when the helper status has them) is waited on until the image's `ended` report or the helper status shows the game gone (bounded by the close-game limit), after which the next close call is `409 no_game`.
 - Profile release (`DELETE /consoles/{n}/profile`), profile pick/switch and console stop keep working in every game state (`opening`, `running`, `closing`) while the source client closes: they are bounded by their own timeouts, never deadlock with the client close and end cleanly, clearing the game with end reason `closed`. The end event is published once when the game leaves the session. Long waits never block other consoles' routes or read routes.
+
+### `POST /consoles/{n}/games/{id}/test`
+
+Admin only (not on slot sockets: `404 not_found`). Test-launches one pending local game on a running console through the existing local launch path, picking or switching to the profile named by the caller. Request `{"profile":"a"}` (`{"id":"a"}` is accepted as an alias). The console must be running, the game must exist and be `pending` and available, its folder must be mounted in that console (pending games are mounted at console start like ready games; a game confirmed after the console started needs a restart), and the profile must be mounted/usable. On success the session game becomes `opening` and the game's persisted `test_launched` flag is set so the explicit result step can be called after a daemon restart; `ocd` never treats process lifetime as approval.
+
+```json
+// 200
+{"console":1,"test_launch":{"source":"local","id":"graveyard-keeper","profile":"a"}}
+// 409 when the game is not pending
+{"error":{"code":"game_not_pending","message":"game 'ready' is not pending"}}
+// 409 when the pending game is unavailable, or not mounted
+{"error":{"code":"game_not_ready","message":"game 'x' is unavailable in console 1: ..."}}
+{"error":{"code":"game_not_available","message":"game 'x' is not available in console 1; restart the console and try again"}}
+```
+
+### `POST /games/local/{id}/test-result`
+
+Admin only (not on slot sockets: `404 not_found`). The separate explicit step that reports whether the test launch worked. Request `{"worked":true}` or `{"worked":false,"reason":"black screen"}` (optionally omit `reason`, which defaults to `the test launch did not work`; `reason` is rejected when `worked` is true). It requires the game to be `pending` and its prior test launch to have been accepted (`test_launched`), otherwise `409 game_not_pending` or `409 test_not_started`; rejected input leaves `config.toml` byte-identical. `worked:true` revalidates the game's folder/Proton/host rules (if now invalid, `409 game_not_ready` naming the reason) and sets it `ready`, clearing `reason` and `test_launched`. `worked:false` keeps it `pending` with the stored reason and clears `test_launched`, so another test is required before it can become ready.
+
+```json
+// 200 worked
+{"game":{"id":"graveyard-keeper","name":"Graveyard Keeper","state":"ready","reason":null}}
+// 200 failed
+{"game":{"id":"graveyard-keeper","name":"Graveyard Keeper","state":"pending","reason":"black screen"}}
+```
 
 ### Pairing Moonlight devices
 
@@ -385,7 +414,7 @@ Removes an idle console (admin only; used by `ocd console remove`). Refused with
 
 ### `POST /config/games`
 
-Adds a hand-added local game through the daemon (admin only; used by `ocd game add` when a daemon is running). Same strict validation as the CLI (id, name, absolute folder without `..`, executable relative inside the folder with `/` separators and a regular file, optional arguments, optional `no_conhost`, optional Proton tool or PC default; refusals for `/etc`, system and runtime directories, nested folders inside another game, Proton tool names containing `:`/`,`, and reusing a game id that already has profile data/saves; path overlap rules). Refused with `409 config_in_use` while a console operation is in flight only for removals/changes; additions are accepted. Refused with `409 config_in_use` on reload/removal while a running console has the game's folder mounted.
+Adds a hand-added local game through the daemon as `ready` at once (admin only; used by `ocd game add` when a daemon is running). Same strict validation as the CLI (id, name, absolute folder without `..`, executable relative inside the folder with `/` separators and a regular file, optional arguments, optional `no_conhost`, optional Proton tool or PC default; refusals for `/etc`, system and runtime directories, nested folders inside another game, Proton tool names containing `:`/`,`, and reusing a game id that already has profile data/saves; path overlap rules). Refused with `409 config_in_use` while a console operation is in flight only for removals/changes; additions are accepted. Refused with `409 config_in_use` on reload/removal while a running console has the game's folder mounted. On success a `games_changed` event is published.
 
 ```json
 // Request
@@ -394,7 +423,16 @@ Adds a hand-added local game through the daemon (admin only; used by `ocd game a
  "exe":"Graveyard Keeper.exe","args":["--windowed"],
  "proton":"GE-Proton11-14"}
 // 200
-{"game":{"id":"graveyard-keeper","name":"Graveyard Keeper"}}
+{"game":{"id":"graveyard-keeper","name":"Graveyard Keeper","state":"ready"}}
+```
+
+### `POST /config/games/confirm`
+
+Admin only (used by `ocd game confirm`). Confirms or edits a detected local game with the same request body and strict validation as `POST /config/games`, but stores it as `pending` (or updates an existing `pending` game's data in place, clearing any failed-test reason and test marker) until the separate test-result step approves it. Confirming over an existing `ready` game is refused with `400 invalid_config` (message `game '<id>' already exists`) and leaves the file byte-identical; the same mounting/config-in-use rules apply. On success a `games_changed` event is published.
+
+```json
+// 200
+{"game":{"id":"graveyard-keeper","name":"Graveyard Keeper","state":"pending"}}
 ```
 
 ### `DELETE /config/games/{id}`
@@ -543,6 +581,12 @@ Then changes are sent in order with no gap between the snapshot and subsequent e
 
 ```json
 {"type":"game_details","seq":20,"source":"steam","id":"332310"}
+```
+
+- A `games_changed` event is additive and sent to all connected clients (admin and slots) when a local game is added, confirmed, removed or its test result changes its ready/pending state, so clients refetch `/games`:
+
+```json
+{"type":"games_changed","seq":21,"source":"local","id":"graveyard-keeper"}
 ```
 
 - `seq` is monotonic per daemon. A client that cannot keep up has its bounded queue filled and is dropped; other clients and requests are unaffected.

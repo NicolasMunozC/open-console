@@ -1,10 +1,50 @@
-//! Local provider: hand-added games configured in `ocd` (T9). Artwork is
-//! user-provided through the existing user-image path; there is no online
-//! source text or source images.
+//! Local provider: hand-added games configured in `ocd` (T9) plus detected
+//! non-Steam Steam shortcuts (T6). Artwork is user-provided through the
+//! existing user-image path; there is no online source text or source images.
 
 use crate::config::Config;
 use crate::providers::{GameProvider, GameSummary, GameText, ImageKind};
 use std::path::PathBuf;
+
+/// Lists configured local games (with their effective state) plus detected
+/// Steam non-Steam shortcuts not already configured.
+pub fn local_game_summaries(config: &Config) -> Vec<GameSummary> {
+    let mut games: Vec<GameSummary> = config
+        .games
+        .iter()
+        .map(|game| {
+            let status = crate::local_game::local_game_status(config, game);
+            GameSummary {
+                source: "local".to_string(),
+                id: game.id.clone(),
+                name: game.name.clone(),
+                fully_installed: true,
+                state: status.state.to_string(),
+                reason: status.reason,
+                dir: Some(game.dir.clone()),
+                exe: Some(game.exe.clone()),
+                proton: game.proton.clone(),
+                detected: false,
+            }
+        })
+        .collect();
+    for game in &config.invalid_games {
+        games.push(GameSummary {
+            source: "local".to_string(),
+            id: game.id.clone(),
+            name: game.name.clone(),
+            fully_installed: false,
+            state: "unavailable".to_string(),
+            reason: Some(game.reason.clone()),
+            dir: None,
+            exe: None,
+            proton: None,
+            detected: false,
+        });
+    }
+    games.extend(crate::game_detect::detected_local_games(config));
+    games
+}
 
 pub struct LocalProvider;
 
@@ -26,36 +66,7 @@ impl GameProvider for LocalProvider {
     }
 
     fn list(&self, config: &Config) -> Result<Vec<GameSummary>, String> {
-        let mut games: Vec<GameSummary> = config
-            .games
-            .iter()
-            .map(|game| {
-                let reason = crate::local_game::local_game_unavailable_reason(config, game);
-                GameSummary {
-                    source: "local".to_string(),
-                    id: game.id.clone(),
-                    name: game.name.clone(),
-                    fully_installed: true,
-                    state: if reason.is_some() {
-                        "unavailable".to_string()
-                    } else {
-                        "ready".to_string()
-                    },
-                    reason,
-                }
-            })
-            .collect();
-        for game in &config.invalid_games {
-            games.push(GameSummary {
-                source: "local".to_string(),
-                id: game.id.clone(),
-                name: game.name.clone(),
-                fully_installed: false,
-                state: "unavailable".to_string(),
-                reason: Some(game.reason.clone()),
-            });
-        }
-        Ok(games)
+        Ok(local_game_summaries(config))
     }
 
     fn library_key(&self, config: &Config) -> Option<String> {
@@ -78,6 +89,7 @@ impl GameProvider for LocalProvider {
                 paths.push(PathBuf::from(dir));
             }
         }
+        paths.extend(crate::game_detect::steam_watch_paths(config));
         paths
     }
 

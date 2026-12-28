@@ -15,10 +15,16 @@ pub struct GameSummary {
     pub id: String,
     pub name: String,
     pub fully_installed: bool,
-    /// Explicit availability state: `"ready"` or `"unavailable"`.
+    /// Explicit availability state: `"ready"`, `"pending"` or `"unavailable"`.
     pub state: String,
-    /// Why the game is unavailable; `None` when ready.
+    /// Why the game is pending or unavailable; `None` when ready.
     pub reason: Option<String>,
+    /// Local games only: configured folder, executable and Proton tool.
+    pub dir: Option<PathBuf>,
+    pub exe: Option<String>,
+    pub proton: Option<String>,
+    /// True for a detected but not-yet-confirmed local game.
+    pub detected: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -183,6 +189,10 @@ mod tests {
             fully_installed: true,
             state: "ready".to_string(),
             reason: None,
+            dir: None,
+            exe: None,
+            proton: None,
+            detected: false,
         }
     }
 

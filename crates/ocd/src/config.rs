@@ -532,6 +532,29 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Stored confirmation state of a local game. Omitted in old config files and
+/// serialized omitted when `ready`, so existing games need no migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalGameState {
+    #[default]
+    Ready,
+    Pending,
+}
+
+impl LocalGameState {
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Pending => "pending",
+        }
+    }
+}
+
 /// A hand-added game that is not Steam's: a folder on the PC, an executable
 /// relative to it, optional arguments and the Proton runner to use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,6 +578,16 @@ pub struct LocalGame {
     /// Opt-in workaround for games whose Proton launch hangs on conhost.
     #[serde(default, skip_serializing_if = "is_false")]
     pub no_conhost: bool,
+    /// Explicit additive state; omitted means `ready`.
+    #[serde(default, skip_serializing_if = "LocalGameState::is_ready")]
+    pub state: LocalGameState,
+    /// Why a pending game is still pending (last failed test).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// A test launch was accepted for this pending game and its result has
+    /// not been reported yet. Never set for ready games.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub test_launched: bool,
 }
 
 impl Config {

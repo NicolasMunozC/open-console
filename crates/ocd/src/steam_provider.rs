@@ -155,6 +155,10 @@ impl GameProvider for SteamProvider {
                 fully_installed: game.fully_installed,
                 state: "ready".to_string(),
                 reason: None,
+                dir: None,
+                exe: None,
+                proton: None,
+                detected: false,
             })
             .collect())
     }

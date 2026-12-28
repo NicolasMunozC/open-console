@@ -171,6 +171,26 @@ pub fn validate_local_game_static(game: &LocalGame) -> Result<(), String> {
             game.id
         ));
     }
+    if let Some(reason) = &game.reason {
+        let trimmed = reason.trim();
+        if trimmed.is_empty()
+            || reason.chars().count() > 512
+            || reason.chars().any(char::is_control)
+        {
+            return Err(format!(
+                "game '{}' has an invalid pending reason (1-512 characters, no control characters)",
+                game.id
+            ));
+        }
+    }
+    if game.state == crate::config::LocalGameState::Ready
+        && (game.reason.is_some() || game.test_launched)
+    {
+        return Err(format!(
+            "game '{}' is ready and must not have a pending reason or test_launched flag",
+            game.id
+        ));
+    }
     Ok(())
 }
 
@@ -369,6 +389,48 @@ pub fn find_proton_tool_at(library: &Path, name: &str) -> Option<PathBuf> {
 pub fn find_proton_tool(config: &Config, name: &str) -> Option<PathBuf> {
     let library = config.steamapps_path().ok()?;
     find_proton_tool_at(&library, name)
+}
+
+/// Resolve a Steam `CompatToolMapping` tool name (for example
+/// `proton_experimental`, `proton_11` or a compatibility tool directory name)
+/// to the tool directory name the PC actually has.
+pub fn resolve_compat_mapping_tool(library: &Path, raw: &str) -> String {
+    let raw = raw.trim();
+    if find_proton_tool_at(library, raw).is_some() {
+        return raw.to_string();
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower == "proton_experimental" {
+        return "Proton - Experimental".to_string();
+    }
+    if let Some(digits) = lower.strip_prefix("proton_") {
+        if !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit()) {
+            let wanted = digits.parse::<u32>().ok();
+            let common = library.join("common");
+            let mut matches: Vec<String> = Vec::new();
+            if let (Some(wanted), Ok(entries)) = (wanted, fs::read_dir(&common)) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let Some(rest) = name.strip_prefix("Proton ") else {
+                        continue;
+                    };
+                    let first = rest
+                        .split(|ch: char| !ch.is_ascii_digit())
+                        .find(|part| !part.is_empty())
+                        .and_then(|part| part.parse::<u32>().ok());
+                    if first == Some(wanted) && tool_exists_at(&common.join(&name)) {
+                        matches.push(name);
+                    }
+                }
+            }
+            matches.sort();
+            if let Some(name) = matches.into_iter().next() {
+                return name;
+            }
+            return format!("Proton {digits}");
+        }
+    }
+    raw.to_string()
 }
 
 fn version_key(name: &str) -> Vec<u32> {
@@ -613,11 +675,49 @@ pub fn local_game_unavailable_reason(config: &Config, game: &LocalGame) -> Optio
     )
 }
 
+/// Effective public state of a configured local game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalGameStatus {
+    pub state: &'static str,
+    pub reason: Option<String>,
+}
+
+/// Computes ready/pending/unavailable from the stored state plus the live
+/// filesystem checks. Unavailable wins over pending, so a pending game whose
+/// folder or Proton disappears is shown honestly.
+pub fn local_game_status(config: &Config, game: &LocalGame) -> LocalGameStatus {
+    if let Some(reason) = local_game_unavailable_reason(config, game) {
+        return LocalGameStatus {
+            state: "unavailable",
+            reason: Some(reason),
+        };
+    }
+    if game.state == crate::config::LocalGameState::Pending {
+        return LocalGameStatus {
+            state: "pending",
+            reason: game.reason.clone(),
+        };
+    }
+    LocalGameStatus {
+        state: "ready",
+        reason: None,
+    }
+}
+
 /// Validate a new hand-added game against the filesystem and candidate
 /// config without mutating it.
 pub fn validate_local_game_for_config(
     config: &Config,
     input: &LocalGameInput,
+) -> Result<LocalGame, OcdError> {
+    validate_local_game_for_config_inner(config, input, crate::config::LocalGameState::Ready, false)
+}
+
+fn validate_local_game_for_config_inner(
+    config: &Config,
+    input: &LocalGameInput,
+    state: crate::config::LocalGameState,
+    allow_pending_update: bool,
 ) -> Result<LocalGame, OcdError> {
     validate_game_id(&input.id).map_err(OcdError::Failure)?;
     validate_game_name(&input.id, &input.name).map_err(OcdError::Failure)?;
@@ -688,18 +788,27 @@ pub fn validate_local_game_for_config(
         config_dir.as_deref(),
     )
     .map_err(OcdError::Failure)?;
-    if config.games.iter().any(|game| game.id == input.id) {
+    let updating_pending = config
+        .games
+        .iter()
+        .find(|game| game.id == input.id)
+        .is_some_and(|game| game.state == crate::config::LocalGameState::Pending);
+    if config.games.iter().any(|game| game.id == input.id)
+        && !(allow_pending_update && updating_pending)
+    {
         return Err(OcdError::failure(format!(
             "game '{}' already exists",
             input.id
         )));
     }
-    if let Some(layer) = local_game_profile_data_path(data_dir.as_deref(), &input.id) {
-        return Err(OcdError::failure(format!(
-            "game '{}' already has local profile data in '{}' (old saves are kept); use a new game id to keep them, or delete that directory to discard them before reusing the id",
-            input.id,
-            layer.display()
-        )));
+    if !updating_pending {
+        if let Some(layer) = local_game_profile_data_path(data_dir.as_deref(), &input.id) {
+            return Err(OcdError::failure(format!(
+                "game '{}' already has local profile data in '{}' (old saves are kept); use a new game id to keep them, or delete that directory to discard them before reusing the id",
+                input.id,
+                layer.display()
+            )));
+        }
     }
     validate_exe_syntax(&input.id, &input.exe).map_err(OcdError::Failure)?;
     let candidate_exe = canonical_dir.join(&input.exe);
@@ -767,6 +876,9 @@ pub fn validate_local_game_for_config(
         proton: Some(proton),
         runner: "proton".to_string(),
         no_conhost: input.no_conhost,
+        state,
+        reason: None,
+        test_launched: false,
     })
 }
 
@@ -785,6 +897,122 @@ pub fn add_local_game_in_config(
     let game = validate_local_game_for_config(config, input)?;
     config.games.push(game.clone());
     Ok(game)
+}
+
+pub fn confirm_local_game_in_config(
+    config: &mut Config,
+    input: &LocalGameInput,
+) -> Result<LocalGame, OcdError> {
+    let game = validate_local_game_for_config_inner(
+        config,
+        input,
+        crate::config::LocalGameState::Pending,
+        true,
+    )?;
+    if let Some(index) = config.games.iter().position(|entry| entry.id == game.id) {
+        config.games[index] = game.clone();
+    } else {
+        config.games.push(game.clone());
+    }
+    Ok(game)
+}
+
+pub fn confirm_local_game(
+    config_path: &Path,
+    input: LocalGameInput,
+) -> Result<LocalGame, OcdError> {
+    update_config(config_path, |config| {
+        confirm_local_game_in_config(config, &input)
+    })
+}
+
+pub fn mark_local_game_test_launched_in_config(
+    config: &mut Config,
+    id: &str,
+) -> Result<LocalGame, OcdError> {
+    let index = config
+        .games
+        .iter()
+        .position(|game| game.id == id)
+        .ok_or_else(|| OcdError::failure(format!("game '{id}' does not exist")))?;
+    if config.games[index].state != crate::config::LocalGameState::Pending {
+        return Err(OcdError::failure(format!("game '{id}' is not pending")));
+    }
+    config.games[index].test_launched = true;
+    config.games[index].reason = None;
+    Ok(config.games[index].clone())
+}
+
+fn validate_test_failure_reason(id: &str, raw: &str) -> Result<String, OcdError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(OcdError::failure(format!(
+            "test failure reason for game '{id}' must not be empty"
+        )));
+    }
+    if trimmed.chars().count() > 512 {
+        return Err(OcdError::failure(format!(
+            "test failure reason for game '{id}' must be at most 512 characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(OcdError::failure(format!(
+            "test failure reason for game '{id}' must not contain control characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn record_local_game_test_result_in_config(
+    config: &mut Config,
+    id: &str,
+    worked: bool,
+    reason: Option<String>,
+) -> Result<LocalGame, OcdError> {
+    let index = config
+        .games
+        .iter()
+        .position(|game| game.id == id)
+        .ok_or_else(|| OcdError::failure(format!("game '{id}' does not exist")))?;
+    let mut game = config.games[index].clone();
+    if game.state != crate::config::LocalGameState::Pending {
+        return Err(OcdError::failure(format!("game '{id}' is not pending")));
+    }
+    if !game.test_launched {
+        return Err(OcdError::failure(format!(
+            "game '{id}' has no test launch to report; run 'ocd game test' first"
+        )));
+    }
+    if worked {
+        if let Some(unavailable) = local_game_unavailable_reason(config, &game) {
+            return Err(OcdError::failure(format!(
+                "game '{id}' is unavailable: {unavailable}"
+            )));
+        }
+        game.state = crate::config::LocalGameState::Ready;
+        game.reason = None;
+        game.test_launched = false;
+    } else {
+        let reason = match reason {
+            Some(raw) => validate_test_failure_reason(id, &raw)?,
+            None => "the test launch did not work".to_string(),
+        };
+        game.reason = Some(reason);
+        game.test_launched = false;
+    }
+    config.games[index] = game.clone();
+    Ok(game)
+}
+
+pub fn record_local_game_test_result(
+    config_path: &Path,
+    id: &str,
+    worked: bool,
+    reason: Option<String>,
+) -> Result<LocalGame, OcdError> {
+    update_config(config_path, |config| {
+        record_local_game_test_result_in_config(config, id, worked, reason)
+    })
 }
 
 pub fn remove_local_game_from_config(config: &mut Config, id: &str) -> Result<String, OcdError> {

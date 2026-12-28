@@ -304,21 +304,65 @@ pub enum OrchestratorError {
     UpdateNotAvailable,
     NotRebuilt,
     RebuildAlreadyDone,
-    UnknownConsole { console: u32 },
-    ConsoleNotRunning { console: u32 },
-    ConsoleAlreadyRunning { console: u32 },
-    ConsoleHasSession { console: u32 },
-    ConsoleNotUnknown { console: u32 },
-    ConsolePending { console: u32 },
-    ContractMismatch { console: u32 },
-    LaunchRequiresActive { console: u32 },
-    GameRunning { console: u32, game: String },
-    GameNotFound { source: String, id: String },
-    GameNotAvailable { console: u32, game: String },
-    NoGame { console: u32 },
-    GameMismatch { console: u32 },
-    ProfileHomeMissing { profile: String, path: PathBuf },
-    ProfileNotMounted { console: u32, profile: String },
+    UnknownConsole {
+        console: u32,
+    },
+    ConsoleNotRunning {
+        console: u32,
+    },
+    ConsoleAlreadyRunning {
+        console: u32,
+    },
+    ConsoleHasSession {
+        console: u32,
+    },
+    ConsoleNotUnknown {
+        console: u32,
+    },
+    ConsolePending {
+        console: u32,
+    },
+    ContractMismatch {
+        console: u32,
+    },
+    LaunchRequiresActive {
+        console: u32,
+    },
+    GameRunning {
+        console: u32,
+        game: String,
+    },
+    GameNotFound {
+        source: String,
+        id: String,
+    },
+    GameNotAvailable {
+        console: u32,
+        game: String,
+    },
+    GameNotReady {
+        console: u32,
+        game: String,
+        state: String,
+        reason: Option<String>,
+    },
+    GameNotPending {
+        id: String,
+    },
+    NoGame {
+        console: u32,
+    },
+    GameMismatch {
+        console: u32,
+    },
+    ProfileHomeMissing {
+        profile: String,
+        path: PathBuf,
+    },
+    ProfileNotMounted {
+        console: u32,
+        profile: String,
+    },
     ConfigReload(String),
     ConfigWrite(String),
 }
@@ -376,6 +420,28 @@ impl fmt::Display for OrchestratorError {
                 f,
                 "game '{game}' is not available in console {console}; restart the console and try again"
             ),
+            Self::GameNotReady {
+                console,
+                game,
+                state,
+                reason,
+            } => {
+                if state == "pending" {
+                    write!(
+                        f,
+                        "game '{game}' is pending confirmation on the PC and cannot be launched in console {console}"
+                    )
+                } else {
+                    match reason {
+                        Some(reason) => write!(
+                            f,
+                            "game '{game}' is unavailable in console {console}: {reason}"
+                        ),
+                        None => write!(f, "game '{game}' is not ready in console {console}"),
+                    }
+                }
+            }
+            Self::GameNotPending { id } => write!(f, "game '{id}' is not pending"),
             Self::NoGame { console } => write!(f, "console {console} has no game to close"),
             Self::GameMismatch { console } => {
                 write!(f, "console {console} reported a game state that does not match the current game")
@@ -501,6 +567,17 @@ fn recheck_aborted() -> OrchestratorError {
     OrchestratorError::ConfigReload(
         "recheck aborted because a higher-priority operation is pending".to_string(),
     )
+}
+
+fn same_game_definition(a: &crate::config::LocalGame, b: &crate::config::LocalGame) -> bool {
+    a.id == b.id
+        && a.name == b.name
+        && a.dir == b.dir
+        && a.exe == b.exe
+        && a.args == b.args
+        && a.proton == b.proton
+        && a.runner == b.runner
+        && a.no_conhost == b.no_conhost
 }
 
 fn config_is_additions_only(current: &Config, candidate: &Config) -> bool {
@@ -988,8 +1065,11 @@ impl Orchestrator {
             }
         }
         for old in &current.games {
-            let changed = !candidate.games.iter().any(|new| new == old);
-            if !changed {
+            let same_definition = candidate
+                .games
+                .iter()
+                .any(|new| same_game_definition(old, new));
+            if same_definition {
                 continue;
             }
             let mounted = running
@@ -1677,6 +1757,23 @@ impl Orchestrator {
         source: GameSource,
         id: &str,
     ) -> Result<(), OrchestratorError> {
+        self.launch_inner(console, source, id, false)
+    }
+
+    /// Admin-only test launch for a pending local game. It uses the same
+    /// launch path as a normal launch, allowing the pending game to open
+    /// even though slots cannot list or launch it.
+    pub fn launch_for_test(&self, console: u32, id: &str) -> Result<(), OrchestratorError> {
+        self.launch_inner(console, GameSource::Local, id, true)
+    }
+
+    fn launch_inner(
+        &self,
+        console: u32,
+        source: GameSource,
+        id: &str,
+        test_launch: bool,
+    ) -> Result<(), OrchestratorError> {
         let _op = self
             .rebuild_lock
             .read()
@@ -1695,6 +1792,21 @@ impl Orchestrator {
         let entry = self
             .resolve_running_entry(console)?
             .ok_or(OrchestratorError::ConsoleNotRunning { console })?;
+        let source_name = source.name().to_string();
+        if source == GameSource::Local && !test_launch {
+            let config = self.config_snapshot();
+            if let Some(configured) = config.games.iter().find(|game| game.id == id) {
+                let status = crate::local_game::local_game_status(&config, configured);
+                if status.state != "ready" {
+                    return Err(OrchestratorError::GameNotReady {
+                        console,
+                        game: id.to_string(),
+                        state: status.state.to_string(),
+                        reason: status.reason,
+                    });
+                }
+            }
+        }
         let snapshot = self.registry.snapshot();
         let active = snapshot
             .sessions
@@ -1705,13 +1817,33 @@ impl Orchestrator {
         if !active {
             return Err(OrchestratorError::LaunchRequiresActive { console });
         }
-        let source_name = source.name().to_string();
         if source == GameSource::Local {
             let config = self.config_snapshot();
-            if !config.games.iter().any(|game| game.id == id) {
+            let Some(configured) = config.games.iter().find(|game| game.id == id) else {
                 return Err(OrchestratorError::GameNotFound {
                     source: source_name,
                     id: id.to_string(),
+                });
+            };
+            let status = crate::local_game::local_game_status(&config, configured);
+            if test_launch {
+                if configured.state != crate::config::LocalGameState::Pending {
+                    return Err(OrchestratorError::GameNotPending { id: id.to_string() });
+                }
+                if status.state == "unavailable" {
+                    return Err(OrchestratorError::GameNotReady {
+                        console,
+                        game: id.to_string(),
+                        state: "unavailable".to_string(),
+                        reason: status.reason,
+                    });
+                }
+            } else if status.state != "ready" {
+                return Err(OrchestratorError::GameNotReady {
+                    console,
+                    game: id.to_string(),
+                    state: status.state.to_string(),
+                    reason: status.reason,
                 });
             }
             let mounted = {

@@ -117,14 +117,26 @@ fn scan_games(registry: &ProviderRegistry, config: &Config) -> Result<ScanOutput
     let games_json: Vec<Value> = games
         .iter()
         .map(|game| {
-            json!({
-                "source": game.source,
-                "id": game.id,
-                "name": game.name,
-                "fully_installed": game.fully_installed,
-                "state": game.state,
-                "reason": game.reason,
-            })
+            let mut object = serde_json::Map::new();
+            object.insert("source".into(), json!(game.source));
+            object.insert("id".into(), json!(game.id));
+            object.insert("name".into(), json!(game.name));
+            object.insert("fully_installed".into(), json!(game.fully_installed));
+            object.insert("state".into(), json!(game.state));
+            object.insert("reason".into(), json!(game.reason));
+            if let Some(dir) = &game.dir {
+                object.insert("dir".into(), json!(dir.display().to_string()));
+            }
+            if let Some(exe) = &game.exe {
+                object.insert("exe".into(), json!(exe));
+            }
+            if let Some(proton) = &game.proton {
+                object.insert("proton".into(), json!(proton));
+            }
+            if game.detected {
+                object.insert("detected".into(), json!(true));
+            }
+            Value::Object(object)
         })
         .collect();
     // Serialize the response once per scan and share the immutable bytes;
@@ -259,5 +271,37 @@ impl GamesCache {
 
     pub async fn get(self: &Arc<Self>, orchestrator: Arc<Orchestrator>) -> Result<Bytes, String> {
         Ok(self.get_listing(orchestrator).await?.body)
+    }
+
+    /// Drop the cached listing and wait out any in-flight scan, then scan
+    /// again on request (used by the explicit rescan command/route).
+    pub async fn rescan(
+        self: &Arc<Self>,
+        orchestrator: Arc<Orchestrator>,
+    ) -> Result<CachedListing, String> {
+        loop {
+            let inflight = {
+                let mut inner = self.inner.lock().await;
+                if let Some(receiver) = inner.inflight.clone() {
+                    Some(receiver)
+                } else {
+                    inner.cached = None;
+                    inner.last_validated = None;
+                    None
+                }
+            };
+            let Some(mut receiver) = inflight else {
+                break;
+            };
+            loop {
+                if receiver.borrow().is_some() {
+                    break;
+                }
+                if receiver.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+        self.get_listing(orchestrator).await
     }
 }

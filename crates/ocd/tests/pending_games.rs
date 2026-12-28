@@ -1,0 +1,1412 @@
+//! Behavioural tests for pending manual games (T6, S9): detection of Steam
+//! non-Steam shortcuts, confirmation as pending, explicit test result and the
+//! ready-only slot boundary.
+
+mod common;
+
+use common::{stderr, stdout, FakePodman, TestEnv};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Output, Stdio};
+use std::time::{Duration, Instant};
+
+struct Response {
+    status: u16,
+    body: String,
+}
+
+impl Response {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body)
+            .unwrap_or_else(|err| panic!("invalid JSON response: {err}: {}", self.body))
+    }
+}
+
+struct OwnedChild(Option<Child>);
+impl OwnedChild {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+    fn kill_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        self.kill_wait();
+    }
+}
+
+struct Daemon {
+    world: TestEnv,
+    fake: FakePodman,
+    child: OwnedChild,
+    hostdev: PathBuf,
+    uhid: PathBuf,
+    passwd: PathBuf,
+    group: PathBuf,
+    subgid: PathBuf,
+}
+
+impl Daemon {
+    fn new() -> Self {
+        let world = TestEnv::new();
+        let fake = FakePodman::new(world.temp.path());
+        let hostdev = world.temp.path().join("hostdev");
+        fs::create_dir_all(hostdev.join("input")).unwrap();
+        let uhid = world.temp.path().join("uhid");
+        fs::write(&uhid, "").unwrap();
+        let passwd = world.temp.path().join("passwd");
+        fs::write(&passwd, "tester:x:1000:1000:Test:/tmp:/bin/sh\n").unwrap();
+        let group = world.temp.path().join("group");
+        let mut groups = String::new();
+        for index in 1..=8 {
+            groups.push_str(&format!("oc-console-{index}:x:{}:\n", 104010 + index));
+        }
+        fs::write(&group, groups).unwrap();
+        let subgid = world.temp.path().join("subgid");
+        fs::write(&subgid, "tester:100000:65536\n").unwrap();
+        let library = world.home.join(".local/share/Steam/steamapps");
+        fs::create_dir_all(library.join("common")).unwrap();
+        for name in ["Proton - Experimental", "Proton 11.0"] {
+            install_library_proton(&library, name);
+        }
+        fs::create_dir_all(library.join("common/SteamLinuxRuntime_4")).unwrap();
+        fs::write(
+            library.join("appmanifest_4183110.acf"),
+            "\"AppState\"\n{\n  \"appid\" \"4183110\"\n  \"installdir\" \"SteamLinuxRuntime_4\"\n}\n",
+        )
+        .unwrap();
+        install_compat_proton(&world.home, "GE-Proton11-14");
+        let profiles_root = world.temp.path().join("profiles");
+        let home_a = profiles_root.join("a");
+        let home_b = profiles_root.join("b");
+        fs::create_dir_all(&home_a).unwrap();
+        fs::create_dir_all(&home_b).unwrap();
+        fs::create_dir_all(world.config_dir()).unwrap();
+        fs::write(
+            world.config_path(),
+            format!(
+                "[[profiles]]\nid = \"a\"\nname = \"Profile A\"\nhome = \"{}\"\n\
+                 [[profiles]]\nid = \"b\"\nname = \"Profile B\"\nhome = \"{}\"\n\
+                 [[consoles]]\nindex = 1\nname = \"TV comedor\"\nport = 28989\n\
+                 [[consoles]]\nindex = 2\nname = \"Sala\"\nport = 29089\n\
+                 [library]\nsteamapps = \"{}\"\n",
+                home_a.display(),
+                home_b.display(),
+                library.display()
+            ),
+        )
+        .unwrap();
+        let mut daemon = Self {
+            world,
+            fake,
+            child: OwnedChild(None),
+            hostdev,
+            uhid,
+            passwd,
+            group,
+            subgid,
+        };
+        daemon.start();
+        daemon
+    }
+
+    fn spawn_serve(&self) -> OwnedChild {
+        let mut cmd = self.world.ocd_command(&["serve"]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env("OCD_PODMAN", &self.fake.script)
+            .env("OCD_HOST_DEV", &self.hostdev)
+            .env("OCD_UHID", &self.uhid)
+            .env("OCD_GPU_DEVICE", "")
+            .env("OCD_GROUP_FILE", &self.group)
+            .env("OCD_SUBGID_FILE", &self.subgid)
+            .env("OCD_PASSWD_FILE", &self.passwd)
+            .env("OCD_USER", "tester")
+            .env("OCD_LIB32_BINDS", "")
+            .env("OCD_INSTANCE_ID", "inst-test")
+            .env("OCD_PORT_PROBE", "free")
+            .env("OCD_RECHECK_INTERVAL_MS", "600000")
+            .env("OCD_REBUILD_BACKOFF_MS", "20")
+            .env("OCD_EVENTS_BACKOFF_MS", "20")
+            .env("OCD_GAMES_CACHE_TTL_MS", "10")
+            .env("OCD_GAMES_CACHE_MAX_AGE_MS", "20");
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = OwnedChild::new(cmd.spawn().expect("spawn ocd serve"));
+        wait_for_path(&self.world.admin_socket());
+        wait_until("daemon ready", || {
+            match raw_http(
+                &self.world.admin_socket(),
+                "GET",
+                "/status",
+                None,
+                Some(Duration::from_secs(1)),
+            ) {
+                Ok(response) if response.status == 200 => response
+                    .json()
+                    .get("ready")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                _ => false,
+            }
+        });
+        child
+    }
+
+    fn start(&mut self) {
+        self.child = self.spawn_serve();
+    }
+
+    fn restart(&mut self) {
+        self.child.kill_wait();
+        wait_until("old daemon gone", || {
+            raw_http(
+                &self.world.admin_socket(),
+                "GET",
+                "/status",
+                None,
+                Some(Duration::from_millis(200)),
+            )
+            .is_err()
+        });
+        self.start();
+    }
+
+    fn admin(&self, method: &str, target: &str, body: Option<&str>) -> Response {
+        raw_http(
+            &self.world.admin_socket(),
+            method,
+            target,
+            body,
+            Some(Duration::from_secs(10)),
+        )
+        .expect("admin request")
+    }
+
+    fn slot(&self, console: u32, method: &str, target: &str, body: Option<&str>) -> Response {
+        raw_http(
+            &self.world.slot_socket(console),
+            method,
+            target,
+            body,
+            Some(Duration::from_secs(10)),
+        )
+        .expect("slot request")
+    }
+
+    fn cli(&self, args: &[&str]) -> Output {
+        self.world.ocd(args)
+    }
+
+    fn steam_root(&self) -> PathBuf {
+        self.world.home.join(".local/share/Steam")
+    }
+
+    fn game_shortcut(
+        &self,
+        account: &str,
+        name: &str,
+        dir: &Path,
+        exe: &str,
+        proton: Option<&str>,
+    ) {
+        write_steam_shortcuts(
+            &self.steam_root(),
+            account,
+            &[ShortcutFixture {
+                name,
+                exe: dir.join(exe),
+                start: dir.to_path_buf(),
+                proton,
+            }],
+        );
+    }
+
+    fn start_console(&self, console: u32) {
+        let response = self.admin("POST", &format!("/consoles/{console}/start"), None);
+        assert_eq!(response.status, 200, "{}", response.body);
+    }
+
+    fn admin_local_game(&self, id: &str) -> Option<Value> {
+        let response = self.admin("GET", "/games", None);
+        assert_eq!(response.status, 200, "{}", response.body);
+        response.json()["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|game| game["source"] == "local" && game["id"] == id)
+            .cloned()
+    }
+
+    fn slot_has_local_game(&self, console: u32, id: &str) -> bool {
+        let response = self.slot(console, "GET", "/games", None);
+        assert_eq!(response.status, 200, "{}", response.body);
+        response.json()["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|game| game["source"] == "local" && game["id"] == id)
+    }
+}
+
+struct ShortcutFixture<'a> {
+    name: &'a str,
+    exe: PathBuf,
+    start: PathBuf,
+    proton: Option<&'a str>,
+}
+
+fn cstr(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(text.as_bytes());
+    out.push(0);
+}
+
+fn vdf_string(out: &mut Vec<u8>, key: &str, value: &str) {
+    out.push(1);
+    cstr(out, key);
+    cstr(out, value);
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn shortcut_app_id(raw_exe_field: &str, name: &str) -> u32 {
+    crc32(format!("{raw_exe_field}{name}").as_bytes()) | 0x8000_0000
+}
+
+fn encode_shortcuts(fixtures: &[ShortcutFixture]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(0);
+    cstr(&mut out, "shortcuts");
+    for (index, fixture) in fixtures.iter().enumerate() {
+        out.push(0);
+        cstr(&mut out, &index.to_string());
+        let raw_exe = format!("\"{}\"", fixture.exe.display());
+        let raw_start = format!("\"{}\"", fixture.start.display());
+        vdf_string(&mut out, "AppName", fixture.name);
+        vdf_string(&mut out, "Exe", &raw_exe);
+        vdf_string(&mut out, "StartDir", &raw_start);
+        vdf_string(&mut out, "LaunchOptions", "");
+        out.push(8);
+    }
+    out.push(8);
+    out
+}
+
+fn config_vdf(fixtures: &[ShortcutFixture]) -> String {
+    let mut text = String::from(
+        "\"InstallConfigStore\"\n{\n  \"Software\"\n  {\n    \"Valve\"\n    {\n      \"Steam\"\n      {\n        \"CompatToolMapping\"\n        {\n",
+    );
+    for fixture in fixtures {
+        if let Some(proton) = fixture.proton {
+            let raw_exe = format!("\"{}\"", fixture.exe.display());
+            let appid = shortcut_app_id(&raw_exe, fixture.name);
+            text.push_str(&format!(
+                "          \"{appid}\"\n          {{\n            \"name\" \"{proton}\"\n            \"config\" \"\"\n            \"priority\" \"250\"\n          }}\n"
+            ));
+        }
+    }
+    text.push_str("        }\n      }\n    }\n  }\n}\n");
+    text
+}
+
+fn write_steam_shortcuts(steam_root: &Path, account: &str, fixtures: &[ShortcutFixture]) {
+    let shortcuts_path = steam_root
+        .join("userdata")
+        .join(account)
+        .join("config")
+        .join("shortcuts.vdf");
+    fs::create_dir_all(shortcuts_path.parent().unwrap()).unwrap();
+    fs::write(&shortcuts_path, encode_shortcuts(fixtures)).unwrap();
+    let config_path = steam_root.join("config/config.vdf");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    if !config_path.exists() {
+        fs::write(&config_path, config_vdf(fixtures)).unwrap();
+    }
+}
+
+fn raw_http(
+    socket: &Path,
+    method: &str,
+    target: &str,
+    body: Option<&str>,
+    timeout: Option<Duration>,
+) -> std::io::Result<Response> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    let payload = body.unwrap_or("");
+    let request = format!(
+        "{method} {target} HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("invalid HTTP response: {text}"));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok(Response {
+        status,
+        body: body.to_string(),
+    })
+}
+
+fn wait_until(label: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {label}");
+}
+
+fn wait_for_path(path: &Path) {
+    wait_until(&format!("path {}", path.display()), || path.exists());
+}
+
+fn arg(path: &Path) -> &str {
+    path.to_str().expect("utf-8 path")
+}
+
+fn install_library_proton(library: &Path, name: &str) {
+    let dir = library.join("common").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("toolmanifest.vdf"),
+        "\"manifest\"\n{\n  \"version\" \"2\"\n  \"commandline\" \"/proton %verb%\"\n  \"require_tool_appid\" \"4183110\"\n}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("proton"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(dir.join("proton"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn install_compat_proton(home: &Path, name: &str) {
+    let dir = home
+        .join(".local/share/Steam/compatibilitytools.d")
+        .join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("toolmanifest.vdf"),
+        "\"manifest\"\n{\n  \"version\" \"2\"\n  \"commandline\" \"/proton %verb%\"\n  \"require_tool_appid\" \"4183110\"\n}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("proton"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(dir.join("proton"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn make_game_dir(root: &Path, folder: &str, exe: &str) -> PathBuf {
+    let dir = root.join(folder);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(exe), b"Windows executable bytes\n").unwrap();
+    dir
+}
+
+#[test]
+fn admin_detects_shortcut_as_pending_with_proton_and_slots_only_see_ready() {
+    let daemon = Daemon::new();
+    let dir = make_game_dir(
+        &daemon.world.home.join("Juegos"),
+        "Shortcut Game",
+        "game.exe",
+    );
+    let canonical = fs::canonicalize(&dir).unwrap();
+    let account = "76561198000000123";
+    daemon.game_shortcut(
+        account,
+        "Shortcut Game",
+        &dir,
+        "game.exe",
+        Some("GE-Proton11-14"),
+    );
+    // A Linux native shortcut (not a Windows .exe inside a folder) is left out.
+    write_steam_shortcuts(
+        &daemon.steam_root(),
+        "76561198000000456",
+        &[ShortcutFixture {
+            name: "Native Tool",
+            exe: PathBuf::from("/usr/bin/true"),
+            start: PathBuf::from("/usr"),
+            proton: None,
+        }],
+    );
+    // Malformed and oversized files in other accounts never break the listing.
+    let malformed = daemon
+        .steam_root()
+        .join("userdata/76561198000000789/config");
+    fs::create_dir_all(&malformed).unwrap();
+    fs::write(malformed.join("shortcuts.vdf"), b"\x00shortcuts\x00\x01bad").unwrap();
+    let huge = daemon
+        .steam_root()
+        .join("userdata/76561198000000999/config");
+    fs::create_dir_all(&huge).unwrap();
+    let file = fs::File::create(huge.join("shortcuts.vdf")).unwrap();
+    file.set_len(32 * 1024 * 1024).unwrap();
+
+    let response = daemon.admin("GET", "/games", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        !response.body.contains(account) && !response.body.contains("76561198000000456"),
+        "account ids leaked: {}",
+        response.body
+    );
+    let games = response.json()["games"].as_array().unwrap().clone();
+    let detected: Vec<&Value> = games
+        .iter()
+        .filter(|game| game["source"] == "local" && game["detected"] == true)
+        .collect();
+    assert_eq!(detected.len(), 1, "{games:?}");
+    let game = detected[0];
+    assert_eq!(game["name"], "Shortcut Game");
+    assert_eq!(game["state"], "pending");
+    assert_eq!(game["dir"], canonical.display().to_string());
+    assert_eq!(game["exe"], "game.exe");
+    assert_eq!(game["proton"], "GE-Proton11-14");
+    let id = game["id"].as_str().expect("candidate id");
+    assert!(
+        !id.contains("76561198000000123"),
+        "candidate id leaks account: {id}"
+    );
+
+    assert!(!daemon.slot_has_local_game(1, id));
+    let out = daemon.cli(&["game", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let listed = stdout(&out);
+    assert!(
+        listed.contains(&format!(
+            "{id}\tShortcut Game\t{}\tgame.exe\tGE-Proton11-14\tpending\tdetected\n",
+            canonical.display()
+        )),
+        "{listed}"
+    );
+    assert!(!listed.contains("76561198000000123"), "{listed}");
+
+    // A shortcut whose executable is missing is shown unavailable with a reason.
+    daemon.game_shortcut(
+        "76561198000000124",
+        "Missing Game",
+        &daemon.world.home.join("Juegos/Gone"),
+        "gone.exe",
+        Some("GE-Proton11-14"),
+    );
+    let response = daemon.admin("POST", "/games/rescan", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let missing = response.json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|game| game["name"] == "Missing Game" && game["detected"] == true)
+        .cloned()
+        .expect("missing candidate listed");
+    assert_eq!(missing["state"], "unavailable");
+    assert!(
+        missing["reason"]
+            .as_str()
+            .unwrap()
+            .contains("does not exist"),
+        "{missing}"
+    );
+
+    // A malformed/huge shortcut file does not break slot listing either.
+    let slot = daemon.slot(1, "GET", "/games", None);
+    assert_eq!(slot.status, 200, "{}", slot.body);
+    assert!(slot.json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|game| game["state"] == "ready"));
+}
+
+#[test]
+fn configured_game_with_same_executable_is_not_listed_twice_and_old_config_stays_ready() {
+    let daemon = Daemon::new();
+    let dir = make_game_dir(
+        &daemon.world.home.join("Juegos"),
+        "Already Added",
+        "game.exe",
+    );
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "already",
+        "--name",
+        "Already Added",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "added game 'already'\n");
+    let config = fs::read_to_string(daemon.world.config_path()).unwrap();
+    assert!(!config.contains("state ="), "{config}");
+    daemon.game_shortcut(
+        "76561198000000222",
+        "Already Added",
+        &dir,
+        "game.exe",
+        Some("GE-Proton11-14"),
+    );
+    let response = daemon.admin("GET", "/games", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    let matching: Vec<&Value> = body["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|game| game["source"] == "local" && game["name"] == "Already Added")
+        .collect();
+    assert_eq!(matching.len(), 1, "{matching:?}");
+    assert_eq!(matching[0]["id"], "already");
+    assert_eq!(matching[0]["state"], "ready");
+    assert!(matching[0].get("detected").is_none() || matching[0]["detected"] == false);
+
+    // The game is ready in slots at once, as game add always did.
+    let out = daemon.cli(&["game", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "already\tAlready Added\t{}\tgame.exe\tGE-Proton11-14\n",
+            fs::canonicalize(&dir).unwrap().display()
+        )
+    );
+}
+
+#[test]
+fn confirm_pending_requires_test_approval_and_keeps_failed_reason() {
+    let daemon = Daemon::new();
+    let dir = make_game_dir(&daemon.world.home.join("Juegos"), "Manual Game", "game.exe");
+    let out = daemon.cli(&[
+        "game",
+        "confirm",
+        "manual",
+        "--name",
+        "Manual Game",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "confirmed game 'manual' (pending test)\n");
+    let config = fs::read_to_string(daemon.world.config_path()).unwrap();
+    assert!(config.contains("state = \"pending\""), "{config}");
+
+    // Approval without a test launch is refused and changes nothing.
+    let before = fs::read(daemon.world.config_path()).unwrap();
+    let response = daemon.admin(
+        "POST",
+        "/games/local/manual/test-result",
+        Some(r#"{"worked":true}"#),
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "test_not_started");
+    assert_eq!(fs::read(daemon.world.config_path()).unwrap(), before);
+    let out = daemon.cli(&["game", "test-ok", "manual"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("test launch"), "{}", stderr(&out));
+    assert_eq!(fs::read(daemon.world.config_path()).unwrap(), before);
+
+    // Admin list shows pending; slot list hides it and refuses normal launch.
+    let game = daemon
+        .admin_local_game("manual")
+        .expect("pending game listed");
+    assert_eq!(game["state"], "pending");
+    assert_eq!(game["name"], "Manual Game");
+    assert_eq!(
+        game["dir"],
+        fs::canonicalize(&dir).unwrap().display().to_string()
+    );
+    assert_eq!(game["exe"], "game.exe");
+    assert_eq!(game["proton"], "GE-Proton11-14");
+    assert!(!daemon.slot_has_local_game(1, "manual"));
+
+    // Test launch needs a running console; then it picks the named profile and
+    // uses the existing local launch path.
+    let response = daemon.admin(
+        "POST",
+        "/consoles/1/games/manual/test",
+        Some(r#"{"profile":"a"}"#),
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "console_not_running");
+    daemon.start_console(1);
+    let response = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"manual"}"#),
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "game_not_ready");
+    assert!(
+        response.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pending"),
+        "{}",
+        response.body
+    );
+    let out = daemon.cli(&["game", "test", "manual", "--console", "1", "--profile", "a"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "started test launch for game 'manual' on console 1 with profile 'a'\n"
+    );
+    let calls = daemon.fake.invocations();
+    let pick = calls
+        .iter()
+        .find(|call| call.iter().any(|arg| arg == "pick"))
+        .expect("pick invocation");
+    assert!(pick.iter().any(|arg| arg == "a"), "{pick:?}");
+    let launch = calls
+        .iter()
+        .rfind(|call| call.iter().any(|arg| arg == "launch"))
+        .expect("launch invocation");
+    assert!(
+        launch.windows(2).any(|w| w == ["local", "manual"]),
+        "{launch:?}"
+    );
+
+    // Saying it failed keeps it pending with the reason; approval then needs a new test.
+    let out = daemon.cli(&["game", "test-fail", "manual", "--reason", "black screen"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "game 'manual' stays pending: black screen\n");
+    let game = daemon.admin_local_game("manual").unwrap();
+    assert_eq!(game["state"], "pending");
+    assert_eq!(game["reason"], "black screen");
+    let config = fs::read_to_string(daemon.world.config_path()).unwrap();
+    assert!(config.contains("reason = \"black screen\""), "{config}");
+    let response = daemon.admin(
+        "POST",
+        "/games/local/manual/test-result",
+        Some(r#"{"worked":true}"#),
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "test_not_started");
+    assert!(!daemon.slot_has_local_game(1, "manual"));
+
+    // A second test launch and explicit worked result makes it ready.
+    let out = daemon.cli(&["game", "test", "manual", "--console", "1", "--profile", "a"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = daemon.cli(&["game", "test-ok", "manual"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "game 'manual' is ready\n");
+    let game = daemon.admin_local_game("manual").unwrap();
+    assert_eq!(game["state"], "ready");
+    assert!(game["reason"].is_null());
+    let config = fs::read_to_string(daemon.world.config_path()).unwrap();
+    let manual = config.split("id = \"manual\"").nth(1).unwrap();
+    assert!(!manual.contains("state ="), "{config}");
+    assert!(!manual.contains("reason ="), "{config}");
+
+    assert!(daemon.slot_has_local_game(1, "manual"));
+    let response = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"manual"}"#),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+}
+
+#[test]
+fn daemon_restart_in_the_middle_of_a_test_keeps_pending_and_allows_result() {
+    let mut daemon = Daemon::new();
+    let dir = make_game_dir(
+        &daemon.world.home.join("Juegos"),
+        "Restart Game",
+        "game.exe",
+    );
+    let out = daemon.cli(&[
+        "game",
+        "confirm",
+        "restart",
+        "--name",
+        "Restart Game",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    daemon.start_console(1);
+    let out = daemon.cli(&[
+        "game",
+        "test",
+        "restart",
+        "--console",
+        "1",
+        "--profile",
+        "a",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = fs::read_to_string(daemon.world.config_path()).unwrap();
+    assert!(config.contains("test_launched = true"), "{config}");
+    assert_eq!(
+        daemon.admin_local_game("restart").unwrap()["state"],
+        "pending"
+    );
+
+    daemon.restart();
+    let game = daemon
+        .admin_local_game("restart")
+        .expect("pending after restart");
+    assert_eq!(game["state"], "pending");
+    assert!(!daemon.slot_has_local_game(1, "restart"));
+
+    let out = daemon.cli(&["game", "test-ok", "restart"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        daemon.admin_local_game("restart").unwrap()["state"],
+        "ready"
+    );
+    assert!(daemon.slot_has_local_game(1, "restart"));
+}
+
+#[test]
+fn shortcut_deleted_or_changed_after_confirm_never_duplicates_or_drops_the_game() {
+    let daemon = Daemon::new();
+    let root = daemon.world.home.join("Juegos");
+    let first = make_game_dir(&root, "First Game", "first.exe");
+    let second = make_game_dir(&root, "Second Game", "second.exe");
+    daemon.game_shortcut(
+        "76561198000000301",
+        "First Game",
+        &first,
+        "first.exe",
+        Some("GE-Proton11-14"),
+    );
+    let response = daemon.admin("GET", "/games", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let candidate = response.json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|game| game["detected"] == true && game["name"] == "First Game")
+        .cloned()
+        .expect("detected first");
+    let candidate_id = candidate["id"].as_str().unwrap().to_string();
+    let out = daemon.cli(&[
+        "game",
+        "confirm",
+        "first",
+        "--name",
+        "First Game",
+        "--dir",
+        arg(&first),
+        "--exe",
+        "first.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_ne!(candidate_id, "first");
+
+    // Deleting the shortcut leaves the configured pending game untouched.
+    fs::remove_file(
+        daemon
+            .steam_root()
+            .join("userdata/76561198000000301/config/shortcuts.vdf"),
+    )
+    .unwrap();
+    let response = daemon.admin("POST", "/games/rescan", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let list = response.json();
+    let firsts: Vec<&Value> = list["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|game| game["source"] == "local" && game["name"] == "First Game")
+        .collect();
+    assert_eq!(firsts.len(), 1, "{firsts:?}");
+    assert_eq!(firsts[0]["id"], "first");
+    assert_eq!(firsts[0]["state"], "pending");
+    assert!(firsts[0].get("detected").is_none() || firsts[0]["detected"] == false);
+
+    // Changing the shortcut to another executable lists a new candidate once,
+    // while the confirmed pending game stays as it was.
+    daemon.game_shortcut(
+        "76561198000000301",
+        "Second Game",
+        &second,
+        "second.exe",
+        Some("GE-Proton11-14"),
+    );
+    let response = daemon.admin("POST", "/games/rescan", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let list = response.json();
+    let games = list["games"].as_array().unwrap();
+    assert_eq!(
+        games
+            .iter()
+            .filter(|game| game["name"] == "First Game")
+            .count(),
+        1,
+        "{games:?}"
+    );
+    let detected_second: Vec<&Value> = games
+        .iter()
+        .filter(|game| game["name"] == "Second Game" && game["detected"] == true)
+        .collect();
+    assert_eq!(detected_second.len(), 1, "{games:?}");
+    assert_eq!(detected_second[0]["state"], "pending");
+
+    // The CLI rescan shows the same pending candidate and no duplicates.
+    let out = daemon.cli(&["game", "rescan"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let listed = stdout(&out);
+    assert_eq!(listed.matches("\tFirst Game\t").count(), 1, "{listed}");
+    assert!(
+        listed.contains("Second Game\t") && listed.contains("\tpending\tdetected\n"),
+        "{listed}"
+    );
+}
+
+#[test]
+fn test_launch_is_admin_only_and_refuses_unmounted_or_wrong_state() {
+    let daemon = Daemon::new();
+    let dir = make_game_dir(
+        &daemon.world.home.join("Juegos"),
+        "Mounted Game",
+        "game.exe",
+    );
+    // Start the console before confirming: new pending games are not mounted
+    // until the console starts (or restarts) after confirmation.
+    daemon.start_console(1);
+    let out = daemon.cli(&[
+        "game",
+        "confirm",
+        "mounted",
+        "--name",
+        "Mounted Game",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let response = daemon.admin(
+        "POST",
+        "/consoles/1/games/mounted/test",
+        Some(r#"{"profile":"a"}"#),
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "game_not_available");
+    assert!(
+        response.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("restart the console"),
+        "{}",
+        response.body
+    );
+
+    // Slot sockets have none of the admin test/confirm/rescan routes.
+    for (method, target, body) in [
+        (
+            "POST",
+            "/consoles/1/games/mounted/test",
+            Some(r#"{"profile":"a"}"#),
+        ),
+        (
+            "POST",
+            "/games/local/mounted/test-result",
+            Some(r#"{"worked":true}"#),
+        ),
+        ("POST", "/config/games/confirm", Some("{}")),
+        ("POST", "/games/rescan", None),
+    ] {
+        let response = daemon.slot(1, method, target, body);
+        assert_eq!(response.status, 404, "{method} {target}: {}", response.body);
+    }
+
+    // Ready games are not pending; unknown ids and profiles are clear errors.
+    let ready_dir = make_game_dir(&daemon.world.home.join("Juegos"), "Ready Game", "ready.exe");
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "ready",
+        "--name",
+        "Ready Game",
+        "--dir",
+        arg(&ready_dir),
+        "--exe",
+        "ready.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let response = daemon.admin(
+        "POST",
+        "/consoles/1/games/ready/test",
+        Some(r#"{"profile":"a"}"#),
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "game_not_pending");
+    let response = daemon.admin(
+        "POST",
+        "/consoles/1/games/nope/test",
+        Some(r#"{"profile":"a"}"#),
+    );
+    assert_eq!(response.status, 404, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "game_not_found");
+
+    // Stop and start the console so the pending game is mounted; then a bad
+    // profile is refused and the slot still sees only the ready game.
+    let response = daemon.admin("POST", "/consoles/1/stop", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    daemon.start_console(1);
+    let response = daemon.admin(
+        "POST",
+        "/consoles/1/games/mounted/test",
+        Some(r#"{"profile":"missing"}"#),
+    );
+    assert_eq!(response.status, 404, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "profile_not_found");
+    assert!(daemon.slot_has_local_game(1, "ready"));
+    assert!(!daemon.slot_has_local_game(1, "mounted"));
+    assert!(!daemon.slot_has_local_game(2, "mounted"));
+}
+
+#[test]
+fn confirm_validates_like_game_add_and_rejected_input_keeps_config_identical() {
+    let daemon = Daemon::new();
+    let dir = make_game_dir(&daemon.world.home.join("Juegos"), "Valid Game", "game.exe");
+    let out = daemon.cli(&[
+        "game",
+        "confirm",
+        "valid",
+        "--name",
+        "Valid Game",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let original = fs::read(daemon.world.config_path()).unwrap();
+
+    for (args, expected) in [
+        (
+            vec![
+                "game",
+                "confirm",
+                "Bad",
+                "--name",
+                "Bad",
+                "--dir",
+                arg(&dir),
+                "--exe",
+                "game.exe",
+            ],
+            "invalid game id 'Bad'",
+        ),
+        (
+            vec![
+                "game",
+                "confirm",
+                "missing-exe",
+                "--name",
+                "Missing",
+                "--dir",
+                arg(&dir),
+                "--exe",
+                "missing.exe",
+                "--proton",
+                "GE-Proton11-14",
+            ],
+            "game exe does not exist",
+        ),
+        (
+            vec![
+                "game",
+                "confirm",
+                "bad-proton",
+                "--name",
+                "Bad Proton",
+                "--dir",
+                arg(&dir),
+                "--exe",
+                "game.exe",
+                "--proton",
+                "../bad",
+            ],
+            "invalid Proton tool",
+        ),
+    ] {
+        let out = daemon.cli(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "args {args:?}: {}",
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains(expected),
+            "args {args:?}: expected '{expected}', got {}",
+            stderr(&out)
+        );
+        assert_eq!(
+            fs::read(daemon.world.config_path()).unwrap(),
+            original,
+            "args {args:?}"
+        );
+    }
+    // Confirming an existing pending game edits its data and keeps it pending.
+    let out = daemon.cli(&[
+        "game",
+        "confirm",
+        "valid",
+        "--name",
+        "Valid Edited",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        daemon.admin_local_game("valid").unwrap()["name"],
+        "Valid Edited"
+    );
+    assert_eq!(
+        daemon.admin_local_game("valid").unwrap()["state"],
+        "pending"
+    );
+
+    // Confirming over a ready game is refused like game add.
+    let ready_dir = make_game_dir(&daemon.world.home.join("Juegos"), "Ready Game", "ready.exe");
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "ready",
+        "--name",
+        "Ready Game",
+        "--dir",
+        arg(&ready_dir),
+        "--exe",
+        "ready.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let ready_config = fs::read(daemon.world.config_path()).unwrap();
+    let out = daemon.cli(&[
+        "game",
+        "confirm",
+        "ready",
+        "--name",
+        "Changed",
+        "--dir",
+        arg(&ready_dir),
+        "--exe",
+        "ready.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("already exists"), "{}", stderr(&out));
+    assert_eq!(fs::read(daemon.world.config_path()).unwrap(), ready_config);
+
+    let response = daemon.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "via-api",
+                "name": "Via API",
+                "dir": dir,
+                "exe": "game.exe",
+                "proton": "GE-Proton11-14"
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["game"]["state"], "pending");
+    assert!(daemon.admin_local_game("via-api").is_some());
+}
+
+#[test]
+fn pending_game_on_running_console_becomes_ready_without_restart_after_approval() {
+    let daemon = Daemon::new();
+    let dir = make_game_dir(&daemon.world.home.join("Juegos"), "Live Game", "game.exe");
+    let out = daemon.cli(&[
+        "game",
+        "confirm",
+        "live",
+        "--name",
+        "Live Game",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    daemon.fake.clear_log();
+    daemon.start_console(1);
+    let calls = daemon.fake.invocations();
+    let run = calls
+        .iter()
+        .find(|call| call.first().map(String::as_str) == Some("run"))
+        .expect("podman run");
+    let canonical = fs::canonicalize(&dir).unwrap();
+    let game_mount = format!(
+        "type=bind,\"source={}\",destination=/run/oc-games/live,ro",
+        canonical.display()
+    );
+    assert!(
+        run.windows(2)
+            .any(|w| w[0] == "--mount" && w[1] == game_mount),
+        "{run:?}"
+    );
+    assert!(
+        run.windows(2)
+            .any(|w| w[0] == "--label" && w[1] == "open-console.games=live"),
+        "{run:?}"
+    );
+    assert!(!daemon.slot_has_local_game(1, "live"));
+
+    let out = daemon.cli(&["game", "test", "live", "--console", "1", "--profile", "a"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = daemon.cli(&["game", "test-ok", "live"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(daemon.slot_has_local_game(1, "live"));
+    let response = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"live"}"#),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+}
+
+#[test]
+fn game_events_announce_game_list_changes_and_old_config_files_stay_loadable() {
+    let daemon = Daemon::new();
+    let dir = make_game_dir(&daemon.world.home.join("Juegos"), "Event Game", "game.exe");
+    let mut ws = WsClient::connect(&daemon.world.admin_socket(), "/events", &daemon.world);
+    let _snapshot = ws.read_json().expect("snapshot");
+    let out = daemon.cli(&[
+        "game",
+        "confirm",
+        "event-game",
+        "--name",
+        "Event Game",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let event = read_matching_event(&mut ws, |event| {
+        event["type"] == "games_changed" && event["id"] == "event-game"
+    });
+    assert_eq!(event["source"], "local");
+
+    // An old config file without state fields loads unchanged and stays ready.
+    let env = TestEnv::new();
+    let library = env.home.join(".local/share/Steam/steamapps");
+    fs::create_dir_all(library.join("common")).unwrap();
+    install_library_proton(&library, "Proton - Experimental");
+    fs::create_dir_all(library.join("common/SteamLinuxRuntime_4")).unwrap();
+    fs::write(
+        library.join("appmanifest_4183110.acf"),
+        "\"AppState\"\n{\n  \"appid\" \"4183110\"\n  \"installdir\" \"SteamLinuxRuntime_4\"\n}\n",
+    )
+    .unwrap();
+    install_compat_proton(&env.home, "GE-Proton11-14");
+    let game_dir = make_game_dir(&env.home.join("Juegos"), "Old Game", "old.exe");
+    fs::create_dir_all(env.config_dir()).unwrap();
+    let body = format!(
+        "[[games]]\nid = \"old\"\nname = \"Old Game\"\ndir = \"{}\"\nexe = \"old.exe\"\nproton = \"GE-Proton11-14\"\n",
+        fs::canonicalize(&game_dir).unwrap().display()
+    );
+    fs::write(env.config_path(), &body).unwrap();
+    let out = env.ocd(&["game", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "old\tOld Game\t{}\told.exe\tGE-Proton11-14\n",
+            fs::canonicalize(&game_dir).unwrap().display()
+        )
+    );
+    assert_eq!(fs::read_to_string(env.config_path()).unwrap(), body);
+
+    // A hand-edited invalid state does not lock out config loading.
+    fs::write(
+        env.config_path(),
+        format!(
+            "[[games]]\nid = \"old\"\nname = \"Old Game\"\ndir = \"{}\"\nexe = \"old.exe\"\nstate = \"exploded\"\n",
+            fs::canonicalize(&game_dir).unwrap().display()
+        ),
+    )
+    .unwrap();
+    let out = env.ocd(&["game", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("unavailable"), "{}", stdout(&out));
+}
+
+// Minimal WebSocket text-frame client for event assertions.
+struct WsClient {
+    stream: UnixStream,
+    buffer: Vec<u8>,
+}
+
+impl WsClient {
+    fn connect(socket: &Path, target: &str, world: &TestEnv) -> Self {
+        let _ = world;
+        let mut stream = UnixStream::connect(socket).expect("connect ws");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(
+                format!(
+                    "GET {target} HTTP/1.1\r\nHost: ocd\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut buffer = Vec::new();
+        loop {
+            let mut chunk = [0u8; 1024];
+            let read = stream.read(&mut chunk).expect("read ws handshake");
+            assert!(read > 0, "connection closed during ws handshake");
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                buffer.drain(..position + 4);
+                break;
+            }
+        }
+        Self { stream, buffer }
+    }
+
+    fn read_json(&mut self) -> Option<Value> {
+        loop {
+            match self.take_frame() {
+                Some(Some(payload)) if payload.is_empty() => {}
+                Some(Some(payload)) => {
+                    return Some(serde_json::from_slice(&payload).expect("event JSON"));
+                }
+                Some(None) => return None,
+                None => {}
+            }
+            let mut chunk = [0u8; 4096];
+            match self.stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return None,
+                Ok(read) => self.buffer.extend_from_slice(&chunk[..read]),
+            }
+        }
+    }
+
+    fn take_frame(&mut self) -> Option<Option<Vec<u8>>> {
+        if self.buffer.len() < 2 {
+            return None;
+        }
+        let opcode = self.buffer[0] & 0x0f;
+        let mut offset = 2;
+        let len = match self.buffer[1] & 0x7f {
+            126 => {
+                if self.buffer.len() < 4 {
+                    return None;
+                }
+                offset = 4;
+                u16::from_be_bytes([self.buffer[2], self.buffer[3]]) as usize
+            }
+            127 => {
+                if self.buffer.len() < 10 {
+                    return None;
+                }
+                offset = 10;
+                u64::from_be_bytes(self.buffer[2..10].try_into().unwrap()) as usize
+            }
+            other => other as usize,
+        };
+        if self.buffer.len() < offset + len {
+            return None;
+        }
+        let payload = self.buffer[offset..offset + len].to_vec();
+        self.buffer.drain(..offset + len);
+        if opcode == 1 {
+            Some(Some(payload))
+        } else if opcode == 8 {
+            Some(None)
+        } else {
+            Some(Some(Vec::new()))
+        }
+    }
+}
+
+fn read_matching_event(ws: &mut WsClient, mut matches: impl FnMut(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match ws.read_json() {
+            Some(event) if matches(&event) => return event,
+            Some(_) => {}
+            None => panic!("event stream closed"),
+        }
+    }
+    panic!("timed out waiting for matching event");
+}
