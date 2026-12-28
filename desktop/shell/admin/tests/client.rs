@@ -1,0 +1,133 @@
+mod common;
+
+use common::*;
+use oc_admin::*;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn fast_timeouts(request_ms: u64) -> ClientTimeouts {
+    ClientTimeouts {
+        request_ms,
+        long_ms: request_ms.max(500),
+        ws_connect_ms: 500,
+        ws_keepalive_ms: 5_000,
+        ws_pong_ms: 500,
+        backoff_base_ms: 20,
+        backoff_max_ms: 40,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn error_shape_preserves_code_message_and_status() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let server = FakeAdmin::start(
+        &socket,
+        Arc::new(|req| match req.path.as_str() {
+            "/consoles" => Reply::json(
+                409,
+                r#"{"error":{"code":"console_busy","message":"console 1 is busy"}}"#,
+            ),
+            _ => Reply::json(200, r#"{"ready":true,"rebuild_error":null}"#),
+        }),
+    );
+    let client = AdminClient::with_timeouts(socket, fast_timeouts(500));
+    let err = client
+        .execute(AdminOperation::Consoles)
+        .await
+        .expect_err("must fail");
+    assert!(matches!(
+        err,
+        AdminError::Api {
+            status: 409,
+            ref code,
+            ref message
+        } if code == "console_busy" && message == "console 1 is busy"
+    ));
+    assert_eq!(err.code(), "console_busy");
+    assert_eq!(err.message(), "console 1 is busy");
+    assert_eq!(err.status(), Some(409));
+    let serialized = serde_json::to_value(&err).unwrap();
+    assert_eq!(serialized["code"], "console_busy");
+    assert_eq!(serialized["message"], "console 1 is busy");
+    assert_eq!(serialized["status"], 409);
+    drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_answer_times_out_within_the_bound() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let server = FakeAdmin::start(
+        &socket,
+        Arc::new(|_| Reply::delayed_json(200, r#"{"ready":true}"#, 400)),
+    );
+    let client = AdminClient::with_timeouts(socket, fast_timeouts(70));
+    let started = Instant::now();
+    let err = client.fetch_status().await.expect_err("must time out");
+    assert!(matches!(err, AdminError::Timeout { .. }), "{err:?}");
+    assert!(started.elapsed() < Duration::from_millis(300));
+    drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_and_truncated_answers_are_typed_errors() {
+    let cases: Vec<Vec<u8>> = vec![
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{bad}".to_vec(),
+        b"NOT HTTP\r\n\r\n{}".to_vec(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{}".to_vec(),
+    ];
+    for raw in cases {
+        let temp = TempDir::new();
+        let socket = temp.path().join("ocd.sock");
+        let server = FakeAdmin::start(&socket, Arc::new(move |_| Reply::raw(&raw)));
+        let client = AdminClient::with_timeouts(socket, fast_timeouts(500));
+        let err = client
+            .execute(AdminOperation::Consoles)
+            .await
+            .expect_err("must fail");
+        assert!(matches!(err, AdminError::Malformed { .. }), "{err:?}");
+        drop(server);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_daemon_is_not_running() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("missing.sock");
+    let client = AdminClient::with_timeouts(socket, fast_timeouts(500));
+    let err = client.fetch_status().await.expect_err("no daemon");
+    assert!(matches!(err, AdminError::NotRunning { .. }), "{err:?}");
+    assert_eq!(err.code(), "daemon_stopped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn successful_operation_parses_json_and_empty_body_is_null() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let server = FakeAdmin::start(
+        &socket,
+        Arc::new(|req| match req.path.as_str() {
+            "/consoles/1/start" => {
+                Reply::json(200, r#"{"console":1,"running":true,"warnings":[]}"#)
+            }
+            "/consoles/1/profile" => {
+                Reply::raw(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+            }
+            _ => Reply::json(200, "{}"),
+        }),
+    );
+    let client = AdminClient::with_timeouts(socket, fast_timeouts(500));
+    let started = client
+        .execute(AdminOperation::StartConsole { console: 1 })
+        .await
+        .unwrap();
+    assert_eq!(started["running"], json!(true));
+    let released = client
+        .execute(AdminOperation::ReleaseProfile { console: 1 })
+        .await
+        .unwrap();
+    assert_eq!(released, serde_json::Value::Null);
+    drop(server);
+}

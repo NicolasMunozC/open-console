@@ -1,0 +1,45 @@
+//! Admin client for the Open Console desktop app (T2).
+//!
+//! One client for HTTP/1.1 JSON and the WebSocket `/events` over the admin
+//! Unix socket `$XDG_RUNTIME_DIR/open-console/ocd.sock`. It never opens TCP
+//! and never connects to a slot socket. It lives in its own crate so its tests
+//! run without WebKitGTK.
+
+mod client;
+mod error;
+mod feed;
+mod operations;
+
+pub use client::{
+    admin_socket_path, admin_socket_path_from_env, AdminClient, ClientTimeouts, Status,
+};
+pub use error::AdminError;
+pub use feed::{AdminEvent, AdminFeed, FeedEvent};
+pub use operations::{parse_operation, AdminOperation, RequestSpec, TimeoutClass};
+
+/// Connection state exposed to the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    Connecting,
+    Ready,
+    Rebuilding,
+    Stopped,
+}
+
+impl ConnectionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConnectionState::Connecting => "connecting",
+            ConnectionState::Ready => "ready",
+            ConnectionState::Rebuilding => "rebuilding",
+            ConnectionState::Stopped => "stopped",
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}

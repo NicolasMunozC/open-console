@@ -1,0 +1,85 @@
+//! Typed admin client errors that keep `ocd`'s stable `code` and `message`.
+
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminError {
+    NotRunning {
+        message: String,
+    },
+    Timeout {
+        message: String,
+    },
+    Transport {
+        message: String,
+    },
+    TooLarge {
+        message: String,
+    },
+    Malformed {
+        message: String,
+    },
+    InvalidOperation {
+        message: String,
+    },
+    Api {
+        status: u16,
+        code: String,
+        message: String,
+    },
+}
+
+impl AdminError {
+    pub fn code(&self) -> &str {
+        match self {
+            AdminError::NotRunning { .. } => "daemon_stopped",
+            AdminError::Timeout { .. } => "timeout",
+            AdminError::Transport { .. } => "transport",
+            AdminError::TooLarge { .. } => "too_large",
+            AdminError::Malformed { .. } => "malformed",
+            AdminError::InvalidOperation { .. } => "invalid_operation",
+            AdminError::Api { code, .. } => code,
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            AdminError::NotRunning { message }
+            | AdminError::Timeout { message }
+            | AdminError::Transport { message }
+            | AdminError::TooLarge { message }
+            | AdminError::Malformed { message }
+            | AdminError::InvalidOperation { message }
+            | AdminError::Api { message, .. } => message,
+        }
+    }
+
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            AdminError::Api { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AdminError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message())
+    }
+}
+
+impl std::error::Error for AdminError {}
+
+impl Serialize for AdminError {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("code", self.code())?;
+        map.serialize_entry("message", self.message())?;
+        if let Some(status) = self.status() {
+            map.serialize_entry("status", &status)?;
+        }
+        map.end()
+    }
+}
