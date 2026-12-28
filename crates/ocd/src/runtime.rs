@@ -802,9 +802,16 @@ impl PodmanRuntime {
         let image = &self.config.image;
         let image_args = vec!["image".to_string(), "exists".to_string(), image.clone()];
         let image_result = self.run_podman(&image_args)?;
-        if image_result.code != Some(0) {
+        if image_result.code == Some(1) {
             return Err(RuntimeError::MissingImage {
                 image: image.clone(),
+            });
+        }
+        if image_result.code != Some(0) {
+            return Err(RuntimeError::PodmanFailed {
+                command: display_command(&self.config.podman, &image_args),
+                code: image_result.code,
+                stderr: image_result.stderr,
             });
         }
         let inspect_args = vec![
@@ -2280,18 +2287,37 @@ impl PodmanRuntime {
         if result.code != Some(0) {
             return Ok(Vec::new());
         }
-        let mut binds = Vec::new();
-        for line in result.stdout.lines() {
-            let line = line.trim();
-            if !line.starts_with("/usr/lib32/") || line.ends_with('/') {
-                continue;
-            }
-            let path = PathBuf::from(line);
-            if path.exists() {
-                binds.push(path);
-            }
+        Ok(lib32_paths_from_pacman(&result.stdout))
+    }
+
+    /// Like [`Self::discover_lib32_binds`], but reports pacman failures so
+    /// `ocd doctor` never mistakes a broken or timed-out pacman for missing
+    /// 32-bit libraries.
+    pub(crate) fn discover_lib32_binds_checked(&self) -> Result<Vec<PathBuf>, String> {
+        let args = vec!["-Qlq".to_string(), "lib32-nvidia-utils".to_string()];
+        let result =
+            run_timed(Path::new("pacman"), &args, self.config.command_timeout).map_err(|err| {
+                match err {
+                    RuntimeError::Timeout { after, .. } => {
+                        format!("pacman timed out after {}ms", after.as_millis())
+                    }
+                    RuntimeError::Spawn { .. } => "cannot run pacman".to_string(),
+                    other => other.to_string(),
+                }
+            })?;
+        if result.code != Some(0) {
+            let code = result
+                .code
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "signal".to_string());
+            let detail = result.stderr.trim();
+            return Err(if detail.is_empty() {
+                format!("pacman failed (exit {code})")
+            } else {
+                format!("pacman failed (exit {code}): {detail}")
+            });
         }
-        Ok(binds)
+        Ok(lib32_paths_from_pacman(&result.stdout))
     }
 
     fn run_podman(&self, args: &[String]) -> Result<CommandResult, RuntimeError> {
@@ -2420,6 +2446,21 @@ fn ensure_private_dir(path: &Path) -> Result<(), RuntimeError> {
         })?;
     }
     Ok(())
+}
+
+fn lib32_paths_from_pacman(stdout: &str) -> Vec<PathBuf> {
+    let mut binds = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if !line.starts_with("/usr/lib32/") || line.ends_with('/') {
+            continue;
+        }
+        let path = PathBuf::from(line);
+        if path.exists() {
+            binds.push(path);
+        }
+    }
+    binds
 }
 
 fn parse_group_gid(text: &str, group: &str) -> Option<u32> {

@@ -142,27 +142,113 @@ fn release_binary_ignores_doctor_overrides() {
         binary.display()
     );
     let env = TestEnv::new();
-    let fake = FakePodman::new(env.temp.path());
-    let missing = env.temp.path().join("release-doctor-missing");
+    let temp = env.temp.path();
+    let fake_a = FakePodman::new(&temp.join("fake-a"));
+    fake_a.set("image.contract", "2");
+    let fake_b = FakePodman::new(&temp.join("fake-b"));
+    fake_b.set("image.rc", "1");
+
+    let missing = temp.join("release-doctor-missing");
     let missing_text = missing.to_str().expect("utf-8 missing path");
-    let mut cmd = env.command(&binary);
-    cmd.args(["doctor"])
-        .env("OCD_PODMAN", &fake.script)
-        .env("OCD_TEST_SYSTEMCTL", &env.fake_firewall_helper.script)
-        .env("OCD_TEST_NVIDIA_VERSION_FILE", missing_text)
-        .env("OCD_TEST_CDI_ETC_DIR", missing_text)
-        .env("OCD_TEST_CDI_RUN_DIR", missing_text)
-        .env("OCD_TEST_UDEV_RULE_PATH", missing_text)
-        .env("OCD_TEST_POLKIT_POLICY_PATH", missing_text)
-        .env("OCD_TEST_SYSTEMD_UNIT_PATH", missing_text)
-        .env("OCD_TEST_AVAHI_BUS_ADDRESS", env.dead_bus_address());
-    let out = cmd.output().expect("run release doctor");
-    assert!(
-        out.status.code().is_some(),
-        "release doctor did not exit normally"
+
+    let version_file = temp.join("nvidia-version-550");
+    fs::write(
+        &version_file,
+        "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  550.78  Release Build\n",
+    )
+    .expect("write fake driver version");
+    let version_text = version_file.to_str().expect("utf-8 version path");
+
+    let cdi_etc_b = temp.join("cdi-etc-b");
+    fs::create_dir_all(&cdi_etc_b).expect("create fake cdi dir");
+    fs::write(
+        cdi_etc_b.join("nvidia.yaml"),
+        "kind: nvidia.com/gpu\ndevices:\n  - name: all\ncontainerEdits:\n  mounts:\n    - hostPath: /fake/libcuda.so.550.78\n",
+    )
+    .expect("write fake cdi spec");
+    let cdi_etc_b_text = cdi_etc_b.to_str().expect("utf-8 cdi path");
+
+    let udev_b = temp.join("fake.rules");
+    fs::write(&udev_b, "different rule\n").expect("write fake udev rule");
+    let udev_b_text = udev_b.to_str().expect("utf-8 udev path");
+
+    let policy_b = temp.join("fake.policy");
+    fs::write(&policy_b, "<policyconfig/>\n").expect("write fake policy");
+    let policy_b_text = policy_b.to_str().expect("utf-8 policy path");
+
+    let unit_b = temp.join("ocd.service");
+    fs::write(&unit_b, "[Unit]\nDescription=ocd\n").expect("write fake unit");
+    let unit_b_text = unit_b.to_str().expect("utf-8 unit path");
+
+    let uhid_b = temp.join("fake-uhid");
+    fs::write(&uhid_b, "").expect("write fake uhid");
+    let uhid_b_text = uhid_b.to_str().expect("utf-8 uhid path");
+
+    fs::write(env.fake_firewall_helper.control.join("stdout"), "active\n")
+        .expect("fake systemctl stdout");
+    let fake_systemctl = env
+        .fake_firewall_helper
+        .script
+        .to_str()
+        .expect("utf-8 fake systemctl path");
+
+    let dead_a = temp.join("dead-bus-a");
+    let dead_b = temp.join("dead-bus-b");
+    let dead_a_text = format!("unix:path={}", dead_a.display());
+    let dead_b_text = format!("unix:path={}", dead_b.display());
+
+    let run_with = |overrides: &[(&str, &str)]| {
+        let mut cmd = env.command(&binary);
+        cmd.arg("doctor");
+        for (key, value) in overrides {
+            cmd.env(key, value);
+        }
+        cmd.output().expect("run release doctor")
+    };
+
+    let out_a = run_with(&[
+        ("OCD_PODMAN", &fake_a.script.display().to_string()),
+        ("OCD_TEST_NVIDIA_VERSION_FILE", missing_text),
+        ("OCD_TEST_CDI_ETC_DIR", missing_text),
+        ("OCD_TEST_CDI_RUN_DIR", missing_text),
+        ("OCD_TEST_UDEV_RULE_PATH", missing_text),
+        ("OCD_TEST_POLKIT_POLICY_PATH", missing_text),
+        ("OCD_TEST_SYSTEMD_UNIT_PATH", missing_text),
+        ("OCD_TEST_SYSTEMCTL", missing_text),
+        ("OCD_TEST_AVAHI_BUS_ADDRESS", &dead_a_text),
+        ("OCD_UHID", missing_text),
+        ("OCD_TEST_DOCTOR_TIMEOUT_MS", "150"),
+    ]);
+    let out_b = run_with(&[
+        ("OCD_PODMAN", &fake_b.script.display().to_string()),
+        ("OCD_TEST_NVIDIA_VERSION_FILE", version_text),
+        ("OCD_TEST_CDI_ETC_DIR", cdi_etc_b_text),
+        ("OCD_TEST_CDI_RUN_DIR", missing_text),
+        ("OCD_TEST_UDEV_RULE_PATH", udev_b_text),
+        ("OCD_TEST_POLKIT_POLICY_PATH", policy_b_text),
+        ("OCD_TEST_SYSTEMD_UNIT_PATH", unit_b_text),
+        ("OCD_TEST_SYSTEMCTL", fake_systemctl),
+        ("OCD_TEST_AVAHI_BUS_ADDRESS", &dead_b_text),
+        ("OCD_UHID", uhid_b_text),
+    ]);
+
+    assert_eq!(out_a.status.code(), out_b.status.code());
+    assert_eq!(
+        String::from_utf8_lossy(&out_a.stdout),
+        String::from_utf8_lossy(&out_b.stdout),
+        "release binary honored doctor path overrides"
     );
+    assert_eq!(
+        String::from_utf8_lossy(&out_a.stderr),
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    for line in String::from_utf8_lossy(&out_a.stdout).lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let expected = if fields.first() == Some(&"ok") { 3 } else { 4 };
+        assert_eq!(fields.len(), expected, "bad release line: {line:?}");
+    }
     assert!(
-        fake.invocations().is_empty(),
+        fake_a.invocations().is_empty() && fake_b.invocations().is_empty(),
         "release binary honored OCD_PODMAN"
     );
     assert!(

@@ -36,9 +36,11 @@ different form, both versions are shown (bash first, then fish).
 
 ## a. Host preparation (once, needs sudo)
 
-This creates the eight console input groups and installs the udev rule that
-keeps each console's virtual gamepad off the desktop. Agents never run this:
-you do.
+This creates the eight console input groups and installs two udev rules: one
+keeps each console's virtual gamepad off the desktop, and one grants the PC's
+active desktop user read/write access to `/dev/uhid` for rootless Podman. The
+`/dev/uhid` rule (`71-open-console-uhid.rules`) has **not been tried on a real
+host yet**. Agents never run this: you do.
 
 Check rootless Podman's subgid range first (expected: `<user>:100000:65536`):
 
@@ -59,10 +61,12 @@ sudo groupadd -r -g 102016 oc-console-7
 sudo groupadd -r -g 102017 oc-console-8
 
 sudo install -m 644 images/console/host/72-open-console-console-input.rules /etc/udev/rules.d/
+sudo install -m 644 images/console/host/71-open-console-uhid.rules /etc/udev/rules.d/
 sudo udevadm control --reload
+sudo udevadm trigger --subsystem-match=misc --sysname-match=uhid
 ```
 
-The udev file name must sort **before** the phase-0 spike rule
+The console input udev file name must sort **before** the phase-0 spike rule
 (`72-open-console-slot-input.rules`); keep it as is. The spike rule file is not
 replaced or removed.
 
@@ -73,19 +77,25 @@ getent group oc-console-1 oc-console-2 oc-console-3 oc-console-4 \
     oc-console-5 oc-console-6 oc-console-7 oc-console-8
 cmp images/console/host/72-open-console-console-input.rules \
     /etc/udev/rules.d/72-open-console-console-input.rules
+cmp images/console/host/71-open-console-uhid.rules \
+    /etc/udev/rules.d/71-open-console-uhid.rules
+test -r /dev/uhid && test -w /dev/uhid && echo "uhid readable and writable"
 test -f /etc/udev/rules.d/72-open-console-slot-input.rules && echo "spike rule kept"
 ```
 
-Expected: eight `oc-console-N:x:102010..102017:` lines, `cmp` silent (identical)
-and `spike rule kept`. If `groupadd` says the group exists, check with
+Expected: eight `oc-console-N:x:102010..102017:` lines, both `cmp` silent
+(identical), `uhid readable and writable` and `spike rule kept`. If `groupadd`
+says the group exists, check with
 `getent group oc-console-1` that its gid is the one above before continuing
 (`gid` mismatch makes `ocd console start 1` fail with a mapping error).
 
 To undo this later (the spike rule file stays):
 
 ```sh
+sudo rm /etc/udev/rules.d/71-open-console-uhid.rules
 sudo rm /etc/udev/rules.d/72-open-console-console-input.rules
 sudo udevadm control --reload
+sudo udevadm trigger --subsystem-match=misc --sysname-match=uhid
 sudo groupdel oc-console-1
 sudo groupdel oc-console-2
 sudo groupdel oc-console-3
@@ -420,16 +430,26 @@ exact fix or check command for `warn`, `fail` and `skip`. Check names are
 (warnings and skips are allowed); exit `1` prints one `ocd: doctor found ...`
 stderr line. Fix each `fail` with the command in its fourth column and run
 `ocd doctor` again. `cdi` checks the effective CDI spec using Podman's order
-(`/etc/cdi`, then `/var/run/cdi`; the later directory wins for the same
-device name, and only `.yaml`/`.json` files are read). A stale spec that a
-valid higher-priority spec overrides is a `warn` with the `sudo rm <file>`
-fix, so doctor still exits `0`; a stale effective spec is a `fail` whose fix
-regenerates the spec in the directory that actually wins. `firewall_ports`
-reads the helper state without root; if it says it needs root, run
-`ocd console firewall 1 status`. `nvenc` reports that the library is present
-for the loaded driver and that real encoding is not tested by doctor; it
-never claims encoding was exercised. `daemon` reports a stopped daemon as a
-warning instead of failing.
+(`/etc/cdi`, then `/var/run/cdi`; the later directory wins for the requested
+device `nvidia.com/gpu=all`, and only `.yaml`/`.json` files are read; JSON and
+YAML use `hostPath` only). Two specs in one directory defining that device
+make Podman fail to resolve it, so `cdi` fails naming both files. A stale spec
+that a valid higher-priority spec overrides is a `warn` with the `sudo rm
+<file>` fix, so doctor still exits `0`; a stale effective spec is a `fail`
+whose fix regenerates the spec in the directory that actually wins; a stale
+spec that only names other devices is at most a `warn`. `uhid` checks real
+read/write access to `/dev/uhid`; if it fails, its fix installs
+`images/console/host/71-open-console-uhid.rules` (not yet tried on a real
+host). `firewall_ports` reads the helper state without root; if it says it
+needs root, run `ocd console firewall 1 status`. The firewall port check stops
+after the first timeout and spends at most 5 seconds in total (default command
+timeout); the daemon probe is bounded by the same timeout and sends a real
+status request. `nvenc` reports that the library is present for the loaded
+driver and that real encoding is not tested by doctor; it never claims
+encoding was exercised. `daemon` reports a stopped daemon as a warning instead
+of failing. `image` distinguishes a missing image from missing or broken
+Podman; `lib32` does not call a pacman timeout or error missing libraries; and
+`service` treats an unreachable user bus as a warning saying cannot check.
 
 ## e. Start the console and pair Moonlight
 

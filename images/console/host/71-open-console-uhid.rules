@@ -1,0 +1,10 @@
+# Open Console host udev rule for /dev/uhid access (rootless Podman gamepads).
+#
+# NOT YET TRIED ON A REAL HOST.
+#
+# Rootless Podman needs the desktop user to open /dev/uhid read-write so a
+# console can create virtual gamepads. This grants access to the active local
+# seat user through logind's uaccess ACL without hard-coding a user name, and
+# handles the static misc device node. The file name sorts before
+# 73-seat-late.rules, which applies the uaccess ACL.
+KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"

@@ -24,6 +24,7 @@ if [ -d "$log.lock" ] && [ "$lock_tries" -lt 300 ]; then got_lock=1; fi
   printf 'END\n'
 } >> "$log"
 [ "$got_lock" = 1 ] && rmdir "$log.lock" 2>/dev/null || true
+if [ -f "$control/sleep" ]; then sleep "$(cat "$control/sleep")"; fi
 if [ -f "$control/stdout" ]; then cat "$control/stdout"; fi
 if [ -f "$control/stderr" ]; then cat "$control/stderr" >&2; fi
 if [ -f "$control/exit" ]; then exit "$(cat "$control/exit")"; fi

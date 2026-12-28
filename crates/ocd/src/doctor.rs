@@ -16,12 +16,16 @@ use crate::runtime::{
 };
 use crate::saves;
 use crate::test_overrides;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::ffi::CString;
 use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -36,6 +40,7 @@ const CONFIG_FIX: &str = "fix the config first and run: ocd doctor";
 const NVIDIA_FIX: &str =
     "install the NVIDIA driver and load it (for example: sudo modprobe nvidia)";
 const LIB32_INSTALL: &str = "install them with: sudo pacman -S lib32-nvidia-utils";
+const UHID_RULE_INSTALL: &str = "sudo install -m 644 images/console/host/71-open-console-uhid.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=misc --sysname-match=uhid";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -54,6 +59,45 @@ impl Status {
             Self::Skip => "skip",
         }
     }
+}
+
+fn doctor_timeout() -> Duration {
+    test_overrides::var("OCD_TEST_DOCTOR_TIMEOUT_MS")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| *ms >= 10)
+        .map(Duration::from_millis)
+        .unwrap_or(COMMAND_TIMEOUT)
+}
+
+fn sanitize_field(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn format_check_line(check: &Check) -> String {
+    let status = check.status.as_str();
+    let name = sanitize_field(check.name);
+    let found = sanitize_field(&check.found);
+    match (&check.fix, check.status) {
+        (Some(fix), Status::Warn | Status::Fail | Status::Skip) => {
+            format!("{status}\t{name}\t{found}\t{}", sanitize_field(fix))
+        }
+        _ => format!("{status}\t{name}\t{found}"),
+    }
+}
+
+fn print_checks(checks: &[Check]) {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for check in checks {
+        if writeln!(out, "{}", format_check_line(check)).is_err() {
+            return;
+        }
+    }
+    let _ = out.flush();
 }
 
 struct Check {
@@ -113,7 +157,7 @@ pub fn run_doctor() -> Result<(), OcdError> {
         .and_then(|result| result.as_ref().ok());
 
     let mut runtime_config = RuntimeConfig {
-        command_timeout: COMMAND_TIMEOUT,
+        command_timeout: doctor_timeout(),
         ..RuntimeConfig::default()
     };
     if let Some(config) = config {
@@ -125,10 +169,9 @@ pub fn run_doctor() -> Result<(), OcdError> {
     let runtime = PodmanRuntime::with_system_probe(runtime_config);
 
     let (driver, driver_check) = check_nvidia_driver();
-    let cdi_specs = cdi_specs();
-    let valid_spec = driver
-        .as_deref()
-        .and_then(|driver| select_valid_spec(&cdi_specs, driver));
+    let requested_cdi = requested_cdi_device(&runtime);
+    let cdi_scan = scan_cdi();
+    let cdi_analysis = analyze_cdi(&cdi_scan, requested_cdi.as_ref(), driver.as_deref());
 
     let mut checks = vec![
         check_config(&config_path_result, &config_result),
@@ -136,8 +179,8 @@ pub fn run_doctor() -> Result<(), OcdError> {
         check_library(config, config_path.as_deref()),
         check_image(&runtime),
         driver_check,
-        check_cdi(driver.as_deref(), &cdi_specs),
-        check_stale_cdi(driver.as_deref(), &cdi_specs),
+        check_cdi(driver.as_deref(), &cdi_analysis),
+        check_stale_cdi(driver.as_deref(), &cdi_analysis),
         check_lib32(&runtime, driver.as_deref()),
     ];
     let groups = check_gamepad_groups(&runtime);
@@ -151,7 +194,7 @@ pub fn run_doctor() -> Result<(), OcdError> {
     checks.push(check_firewall_policy());
     checks.push(check_firewall_ports(config, helper_installed));
     checks.push(check_discovery(config));
-    checks.push(check_nvenc(driver.as_deref(), valid_spec));
+    checks.push(check_nvenc(driver.as_deref(), &cdi_analysis));
     checks.push(check_disk_space(config));
     checks.push(check_service());
     checks.push(check_daemon());
@@ -160,18 +203,7 @@ pub fn run_doctor() -> Result<(), OcdError> {
         .iter()
         .filter(|check| check.status == Status::Fail)
         .count();
-    for check in &checks {
-        match (&check.fix, check.status) {
-            (Some(fix), Status::Warn | Status::Fail | Status::Skip) => println!(
-                "{}\t{}\t{}\t{}",
-                check.status.as_str(),
-                check.name,
-                check.found,
-                fix
-            ),
-            _ => println!("{}\t{}\t{}", check.status.as_str(), check.name, check.found),
-        }
-    }
+    print_checks(&checks);
     if fails > 0 {
         let word = if fails == 1 { "check" } else { "checks" };
         return Err(OcdError::failure(format!(
@@ -289,6 +321,10 @@ fn check_library(config: Option<&Config>, config_path: Option<&Path>) -> Check {
 }
 
 fn check_image(runtime: &PodmanRuntime) -> Check {
+    let build_fix = format!(
+        "podman build -t {} -f images/console/Containerfile .",
+        runtime.config().image
+    );
     match runtime.check_image_contract() {
         Ok(()) => Check::ok(
             "image",
@@ -298,14 +334,37 @@ fn check_image(runtime: &PodmanRuntime) -> Check {
                 CONTAINER_CONTRACT_VERSION
             ),
         ),
-        Err(err) => Check::fail(
+        Err(err @ RuntimeError::MissingImage { .. })
+        | Err(err @ RuntimeError::ImageContractMismatch { .. }) => {
+            Check::fail("image", err.to_string(), build_fix)
+        }
+        Err(RuntimeError::PodmanFailed { code, stderr, .. }) => {
+            let exit = code
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "signal".to_string());
+            let detail = stderr.trim();
+            let found = if detail.is_empty() {
+                format!("cannot use podman to check the container image (exit {exit})")
+            } else {
+                format!("cannot use podman to check the container image (exit {exit}): {detail}")
+            };
+            Check::fail(
+                "image",
+                found,
+                "check that podman works (for example: podman info) and try: ocd doctor",
+            )
+        }
+        Err(RuntimeError::Spawn { .. }) => Check::fail(
             "image",
-            err.to_string(),
-            format!(
-                "podman build -t {} -f images/console/Containerfile .",
-                runtime.config().image
-            ),
+            format!("cannot run podman '{}'", runtime.config().podman.display()),
+            "install podman or fix the podman binary, then try: ocd doctor",
         ),
+        Err(RuntimeError::Timeout { .. }) => Check::fail(
+            "image",
+            "podman timed out while checking the container image",
+            "check whether podman is responsive (for example: podman info) and try: ocd doctor",
+        ),
+        Err(err) => Check::fail("image", err.to_string(), "check podman and try: ocd doctor"),
     }
 }
 
@@ -349,11 +408,8 @@ fn check_nvidia_driver() -> (Option<String>, Check) {
 }
 
 fn parse_driver_version(text: &str) -> Option<String> {
-    let source = text
-        .find("NVRM version:")
-        .map(|index| &text[index..])
-        .unwrap_or(text);
-    source.split_whitespace().find_map(|token| {
+    let line = text.lines().find(|line| line.contains("NVRM version:"))?;
+    line.split_whitespace().find_map(|token| {
         let trimmed = token.trim_matches(|c: char| !(c.is_ascii_digit() || c == '.'));
         is_driver_version(trimmed).then(|| trimmed.to_string())
     })
@@ -361,7 +417,7 @@ fn parse_driver_version(text: &str) -> Option<String> {
 
 fn is_driver_version(token: &str) -> bool {
     let parts: Vec<&str> = token.split('.').collect();
-    parts.len() >= 3
+    matches!(parts.len(), 2 | 3)
         && parts
             .iter()
             .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
@@ -415,20 +471,17 @@ fn is_driver_library(base: &str) -> bool {
     )
 }
 
-fn extract_versions(text: &str) -> BTreeSet<String> {
+fn versions_from_host_paths(paths: &[PathBuf]) -> BTreeSet<String> {
     let mut cuda = BTreeSet::new();
     let mut driver = BTreeSet::new();
-    for token in text.split(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                ',' | '"' | '\'' | '[' | ']' | '{' | '}' | '(' | ')' | ':' | ';'
-            )
-    }) {
-        let Some(index) = token.find(".so.") else {
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        let rest = &token[index + 4..];
+        let Some(index) = name.find(".so.") else {
+            continue;
+        };
+        let rest = &name[index + 4..];
         let version: String = rest
             .chars()
             .take_while(|c| c.is_ascii_digit() || *c == '.')
@@ -436,7 +489,7 @@ fn extract_versions(text: &str) -> BTreeSet<String> {
         if !is_driver_version(&version) {
             continue;
         }
-        let base = token[..index].rsplit('/').next().unwrap_or("");
+        let base = &name[..index];
         if base == "libcuda" {
             cuda.insert(version);
         } else if is_driver_library(base) {
@@ -450,24 +503,6 @@ fn extract_versions(text: &str) -> BTreeSet<String> {
     }
 }
 
-fn extract_encode_paths(text: &str) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for line in text.lines() {
-        for raw in line.split_whitespace() {
-            let token = raw.trim_matches(|c: char| {
-                matches!(c, '"' | '\'' | ',' | '[' | ']' | '{' | '}' | ')')
-            });
-            if token.contains("libnvidia-encode.so") && token.starts_with('/') {
-                let path = PathBuf::from(token);
-                if !paths.contains(&path) {
-                    paths.push(path);
-                }
-            }
-        }
-    }
-    paths
-}
-
 struct CdiSpec {
     path: PathBuf,
     in_run: bool,
@@ -475,6 +510,33 @@ struct CdiSpec {
     devices: BTreeSet<String>,
     versions: BTreeSet<String>,
     encode_paths: Vec<PathBuf>,
+}
+
+struct CdiError {
+    path: PathBuf,
+    message: String,
+}
+
+struct CdiScan {
+    specs: Vec<CdiSpec>,
+    errors: Vec<CdiError>,
+}
+
+struct CdiRequest {
+    kind: String,
+    device: String,
+}
+
+fn requested_cdi_device(runtime: &PodmanRuntime) -> Option<CdiRequest> {
+    let raw = runtime.config().gpu_device.as_deref()?;
+    let (kind, device) = raw.split_once('=')?;
+    if kind.is_empty() || device.is_empty() {
+        return None;
+    }
+    Some(CdiRequest {
+        kind: kind.to_string(),
+        device: device.to_string(),
+    })
 }
 
 fn cdi_etc_dir() -> PathBuf {
@@ -485,7 +547,137 @@ fn cdi_run_dir() -> PathBuf {
     test_overrides::path("OCD_TEST_CDI_RUN_DIR").unwrap_or_else(|| PathBuf::from("/var/run/cdi"))
 }
 
-fn collect_cdi_dir(dir: &Path, in_run: bool, specs: &mut Vec<CdiSpec>) {
+fn cdi_spec_from_parts(
+    path: PathBuf,
+    in_run: bool,
+    kind: String,
+    devices: BTreeSet<String>,
+    host_paths: Vec<PathBuf>,
+) -> CdiSpec {
+    let versions = versions_from_host_paths(&host_paths);
+    let encode_paths = host_paths
+        .into_iter()
+        .filter(|host_path| {
+            host_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .is_some_and(|name| name.contains("libnvidia-encode.so"))
+        })
+        .collect();
+    CdiSpec {
+        path,
+        in_run,
+        kind,
+        devices,
+        versions,
+        encode_paths,
+    }
+}
+
+fn parse_cdi_kind(text: &str) -> String {
+    text.lines()
+        .find_map(|line| {
+            let rest = line.trim().strip_prefix("kind:")?;
+            Some(rest.trim().trim_matches('"').trim_matches('\'').to_string())
+        })
+        .unwrap_or_default()
+}
+
+fn parse_cdi_devices(text: &str) -> BTreeSet<String> {
+    let mut devices = BTreeSet::new();
+    let mut in_devices = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            in_devices = trimmed == "devices:";
+            continue;
+        }
+        if !in_devices {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- name:") {
+            let name = rest.trim().trim_matches('"').trim_matches('\'');
+            if !name.is_empty() {
+                devices.insert(name.to_string());
+            }
+        }
+    }
+    devices
+}
+
+fn parse_yaml_host_paths(text: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let entry = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim_start();
+        let Some(rest) = entry.strip_prefix("hostPath:") else {
+            continue;
+        };
+        let rest = rest.trim();
+        let value = if let Some(quoted) = rest.strip_prefix('"') {
+            quoted.split('"').next().unwrap_or("")
+        } else if let Some(quoted) = rest.strip_prefix('\'') {
+            quoted.split('\'').next().unwrap_or("")
+        } else {
+            rest.split_whitespace().next().unwrap_or("")
+        };
+        if !value.is_empty() {
+            let path = PathBuf::from(value);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
+fn collect_json_host_paths(value: &serde_json::Value, paths: &mut Vec<PathBuf>) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if let Some(host_path) = object.get("hostPath").and_then(|item| item.as_str()) {
+                let path = PathBuf::from(host_path);
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+            for item in object.values() {
+                collect_json_host_paths(item, paths);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_host_paths(item, paths);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_json_cdi(text: &str) -> Result<(String, BTreeSet<String>, Vec<PathBuf>), String> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|err| err.to_string())?;
+    let kind = value
+        .get("kind")
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut devices = BTreeSet::new();
+    if let Some(entries) = value.get("devices").and_then(|item| item.as_array()) {
+        for entry in entries {
+            if let Some(name) = entry.get("name").and_then(|item| item.as_str()) {
+                devices.insert(name.to_string());
+            }
+        }
+    }
+    let mut host_paths = Vec::new();
+    collect_json_host_paths(&value, &mut host_paths);
+    Ok((kind, devices, host_paths))
+}
+
+fn collect_cdi_dir(dir: &Path, in_run: bool, specs: &mut Vec<CdiSpec>, errors: &mut Vec<CdiError>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -502,52 +694,46 @@ fn collect_cdi_dir(dir: &Path, in_run: bool, specs: &mut Vec<CdiSpec>) {
         if !matches!(extension, "yaml" | "json") {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                errors.push(CdiError {
+                    path: path.clone(),
+                    message: format!("cannot read CDI spec '{}': {err}", path.display()),
+                });
+                continue;
+            }
         };
-        if !text.contains("nvidia.com/gpu") {
-            continue;
-        }
-        specs.push(CdiSpec {
-            path,
-            in_run,
-            kind: parse_cdi_kind(&text),
-            devices: parse_cdi_devices(&text),
-            versions: extract_versions(&text),
-            encode_paths: extract_encode_paths(&text),
-        });
-    }
-}
-
-fn parse_cdi_kind(text: &str) -> String {
-    text.lines()
-        .find_map(|line| {
-            let rest = line.trim().strip_prefix("kind:")?;
-            Some(rest.trim().trim_matches('"').trim_matches('\'').to_string())
-        })
-        .unwrap_or_default()
-}
-
-fn parse_cdi_devices(text: &str) -> BTreeSet<String> {
-    let mut devices = BTreeSet::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("- name:") {
-            let name = rest.trim().trim_matches('"').trim_matches('\'');
-            if !name.is_empty() {
-                devices.insert(name.to_string());
+        if extension == "json" {
+            match parse_json_cdi(&text) {
+                Ok((kind, devices, host_paths)) => {
+                    if kind == "nvidia.com/gpu" {
+                        specs.push(cdi_spec_from_parts(path, in_run, kind, devices, host_paths));
+                    }
+                }
+                Err(err) => errors.push(CdiError {
+                    path: path.clone(),
+                    message: format!("invalid CDI JSON in '{}': {err}", path.display()),
+                }),
+            }
+        } else {
+            let kind = parse_cdi_kind(&text);
+            if kind == "nvidia.com/gpu" {
+                let devices = parse_cdi_devices(&text);
+                let host_paths = parse_yaml_host_paths(&text);
+                specs.push(cdi_spec_from_parts(path, in_run, kind, devices, host_paths));
             }
         }
     }
-    devices
 }
 
-fn cdi_specs() -> Vec<CdiSpec> {
+fn scan_cdi() -> CdiScan {
     let mut specs = Vec::new();
-    collect_cdi_dir(&cdi_etc_dir(), false, &mut specs);
-    collect_cdi_dir(&cdi_run_dir(), true, &mut specs);
+    let mut errors = Vec::new();
+    collect_cdi_dir(&cdi_etc_dir(), false, &mut specs, &mut errors);
+    collect_cdi_dir(&cdi_run_dir(), true, &mut specs, &mut errors);
     specs.sort_by(|a, b| (a.in_run, &a.path).cmp(&(b.in_run, &b.path)));
-    specs
+    CdiScan { specs, errors }
 }
 
 fn spec_matches(spec: &CdiSpec, driver: &str) -> bool {
@@ -558,48 +744,80 @@ fn spec_matches(spec: &CdiSpec, driver: &str) -> bool {
             .all(|version| versions_match(version, driver))
 }
 
-fn spec_overlaps(a: &CdiSpec, b: &CdiSpec) -> bool {
-    a.kind == b.kind
-        && (a.devices.is_empty() && b.devices.is_empty()
-            || a.devices.iter().any(|device| b.devices.contains(device)))
+struct CdiAnalysis<'a> {
+    specs: &'a [CdiSpec],
+    errors: &'a [CdiError],
+    request: Option<&'a CdiRequest>,
+    selected: Option<&'a CdiSpec>,
+    conflicts: Vec<Vec<&'a CdiSpec>>,
+    superseded: Vec<(&'a CdiSpec, &'a CdiSpec)>,
+    other_stale: Vec<&'a CdiSpec>,
 }
 
-/// Effective specs: Podman reads /etc/cdi then /var/run/cdi; for the same
-/// device name the later directory wins.
-fn effective_specs<'a>(specs: &'a [CdiSpec]) -> Vec<&'a CdiSpec> {
-    let mut effective_by_device: BTreeMap<(String, String), &'a CdiSpec> = BTreeMap::new();
-    for spec in specs {
-        if spec.devices.is_empty() {
-            effective_by_device.insert((spec.kind.clone(), String::new()), spec);
-        } else {
-            for device in &spec.devices {
-                effective_by_device.insert((spec.kind.clone(), device.clone()), spec);
+fn analyze_cdi<'a>(
+    scan: &'a CdiScan,
+    request: Option<&'a CdiRequest>,
+    driver: Option<&str>,
+) -> CdiAnalysis<'a> {
+    let mut analysis = CdiAnalysis {
+        specs: &scan.specs,
+        errors: &scan.errors,
+        request,
+        selected: None,
+        conflicts: Vec::new(),
+        superseded: Vec::new(),
+        other_stale: Vec::new(),
+    };
+    if !scan.errors.is_empty() {
+        return analysis;
+    }
+    let Some(request) = request else {
+        return analysis;
+    };
+    let mut by_dir: [Vec<&CdiSpec>; 2] = [Vec::new(), Vec::new()];
+    for spec in &scan.specs {
+        if spec.kind != request.kind {
+            continue;
+        }
+        if spec.devices.contains(&request.device) {
+            by_dir[usize::from(spec.in_run)].push(spec);
+        } else if let Some(driver) = driver {
+            if !spec_matches(spec, driver) {
+                analysis.other_stale.push(spec);
             }
         }
     }
-    let mut effective: Vec<&CdiSpec> = Vec::new();
-    for spec in effective_by_device.values().copied() {
-        if !effective.iter().any(|existing| existing.path == spec.path) {
-            effective.push(spec);
+    for candidates in &by_dir {
+        if candidates.len() > 1 {
+            analysis.conflicts.push(candidates.clone());
         }
     }
-    effective.sort_by(|a, b| (a.in_run, &a.path).cmp(&(b.in_run, &b.path)));
-    effective
-}
-
-fn select_valid_spec<'a>(specs: &'a [CdiSpec], driver: &str) -> Option<&'a CdiSpec> {
-    let effective = effective_specs(specs);
-    if effective.is_empty() || !effective.iter().all(|spec| spec_matches(spec, driver)) {
-        return None;
+    if analysis.conflicts.is_empty() {
+        let mut previous: Option<&CdiSpec> = None;
+        for candidates in &by_dir {
+            if let Some(spec) = candidates.first().copied() {
+                if let Some(previous) = previous {
+                    analysis.superseded.push((previous, spec));
+                }
+                previous = Some(spec);
+                analysis.selected = Some(spec);
+            }
+        }
     }
-    effective.last().copied()
+    analysis
 }
 
 fn version_list(versions: &BTreeSet<String>) -> String {
     versions.iter().cloned().collect::<Vec<_>>().join(", ")
 }
 
-fn check_cdi(driver: Option<&str>, specs: &[CdiSpec]) -> Check {
+fn quoted_path_list<'a>(specs: impl Iterator<Item = &'a CdiSpec>) -> Vec<String> {
+    specs
+        .map(|spec| format!("'{}'", spec.path.display()))
+        .collect()
+}
+
+fn check_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
     let Some(driver) = driver else {
         return Check::skip(
             "cdi",
@@ -607,59 +825,110 @@ fn check_cdi(driver: Option<&str>, specs: &[CdiSpec]) -> Check {
             "fix the nvidia_driver check first",
         );
     };
-    let effective = effective_specs(specs);
-    if effective.is_empty() {
+    let Some(request) = analysis.request else {
+        return Check::skip(
+            "cdi",
+            "no GPU CDI device configured",
+            "configure the GPU device or run on the PC with the NVIDIA GPU",
+        );
+    };
+    if !analysis.errors.is_empty() {
+        let found = analysis
+            .errors
+            .iter()
+            .map(|error| error.message.clone())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let fix = analysis
+            .errors
+            .iter()
+            .map(|error| format!("fix or remove '{}'", error.path.display()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Check::fail("cdi", found, fix);
+    }
+    if !analysis.conflicts.is_empty() {
+        let mut found = Vec::new();
+        let mut fixes = Vec::new();
+        for group in &analysis.conflicts {
+            let quoted = quoted_path_list(group.iter().copied());
+            let named = if quoted.len() == 2 {
+                format!("{} and {}", quoted[0], quoted[1])
+            } else {
+                quoted.join(", ")
+            };
+            let directory = group[0]
+                .path
+                .parent()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default();
+            let verb = if quoted.len() == 2 {
+                "both define"
+            } else {
+                "all define"
+            };
+            found.push(format!(
+                "CDI specs {named} {verb} {}={} in '{directory}'; Podman cannot resolve it",
+                request.kind, request.device
+            ));
+            let fix = if quoted.len() == 2 {
+                format!(
+                    "remove one of them ({} or {}) with: sudo rm {}",
+                    quoted[0], quoted[1], quoted[1]
+                )
+            } else {
+                format!(
+                    "remove all but one of them ({}) (for example: sudo rm {})",
+                    quoted.join(", "),
+                    quoted[1]
+                )
+            };
+            fixes.push(fix);
+        }
+        return Check::fail("cdi", found.join("; "), fixes.join("; "));
+    }
+    let Some(selected) = analysis.selected else {
         return Check::fail(
             "cdi",
             format!(
-                "no NVIDIA CDI spec found in '{}' or '{}'",
+                "no NVIDIA CDI spec defines {}={} in '{}' or '{}'",
+                request.kind,
+                request.device,
                 cdi_etc_dir().display(),
                 cdi_run_dir().display()
             ),
             format!("generate one with: {CDI_GENERATE}"),
         );
-    }
-    let mismatched: Vec<&CdiSpec> = effective
-        .iter()
-        .copied()
-        .filter(|spec| !spec_matches(spec, driver))
-        .collect();
-    if mismatched.is_empty() {
-        let spec = effective.last().expect("effective spec");
-        return Check::ok(
-            "cdi",
+    };
+    if !spec_matches(selected, driver) {
+        let found = if selected.versions.is_empty() {
             format!(
-                "NVIDIA CDI spec matches driver {driver} ({})",
-                spec.path.display()
-            ),
+                "effective NVIDIA CDI spec '{}' does not name a driver version",
+                selected.path.display()
+            )
+        } else {
+            format!(
+                "effective NVIDIA CDI spec '{}' names {} but loaded driver is {driver}",
+                selected.path.display(),
+                version_list(&selected.versions)
+            )
+        };
+        let fix = format!(
+            "regenerate it with: sudo nvidia-ctk cdi generate --output={}",
+            selected.path.display()
         );
+        return Check::fail("cdi", found, fix);
     }
-    let found = mismatched
-        .iter()
-        .map(|spec| {
-            if spec.versions.is_empty() {
-                format!(
-                    "effective NVIDIA CDI spec '{}' does not name a driver version",
-                    spec.path.display()
-                )
-            } else {
-                format!(
-                    "effective NVIDIA CDI spec '{}' names {} but loaded driver is {driver}",
-                    spec.path.display(),
-                    version_list(&spec.versions)
-                )
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    let fix = format!(
-        "regenerate it with: sudo nvidia-ctk cdi generate --output={}",
-        mismatched[0].path.display()
-    );
-    Check::fail("cdi", found, fix)
+    Check::ok(
+        "cdi",
+        format!(
+            "NVIDIA CDI spec matches driver {driver} ({})",
+            selected.path.display()
+        ),
+    )
 }
 
-fn check_stale_cdi(driver: Option<&str>, specs: &[CdiSpec]) -> Check {
+fn check_stale_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
     let Some(driver) = driver else {
         return Check::skip(
             "stale_cdi",
@@ -667,15 +936,35 @@ fn check_stale_cdi(driver: Option<&str>, specs: &[CdiSpec]) -> Check {
             "fix the nvidia_driver check first",
         );
     };
-    if specs.is_empty() {
+    let Some(request) = analysis.request else {
+        return Check::skip(
+            "stale_cdi",
+            "no GPU CDI device configured",
+            "configure the GPU device or run on the PC with the NVIDIA GPU",
+        );
+    };
+    if !analysis.errors.is_empty() || !analysis.conflicts.is_empty() {
+        return Check::skip(
+            "stale_cdi",
+            "the effective CDI spec has a problem; see the cdi check",
+            "fix the cdi check first",
+        );
+    }
+    if analysis.specs.is_empty() {
         return Check::skip(
             "stale_cdi",
             "no CDI specs found",
             "generate an NVIDIA CDI spec first (see the cdi check)",
         );
     }
-    let effective = effective_specs(specs);
-    if effective.iter().any(|spec| !spec_matches(spec, driver)) {
+    let Some(selected) = analysis.selected else {
+        return Check::skip(
+            "stale_cdi",
+            "the effective CDI spec has a problem; see the cdi check",
+            "fix the cdi check first",
+        );
+    };
+    if !spec_matches(selected, driver) {
         return Check::skip(
             "stale_cdi",
             "the effective CDI spec is stale; see the cdi check",
@@ -684,44 +973,53 @@ fn check_stale_cdi(driver: Option<&str>, specs: &[CdiSpec]) -> Check {
     }
     let mut warnings = Vec::new();
     let mut fixes = Vec::new();
-    for spec in specs {
-        if effective.iter().any(|entry| entry.path == spec.path) {
-            continue;
-        }
-        let Some(override_spec) = effective.iter().rev().copied().find(|entry| {
-            entry.path != spec.path
-                && ((entry.in_run && !spec.in_run)
-                    || (entry.in_run == spec.in_run && entry.path > spec.path))
-                && spec_overlaps(spec, entry)
-        }) else {
-            continue;
-        };
-        if !spec_matches(spec, driver) {
-            let versions = if spec.versions.is_empty() {
+    for (old, new) in &analysis.superseded {
+        if !spec_matches(old, driver) {
+            let versions = if old.versions.is_empty() {
                 "an unknown driver version".to_string()
             } else {
-                version_list(&spec.versions)
+                version_list(&old.versions)
             };
             warnings.push(format!(
                 "CDI spec '{}' names {versions} but loaded driver is {driver}; it is overridden by the valid spec '{}' so Podman uses that one for now",
-                spec.path.display(),
-                override_spec.path.display()
+                old.path.display(),
+                new.path.display()
             ));
             fixes.push(format!(
                 "remove the stale file with: sudo rm {}",
-                spec.path.display()
+                old.path.display()
             ));
         } else {
             warnings.push(format!(
                 "CDI spec '{}' duplicates the valid spec '{}' and is overridden so Podman uses that one for now",
-                spec.path.display(),
-                override_spec.path.display()
+                old.path.display(),
+                new.path.display()
             ));
             fixes.push(format!(
                 "remove the duplicate file with: sudo rm {}",
-                spec.path.display()
+                old.path.display()
             ));
         }
+    }
+    for spec in &analysis.other_stale {
+        let detail = if spec.versions.is_empty() {
+            "does not name a driver version".to_string()
+        } else {
+            format!(
+                "names {} but loaded driver is {driver}",
+                version_list(&spec.versions)
+            )
+        };
+        warnings.push(format!(
+            "CDI spec '{}' {detail}; it does not define {}={}, so it does not affect the console",
+            spec.path.display(),
+            request.kind,
+            request.device
+        ));
+        fixes.push(format!(
+            "remove the stale file with: sudo rm {}",
+            spec.path.display()
+        ));
     }
     if !warnings.is_empty() {
         return Check::warn("stale_cdi", warnings.join("; "), fixes.join("; "));
@@ -729,10 +1027,10 @@ fn check_stale_cdi(driver: Option<&str>, specs: &[CdiSpec]) -> Check {
     Check::ok("stale_cdi", "no stale or conflicting CDI specs")
 }
 
-fn lib32_binds(runtime: &PodmanRuntime) -> Result<Vec<PathBuf>, RuntimeError> {
+fn lib32_binds(runtime: &PodmanRuntime) -> Result<Vec<PathBuf>, String> {
     match &runtime.config().lib32_binds {
         Some(binds) => Ok(binds.clone()),
-        None => runtime.discover_lib32_binds(),
+        None => runtime.discover_lib32_binds_checked(),
     }
 }
 
@@ -742,8 +1040,8 @@ fn check_lib32(runtime: &PodmanRuntime, driver: Option<&str>) -> Check {
         Err(err) => {
             return Check::fail(
                 "lib32",
-                format!("cannot discover 32-bit NVIDIA libraries: {err}"),
-                LIB32_INSTALL,
+                format!("cannot check 32-bit NVIDIA libraries: {err}"),
+                "check that pacman works (for example: pacman -Q lib32-nvidia-utils) and try: ocd doctor",
             )
         }
     };
@@ -866,22 +1164,43 @@ fn check_gamepad_subgid(runtime: &PodmanRuntime, groups_ok: bool) -> Check {
     )
 }
 
+fn path_accessible_rw(path: &Path) -> bool {
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
+}
+
 fn check_uhid(runtime: &PodmanRuntime) -> Check {
     let Some(path) = &runtime.config().uhid else {
         return Check::ok("uhid", "not required (disabled)");
     };
-    if path.exists() {
-        return Check::ok("uhid", format!("'{}' exists", path.display()));
+    if fs::metadata(path).is_err() {
+        let found = RuntimeError::MissingUhid { path: path.clone() }.to_string();
+        return Check::fail(
+            "uhid",
+            found,
+            format!(
+                "load the uhid module and allow access to '{}' (for example: sudo modprobe uhid)",
+                path.display()
+            ),
+        );
     }
-    let found = RuntimeError::MissingUhid { path: path.clone() }.to_string();
-    Check::fail(
-        "uhid",
-        found,
-        format!(
-            "load the uhid module and allow access to '{}' (for example: sudo modprobe uhid)",
-            path.display()
-        ),
-    )
+    if path_accessible_rw(path) {
+        Check::ok(
+            "uhid",
+            format!("'{}' is readable and writable", path.display()),
+        )
+    } else {
+        Check::fail(
+            "uhid",
+            format!(
+                "uhid device '{}' is not readable and writable by the current user",
+                path.display()
+            ),
+            UHID_RULE_INSTALL,
+        )
+    }
 }
 
 fn udev_rule_path() -> PathBuf {
@@ -968,6 +1287,8 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
             "install the firewall helper first (see the firewall_helper check)",
         );
     }
+    let timeout = doctor_timeout();
+    let started = Instant::now();
     let mut consoles = config.consoles.clone();
     consoles.sort_by_key(|console| console.index);
     let mut lines = Vec::new();
@@ -975,11 +1296,37 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
     let mut skip_fixes = Vec::new();
     let mut any_fail = false;
     let mut any_skip = false;
+    let mut timed_out = false;
     for console in consoles {
         let index = console.index;
-        let args = vec!["status".to_string(), index.to_string()];
         let status_fix = format!("ocd console firewall {index} status");
-        match runtime::run_timed(&firewall::helper_path(), &args, COMMAND_TIMEOUT) {
+        if timed_out || started.elapsed() >= timeout {
+            if !any_fail && !any_skip {
+                any_fail = true;
+                lines.push(format!(
+                    "console {index} firewall status timed out after {}ms",
+                    timeout.as_millis()
+                ));
+                fail_fixes.push(status_fix);
+            } else {
+                lines.push(format!(
+                    "console {index} firewall status not checked after timeout"
+                ));
+            }
+            continue;
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let args = vec!["status".to_string(), index.to_string()];
+        match runtime::run_timed(&firewall::helper_path(), &args, remaining) {
+            Err(RuntimeError::Timeout { .. }) => {
+                timed_out = true;
+                any_fail = true;
+                lines.push(format!(
+                    "console {index} firewall status timed out after {}ms",
+                    timeout.as_millis()
+                ));
+                fail_fixes.push(status_fix);
+            }
             Err(err) => {
                 any_fail = true;
                 lines.push(format!("console {index} firewall status failed: {err}"));
@@ -1087,15 +1434,15 @@ fn check_discovery(config: Option<&Config>) -> Check {
     }
 }
 
-fn check_nvenc(driver: Option<&str>, spec: Option<&CdiSpec>) -> Check {
+fn check_nvenc(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
     let Some(driver) = driver else {
         return Check::skip(
             "nvenc",
-            "no valid NVIDIA CDI spec is available",
-            "fix the cdi check first",
+            "NVIDIA driver version is unknown",
+            "fix the nvidia_driver check first",
         );
     };
-    let Some(spec) = spec else {
+    let Some(spec) = analysis.selected.filter(|spec| spec_matches(spec, driver)) else {
         return Check::skip(
             "nvenc",
             "no valid NVIDIA CDI spec is available",
@@ -1241,26 +1588,34 @@ fn check_disk_space(config: Option<&Config>) -> Check {
     }
 }
 
-fn systemd_unit_path() -> PathBuf {
-    if let Some(path) = test_overrides::path("OCD_TEST_SYSTEMD_UNIT_PATH") {
-        return path;
+fn systemd_unit_candidates() -> Vec<PathBuf> {
+    if let Some(spec) = test_overrides::nonempty("OCD_TEST_SYSTEMD_UNIT_PATH") {
+        return spec
+            .split(':')
+            .filter(|part| !part.is_empty())
+            .map(PathBuf::from)
+            .collect();
     }
+    let mut candidates = Vec::new();
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         let path = PathBuf::from(&xdg);
         if !xdg.is_empty() && path.is_absolute() {
-            return path.join("systemd").join("user").join("ocd.service");
+            candidates.push(path.join("systemd").join("user").join("ocd.service"));
         }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
+    } else if let Some(home) = std::env::var_os("HOME") {
         if !home.is_empty() {
-            return PathBuf::from(home)
-                .join(".config")
-                .join("systemd")
-                .join("user")
-                .join("ocd.service");
+            candidates.push(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("systemd")
+                    .join("user")
+                    .join("ocd.service"),
+            );
         }
     }
-    PathBuf::from(".config/systemd/user/ocd.service")
+    candidates.push(PathBuf::from("/usr/lib/systemd/user/ocd.service"));
+    candidates.push(PathBuf::from("/etc/systemd/user/ocd.service"));
+    candidates
 }
 
 fn systemctl_path() -> PathBuf {
@@ -1268,21 +1623,25 @@ fn systemctl_path() -> PathBuf {
 }
 
 fn check_service() -> Check {
-    let unit = systemd_unit_path();
-    if !unit.is_file() {
+    let candidates = systemd_unit_candidates();
+    let Some(unit) = candidates.iter().find(|path| path.is_file()) else {
+        let shown = candidates
+            .first()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "the user unit path".to_string());
         return Check::fail(
             "service",
-            format!("user service is not installed ({})", unit.display()),
+            format!("user service is not installed ({shown})"),
             "install -Dm644 packaging/systemd/ocd.service ~/.config/systemd/user/ocd.service && systemctl --user daemon-reload && systemctl --user enable --now ocd.service",
         );
-    }
+    };
     let args = vec![
         "--user".to_string(),
         "is-active".to_string(),
         "ocd.service".to_string(),
     ];
-    match runtime::run_timed(&systemctl_path(), &args, COMMAND_TIMEOUT) {
-        Err(err) => Check::fail(
+    match runtime::run_timed(&systemctl_path(), &args, doctor_timeout()) {
+        Err(err) => Check::warn(
             "service",
             format!("cannot check the user service: {err}"),
             "check it with: systemctl --user is-active ocd.service",
@@ -1290,23 +1649,122 @@ fn check_service() -> Check {
         Ok(result) => {
             let state = result.stdout.trim().to_string();
             if result.code == Some(0) && state == "active" {
-                Check::ok(
+                return Check::ok(
                     "service",
                     format!("installed and active ({})", unit.display()),
-                )
-            } else {
-                let shown = if state.is_empty() {
-                    format!("exit {:?}", result.code)
-                } else {
-                    state
-                };
+                );
+            }
+            let known_state = matches!(
+                state.as_str(),
+                "inactive" | "failed" | "activating" | "deactivating" | "reloading" | "maintenance"
+            );
+            if known_state {
                 Check::fail(
                     "service",
-                    format!("user service is installed but not running ({shown})"),
+                    format!("user service is installed but not running ({state})"),
                     "systemctl --user enable --now ocd.service",
+                )
+            } else {
+                let detail = if !result.stderr.trim().is_empty() {
+                    result.stderr.trim().to_string()
+                } else if !result.stdout.trim().is_empty() {
+                    result.stdout.trim().to_string()
+                } else {
+                    let code = result
+                        .code
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "signal".to_string());
+                    format!("systemctl exited with code {code}")
+                };
+                Check::warn(
+                    "service",
+                    format!("cannot check the user service: {detail}"),
+                    "check it with: systemctl --user is-active ocd.service",
                 )
             }
         }
+    }
+}
+
+enum DaemonProbe {
+    Running,
+    NotRunning,
+    Failed(String),
+}
+
+fn probe_daemon_blocking(socket: &Path, timeout: Duration) -> DaemonProbe {
+    let mut stream = match UnixStream::connect(socket) {
+        Ok(stream) => stream,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return DaemonProbe::NotRunning
+        }
+        Err(err) => return DaemonProbe::Failed(format!("cannot connect: {err}")),
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    if let Err(err) =
+        stream.write_all(b"GET /status HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\n\r\n")
+    {
+        return match err.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                DaemonProbe::Failed(format!("timed out after {}ms", timeout.as_millis()))
+            }
+            _ => DaemonProbe::Failed(format!("cannot send the status request: {err}")),
+        };
+    }
+    let mut buf = [0u8; 1024];
+    let mut filled = 0;
+    loop {
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(read) => {
+                filled += read;
+                if buf[..filled].windows(4).any(|window| window == b"\r\n\r\n")
+                    || filled == buf.len()
+                {
+                    break;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return DaemonProbe::Failed(format!("timed out after {}ms", timeout.as_millis()))
+            }
+            Err(err) => {
+                return DaemonProbe::Failed(format!("cannot read the status response: {err}"))
+            }
+        }
+    }
+    let response = String::from_utf8_lossy(&buf[..filled]);
+    let line = response.lines().next().unwrap_or("");
+    let code = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok());
+    if line.starts_with("HTTP/1.") && code.is_some_and(|code| (200..300).contains(&code)) {
+        DaemonProbe::Running
+    } else {
+        DaemonProbe::Failed("invalid status response from daemon".to_string())
+    }
+}
+
+fn probe_daemon(socket: &Path, timeout: Duration) -> DaemonProbe {
+    let socket = socket.to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(probe_daemon_blocking(&socket, timeout));
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(_) => DaemonProbe::Failed(format!("timed out after {}ms", timeout.as_millis())),
     }
 }
 
@@ -1321,24 +1779,17 @@ fn check_daemon() -> Check {
             )
         }
     };
-    match UnixStream::connect(&socket) {
-        Ok(_) => Check::ok("daemon", "running"),
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            Check::warn(
-                "daemon",
-                "daemon is not running",
-                "start it with: systemctl --user start ocd.service",
-            )
-        }
-        Err(err) => Check::warn(
+    match probe_daemon(&socket, doctor_timeout()) {
+        DaemonProbe::Running => Check::ok("daemon", "running"),
+        DaemonProbe::NotRunning => Check::warn(
             "daemon",
-            format!("cannot check daemon: {err}"),
-            "check XDG_RUNTIME_DIR and try: ocd status",
+            "daemon is not running",
+            "start it with: systemctl --user start ocd.service",
+        ),
+        DaemonProbe::Failed(reason) => Check::warn(
+            "daemon",
+            format!("cannot check daemon: {reason}"),
+            "check the daemon with: ocd status",
         ),
     }
 }
