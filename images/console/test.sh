@@ -708,7 +708,7 @@ while True:
         c.close()
 GAMEPY
 
-if [ -z "${OC_TEST_ONLY_T6B2:-}" ]; then
+if [ -z "${OC_TEST_ONLY_T6B2:-}" ] && [ -z "${OC_TEST_ONLY_T11:-}" ] && [ -z "${OC_TEST_ONLY_L126:-}" ]; then
 
 # --- W4: a Steam tool's manifest and its files always come from one side ---
 W4_C="${PREFIX}-w4"
@@ -1199,6 +1199,8 @@ if [ "${OC_TEST_ONLY_W4:-}" = 1 ]; then
     printf '[test] all checks passed (W4 only)\n'
     exit 0
 fi
+
+if [ -z "${OC_TEST_ONLY_T11:-}" ] && [ -z "${OC_TEST_ONLY_L126:-}" ]; then
 
 C1="${PREFIX}-c1"
 start_console "$C1" "$STATE1" "$PROFILES" "$LIB" "$HOSTDEV" 1 29289
@@ -2921,6 +2923,8 @@ pass "T6b2 image watcher reports state changes to the slot socket"
 
 fi
 
+fi
+
 # ======================= T6b2 follow-up: state machine (L79) ==============
 STATE4="$TMP/state4"
 mkdir -p "$STATE4"
@@ -2955,6 +2959,30 @@ write_game_cmd() { # body
     cat > "$HOME_A/.oc-test-game-cmd"
     chmod 0755 "$HOME_A/.oc-test-game-cmd"
 }
+
+game_json_of() { # container; sets GAME_JSON
+    GAME_JSON=$(podman exec -u 0 "$1" oc-profile status --json 2>"$TMP/stderr") \
+        || fail "status --json failed in $1: $(cat "$TMP/stderr")"
+}
+game_attention_of() { # container; echoes yes|no
+    game_json_of "$1"
+    printf '%s' "$GAME_JSON" | python3 -c '
+import json,sys
+d=json.load(sys.stdin); g=d.get("game") or {}
+print("yes" if g.get("attention") is True else "no")
+'
+}
+wait_attention() { # container want ticks
+    local c=$1 want=$2 ticks=${3:-80} i got
+    for i in $(seq 1 "$ticks"); do
+        got=$(game_attention_of "$c")
+        [ "$got" = "$want" ] && return 0
+        sleep 0.1
+    done
+    fail "game attention did not become '$want' in $c (last '$got')"
+}
+
+if [ -z "${OC_TEST_ONLY_T11:-}" ] && [ -z "${OC_TEST_ONLY_L126:-}" ]; then
 
 # J1: a slow launch (no source process yet) must not fail opening by time.
 write_game_cmd <<'GCMD'
@@ -3460,27 +3488,6 @@ pass "probe: release/pick during a running close finishes cleanly"
 
 
 # --- T6f: attention log rules, guard expiry (T11: no prepare) ---
-game_json_of() { # container; sets GAME_JSON
-    GAME_JSON=$(podman exec -u 0 "$1" oc-profile status --json 2>"$TMP/stderr") \
-        || fail "status --json failed in $1: $(cat "$TMP/stderr")"
-}
-game_attention_of() { # container; echoes yes|no
-    game_json_of "$1"
-    printf '%s' "$GAME_JSON" | python3 -c '
-import json,sys
-d=json.load(sys.stdin); g=d.get("game") or {}
-print("yes" if g.get("attention") is True else "no")
-'
-}
-wait_attention() { # container want ticks
-    local c=$1 want=$2 ticks=${3:-80} i got
-    for i in $(seq 1 "$ticks"); do
-        got=$(game_attention_of "$c")
-        [ "$got" = "$want" ] && return 0
-        sleep 0.1
-    done
-    fail "game attention did not become '$want' in $c (last '$got')"
-}
 
 # Waiting step raises attention (reported to ocd) and answer clears it.
 run_ok "$C4" oc-profile pick a
@@ -4273,6 +4280,7 @@ podman exec -u 0 "$C4" sh -c '
 run_ok "$C4" oc-profile stop --timeout 5
 pass "T6f F1: any other game running ends the cancelled opening guard"
 
+fi
 
 # --- T11: source client lives only while its game lives -------------------
 t11_cleanup() {
@@ -4303,15 +4311,30 @@ t11_cleanup() {
         "$HOME_A"/.oc-test-close-delay "$HOME_A"/.oc-test/close-* \
         "$HOME_A"/.oc-test/updating "$HOME_A"/.oc-test/lost-shutdown-done \
         "$HOME_A"/.oc-test/wait-failed-now "$HOME_A"/.oc-test/action-* \
-        "$HOME_A"/.oc-test/current-appid 2>/dev/null || true
+        "$HOME_A"/.oc-test/current-appid \
+        "$HOME_A"/.oc-test-restart-on-shutdown \
+        "$HOME_A"/.oc-test-restart-ready-delay "$HOME_A"/.oc-test-restarting \
+        "$HOME_A"/.oc-test/restart-ready 2>/dev/null || true
     podman exec -u 0 "$C4" rm -f /run/oc-ctl/test-client-close-timeout-ms \
         /run/oc-ctl/test-source-gone-grace-ms \
         /run/oc-ctl/test-update-gone-grace-ms 2>/dev/null || true
+}
+
+t11_startup_reset() {
+    t11_cleanup
+    rm -f "$HOME_A"/.oc-test-startup "$HOME_A"/.oc-test-startup-first \
+        "$HOME_A"/.oc-test-startup-ready "$HOME_A"/.oc-test-startup-strand \
+        "$HOME_A"/.oc-test-startup-hold "$HOME_A"/.oc-test-startup-slowlog \
+        "$HOME_A"/.oc-test-startup-game-early \
+        "$HOME_A"/.oc-test/startup-* 2>/dev/null || true
+    podman exec -u 0 "$C4" rm -f /run/oc-ctl/test-source-gone-grace-ms 2>/dev/null || true
 }
 write_game_cmd() { # body
     cat > "$HOME_A/.oc-test-game-cmd"
     chmod 0755 "$HOME_A/.oc-test-game-cmd"
 }
+
+if [ -z "${OC_TEST_ONLY_L126:-}" ]; then
 
 # T11 usage: prepare is gone completely.
 expect_rc 2 "$C4" oc-profile prepare steam
@@ -4842,15 +4865,6 @@ pass "T11: leftover client helpers never look alive; the next opening starts fro
 # wrapper -> steam re-exec): opening must tolerate it, dying for good must
 # fail only after the grace, cancel during the gap must close quickly with
 # one close and nothing left, and a late game start stays unseen and closed.
-t11_startup_reset() {
-    t11_cleanup
-    rm -f "$HOME_A"/.oc-test-startup "$HOME_A"/.oc-test-startup-first \
-        "$HOME_A"/.oc-test-startup-ready "$HOME_A"/.oc-test-startup-strand \
-        "$HOME_A"/.oc-test-startup-hold "$HOME_A"/.oc-test-startup-slowlog \
-        "$HOME_A"/.oc-test-startup-game-early \
-        "$HOME_A"/.oc-test/startup-* 2>/dev/null || true
-    podman exec -u 0 "$C4" rm -f /run/oc-ctl/test-source-gone-grace-ms 2>/dev/null || true
-}
 
 # Opening through the gap (0.8 s and 2 s) succeeds with stages in order and
 # no closing report or shutdown request.
@@ -5077,6 +5091,7 @@ run_ok "$C4" oc-profile close-game --timeout 2
 wait_game_absent "$C4" 120
 t11_startup_reset
 pass "T11: cancelling after a Steam self-update death closes quickly and leaves nothing"
+
 # T11-verify-update-end
 
 # T11-verify-close-begin
@@ -5214,6 +5229,147 @@ pass "T11: cancelling just after the second Startup repeats and closes in <15 s 
 
 # T11-start-end
 
+fi
+
+# L126 focused checks (also run in the full T11 subset).
+if [ -z "${OC_TEST_ONLY_L126_CASE:-}" ] || [ "${OC_TEST_ONLY_L126_CASE:-}" = "update_death" ]; then
+
+# The real grace is measured from the last client process with the launch
+# helper still present: 15 s while an update was seen, 5 s for an ordinary
+# opening, and a client dying during an update is still reported.
+t11_startup_reset
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+printf '8\n' > "$HOME_A/.oc-test-update"
+run_ok "$C4" oc-profile launch steam 332370
+wait_game_stage "$C4" updating_client 300
+t0=$(date +%s%3N)
+podman exec -u 0 "$C4" pkill -KILL -f 'steam -gamepadui'
+wait_game_absent "$C4" 300
+t1=$(date +%s%3N)
+elapsed=$((t1 - t0))
+printf '[test] T11: update death opening grace elapsed %sms\n' "$elapsed"
+assert_grep "$(cat "$GAME_API4_LOG")" '\{"state":"ended","source":"steam","id":"332370","reason":"failed","message":"the source ended before the game started"\}' "T11: update death did not fail the opening after the update grace"
+[ "$elapsed" -ge 14500 ] || fail "T11: update death grace was ${elapsed}ms, expected 15 s (not about 10 s)"
+[ "$elapsed" -le 18500 ] || fail "T11: update death opening took ${elapsed}ms, expected the 15 s bound (not 20 s)"
+rm -f "$HOME_A/.oc-test-update"
+t11_startup_reset
+pass "T11: update death opening grace is 15 s with the launch helper present"
+
+fi
+
+if [ -z "${OC_TEST_ONLY_L126_CASE:-}" ] || [ "${OC_TEST_ONLY_L126_CASE:-}" = "ordinary_death" ]; then
+
+# An ordinary opening (no update) keeps its 5 s grace from the last client
+# process, also with the launch helper still present.
+t11_startup_reset
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+printf '30\n' > "$HOME_A/.oc-test-boot-delay"
+run_ok "$C4" oc-profile launch steam 332372
+t0=$(date +%s%3N)
+podman exec -u 0 "$C4" pkill -KILL -f 'steam -gamepadui'
+wait_game_absent "$C4" 300
+t1=$(date +%s%3N)
+elapsed=$((t1 - t0))
+rm -f "$HOME_A/.oc-test-boot-delay"
+printf '[test] T11: ordinary opening grace elapsed %sms\n' "$elapsed"
+assert_grep "$(cat "$GAME_API4_LOG")" '\{"state":"ended","source":"steam","id":"332372","reason":"failed","message":"the source ended before the game started"\}' "T11: ordinary source death did not fail the opening"
+[ "$elapsed" -ge 4500 ] || fail "T11: ordinary opening grace was ${elapsed}ms, expected 5 s"
+[ "$elapsed" -le 8500 ] || fail "T11: ordinary opening grace took ${elapsed}ms, expected the 5 s bound"
+t11_startup_reset
+pass "T11: ordinary opening grace is 5 s with the launch helper present"
+
+fi
+
+if [ -z "${OC_TEST_ONLY_L126_CASE:-}" ] || [ "${OC_TEST_ONLY_L126_CASE:-}" = "update_restart_death" ]; then
+
+# After an update restart, the new client dying before the game still gets
+# the 15 s update grace (not the ordinary 5 s plus the helper's 5 s).
+t11_startup_reset
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+printf '4\n' > "$HOME_A/.oc-test-update"
+echo ShowEula > "$HOME_A/.oc-test-wait-step"
+rm -f "$HOME_A/.oc-test/wait-answered"
+run_ok "$C4" oc-profile launch steam 332373
+wait_log_grep "$HOME_A/.local/share/Steam/logs/console_log.txt" 'LaunchApp waiting for user response to ShowEula' "T11: update restart did not wait in the opening"
+assert_eq "$(grep -c '^invoke -gamepadui' "$HOME_A/fake-steam.log")" "2" "T11: update restart did not start the new client"
+game_state_of "$C4"
+assert_eq "$GAME_STATE" "opening" "T11: update restart wait was not in opening"
+t0=$(date +%s%3N)
+podman exec -u 0 "$C4" pkill -KILL -f 'steam -gamepadui'
+podman exec -u 0 "$C4" pkill -KILL -f '[l]aunch.sh --watch' || true
+wait_game_absent "$C4" 300
+t1=$(date +%s%3N)
+elapsed=$((t1 - t0))
+printf '[test] T11: post-update-restart death grace elapsed %sms\n' "$elapsed"
+assert_grep "$(cat "$GAME_API4_LOG")" '\{"state":"ended","source":"steam","id":"332373","reason":"failed","message":"the source ended before the game started"\}' "T11: post-update-restart death did not fail the opening"
+[ "$elapsed" -ge 14500 ] || fail "T11: post-update-restart grace was ${elapsed}ms, expected 15 s"
+[ "$elapsed" -le 18500 ] || fail "T11: post-update-restart grace took ${elapsed}ms, expected the 15 s bound"
+rm -f "$HOME_A/.oc-test-update"
+t11_startup_reset
+pass "T11: a client dying after an update restart keeps the 15 s update grace"
+
+fi
+
+if [ -z "${OC_TEST_ONLY_L126_CASE:-}" ] || [ "${OC_TEST_ONLY_L126_CASE:-}" = "close_restart" ]; then
+
+# A client that already ran a game and restarts during the close becomes not
+# listening again; the watcher retries every second while it starts and asks
+# the new client to shut down once it listens.
+t11_startup_reset
+run_ok "$C4" oc-profile stop --timeout 10
+run_ok "$C4" oc-profile pick a
+write_game_cmd <<'GCMD'
+#!/bin/bash
+exec sleep 300
+GCMD
+: > "$HOME_A/.oc-test-game"
+: > "$HOME_A/fake-steam.log"
+: > "$GAME_API4_LOG"
+run_ok "$C4" oc-profile launch steam 332371
+wait_game_state "$C4" steam 332371 running 200
+printf '8.0\n' > "$HOME_A/.oc-test-restart-ready-delay"
+touch "$HOME_A/.oc-test-restart-on-shutdown"
+podman exec -u 0 "$C4" sh -c 'echo 13000 > /run/oc-ctl/test-client-close-timeout-ms'
+run_ok "$C4" oc-profile close-game --timeout 2
+assert_grep "$LAST_OUT" '^outcome=closed$' "L126 restart: close outcome"
+wait_game_absent "$C4" 150
+[ -f "$HOME_A/.oc-test/restart-ready" ] || fail "L126 restart: restarted client never became ready"
+assert_grep "$(cat "$HOME_A/fake-steam.log")" 'restart-on-shutdown' "L126 restart: first shutdown did not trigger the restart"
+assert_grep "$(cat "$HOME_A/fake-steam.log")" 'restart-shutdown-accepted' "L126 restart: no shutdown request reached the restarted client after it listened"
+assert_eq "$(grep -c '^invoke -gamepadui' "$HOME_A/fake-steam.log")" "2" "L126 restart: restarted client count"
+podman exec -u 0 "$C4" sh -c 'grep -q "client closed gracefully" /run/oc-ctl/game-watch.log' \
+    || fail "L126 restart: restarted client was not closed gracefully"
+if podman exec -u 0 "$C4" sh -c 'ps -eo args | grep -q "[s]team -gamepadui"'; then
+    fail "L126 restart: a client process was left running"
+fi
+t11_startup_reset
+pass "L126: a client that already ran a game and restarts during close is asked to shut down again once it listens"
+
+fi
 
 # T11-10: idle watcher CPU stays low (no busy polling from the log reader).
 run_ok "$C4" oc-profile pick a
@@ -5233,6 +5389,11 @@ pass "T11: idle watcher CPU stays low (${pct}% of a core)"
 
 kill "$GAME_API4_PID" 2>/dev/null || true
 wait "$GAME_API4_PID" 2>/dev/null || true
+
+if [ "${OC_TEST_ONLY_T11:-}" = 1 ] || [ "${OC_TEST_ONLY_L126:-}" = 1 ]; then
+    printf '[test] all checks passed (T11 only)\n'
+    exit 0
+fi
 
 if [ -z "${OC_TEST_ONLY_T6B2:-}" ]; then
 # Requested INT stop exits 0 (TERM is covered by the P3 stop above).

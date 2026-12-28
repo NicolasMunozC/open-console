@@ -522,15 +522,17 @@ turns into `failed` by time alone. `failed` means the source or launch is known
 to have ended before the game ran: for Steam, its process was seen and then
 stayed continuously absent for the grace (`SOURCE_GONE_GRACE_MS`, 5 s; the
 root-only test file `/run/oc-ctl/test-source-gone-grace-ms` shortens it in
-tests) while no launch helper was working; the client's own start-up/re-exec
-gap (first process gone, a gap with no matching process, then a new pid) is
-thereby not a death, and any reappearance (new pid, client self-restart, update
-restart of a longer gap while `updating_client`) resets the grace. During a
-self-update with no client process at all the same absence gets a longer but
-finite grace (`UPDATE_GONE_GRACE_MS`, 15 s; the root-only test file
-`/run/oc-ctl/test-update-gone-grace-ms` shortens it in tests), so a real update
-restart passes while Steam killed during `updating_client` fails the opening
-after that grace; or a launch-log `LaunchApp failed
+tests) measured from the last client process: a lingering launch helper never
+extends that grace; the client's own start-up/re-exec gap (first process gone,
+a gap with no matching process, then a new pid) is thereby not a death, and any
+reappearance (new pid, client self-restart, update restart of a longer gap
+while `updating_client`) resets the grace. Once an update is seen in an
+opening, the absence gets the longer but finite grace (`UPDATE_GONE_GRACE_MS`,
+15 s; the root-only test file `/run/oc-ctl/test-update-gone-grace-ms` shortens
+it in tests) for the rest of that opening, including after the restarted
+client appears and until the game runs (persisted across a watcher restart),
+so a real update restart passes while Steam killed during or after the update
+fails the opening after exactly that grace; or a launch-log `LaunchApp failed
 with AppError_*` line (or `changed task to Failed`) for the current appid and
 latest action appeared after the launch request; Steam's `Install=1` helper
 never counts as the game or its end; for the
@@ -577,7 +579,12 @@ all, the absence is bounded by the same longer update grace
 asks `steam -shutdown` through nsenter + uid 1000 and repeats that request only
 at 1 s while the client is still starting (not listening yet); once it is
 listening, at most ONE repeat is sent after 5 s without any sign of closing, so
-at most 2 requests reach a listening client. A sign of closing stops repeats:
+at most 2 requests reach a listening client. The not-listening state is
+explicit on disk even for a client that already ran a game, so a client that
+restarts during the close becomes not listening again: the 1 s repeats resume,
+the new listening client gets the request again once it listens, and its
+listening allowance starts again from zero; every existing close bound stays
+unchanged. A sign of closing stops repeats:
 a partially gone client, all processes gone, or Steam's own accepted-shutdown
 log line (`Shutdown` in `bootstrap_log.txt`, read by the same profile-side log
 reader, also during a close that starts from `running`), so a normal 4-7 s

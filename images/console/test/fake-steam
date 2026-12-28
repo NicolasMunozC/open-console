@@ -521,6 +521,53 @@ done
 for arg in "$@"; do
     case "$arg" in
         -gamepadui)
+            if [ "${OC_FAKE_RESTARTED:-0}" = "1" ]; then
+                # A client restart during a close: it logs Startup at once,
+                # takes a delay before it is ready/listening, then behaves as
+                # a normal ready client (a new pid is visible throughout).
+                env_log
+                printf '%s\n' "$$" > "$HOME/.oc-test/daemon.pid"
+                rm -f -- "$HOME/.oc-test/ready" "$HOME/.oc-test/restart-ready" 2>/dev/null || true
+                mkdir -p "$HOME/.steam"
+                rm -f -- "$HOME/.steam/steam.pipe" 2>/dev/null || true
+                mkfifo "$HOME/.steam/steam.pipe" 2>/dev/null || true
+                if [ -f "$HOME/.oc-test-ignore-term" ]; then
+                    trap 'printf "term-ignored\n" >> "$LOG"' TERM
+                else
+                    trap fake_cleanup TERM
+                fi
+                ts_log bootstrap_log.txt "Startup - updater built Dec 21 2026 22:00:29"
+                ts_log bootstrap_log.txt "Startup - Steam Client launched with: '/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'"
+                rd=$(timeout 1 cat -- "$HOME/.oc-test-restart-ready-delay" 2>/dev/null || true)
+                case "$rd" in ''|*[!0-9.]*|*.*.*) rd=0.4 ;; esac
+                if [ "$rd" != 0 ] && [ "$rd" != 0.0 ]; then
+                    sleep "$rd" &
+                    sleep_pid=$!
+                    wait "$sleep_pid" 2>/dev/null || true
+                    sleep_pid=""
+                fi
+                rm -f -- "$HOME/.oc-test-restarting" 2>/dev/null || true
+                : > "$HOME/.oc-test/ready"
+                console_log "Client version: 1794536281"
+                console_log "Console Log Start"
+                console_log "ExecCommandLine: \"'/home/player/.local/share/Steam/steamrt64/steam' '-srt-logger-opened' '-gamepadui'\""
+                : > "$HOME/.oc-test/restart-ready"
+                while :; do
+                    sleep 1 &
+                    sleep_pid=$!
+                    wait "$sleep_pid" 2>/dev/null || true
+                    sleep_pid=""
+                    if [ -f "$HOME/.oc-test/close-now" ]; then
+                        rm -f "$HOME/.oc-test/close-now" 2>/dev/null || true
+                        exit 0
+                    fi
+                    if [ -f "$HOME/.oc-test-steam-kill" ]; then
+                        printf 'steam-dying\n' >> "$LOG"
+                        exit 9
+                    fi
+                done
+                exit 0
+            fi
             if [ -f "$HOME/.oc-test-startup" ] && [ "${OC_FAKE_STARTUP_PHASE:-0}" = "1" ]; then
                 # Second half of the real start-up shape: the first process
                 # (steam.sh -> srt wrapper) exited 0 and left a gap with no
@@ -774,7 +821,27 @@ LAUNCH
             ;;
         -shutdown)
             env_log
-            if [ -f "$HOME/.oc-test-startup" ] && [ ! -f "$HOME/.oc-test/ready" ]; then
+            if [ -f "$HOME/.oc-test-restart-on-shutdown" ]; then
+                # One-shot: the client does not close; it restarts (new pid)
+                # and is not listening until the restarted client is ready.
+                rm -f "$HOME/.oc-test-restart-on-shutdown" 2>/dev/null || true
+                : > "$HOME/.oc-test-restarting"
+                printf 'restart-on-shutdown\n' >> "$LOG"
+                ts_log bootstrap_log.txt "Shutdown"
+                if [ -f "$HOME/.oc-test/daemon.pid" ]; then
+                    dpid=$(timeout 1 cat -- "$HOME/.oc-test/daemon.pid" 2>/dev/null || true)
+                    if [ -n "$dpid" ]; then
+                        kill -KILL "$dpid" 2>/dev/null || true
+                        sleep 0.05
+                    fi
+                fi
+                rm -f -- "$HOME/.oc-test/ready" 2>/dev/null || true
+                OC_FAKE_RESTARTED=1 setsid "$0" -gamepadui >>"$HOME/.oc-test/daemon-new.log" 2>&1 </dev/null &
+                sleep 0.1
+                exit 0
+            fi
+            if [ ! -f "$HOME/.oc-test/ready" ] && \
+                { [ -f "$HOME/.oc-test-startup" ] || [ -f "$HOME/.oc-test-restarting" ]; }; then
                 # A client that is still starting cannot hear the request yet.
                 printf 'shutdown-before-ready\n' >> "$LOG"
                 exit 0
@@ -803,6 +870,9 @@ LAUNCH
                 exit 0
             fi
             ts_log bootstrap_log.txt "Shutdown"
+            if [ -f "$HOME/.oc-test/restart-ready" ]; then
+                printf 'restart-shutdown-accepted\n' >> "$LOG"
+            fi
             if [ -f "$HOME/.oc-test-slow-shutdown" ]; then
                 sd=$(timeout 1 cat -- "$HOME/.oc-test-slow-shutdown" 2>/dev/null || true)
                 case "$sd" in ''|*[!0-9.]*|*.*.*) sd=2 ;; esac

@@ -1591,7 +1591,7 @@ static void write_state_file(void) {
     fprintf(f, "source %s\nid %s\nstate %s\never %d\nrule %s\nlaunch_sid %lu\nrun %llu\n",
             g_source, g_id, state_name(g_state), g_ever_running, g_rule,
             g_launch_sid, g_run);
-    if (g_client_listening) fprintf(f, "client_listening 1\n");
+    fprintf(f, "client_listening %d\n", g_client_listening ? 1 : 0);
     if (g_client_absent) fprintf(f, "client_absent 1\n");
     if (g_client_shutdown_seen) fprintf(f, "client_shutdown 1\n");
     if (g_stage != ST_NONE) {
@@ -1607,6 +1607,7 @@ static void write_state_file(void) {
     fprintf(f, "seen_alive %d\nlaunch_seen %d\nclose_timeout %d\nclose_deadline %lld\n",
             g_source_seen ? 1 : 0, g_launch_seen ? 1 : 0, g_close_timeout, g_close_deadline);
     if (g_client_updating) fprintf(f, "client_updating 1\n");
+    if (g_update_restart) fprintf(f, "update_restart 1\n");
     for (int i = 0; i < g_nacks; i++) fprintf(f, "ack %s\n", g_acks[i]);
     for (int i = 0; i < g_nbaseline; i++)
         fprintf(f, "b %d %llu %lu\n", (int)g_baseline[i].pid, g_baseline[i].start,
@@ -2492,7 +2493,7 @@ static void att_handle_event(const char *line, bool *failed) {
         return;
     }
     if (strcmp(line, "C") == 0) {
-        g_update_restart = 0;
+        if (g_state != GS_OPENING) g_update_restart = 0;
         set_client_listening(true);
         if (g_state == GS_CLOSING) {
             set_client_updating_flag(false);
@@ -2504,7 +2505,7 @@ static void att_handle_event(const char *line, bool *failed) {
         return;
     }
     if (strcmp(line, "L") == 0) {
-        g_update_restart = 0;
+        if (g_state != GS_OPENING) g_update_restart = 0;
         set_client_listening(true);
         if (g_state == GS_CLOSING) {
             set_client_updating_flag(false);
@@ -2519,9 +2520,11 @@ static void att_handle_event(const char *line, bool *failed) {
         int st = stage_parse(line + 2);
         if (st == ST_NONE) return;
         bool was_updating = g_client_updating || g_stage == ST_UPDATING_CLIENT;
-        if (st == ST_STARTING_CLIENT && was_updating)
+        if (st == ST_UPDATING_CLIENT ||
+            (st == ST_STARTING_CLIENT && was_updating))
             g_update_restart = 1;
-        else if (st != ST_STARTING_CLIENT && st != ST_UPDATING_CLIENT)
+        else if (st != ST_STARTING_CLIENT && st != ST_UPDATING_CLIENT &&
+                 g_state != GS_OPENING)
             g_update_restart = 0;
         if (st == ST_STARTING_CLIENT || st == ST_UPDATING_CLIENT)
             set_client_listening(false);
@@ -2554,7 +2557,10 @@ static void att_handle_event(const char *line, bool *failed) {
             set_client_updating_flag(st == ST_UPDATING_CLIENT);
             return;
         }
-        if (st == ST_UPDATING_CLIENT) set_client_listening(false);
+        if (st == ST_UPDATING_CLIENT) {
+            g_update_restart = 1;
+            set_client_listening(false);
+        }
         set_stage_now(st, (int)v);
         return;
     }
@@ -3195,6 +3201,16 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
         if (marker_listening_sent >= 0) listening_requests = marker_listening_sent;
         else if (listening) listening_requests = 1;
     }
+    if (!listening) listening_requests = 0;
+    pid_t main_pid = 0;
+    unsigned long long main_start = 0;
+    for (int i = 0; i < ctx.ntr; i++) {
+        if (ctx.tr[i].main_client) {
+            main_pid = ctx.tr[i].pid;
+            main_start = ctx.tr[i].start;
+            break;
+        }
+    }
     long long next_request_at = 0;
     if (marker_sent) {
         fprintf(stderr, "[oc-client-stop] joining client close already requested\n");
@@ -3227,6 +3243,7 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
         long long now = now_ms();
         struct client_state cur_state;
         read_client_state(&cur_state);
+        bool was_listening = listening;
         if (cur_state.valid) {
             /* Retries belong to this opening only; a later opening's state
              * stops them instead of sending it a shutdown request. */
@@ -3238,6 +3255,42 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
             }
             if (run == 0 && cur_state.run != 0) run = cur_state.run;
             listening = cur_state.listening;
+        }
+        pid_t cur_main_pid = 0;
+        unsigned long long cur_main_start = 0;
+        for (int i = 0; i < ctx.ntr; i++) {
+            if (ctx.tr[i].main_client) {
+                cur_main_pid = ctx.tr[i].pid;
+                cur_main_start = ctx.tr[i].start;
+                break;
+            }
+        }
+        bool restart_run = false;
+        if (cur_main_pid != 0) {
+            if (main_pid != 0 &&
+                (cur_main_pid != main_pid || cur_main_start != main_start))
+                restart_run = true;
+            main_pid = cur_main_pid;
+            main_start = cur_main_start;
+        }
+        if (restart_run) {
+            /* A new client run is not the run that heard earlier requests:
+             * its listening allowance starts from zero. */
+            listening_requests = 0;
+            awaiting_close_sign = false;
+            if (listening && marker_sent) next_request_at = now;
+        }
+        if (!listening) {
+            /* While the client is not listening (starting or restarted), no
+             * listening allowance is spent and requests repeat every 1 s. */
+            listening_requests = 0;
+            awaiting_close_sign = false;
+            if (marker_sent && (next_request_at == 0 ||
+                next_request_at > now + CLIENT_START_RETRY_MS))
+                next_request_at = now + CLIENT_START_RETRY_MS;
+        } else if (!was_listening) {
+            /* It just started listening again: ask this client once now. */
+            if (marker_sent) next_request_at = now;
         }
         if (nclient == 0) {
             if (!saw_absent) {
@@ -3275,8 +3328,6 @@ static int client_stop_run(int explicit_timeout_ms, bool forced) {
                 /* While starting, the 1 s repeats go on whatever the log
                  * says; a Startup line cancelled any accepted-shutdown sign. */
                 awaiting_close_sign = false;
-                if (marker_sent && next_request_at > now + CLIENT_START_RETRY_MS)
-                    next_request_at = now + CLIENT_START_RETRY_MS;
             }
             bool has_main = ctx_has_main(&ctx);
             if (listening && cur_state.valid && cur_state.shutdown_seen)
@@ -3639,6 +3690,7 @@ static void load_state_file(void) {
     char ack_outcome[32] = {0};
     int progress = -1, cancelled_opening = 0;
     int attention = 0, state_num = 0, have = 0, client_updating = 0;
+    int update_restart = 0;
     int ever = 0, seen_alive = 0, launch_seen = 0, close_timeout = 10;
     int listening = -1, client_absent = 0, client_shutdown = 0;
     unsigned long long run = 0;
@@ -3728,6 +3780,8 @@ static void load_state_file(void) {
             cancelled_opening = atoi(value) ? 1 : 0;
         } else if (strcmp(key, "client_updating") == 0) {
             client_updating = atoi(value) ? 1 : 0;
+        } else if (strcmp(key, "update_restart") == 0) {
+            update_restart = atoi(value) ? 1 : 0;
         } else if (strcmp(key, "attention") == 0) {
             attention = atoi(value) ? 1 : 0;
         } else if (strcmp(key, "attention_rule") == 0) {
@@ -3760,6 +3814,7 @@ static void load_state_file(void) {
     g_opening_cancelled = cancelled_opening ? true : false;
     g_client_updating = client_updating ? true : false;
     if (g_stage == ST_UPDATING_CLIENT) g_client_updating = true;
+    g_update_restart = update_restart ? true : false;
     if (attention_rule[0]) strcpy(g_attention_rule, attention_rule);
     g_attention = (attention && g_state == GS_OPENING) ? 1 : 0;
     g_ever_running = ever;
@@ -4174,6 +4229,7 @@ static void scan_once(void) {
                 g_progress = -1;
                 g_ever_running = 1;
                 g_client_listening = 1;
+                g_update_restart = 0;
                 g_source_gone_since = 0;
                 g_launch_gone_since = 0;
                 att_stop();
@@ -4212,8 +4268,10 @@ static void scan_once(void) {
                 bool updating_gap = g_client_updating || g_update_restart;
                 long long grace = updating_gap ? update_gone_grace_ms()
                                                : source_gone_grace_ms();
-                if (source_alive || helper_present) {
-                    if (source_alive) g_update_restart = 0;
+                /* Once the source was seen, a lingering launch helper never
+                 * extends the grace: it is measured from the last client
+                 * process. */
+                if (source_alive) {
                     g_source_gone_since = 0;
                 } else if (g_source_gone_since == 0) {
                     g_source_gone_since = now;
