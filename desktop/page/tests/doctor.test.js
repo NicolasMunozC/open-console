@@ -335,12 +335,12 @@ describe('doctor view', () => {
       },
       {
         error: { code: 'doctor_timeout', message: 'doctor timed out after 60000 ms and was stopped' },
-        title: 'La revisión tardó demasiado y se detuvo',
+        title: 'La revisión tardó demasiado',
         fragment: 'doctor_timeout',
       },
       {
         error: { code: 'doctor_busy', message: 'another doctor run is already in progress' },
-        title: 'Ya hay una revisión en marcha',
+        title: 'El proceso de la revisión anterior sigue vivo',
         fragment: 'doctor_busy',
       },
     ];

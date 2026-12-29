@@ -165,7 +165,7 @@ describe('consoles view', () => {
     expect(view).not.toContain('TV o monitor');
     expect(view).toContain('Crear mi primera consola');
     const navButtons = [...h.target.querySelectorAll('nav button')];
-    expect(navButtons.map((el) => text(el))).toEqual(['Consolas', 'Perfiles', 'Doctor']);
+    expect(navButtons.map((el) => text(el))).toEqual(['Consolas', 'Perfiles', 'Juegos', 'Doctor']);
     expect(navButtons[0].getAttribute('aria-current')).toBe('page');
     expect(
       h.target.querySelectorAll(

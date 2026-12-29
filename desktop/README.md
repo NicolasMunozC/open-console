@@ -5,8 +5,8 @@ page (`desktop/page`). It talks to `ocd` only over the admin Unix socket
 `$XDG_RUNTIME_DIR/open-console/ocd.sock` and the WebSocket `/events`; it never
 opens TCP and never connects to a console slot socket. The current page has the
 consoles view (T3/T4: power, create console, firewall, devices and PIN
-pairing), the profiles and saves view (T5) and the doctor view (T8) inside the
-scaffold from T2:
+pairing), the profiles and saves view (T5), the manual non-Steam games view
+(T7) and the doctor view (T8) inside the scaffold from T2:
 admin client, bridge, connection state, event invalidation and tests.
 
 ## Layout
@@ -20,12 +20,13 @@ desktop/
     src/store.js        JSDoc-typed store: connection state + event invalidation
     src/App.svelte      frame: header, daemon state, section list + confirm dialog host
     src/views/          section views (ConsolesView for T3, ProfilesView for T5,
-                        DoctorView for T8)
+                        GamesView for T7, DoctorView for T8)
     src/components/     ConsoleCard, CreateConsoleForm, FirewallPanel, DeviceSection,
                         PairingPanel, ProfileCard, ProfileSaves, NewProfileForm,
+                        GameCard, GameForm, GameTestPanel,
                         DoctorResult, DoctorCheckCard, SectionHost and ConfirmDialog
     src/lib/            plain .js text/state/focus/inert helpers (incl. profiles.js,
-                        pairing.js, consoleAdmin.js, doctor.js and clipboard.js)
+                        pairing.js, consoleAdmin.js, games.js, doctor.js and clipboard.js)
     src/styles.css      shared admin UI tokens and common component styles
     tests/              Vitest (jsdom) store, bridge, app, view and build checks
   shell/                Tauri 2 host, own Cargo workspace and Cargo.lock
@@ -452,6 +453,118 @@ connection; `?import_error=<code>` shows each mapped error (for example
 `game_running_on_pc`, `legacy_profile_layer`, `insufficient_space`,
 `saves_already_present`, `profile_in_use` or any unknown code for the fallback).
 
+## Manual non-Steam games view (T7)
+
+`Juegos` is registered in `App.svelte`'s `SECTIONS` between `Perfiles` and
+`Doctor`, following the games screen of
+`design/desktop-app/02-consolas-primero.html`. It shows only local games from
+the shared store's `GET /games` (`source: "local"`): Steam games are not listed
+and one line says they appear by themselves on the consoles.
+
+- **Groups**: pending (detected or confirmed but not tested), unavailable with
+  its reason, and ready. Only ready cards say the consoles can open them;
+  pending and unavailable cards say the consoles do not list them yet. The
+  generated/local entries carry `dir`, `exe`, `proton`, `reason`, `detected`
+  and (detected only) `launch_options`/`args` from the admin API.
+- **Rescan**: `Buscar juegos` sends the allow-listed `rescan_games`
+  (`POST /games/rescan`), guards double clicks, shows the Spanish error for
+  `library_unavailable`/`daemon_not_ready`/connection failures and refreshes
+  the shared games list from the store afterwards.
+- **Confirm detected**: the form is prefilled with name, folder, executable,
+  Proton and arguments, all editable. Arguments are edited one per line/row
+  and each line is sent verbatim (spaces survive; blank lines are ignored).
+  When the daemon could not turn `launch_options` into `args` (`%command%`,
+  environment assignments, unbalanced quotes…), the complete
+  `launch_options` string and its reason are shown next to the empty
+  arguments field. The form always sends `from: <detected-id>` (the detected
+  entry's original id) so linking is explicit. Confirming stores the game as
+  `pending`; `linked_shortcut`, `hint` and `link_hint` in the answer are
+  handled: the hint names other detected shortcuts in the same folder and
+  offers a `Vincular con <name>` button that confirms the same data with
+  `from: <shortcut-id>` after checking the live entry/connection facts.
+- **Add by hand**: `+ Añadir a mano` uses the same form and sends the
+  allow-listed `add_game` (`POST /config/games`, no `from`), which adds a
+  `ready` game at once as documented in `docs/API.md`; the form says so before
+  submitting. The id is derived from the name until edited.
+- **Edit confirmed**: `Editar datos` / `Editar datos y volver a probar` uses
+  `confirm_game` without `from`; the form warns before saving that the game
+  will go back to pending and consoles will stop seeing it until it is tested
+  again. The API does not return configured games' arguments in `GET /games`:
+  the form shows a truthful notice that arguments are not returned and must
+  be typed again (empty means no arguments) instead of silently dropping them.
+  Note: `docs/API.md` currently refuses confirm over an existing `ready` game
+  with `invalid_config` (`game '<id>' already exists`); that daemon answer is
+  shown beside the form with its real code and message (API gap reported to
+  the parent).
+- **Field errors**: `invalid_config`/`invalid_operation`/`invalid_game_id`
+  messages from the daemon are mapped to the folder, executable, name, id,
+  arguments or Proton field, showing the daemon's real message as
+  `Detalle:` and `Código: <code>`. `config_in_use`, `config_write_failed`,
+  `game_not_found`, `daemon_not_ready` and unknown failures stay on the form
+  with Spanish titles that assert only what the code proves; a connection loss
+  says the outcome is unknown and refetches games.
+- **One-time test**: only confirmed pending games offer `Probar una vez`. The
+  panel explains that it will open the game once on the chosen console, that a
+  device with Moonlight should be watching it, and that it is refused while a
+  game is open or the profile is in use. Console and profile selects list only
+  valid choices; every invalid option is disabled with its reason (console
+  off/stopping/not free; profile in use on another console, conflict, unknown,
+  importing, or the console already using another profile). Choices come from
+  the live store (`GET /consoles`, `GET /profiles` and events).
+  `POST /consoles/{n}/games/{id}/test` is sent with `{profile}` and the long
+  timeout class; double clicks guard. States: starting (never claims success),
+  opened (`¿Funcionó?` with `Sí, funciona` / `No` and an optional failure
+  reason), failed with the mapped Spanish reason/code, refused result with
+  `Probar de nuevo`, and outcome unknown when the connection leaves ready,
+  the daemon resyncs/restarts or the answer is a connection loss — never
+  claimed as success. `Sí, funciona` sends `test_game_result` `worked:true`
+  only after an explicit click and only for the attempt just seen (token,
+  connection session, resync sequence and game fingerprint bound); only then
+  is the game ready. `No` sends `worked:false` (with the optional reason) and
+  keeps it pending with the daemon's reason. The console state shown under
+  the attempt comes from events/store consoles, not invented; switching
+  sections or collapsing the card keeps the attempt because the view stays
+  mounted and attempt state lives in the view keyed by id (null-prototype
+  maps/`Map`, never plain-object indexing with outside ids). A test launched
+  outside the app (CLI) is shown only when the API reports it (a pending
+  game observed open on a console, or an additive `test_launched` flag), never
+  invented.
+- **Edit and removal live facts**: `Quitar de la lista` opens `ConfirmDialog`
+  explaining that only the configuration is removed and game files and saves
+  are not deleted (and that a mounted game on a running console is refused
+  until the console stops, and a shortcut would reappear as detected). Its
+  validity is bound to the exact entry fingerprint, connection and connection
+  session: any change or disappear, or leaving ready, closes it and sends
+  nothing; accepting double-checks and guards double clicks. If an entry
+  changes or disappears while its form is open, a changed entry blocks saving
+  with a notice and a disappeared entry closes the form/card without sending
+  a stale request.
+- **Error codes**: `library_unavailable`, `daemon_not_ready`, `invalid_config`,
+  `invalid_operation`, `invalid_game_id`, `config_in_use`,
+  `config_write_failed`, `game_not_found`, `game_not_pending`,
+  `game_not_ready`, `game_not_available`, `test_in_progress`,
+  `test_not_started`, `game_running`, `console_not_running`,
+  `console_not_found`, `console_busy`, `console_has_session`,
+  `profile_in_use`, `profile_may_be_in_use`, `profile_not_mounted`,
+  `profile_home_missing`, `profile_not_found`, `bad_request` and connection
+  losses each have a Spanish message in `lib/games.js` asserting only what is
+  known, with the daemon message as `Detalle:` and `Código: <code>`.
+  `games_changed` events invalidate and refetch only `games`.
+
+The fake bridge includes local games covering every demo state: a detected
+entry with plain arguments, a detected entry with `%command%` (full launch
+options and reason, no args), an unavailable entry with reason, a ready
+hand-added entry, and an emulator with two detected games sharing executable
+and folder but with different ROM arguments. New allow-listed operations
+`rescan_games`, `confirm_game`, `add_game`, `remove_game`, `test_game` and
+`test_game_result` mutate the fake list, emit `games_changed`/`game`/
+`game_ended` events and update consoles for test launches. Query options:
+`?games=empty`, `?test=ok|fail|unknown` (test launch; `fail` rejects with
+`game_not_available`, `unknown` with `transport`), `?test_ms=<n>` (delay to
+see the starting state) and `?test_result=refused|unknown` (test-result
+answer). `add_profile` without `home` gets a default fake home and an empty
+home is rejected.
+
 ## Doctor view (T8)
 
 `Doctor` is registered in `App.svelte`'s `SECTIONS` with `Consolas` and
@@ -595,6 +708,8 @@ cargo test --manifest-path desktop/shell/Cargo.toml --workspace --locked
 #                ?pairing=several|none|timeout|has_device|expired
 #                ?firewall=cancel|missing|fail
 #                ?doctor=ok|problems|warnings|skipped|unknown|malformed|huge|exit2|signal|no-output|missing|not-executable|old|timeout|busy|slow
+#                ?games=empty (no local games)
+#                ?test=ok|fail|unknown  ?test_ms=<n>  ?test_result=refused|unknown
 #                ?consoles=empty (then create one and see the firewall step)
 # For example: http://localhost:5173/?connection=stopped
 #              http://localhost:5173/?consoles=empty

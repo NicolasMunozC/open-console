@@ -4,6 +4,7 @@
   import { createAdminStore } from './store.js';
   import ConsolesView from './views/ConsolesView.svelte';
   import ProfilesView from './views/ProfilesView.svelte';
+  import GamesView from './views/GamesView.svelte';
   import DoctorView from './views/DoctorView.svelte';
   import SectionHost from './components/SectionHost.svelte';
   import ConfirmDialog from './components/ConfirmDialog.svelte';
@@ -19,6 +20,7 @@
   const SECTIONS = [
     { id: 'consoles', label: 'Consolas', component: ConsolesView },
     { id: 'profiles', label: 'Perfiles', component: ProfilesView },
+    { id: 'games', label: 'Juegos', component: GamesView },
     { id: 'doctor', label: 'Doctor', component: DoctorView },
   ];
 
@@ -29,6 +31,7 @@
     rebuild_error: null,
     version: null,
     discovery: null,
+    resyncSeq: 0,
     profiles: [],
     consoles: [],
     games: [],

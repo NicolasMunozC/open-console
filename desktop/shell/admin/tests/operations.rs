@@ -109,6 +109,18 @@ fn unknown_or_malformed_operations_are_refused_without_a_path_or_method() {
         json!({"op": "pairing_pin", "console": 1, "pin": "1234", "replace": false}),
         json!({"op": "unpair_device", "console": 1, "uuid": "../x"}),
         json!({"op": "games", "extra": true}),
+        json!({"op": "rescan_games", "path": "/games/rescan"}),
+        json!({"op": "confirm_game", "id": "a", "name": "A", "dir": "/x", "exe": "a.exe", "from": "../bad"}),
+        json!({"op": "confirm_game", "id": "a", "name": "A", "dir": "/x", "exe": "a.exe", "unknown": true}),
+        json!({"op": "test_game", "console": 0, "id": "a", "profile": "p"}),
+        json!({"op": "test_game", "console": 1, "id": "a", "profile": "Mi Perfil"}),
+        json!({"op": "test_game", "console": 1, "id": "a"}),
+        json!({"op": "test_game_result", "id": "a"}),
+        json!({"op": "test_game_result", "id": "a", "worked": "yes"}),
+        json!({"op": "test_game_result", "id": "a", "worked": true, "reason": "black screen"}),
+        json!({"op": "test_game_result", "id": "a", "worked": false, "reason": ""}),
+        json!({"op": "test_game_result", "id": "a", "worked": false, "reason": "bad\nreason"}),
+        json!({"op": "add_profile", "id": "p", "name": "P", "home": ""}),
         json!("status"),
         json!({}),
     ];
@@ -340,6 +352,7 @@ async fn every_allow_listed_operation_matches_the_documented_route_and_body() {
             None,
         ),
         (json!({"op":"games"}), "GET", "/games", None),
+        (json!({"op":"rescan_games"}), "POST", "/games/rescan", None),
         (
             json!({"op":"game_detail","source":"steam","id":"332310"}),
             "GET",
@@ -400,10 +413,73 @@ async fn every_allow_listed_operation_matches_the_documented_route_and_body() {
             })),
         ),
         (
+            json!({
+                "op":"confirm_game",
+                "id":"detected-game",
+                "name":"Detected Game",
+                "dir":"/home/example/Juegos/Detected Game",
+                "exe":"Detected Game.exe",
+                "args":["-f","D:\\roms\\game.iso"],
+                "proton":"GE-Proton11-14",
+                "no_conhost":false,
+                "from":"detected-game"
+            }),
+            "POST",
+            "/config/games/confirm",
+            Some(json!({
+                "id":"detected-game",
+                "name":"Detected Game",
+                "dir":"/home/example/Juegos/Detected Game",
+                "exe":"Detected Game.exe",
+                "args":["-f","D:\\roms\\game.iso"],
+                "proton":"GE-Proton11-14",
+                "no_conhost":false,
+                "from":"detected-game"
+            })),
+        ),
+        (
+            json!({
+                "op":"confirm_game",
+                "id":"detected-game",
+                "name":"Detected Game",
+                "dir":"/home/example/Juegos/Detected Game",
+                "exe":"Detected Game.exe"
+            }),
+            "POST",
+            "/config/games/confirm",
+            Some(json!({
+                "id":"detected-game",
+                "name":"Detected Game",
+                "dir":"/home/example/Juegos/Detected Game",
+                "exe":"Detected Game.exe",
+                "args":[],
+                "proton":null,
+                "no_conhost":false
+            })),
+        ),
+        (
             json!({"op":"remove_game","id":"my-game"}),
             "DELETE",
             "/config/games/my-game",
             None,
+        ),
+        (
+            json!({"op":"test_game","console":2,"id":"detected-game","profile":"a"}),
+            "POST",
+            "/consoles/2/games/detected-game/test",
+            Some(json!({"profile":"a"})),
+        ),
+        (
+            json!({"op":"test_game_result","id":"detected-game","worked":true}),
+            "POST",
+            "/games/local/detected-game/test-result",
+            Some(json!({"worked":true})),
+        ),
+        (
+            json!({"op":"test_game_result","id":"detected-game","worked":false,"reason":"black screen"}),
+            "POST",
+            "/games/local/detected-game/test-result",
+            Some(json!({"worked":false,"reason":"black screen"})),
         ),
     ];
 
@@ -446,6 +522,64 @@ fn launch_and_recheck_wait_at_least_as_long_as_the_daemon_bounds() {
             .timeout,
         TimeoutClass::Long
     );
+    assert_eq!(
+        parse_operation(&json!({"op":"test_game","console":1,"id":"my-game","profile":"a"}))
+            .unwrap()
+            .spec()
+            .timeout,
+        TimeoutClass::Long
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn add_profile_home_is_optional_and_omitted_when_absent() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let recorded = Arc::new(Mutex::new(Vec::<HttpRequest>::new()));
+    let rec = recorded.clone();
+    let server = FakeAdmin::start(
+        &socket,
+        Arc::new(move |req| {
+            rec.lock().unwrap().push(req.clone());
+            Reply::json(200, r#"{"profile":{"id":"a","name":"A"}}"#)
+        }),
+    );
+    let client = AdminClient::with_timeouts(socket, fast_timeouts());
+
+    let absent = parse_operation(&json!({"op":"add_profile","id":"a","name":"A"})).unwrap();
+    client.execute(absent).await.expect("absent home");
+    let explicit = parse_operation(
+        &json!({"op":"add_profile","id":"b","name":"B","home":"/home/example/profiles/b"}),
+    )
+    .unwrap();
+    client.execute(explicit).await.expect("explicit home");
+    let null_home =
+        parse_operation(&json!({"op":"add_profile","id":"c","name":"C","home":null})).unwrap();
+    client.execute(null_home).await.expect("null home");
+
+    let reqs = recorded.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    for req in &reqs {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/config/profiles");
+    }
+    let first: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(first, json!({"id":"a","name":"A"}));
+    assert!(first.get("home").is_none());
+    let second: serde_json::Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(
+        second,
+        json!({"id":"b","name":"B","home":"/home/example/profiles/b"})
+    );
+    let third: serde_json::Value = serde_json::from_str(&reqs[2].body).unwrap();
+    assert_eq!(third, json!({"id":"c","name":"C"}));
+    assert!(third.get("home").is_none());
+
+    let empty = parse_operation(&json!({"op":"add_profile","id":"d","name":"D","home":""}))
+        .expect_err("empty home must be refused");
+    assert_eq!(empty.code(), "invalid_operation");
+
+    drop(server);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -499,7 +633,7 @@ async fn oversized_request_body_is_refused_before_sending_with_daemons_code() {
     let operation = AdminOperation::AddProfile {
         id: "a".to_string(),
         name: "x".repeat(70_000),
-        home: "/home/example/profiles/a".to_string(),
+        home: Some("/home/example/profiles/a".to_string()),
     };
     let err = client
         .execute(operation)

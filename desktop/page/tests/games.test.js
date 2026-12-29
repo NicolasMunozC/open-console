@@ -1,0 +1,1343 @@
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { makeManualBridge, mountApp, ops, settle, text } from './helpers.js';
+
+let cleanup = [];
+
+afterEach(async () => {
+  vi.useRealTimers();
+  for (const fn of cleanup.reverse()) await fn();
+  cleanup = [];
+  document.body.innerHTML = '';
+});
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function boot(bridge) {
+  const h = await mountApp(bridge);
+  cleanup.push(h.destroy);
+  return h;
+}
+
+async function bootReady(bridge) {
+  const h = await boot(bridge);
+  await h.sync(() => bridge.emitConnection('ready'));
+  await settle(16);
+  await settle(16);
+  await h.sync(() => {});
+  await settle(16);
+  bridge.clearRequests();
+  return h;
+}
+
+async function click(h, element) {
+  expect(element).toBeTruthy();
+  await h.sync(() => element.click());
+  await settle();
+}
+
+function button(root, label) {
+  return [...root.querySelectorAll('button')].find(
+    (el) =>
+      el.getAttribute('aria-label') === label ||
+      (el.textContent || '').replace(/\s+/g, ' ').trim() === label,
+  );
+}
+
+function navButton(root, label) {
+  return [...root.querySelectorAll('nav button')].find((el) => text(el) === label);
+}
+
+function gamesSection(root) {
+  return root.querySelector('[data-section="games"]');
+}
+
+async function openGames(h) {
+  const tab = navButton(h.target, 'Juegos');
+  expect(tab).toBeTruthy();
+  await click(h, tab);
+  await settle(16);
+  await h.sync(() => {});
+  return gamesSection(h.target);
+}
+
+function gameCard(root, id) {
+  return gamesSection(root).querySelector(`[data-game-id="${id}"]`);
+}
+
+async function openGameCard(h, id, label = 'Abrir') {
+  const card = gameCard(h.target, id);
+  expect(card, `card ${id}`).toBeTruthy();
+  const head = card.querySelector('.ghead');
+  const current = head?.getAttribute('aria-expanded');
+  if (current !== 'true') await click(h, head);
+  const open = gameCard(h.target, id);
+  if (label) {
+    const action = button(open, label);
+    if (action) return { card: open, action };
+  }
+  return { card: open, action: null };
+}
+
+function field(root, label) {
+  const labels = [...root.querySelectorAll('label')];
+  const match = labels.find((el) => (el.textContent || '').replace(/\s+/g, ' ').trim() === label);
+  expect(match, `label ${label}`).toBeTruthy();
+  const control = root.querySelector(`#${match.getAttribute('for')}`);
+  expect(control, `control for ${label}`).toBeTruthy();
+  return { label: match, control, wrapper: control.closest('.field') };
+}
+
+function fieldError(root, label) {
+  const { wrapper } = field(root, label);
+  return wrapper.querySelector('[role="alert"]');
+}
+
+async function setValue(h, control, value) {
+  await h.sync(() => {
+    control.value = value;
+    control.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+const PROFILES = {
+  profiles: [
+    { id: 'alex', name: 'Alex', state: 'free' },
+    {
+      id: 'bea',
+      name: 'Bea',
+      state: 'in_use',
+      console: 1,
+      console_name: 'TV comedor',
+      message: 'en uso en TV comedor',
+    },
+  ],
+};
+
+const CONSOLES = {
+  consoles: [
+    {
+      index: 1,
+      name: 'TV comedor',
+      port: 28989,
+      running: true,
+      session: { state: 'idle' },
+    },
+    {
+      index: 2,
+      name: 'Habitación',
+      port: 29089,
+      running: false,
+      session: { state: 'idle' },
+    },
+  ],
+};
+
+function localGame(overrides = {}) {
+  return {
+    source: 'local',
+    id: 'pending-game',
+    name: 'Pending Game',
+    fully_installed: true,
+    state: 'pending',
+    reason: null,
+    dir: '/home/ana/Juegos/Pending Game',
+    exe: 'Pending.exe',
+    proton: 'GE-Proton11-14',
+    detected: false,
+    ...overrides,
+  };
+}
+
+const MIXED_GAMES = {
+  games: [
+    {
+      source: 'steam',
+      id: '332310',
+      name: 'Steam Solo',
+      fully_installed: true,
+      state: 'ready',
+      reason: null,
+    },
+    localGame({
+      id: 'det-plain',
+      name: 'Detected Plain',
+      detected: true,
+      args: ['--flag', 'arg with spaces'],
+      launch_options: '--flag "arg with spaces"',
+      reason: 'Steam launch options are imported as game arguments; review them before playing',
+    }),
+    localGame({
+      id: 'det-cmd',
+      name: 'Detected Command',
+      detected: true,
+      dir: '/home/ana/Juegos/Hades',
+      exe: 'Hades.exe',
+      launch_options: 'PROTON_LOG=1 %command% --windowed',
+      reason:
+        'launch options contain %command% and cannot be imported as arguments; fill them in by hand',
+    }),
+    localGame({
+      id: 'unavail-game',
+      name: 'Unavailable Game',
+      state: 'unavailable',
+      reason: "game folder does not exist: '/home/ana/Juegos/gone'",
+    }),
+    localGame({
+      id: 'ready-game',
+      name: 'Ready Game',
+      state: 'ready',
+      dir: '/home/ana/Juegos/Ready Game',
+      exe: 'Ready.exe',
+      proton: 'Proton - Experimental',
+    }),
+  ],
+};
+
+function useGames(h, bridge, games) {
+  bridge.setResponse('games', { games });
+  return h.sync(() => bridge.emitEvent({ type: 'games_changed', seq: 50, source: 'local' }));
+}
+
+describe('games view list and rescan', () => {
+  it('groups local games in pending, unavailable and ready, hides Steam and rescans', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', MIXED_GAMES);
+    const rescanPending = deferred();
+    bridge.setHandler('rescan_games', () => rescanPending.promise);
+    const h = await bootReady(bridge);
+    const section = await openGames(h);
+
+    expect(navButton(h.target, 'Juegos')?.getAttribute('aria-current')).toBe('page');
+    expect(text(section)).toContain('Juegos añadidos a mano');
+    expect(text(section)).toContain('Los juegos de Steam aparecen solos');
+    expect(text(section)).not.toContain('Steam Solo');
+
+    const pending = section.querySelector('[data-group="pending"]');
+    const unavailable = section.querySelector('[data-group="unavailable"]');
+    const ready = section.querySelector('[data-group="ready"]');
+    expect(text(pending)).toContain('Detected Plain');
+    expect(text(pending)).toContain('Detected Command');
+    expect(text(pending)).not.toContain('Ready Game');
+    expect(text(unavailable)).toContain('Unavailable Game');
+    expect(text(unavailable)).toContain("game folder does not exist: '/home/ana/Juegos/gone'");
+    expect(text(ready)).toContain('Ready Game');
+    expect(text(ready)).toContain('las consolas pueden abrir');
+
+    const readyCard = gameCard(h.target, 'ready-game');
+    await click(h, readyCard.querySelector('.ghead'));
+    expect(text(gameCard(h.target, 'ready-game'))).toContain('las consolas pueden abrir');
+    const pendingCard = gameCard(h.target, 'pending-game');
+    expect(pendingCard).toBeNull();
+    const detectedCard = gameCard(h.target, 'det-plain');
+    await click(h, detectedCard.querySelector('.ghead'));
+    const detectedText = text(gameCard(h.target, 'det-plain'));
+    expect(detectedText).toContain('/home/ana/Juegos/Pending Game');
+    expect(detectedText).toContain('Pending.exe');
+    expect(detectedText).toContain('GE-Proton11-14');
+    expect(detectedText).toContain('todavía no');
+    expect(detectedText).not.toContain('las consolas pueden abrir');
+
+    const beforeGames = bridge.requests.filter((r) => r.op === 'games').length;
+    const rescan = button(section, 'Buscar juegos');
+    await h.sync(() => {
+      rescan.click();
+      rescan.click();
+    });
+    await settle();
+    expect(bridge.requests.filter((r) => r.op === 'rescan_games')).toHaveLength(1);
+    expect(button(section, 'Buscando…')?.disabled).toBe(true);
+
+    bridge.setResponse('games', {
+      games: [
+        ...MIXED_GAMES.games,
+        localGame({
+          id: 'new-detected',
+          name: 'New Detected',
+          detected: true,
+          dir: '/home/ana/Juegos/New',
+          exe: 'New.exe',
+          args: [],
+          launch_options: '',
+        }),
+      ],
+    });
+    rescanPending.resolve({ games: bridge.requests.length ? undefined : undefined });
+    // The rescan answer is same shape; the store refetches or applies it.
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    expect(text(section)).toContain('New Detected');
+    expect(bridge.requests.filter((r) => r.op === 'games').length).toBeGreaterThan(beforeGames);
+  });
+
+  it('shows the empty state and the library error with a Spanish message', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('games', { games: [] });
+    const h = await bootReady(bridge);
+    const section = await openGames(h);
+    expect(text(section)).toContain('No hay juegos añadidos a mano');
+
+    const failing = makeManualBridge();
+    failing.setFailure('games', {
+      code: 'library_unavailable',
+      message: 'cannot read Steam library',
+      status: 503,
+    });
+    const bad = await bootReady(failing);
+    const badSection = await openGames(bad);
+    const alert = badSection.querySelector('[role="alert"]');
+    expect(text(alert)).toContain('biblioteca');
+    expect(text(alert)).toContain('library_unavailable');
+    expect(text(alert)).toContain('cannot read Steam library');
+  });
+});
+
+describe('confirming and adding games', () => {
+  it('prefills a detected form, edits arguments one per line and always sends from', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', MIXED_GAMES);
+    const pending = deferred();
+    bridge.setHandler('confirm_game', (op) => {
+      const updated = localGame({
+        id: op.id,
+        name: op.name,
+        dir: op.dir,
+        exe: op.exe,
+        proton: op.proton,
+        state: 'pending',
+        reason: null,
+      });
+      bridge.setResponse('games', {
+        games: [updated, ...MIXED_GAMES.games.filter((g) => g.id !== 'det-plain')],
+      });
+      pending.next = op;
+      return pending.promise;
+    });
+    const h = await bootReady(bridge);
+    const section = await openGames(h);
+    const card = gameCard(h.target, 'det-plain');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'det-plain'), 'Confirmar datos'));
+    const form = gameCard(h.target, 'det-plain').querySelector('[data-game-form]');
+    expect(text(form)).toContain('Confirmar juego detectado');
+
+    const name = field(form, 'Nombre del juego').control;
+    const dir = field(form, 'Carpeta del juego en el PC').control;
+    const exe = field(form, 'Ejecutable dentro de la carpeta').control;
+    const proton = field(form, 'Proton').control;
+    const args = field(form, 'Argumentos (uno por línea)').control;
+    expect(name.value).toBe('Detected Plain');
+    expect(dir.value).toBe('/home/ana/Juegos/Pending Game');
+    expect(exe.value).toBe('Pending.exe');
+    expect(proton.value).toBe('GE-Proton11-14');
+    expect(args.value).toBe('--flag\narg with spaces');
+
+    await setValue(h, name, 'Confirmed Plain');
+    await setValue(h, args, '--flag\narg with spaces\n  leading space\n--last');
+    const submit = button(form, 'Confirmar juego');
+    await h.sync(() => {
+      submit.click();
+      submit.click();
+    });
+    await settle();
+    expect(bridge.requests.filter((r) => r.op === 'confirm_game')).toHaveLength(1);
+    const op = bridge.requests.find((r) => r.op === 'confirm_game');
+    expect(op).toMatchObject({
+      op: 'confirm_game',
+      id: 'det-plain',
+      name: 'Confirmed Plain',
+      dir: '/home/ana/Juegos/Pending Game',
+      exe: 'Pending.exe',
+      proton: 'GE-Proton11-14',
+      from: 'det-plain',
+      args: ['--flag', 'arg with spaces', '  leading space', '--last'],
+    });
+    expect(submit.disabled).toBe(true);
+    pending.resolve({
+      game: { id: 'det-plain', name: 'Confirmed Plain', state: 'pending' },
+      linked_shortcut: 'det-plain',
+    });
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    expect(gameCard(h.target, 'det-plain').querySelector('[data-game-form]')).toBeFalsy();
+    expect(text(gameCard(h.target, 'det-plain'))).toContain('Pendiente de probar');
+  });
+
+  it('shows full launch options and reason when %command% could not become arguments', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', MIXED_GAMES);
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const card = gameCard(h.target, 'det-cmd');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'det-cmd'), 'Confirmar datos'));
+    const form = gameCard(h.target, 'det-cmd').querySelector('[data-game-form]');
+    const view = text(form);
+    expect(view).toContain('PROTON_LOG=1 %command% --windowed');
+    expect(view).toContain('%command%');
+    expect(view).toContain('fill them in by hand');
+    expect(field(form, 'Argumentos (uno por línea)').control.value).toBe('');
+  });
+
+  it('maps daemon form errors beside each field with the real code and message', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', MIXED_GAMES);
+    let rejection = {
+      code: 'invalid_config',
+      message: "game dir does not exist: '/no/existe'",
+      status: 400,
+    };
+    bridge.setHandler('confirm_game', () => Promise.reject(rejection));
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const card = gameCard(h.target, 'det-cmd');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'det-cmd'), 'Confirmar datos'));
+    const form = () => gameCard(h.target, 'det-cmd').querySelector('[data-game-form]');
+
+    await click(h, button(form(), 'Confirmar juego'));
+    await settle(16);
+    expect(fieldError(form(), 'Carpeta del juego en el PC')?.textContent).toContain(
+      "game dir does not exist: '/no/existe'",
+    );
+    expect(fieldError(form(), 'Carpeta del juego en el PC')?.textContent).toContain(
+      'invalid_config',
+    );
+    expect(field(form(), 'Carpeta del juego en el PC').control.getAttribute('aria-invalid')).toBe(
+      'true',
+    );
+    expect(fieldError(form(), 'Ejecutable dentro de la carpeta')).toBeFalsy();
+
+    const cases = [
+      {
+        rejection: {
+          code: 'invalid_config',
+          message: "game exe does not exist: '/x/Hades.exe'",
+          status: 400,
+        },
+        label: 'Ejecutable dentro de la carpeta',
+      },
+      {
+        rejection: {
+          code: 'invalid_config',
+          message: "game 'hades' name must not be empty",
+          status: 400,
+        },
+        label: 'Nombre del juego',
+      },
+      {
+        rejection: {
+          code: 'invalid_config',
+          message: "game 'hades' has too many arguments (max 64)",
+          status: 400,
+        },
+        label: 'Argumentos (uno por línea)',
+      },
+      {
+        rejection: {
+          code: 'invalid_config',
+          message: "Proton tool 'Missing Proton' not found in the Steam library or compatibilitytools.d",
+          status: 400,
+        },
+        label: 'Proton',
+      },
+      {
+        rejection: {
+          code: 'invalid_config',
+          message: "game 'hades' already exists",
+          status: 400,
+        },
+        label: 'Identificador',
+      },
+    ];
+    for (const item of cases) {
+      rejection = item.rejection;
+      await click(h, button(form(), 'Confirmar juego'));
+      await settle(16);
+      expect(fieldError(form(), item.label)?.textContent, item.label).toContain(
+        item.rejection.message,
+      );
+      expect(fieldError(form(), item.label)?.textContent, item.label).toContain(
+        item.rejection.code,
+      );
+    }
+  });
+
+  it('shows a hint from the answer and lets the person link a detected shortcut', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [
+        localGame({
+          id: 'manual-pending',
+          name: 'Manual Pending',
+          dir: '/home/ana/Juegos/RetroArch',
+          exe: 'retroarch.exe',
+          detected: false,
+          state: 'pending',
+        }),
+        localGame({
+          id: 'emu-mario',
+          name: 'Emulador Mario',
+          dir: '/home/ana/Juegos/RetroArch',
+          exe: 'retroarch.exe',
+          detected: true,
+          state: 'pending',
+          args: ['-L', 'snes.so', 'mario.sfc'],
+          launch_options: '-L snes.so mario.sfc',
+        }),
+      ],
+    });
+    let confirmCalls = 0;
+    bridge.setHandler('confirm_game', (op) => {
+      confirmCalls += 1;
+      if (confirmCalls === 1) {
+        return Promise.resolve({
+          game: { id: op.id, name: op.name, state: 'pending' },
+          linked_shortcut: null,
+          hint: "detected shortcut 'emu-mario' ('Emulador Mario') in the same folder; link one with: ocd game confirm manual-pending --from <detected-id>",
+          link_hint: {
+            shortcuts: [{ id: 'emu-mario', name: 'Emulador Mario' }],
+            message:
+              "detected shortcut 'emu-mario' ('Emulador Mario') in the same folder; link one with: ocd game confirm manual-pending --from <detected-id>",
+          },
+        });
+      }
+      bridge.setResponse('games', {
+        games: [
+          localGame({
+            id: op.id,
+            name: op.name,
+            dir: op.dir,
+            exe: op.exe,
+            proton: op.proton,
+            detected: false,
+            state: 'pending',
+          }),
+        ],
+      });
+      return Promise.resolve({
+        game: { id: op.id, name: op.name, state: 'pending' },
+        linked_shortcut: op.from || null,
+      });
+    });
+    const h = await bootReady(bridge);
+    const section = await openGames(h);
+    const card = gameCard(h.target, 'manual-pending');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'manual-pending'), 'Editar datos'));
+    const form = gameCard(h.target, 'manual-pending').querySelector('[data-game-form]');
+    await click(h, button(form, 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const view = text(section);
+    expect(view).toContain("detected shortcut 'emu-mario'");
+    expect(view).toContain('Emulador Mario');
+    const linkButton = button(gameCard(h.target, 'manual-pending'), 'Vincular con Emulador Mario');
+    expect(linkButton).toBeTruthy();
+    await click(h, linkButton);
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const calls = bridge.requests.filter((r) => r.op === 'confirm_game');
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toMatchObject({
+      op: 'confirm_game',
+      id: 'manual-pending',
+      from: 'emu-mario',
+    });
+    expect(calls[1].args).toEqual(expect.any(Array));
+  });
+
+  it('adds by hand with the same form and sends add_game without from', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', { games: [] });
+    bridge.setHandler('add_game', (op) => {
+      bridge.setResponse('games', {
+        games: [
+          localGame({
+            id: op.id,
+            name: op.name,
+            dir: op.dir,
+            exe: op.exe,
+            proton: op.proton,
+            state: 'ready',
+          }),
+        ],
+      });
+      return Promise.resolve({ game: { id: op.id, name: op.name, state: 'ready' } });
+    });
+    const h = await bootReady(bridge);
+    const section = await openGames(h);
+    await click(h, button(section, '+ Añadir a mano'));
+    const form = section.querySelector('[data-game-form]');
+    const name = field(form, 'Nombre del juego').control;
+    const id = field(form, 'Identificador').control;
+    const dir = field(form, 'Carpeta del juego en el PC').control;
+    const exe = field(form, 'Ejecutable dentro de la carpeta').control;
+    const proton = field(form, 'Proton').control;
+    const args = field(form, 'Argumentos (uno por línea)').control;
+    await setValue(h, name, 'My Manual Game');
+    expect(id.value).toBe('my-manual-game');
+    await setValue(h, dir, '/home/ana/Juegos/My Manual Game');
+    await setValue(h, exe, 'Game.exe');
+    await setValue(h, proton, 'GE-Proton11-14');
+    await setValue(h, args, '--one two\n--three');
+    await click(h, button(form, 'Añadir juego'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const add = bridge.requests.filter((r) => r.op === 'add_game');
+    expect(add).toHaveLength(1);
+    expect(add[0]).toMatchObject({
+      op: 'add_game',
+      id: 'my-manual-game',
+      name: 'My Manual Game',
+      dir: '/home/ana/Juegos/My Manual Game',
+      exe: 'Game.exe',
+      proton: 'GE-Proton11-14',
+      args: ['--one two', '--three'],
+    });
+    expect(add[0].from).toBeUndefined();
+    expect(text(gameCard(h.target, 'my-manual-game'))).toContain('las consolas pueden abrir');
+  });
+
+  it('keeps the form truthful on a lost connection and refetches games', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', MIXED_GAMES);
+    bridge.setFailure('confirm_game', {
+      code: 'transport',
+      message: 'connection reset by peer',
+    });
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const card = gameCard(h.target, 'det-cmd');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'det-cmd'), 'Confirmar datos'));
+    const form = gameCard(h.target, 'det-cmd').querySelector('[data-game-form]');
+    const before = bridge.requests.filter((r) => r.op === 'games').length;
+    await click(h, button(form, 'Confirmar juego'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    expect(text(form)).toContain('No se sabe si se guardó el juego');
+    expect(text(form)).toContain('puede haberse guardado o no');
+    expect(text(form)).toContain('transport');
+    expect(bridge.requests.filter((r) => r.op === 'games').length).toBeGreaterThan(before);
+    expect(text(gameCard(h.target, 'det-cmd'))).not.toContain('las consolas pueden abrir');
+  });
+});
+
+describe('one-time test launch', () => {
+  function pendingGames(overrides = []) {
+    return {
+      games: [
+        localGame({
+          id: 'pending-game',
+          name: 'Pending Game',
+          detected: false,
+          state: 'pending',
+          dir: '/home/ana/Juegos/Pending Game',
+          exe: 'Pending.exe',
+          proton: 'GE-Proton11-14',
+          ...overrides[0],
+        }),
+        localGame({
+          id: 'second-pending',
+          name: 'Second Pending',
+          detected: false,
+          state: 'pending',
+          dir: '/home/ana/Juegos/Second',
+          exe: 'Second.exe',
+          ...overrides[1],
+        }),
+      ],
+    };
+  }
+
+  it('offers only valid consoles and profiles with reasons, explains the test and approves only after an explicit click', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', {
+      profiles: [
+        { id: 'alex', name: 'Alex', state: 'free' },
+        {
+          id: 'bea',
+          name: 'Bea',
+          state: 'in_use',
+          console: 1,
+          console_name: 'TV comedor',
+          message: 'en uso en TV comedor',
+        },
+        { id: 'carla', name: 'Carla', state: 'conflict', message: 'en uso en varias consolas' },
+      ],
+    });
+    bridge.setResponse('consoles', {
+      consoles: [
+        {
+          index: 1,
+          name: 'TV comedor',
+          port: 28989,
+          running: true,
+          session: { state: 'active', profile: 'bea', access: 'play' },
+        },
+        {
+          index: 2,
+          name: 'Habitación',
+          port: 29089,
+          running: false,
+          session: { state: 'idle' },
+        },
+        {
+          index: 3,
+          name: 'Sala',
+          port: 29189,
+          running: true,
+          session: { state: 'idle' },
+        },
+      ],
+    });
+    bridge.setResponse('games', pendingGames());
+    const launch = deferred();
+    bridge.setHandler('test_game', (op) => {
+      launch.op = op;
+      return launch.promise;
+    });
+    const h = await bootReady(bridge);
+    const section = await openGames(h);
+    const card = gameCard(h.target, 'pending-game');
+    await click(h, card.querySelector('.ghead'));
+    const panel = gameCard(h.target, 'pending-game').querySelector('[data-test-panel]');
+    expect(text(panel)).toContain('La prueba abrirá Pending Game una vez en la consola elegida');
+    expect(text(panel)).toContain('dispositivo con Moonlight');
+    expect(text(panel)).toContain('Se rechaza si ya hay un juego abierto');
+    expect(text(panel)).toContain('perfil está en uso');
+
+    const consoleSelect = field(panel, 'Consola para la prueba').control;
+    const consoleOptions = [...consoleSelect.querySelectorAll('option')];
+    expect(consoleOptions.find((o) => o.value === '2').disabled).toBe(true);
+    expect(text(consoleOptions.find((o) => o.value === '2'))).toContain('apagada');
+    expect(consoleOptions.find((o) => o.value === '1').disabled).toBe(false);
+    expect(consoleOptions.find((o) => o.value === '3').disabled).toBe(false);
+
+    const profileSelect = field(panel, 'Perfil para la prueba').control;
+    const profileOptions = [...profileSelect.querySelectorAll('option')];
+    expect(profileOptions.find((o) => o.value === 'alex').disabled).toBe(true);
+    expect(text(profileOptions.find((o) => o.value === 'alex'))).toContain('Bea');
+    expect(profileOptions.find((o) => o.value === 'bea').disabled).toBe(false);
+    expect(profileOptions.find((o) => o.value === 'carla').disabled).toBe(true);
+
+    await h.sync(() => {
+      consoleSelect.value = '3';
+      consoleSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const profileAfter = field(gameCard(h.target, 'pending-game').querySelector('[data-test-panel]'), 'Perfil para la prueba').control;
+    expect([...profileAfter.querySelectorAll('option')].find((o) => o.value === 'alex').disabled).toBe(false);
+    expect([...profileAfter.querySelectorAll('option')].find((o) => o.value === 'bea').disabled).toBe(true);
+    expect(text([...profileAfter.querySelectorAll('option')].find((o) => o.value === 'bea'))).toContain('TV comedor');
+    await h.sync(() => {
+      profileAfter.value = 'alex';
+      profileAfter.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    const testButton = button(gameCard(h.target, 'pending-game'), 'Probar una vez');
+    await h.sync(() => {
+      testButton.click();
+      testButton.click();
+    });
+    await settle();
+    expect(bridge.requests.filter((r) => r.op === 'test_game')).toHaveLength(1);
+    expect(launch.op).toMatchObject({ op: 'test_game', console: 3, id: 'pending-game', profile: 'alex' });
+    const starting = text(gameCard(h.target, 'pending-game'));
+    expect(starting).toContain('Iniciando prueba de Pending Game');
+    expect(starting).not.toContain('¿Funcionó?');
+    expect(gameCard(h.target, 'pending-game').querySelector('[data-group]')).toBeNull();
+    expect(text(section).includes('Pendiente de probar')).toBe(true);
+
+    // The console state shown comes from events/consoles answers, not invented.
+    bridge.setResponse('consoles', {
+      consoles: [
+        {
+          index: 3,
+          name: 'Sala',
+          port: 29189,
+          running: true,
+          session: {
+            state: 'active',
+            profile: 'alex',
+            access: 'play',
+            game: { source: 'local', id: 'pending-game', name: 'Pending Game', state: 'running' },
+          },
+        },
+      ],
+    });
+    await h.sync(() =>
+      bridge.emitEvent({
+        type: 'game',
+        seq: 60,
+        console: 3,
+        source: 'local',
+        id: 'pending-game',
+        state: 'running',
+      }),
+    );
+    await settle(16);
+    // Switch section and collapse the card: the attempt is not lost.
+    await click(h, navButton(h.target, 'Consolas'));
+    await click(h, navButton(h.target, 'Juegos'));
+    await settle(16);
+    expect(text(gameCard(h.target, 'pending-game'))).toContain('Iniciando prueba de Pending Game');
+
+    launch.resolve({
+      console: 3,
+      test_launch: { source: 'local', id: 'pending-game', profile: 'alex' },
+    });
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const opened = gameCard(h.target, 'pending-game');
+    const openedText = text(opened);
+    expect(openedText).toContain('Se abrió Pending Game en Sala');
+    expect(openedText).toContain('¿Funcionó?');
+    expect(openedText).toContain('Estado de la consola:');
+    expect(openedText).toContain('Pending Game');
+    expect(openedText).not.toContain('Listo: las consolas pueden abrir');
+
+    const result = deferred();
+    bridge.setHandler('test_game_result', (op) => {
+      result.op = op;
+      return result.promise;
+    });
+    const yes = button(opened, 'Sí, funciona');
+    await h.sync(() => {
+      yes.click();
+      yes.click();
+    });
+    await settle();
+    expect(bridge.requests.filter((r) => r.op === 'test_game_result')).toHaveLength(1);
+    expect(result.op).toMatchObject({ op: 'test_game_result', id: 'pending-game', worked: true });
+    expect(text(gameCard(h.target, 'pending-game'))).not.toContain('Listo: las consolas pueden abrir');
+
+    bridge.setResponse('games', {
+      games: [
+        localGame({
+          id: 'pending-game',
+          name: 'Pending Game',
+          state: 'ready',
+          dir: '/home/ana/Juegos/Pending Game',
+          exe: 'Pending.exe',
+          proton: 'GE-Proton11-14',
+        }),
+      ],
+    });
+    result.resolve({ game: { id: 'pending-game', name: 'Pending Game', state: 'ready', reason: null } });
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const readyCard = gameCard(h.target, 'pending-game');
+    expect(text(readyCard)).toContain('Listo: las consolas pueden abrir Pending Game');
+    expect(section.querySelector('[data-group="ready"]')).toBeTruthy();
+  });
+
+  it('keeps a pending game pending with the reason when the answer is No', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', pendingGames());
+    bridge.setHandler('test_game', () =>
+      Promise.resolve({
+        console: 1,
+        test_launch: { source: 'local', id: 'pending-game', profile: 'alex' },
+      }),
+    );
+    bridge.setHandler('test_game_result', (op) => {
+      const reason = op.reason || 'the test launch did not work';
+      bridge.setResponse('games', {
+        games: [
+          localGame({
+            id: op.id,
+            name: 'Pending Game',
+            state: 'pending',
+            reason,
+            dir: '/home/ana/Juegos/Pending Game',
+            exe: 'Pending.exe',
+          }),
+        ],
+      });
+      return Promise.resolve({
+        game: { id: op.id, name: 'Pending Game', state: 'pending', reason },
+      });
+    });
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const card = gameCard(h.target, 'pending-game');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'pending-game'), 'Probar una vez'));
+    await settle(16);
+    const panel = gameCard(h.target, 'pending-game').querySelector('[data-test-panel]');
+    const reasonInput = field(panel, 'Motivo si no funcionó (opcional)').control;
+    await setValue(h, reasonInput, 'pantalla negra');
+    await click(h, button(panel, 'No'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const result = bridge.requests.filter((r) => r.op === 'test_game_result').at(-1);
+    expect(result).toMatchObject({ id: 'pending-game', worked: false, reason: 'pantalla negra' });
+    const updated = gameCard(h.target, 'pending-game');
+    expect(text(updated)).toContain('pantalla negra');
+    expect(text(updated)).toContain('sigue pendiente');
+    expect(gamesSection(h.target).querySelector('[data-group="ready"]')).toBeFalsy();
+    expect(button(updated, 'Probar de nuevo')).toBeTruthy();
+  });
+
+  it('shows failed launch and refused result truthfully with Probar de nuevo', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', pendingGames());
+    let launchFailure = {
+      code: 'game_running',
+      message: 'game steam:332310 is already running; close it first',
+      status: 409,
+    };
+    bridge.setHandler('test_game', () => Promise.reject(launchFailure));
+    const h = await bootReady(bridge);
+    await openGames(h);
+    let card = gameCard(h.target, 'pending-game');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'pending-game'), 'Probar una vez'));
+    await settle(16);
+    card = gameCard(h.target, 'pending-game');
+    expect(text(card)).toContain('Hay un juego abierto en la consola');
+    expect(text(card)).toContain('Código: game_running');
+    expect(text(card)).toContain('game steam:332310 is already running');
+    expect(button(card, 'Probar de nuevo')).toBeTruthy();
+    expect(text(card)).not.toContain('¿Funcionó?');
+
+    launchFailure = null;
+    bridge.setHandler('test_game', () =>
+      Promise.resolve({
+        console: 1,
+        test_launch: { source: 'local', id: 'pending-game', profile: 'alex' },
+      }),
+    );
+    bridge.setFailure('test_game_result', {
+      code: 'test_not_started',
+      message: "game 'pending-game' has no test launch to report for its current definition; run 'ocd game test' first",
+      status: 409,
+    });
+    await click(h, button(card, 'Probar de nuevo'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    await click(h, button(gameCard(h.target, 'pending-game'), 'Sí, funciona'));
+    await settle(16);
+    const after = text(gameCard(h.target, 'pending-game'));
+    expect(after).toContain('test_not_started');
+    expect(after).toContain('no tiene constancia');
+    expect(after).toContain('Probar de nuevo');
+    expect(gamesSection(h.target).querySelector('[data-group="ready"]')).toBeFalsy();
+  });
+
+  it('marks an attempt unknown on disconnect or daemon restart and never claims success', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', pendingGames());
+    const start = deferred();
+    bridge.setHandler('test_game', () => start.promise);
+    const h = await bootReady(bridge);
+    await openGames(h);
+    let card = gameCard(h.target, 'pending-game');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'pending-game'), 'Probar una vez'));
+    await settle();
+    await h.sync(() => bridge.emitConnection('stopped'));
+    await settle();
+    card = gameCard(h.target, 'pending-game');
+    expect(text(card)).toContain('No se sabe si la prueba funcionó');
+    expect(text(card)).toContain('no se da por buena');
+    expect(text(card)).not.toContain('¿Funcionó?');
+    start.resolve({ console: 1, test_launch: { source: 'local', id: 'pending-game', profile: 'alex' } });
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    expect(text(gameCard(h.target, 'pending-game'))).toContain('No se sabe si la prueba funcionó');
+    expect(text(gameCard(h.target, 'pending-game'))).not.toContain('¿Funcionó?');
+    expect(gamesSection(h.target).querySelector('[data-group="ready"]')).toBeFalsy();
+
+    await h.sync(() => bridge.emitConnection('ready'));
+    await settle(16);
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const second = deferred();
+    bridge.setHandler('test_game', () => second.promise);
+    await click(h, button(gameCard(h.target, 'pending-game'), 'Probar de nuevo'));
+    await settle();
+    second.resolve({ console: 1, test_launch: { source: 'local', id: 'pending-game', profile: 'alex' } });
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    expect(text(gameCard(h.target, 'pending-game'))).toContain('¿Funcionó?');
+    await h.sync(() => bridge.emitEvent({ type: 'resync', reason: 'reconnected' }));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    expect(text(gameCard(h.target, 'pending-game'))).toContain('No se sabe si la prueba funcionó');
+    expect(text(gameCard(h.target, 'pending-game'))).not.toContain('¿Funcionó?');
+  });
+
+  it('shows a test launched elsewhere only when the API reports it, and never invents one', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', {
+      consoles: [
+        {
+          index: 1,
+          name: 'TV comedor',
+          port: 28989,
+          running: true,
+          session: {
+            state: 'active',
+            profile: 'alex',
+            access: 'play',
+            game: {
+              source: 'local',
+              id: 'pending-game',
+              name: 'Pending Game',
+              state: 'running',
+            },
+          },
+        },
+      ],
+    });
+    bridge.setResponse('games', pendingGames());
+    bridge.setHandler('test_game_result', (op) => {
+      bridge.setResponse('games', {
+        games: [localGame({ id: op.id, name: 'Pending Game', state: 'ready' })],
+      });
+      return Promise.resolve({ game: { id: op.id, name: 'Pending Game', state: 'ready' } });
+    });
+    const h = await bootReady(bridge);
+    const section = await openGames(h);
+    let card = gameCard(h.target, 'pending-game');
+    await click(h, card.querySelector('.ghead'));
+    let view = text(gameCard(h.target, 'pending-game'));
+    expect(view).toContain('Prueba en marcha de Pending Game');
+    expect(view).toContain('abierto en TV comedor');
+    expect(view).toContain('fuera de esta ventana');
+    expect(bridge.requests.filter((r) => r.op === 'test_game')).toHaveLength(0);
+    expect(bridge.requests.filter((r) => r.op === 'test_game_result')).toHaveLength(0);
+
+    bridge.setResponse('consoles', CONSOLES);
+    await h.sync(() => bridge.emitEvent({ type: 'game', seq: 70, console: 1, source: 'local', id: 'pending-game', state: 'ended' }));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    view = text(gameCard(h.target, 'pending-game'));
+    expect(view).not.toContain('Prueba en marcha');
+    expect(view).not.toContain('¿Funcionó?');
+    expect(text(section)).not.toContain('Prueba en marcha');
+  });
+});
+
+describe('editing and removing confirmed games', () => {
+  it('warns before editing a confirmed game that it goes back to pending and edits without from', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [
+        localGame({
+          id: 'ready-game',
+          name: 'Ready Game',
+          state: 'ready',
+          dir: '/home/ana/Juegos/Ready Game',
+          exe: 'Ready.exe',
+          proton: 'Proton - Experimental',
+        }),
+      ],
+    });
+    bridge.setHandler('confirm_game', (op) => {
+      bridge.setResponse('games', {
+        games: [
+          localGame({
+            id: op.id,
+            name: op.name,
+            state: 'pending',
+            dir: op.dir,
+            exe: op.exe,
+            proton: op.proton,
+          }),
+        ],
+      });
+      return Promise.resolve({ game: { id: op.id, name: op.name, state: 'pending' } });
+    });
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const card = gameCard(h.target, 'ready-game');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'ready-game'), 'Editar datos y volver a probar'));
+    const form = gameCard(h.target, 'ready-game').querySelector('[data-game-form]');
+    expect(text(form)).toContain('volverá a quedar pendiente');
+    expect(text(form)).toContain('las consolas dejarán de verlo');
+    const name = field(form, 'Nombre del juego').control;
+    await setValue(h, name, 'Edited Ready');
+    await click(h, button(form, 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const op = bridge.requests.find((r) => r.op === 'confirm_game');
+    expect(op).toMatchObject({ op: 'confirm_game', id: 'ready-game', name: 'Edited Ready' });
+    expect(op.from).toBeUndefined();
+    expect(text(gameCard(h.target, 'ready-game'))).toContain('Pendiente de probar');
+  });
+
+  it('removes with confirmation bound to live facts and says what is not deleted', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [
+        localGame({
+          id: 'ready-game',
+          name: 'Ready Game',
+          state: 'ready',
+          dir: '/home/ana/Juegos/Ready Game',
+          exe: 'Ready.exe',
+        }),
+      ],
+    });
+    const remove = deferred();
+    bridge.setHandler('remove_game', (op) => {
+      remove.op = op;
+      return remove.promise;
+    });
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const card = gameCard(h.target, 'ready-game');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'ready-game'), 'Quitar de la lista'));
+    let dialog = h.target.querySelector('[role="dialog"]');
+    expect(dialog).toBeTruthy();
+    expect(text(dialog)).toContain('Ready Game');
+    expect(text(dialog)).toContain('no borra el juego ni tus partidas');
+    expect(text(dialog)).toContain('configuración');
+    expect(bridge.requests.filter((r) => r.op === 'remove_game')).toHaveLength(0);
+    await click(h, button(dialog, 'Cancelar'));
+    expect(h.target.querySelector('[role="dialog"]')).toBeFalsy();
+    expect(bridge.requests.filter((r) => r.op === 'remove_game')).toHaveLength(0);
+
+    await click(h, button(gameCard(h.target, 'ready-game'), 'Quitar de la lista'));
+    dialog = h.target.querySelector('[role="dialog"]');
+    await h.sync(() => {
+      bridge.setResponse('games', {
+        games: [
+          localGame({
+            id: 'ready-game',
+            name: 'Ready Game changed',
+            state: 'ready',
+            dir: '/home/ana/Juegos/Ready Game',
+            exe: 'Ready.exe',
+          }),
+        ],
+      });
+      bridge.emitEvent({ type: 'games_changed', seq: 80, source: 'local' });
+    });
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    expect(h.target.querySelector('[role="dialog"]')).toBeFalsy();
+    expect(bridge.requests.filter((r) => r.op === 'remove_game')).toHaveLength(0);
+
+    await click(h, button(gameCard(h.target, 'ready-game'), 'Quitar de la lista'));
+    dialog = h.target.querySelector('[role="dialog"]');
+    await h.sync(() => {
+      const accept = button(dialog, 'Sí, quitar de la lista');
+      accept.click();
+      accept.click();
+    });
+    await settle();
+    expect(bridge.requests.filter((r) => r.op === 'remove_game')).toHaveLength(1);
+    expect(remove.op).toMatchObject({ op: 'remove_game', id: 'ready-game' });
+    bridge.setResponse('games', { games: [] });
+    remove.resolve({ removed: { id: 'ready-game' } });
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    expect(gameCard(h.target, 'ready-game')).toBeNull();
+    expect(text(gamesSection(h.target))).toContain('No hay juegos añadidos a mano');
+  });
+
+  it('closes a removal dialog when the connection drops and never sends', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [localGame({ id: 'ready-game', name: 'Ready Game', state: 'ready' })],
+    });
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const card = gameCard(h.target, 'ready-game');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'ready-game'), 'Quitar de la lista'));
+    expect(h.target.querySelector('[role="dialog"]')).toBeTruthy();
+    await h.sync(() => bridge.emitConnection('stopped'));
+    await settle();
+    expect(h.target.querySelector('[role="dialog"]')).toBeFalsy();
+    expect(bridge.requests.filter((r) => r.op === 'remove_game')).toHaveLength(0);
+  });
+
+  it('blocks a stale form and closes it when its entry changes or disappears', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [
+        localGame({
+          id: 'ready-game',
+          name: 'Ready Game',
+          state: 'ready',
+          dir: '/home/ana/Juegos/Ready Game',
+          exe: 'Ready.exe',
+        }),
+        localGame({
+          id: 'pending-game',
+          name: 'Pending Game',
+          detected: true,
+          state: 'pending',
+          dir: '/home/ana/Juegos/Pending Game',
+          exe: 'Pending.exe',
+          args: [],
+          launch_options: '',
+        }),
+      ],
+    });
+    bridge.setHandler('confirm_game', () => Promise.resolve({ game: { id: 'ready-game', state: 'pending' } }));
+    const h = await bootReady(bridge);
+    await openGames(h);
+    let card = gameCard(h.target, 'ready-game');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'ready-game'), 'Editar datos y volver a probar'));
+    const form = () => gameCard(h.target, 'ready-game').querySelector('[data-game-form]');
+    expect(form()).toBeTruthy();
+
+    await useGames(h, bridge, [
+      localGame({
+        id: 'ready-game',
+        name: 'Changed Elsewhere',
+        state: 'pending',
+        dir: '/home/ana/Juegos/Ready Game',
+        exe: 'Ready.exe',
+      }),
+    ]);
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const stale = gameCard(h.target, 'ready-game').querySelector('[data-game-form]');
+    expect(text(stale)).toContain('cambió');
+    expect(button(stale, 'Guardar y volver a probar')?.disabled).toBe(true);
+    await h.sync(() => button(stale, 'Guardar y volver a probar')?.click());
+    await settle();
+    expect(bridge.requests.filter((r) => r.op === 'confirm_game')).toHaveLength(0);
+
+    await useGames(h, bridge, [
+      localGame({
+        id: 'pending-game',
+        name: 'Pending Game',
+        detected: true,
+        state: 'pending',
+        dir: '/home/ana/Juegos/Pending Game',
+        exe: 'Pending.exe',
+        args: [],
+        launch_options: '',
+      }),
+    ]);
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    card = gameCard(h.target, 'pending-game');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'pending-game'), 'Confirmar datos'));
+    expect(gameCard(h.target, 'pending-game').querySelector('[data-game-form]')).toBeTruthy();
+    await useGames(h, bridge, []);
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    expect(gameCard(h.target, 'pending-game')).toBeNull();
+    expect(bridge.requests.filter((r) => r.op === 'confirm_game')).toHaveLength(0);
+  });
+});
+
+describe('games view id safety and remove errors', () => {
+  it('does not use ids from outside to index plain objects', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [
+        localGame({ id: 'constructor', name: 'Constructor Game', state: 'pending' }),
+        localGame({ id: '__proto__', name: 'Proto Game', state: 'ready' }),
+      ],
+    });
+    const h = await bootReady(bridge);
+    const section = await openGames(h);
+    expect(text(section)).toContain('Constructor Game');
+    const card = gameCard(h.target, 'constructor');
+    await click(h, card.querySelector('.ghead'));
+    expect(text(gameCard(h.target, 'constructor'))).toContain('Pendiente de probar');
+    expect(text(section)).toContain('Proto Game');
+  });
+
+  it('shows config_in_use when removing is refused and keeps the card', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [localGame({ id: 'ready-game', name: 'Ready Game', state: 'ready' })],
+    });
+    bridge.setFailure('remove_game', {
+      code: 'config_in_use',
+      message: "game 'ready-game' dir is mounted in running console 1",
+      status: 409,
+    });
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const card = gameCard(h.target, 'ready-game');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'ready-game'), 'Quitar de la lista'));
+    const dialog = h.target.querySelector('[role="dialog"]');
+    await click(h, button(dialog, 'Sí, quitar de la lista'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const view = text(gameCard(h.target, 'ready-game'));
+    expect(view).toContain('No se puede quitar el juego ahora');
+    expect(view).toContain('Código: config_in_use');
+    expect(view).toContain('no se quitó nada');
+    expect(gameCard(h.target, 'ready-game')).toBeTruthy();
+  });
+});

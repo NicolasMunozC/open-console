@@ -213,6 +213,24 @@ describe('admin store event invalidation', () => {
     expect(bridge.requests).toHaveLength(0);
   });
 
+  it('invalidates and refetches only games on games_changed', async () => {
+    const bridge = makeManualBridge();
+    const store = makeStore(bridge);
+    await readyWithData(bridge, store);
+
+    bridge.setResponse('games', {
+      games: [
+        { source: 'local', id: 'pending-game', name: 'Pending Game', fully_installed: true, state: 'pending', reason: null },
+      ],
+    });
+    bridge.emitEvent({ type: 'games_changed', seq: 9, source: 'local', id: 'pending-game' });
+    expect(store.getState().stale.games).toBe(true);
+    await settle();
+    expect(ops(bridge.requests)).toEqual(['games']);
+    expect(store.getState().games.map((g) => g.id)).toEqual(['pending-game']);
+    expect(store.getState().stale.games).toBe(false);
+  });
+
   it('resync while ready invalidates and refetches everything', async () => {
     const bridge = makeManualBridge();
     const store = makeStore(bridge);

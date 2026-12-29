@@ -85,6 +85,7 @@ pub enum AdminOperation {
         console: u32,
     },
     Games,
+    RescanGames,
     GameDetail {
         source: String,
         id: String,
@@ -93,7 +94,7 @@ pub enum AdminOperation {
     AddProfile {
         id: String,
         name: String,
-        home: String,
+        home: Option<String>,
     },
     AddConsole {
         name: Option<String>,
@@ -110,8 +111,28 @@ pub enum AdminOperation {
         proton: Option<String>,
         no_conhost: bool,
     },
+    ConfirmGame {
+        id: String,
+        name: String,
+        dir: String,
+        exe: String,
+        args: Vec<String>,
+        proton: Option<String>,
+        no_conhost: bool,
+        from: Option<String>,
+    },
     RemoveGame {
         id: String,
+    },
+    TestGame {
+        console: u32,
+        id: String,
+        profile: String,
+    },
+    TestGameResult {
+        id: String,
+        worked: bool,
+        reason: Option<String>,
     },
 }
 
@@ -236,6 +257,7 @@ impl AdminOperation {
                 timeout: TimeoutClass::Long,
             },
             AdminOperation::Games => simple("GET", "/games", TimeoutClass::Normal),
+            AdminOperation::RescanGames => simple("POST", "/games/rescan", TimeoutClass::Normal),
             AdminOperation::GameDetail { source, id } => RequestSpec {
                 method: "GET",
                 path: format!("/games/{source}/{id}"),
@@ -243,12 +265,18 @@ impl AdminOperation {
                 timeout: TimeoutClass::Normal,
             },
             AdminOperation::ReloadConfig => simple("POST", "/config/reload", TimeoutClass::Normal),
-            AdminOperation::AddProfile { id, name, home } => RequestSpec {
-                method: "POST",
-                path: "/config/profiles".to_string(),
-                body: Some(json!({"id": id, "name": name, "home": home})),
-                timeout: TimeoutClass::Normal,
-            },
+            AdminOperation::AddProfile { id, name, home } => {
+                let mut body = json!({"id": id, "name": name});
+                if let Some(home) = home {
+                    body["home"] = json!(home);
+                }
+                RequestSpec {
+                    method: "POST",
+                    path: "/config/profiles".to_string(),
+                    body: Some(body),
+                    timeout: TimeoutClass::Normal,
+                }
+            }
             AdminOperation::AddConsole { name } => RequestSpec {
                 method: "POST",
                 path: "/config/consoles".to_string(),
@@ -283,12 +311,63 @@ impl AdminOperation {
                 })),
                 timeout: TimeoutClass::Normal,
             },
+            AdminOperation::ConfirmGame {
+                id,
+                name,
+                dir,
+                exe,
+                args,
+                proton,
+                no_conhost,
+                from,
+            } => {
+                let mut body = json!({
+                    "id": id,
+                    "name": name,
+                    "dir": dir,
+                    "exe": exe,
+                    "args": args,
+                    "proton": proton,
+                    "no_conhost": no_conhost,
+                });
+                if let Some(from) = from {
+                    body["from"] = json!(from);
+                }
+                RequestSpec {
+                    method: "POST",
+                    path: "/config/games/confirm".to_string(),
+                    body: Some(body),
+                    timeout: TimeoutClass::Normal,
+                }
+            }
             AdminOperation::RemoveGame { id } => RequestSpec {
                 method: "DELETE",
                 path: format!("/config/games/{id}"),
                 body: None,
                 timeout: TimeoutClass::Normal,
             },
+            AdminOperation::TestGame {
+                console,
+                id,
+                profile,
+            } => RequestSpec {
+                method: "POST",
+                path: format!("/consoles/{console}/games/{id}/test"),
+                body: Some(json!({"profile": profile})),
+                timeout: TimeoutClass::Long,
+            },
+            AdminOperation::TestGameResult { id, worked, reason } => {
+                let mut body = json!({"worked": worked});
+                if let Some(reason) = reason {
+                    body["reason"] = json!(reason);
+                }
+                RequestSpec {
+                    method: "POST",
+                    path: format!("/games/local/{id}/test-result"),
+                    body: Some(body),
+                    timeout: TimeoutClass::Normal,
+                }
+            }
         }
     }
 }
@@ -411,6 +490,7 @@ impl fmt::Debug for AdminOperation {
                 .field("console", console)
                 .finish(),
             AdminOperation::Games => f.debug_tuple("Games").finish(),
+            AdminOperation::RescanGames => f.debug_tuple("RescanGames").finish(),
             AdminOperation::GameDetail { source, id } => f
                 .debug_struct("GameDetail")
                 .field("source", source)
@@ -448,9 +528,45 @@ impl fmt::Debug for AdminOperation {
                 .field("proton", proton)
                 .field("no_conhost", no_conhost)
                 .finish(),
+            AdminOperation::ConfirmGame {
+                id,
+                name,
+                dir,
+                exe,
+                args,
+                proton,
+                no_conhost,
+                from,
+            } => f
+                .debug_struct("ConfirmGame")
+                .field("id", id)
+                .field("name", name)
+                .field("dir", dir)
+                .field("exe", exe)
+                .field("args", args)
+                .field("proton", proton)
+                .field("no_conhost", no_conhost)
+                .field("from", from)
+                .finish(),
             AdminOperation::RemoveGame { id } => {
                 f.debug_struct("RemoveGame").field("id", id).finish()
             }
+            AdminOperation::TestGame {
+                console,
+                id,
+                profile,
+            } => f
+                .debug_struct("TestGame")
+                .field("console", console)
+                .field("id", id)
+                .field("profile", profile)
+                .finish(),
+            AdminOperation::TestGameResult { id, worked, reason } => f
+                .debug_struct("TestGameResult")
+                .field("id", id)
+                .field("worked", worked)
+                .field("reason", reason)
+                .finish(),
         }
     }
 }
@@ -510,6 +626,13 @@ fn opt_bool(obj: &Map<String, Value>, key: &str) -> Result<bool, AdminError> {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
         Some(_) => Err(invalid(format!("field '{key}' must be a boolean"))),
+    }
+}
+
+fn req_bool(obj: &Map<String, Value>, key: &str) -> Result<bool, AdminError> {
+    match obj.get(key) {
+        Some(Value::Bool(value)) => Ok(*value),
+        _ => Err(invalid(format!("field '{key}' must be a boolean"))),
     }
 }
 
@@ -602,6 +725,41 @@ fn req_game_id(obj: &Map<String, Value>, key: &str) -> Result<String, AdminError
         return Err(invalid(format!("invalid game id '{id}'")));
     }
     Ok(id)
+}
+
+fn opt_detected_id(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, AdminError> {
+    match opt_str(obj, key)? {
+        None => Ok(None),
+        Some(id) => {
+            if !valid_id(&id) {
+                return Err(invalid(format!("invalid detected shortcut id '{id}'")));
+            }
+            Ok(Some(id))
+        }
+    }
+}
+
+fn opt_test_reason(obj: &Map<String, Value>, worked: bool) -> Result<Option<String>, AdminError> {
+    let reason = opt_str(obj, "reason")?;
+    if worked && reason.is_some() {
+        return Err(invalid(
+            "field 'reason' is only valid when 'worked' is false",
+        ));
+    }
+    if let Some(reason) = &reason {
+        if reason.trim().is_empty() {
+            return Err(invalid("field 'reason' must not be empty"));
+        }
+        if reason.chars().count() > 512 {
+            return Err(invalid("field 'reason' must be at most 512 characters"));
+        }
+        if reason.chars().any(char::is_control) {
+            return Err(invalid(
+                "field 'reason' must not contain control characters",
+            ));
+        }
+    }
+    Ok(reason)
 }
 
 fn req_source(obj: &Map<String, Value>) -> Result<String, AdminError> {
@@ -747,6 +905,10 @@ pub fn parse_operation(value: &Value) -> Result<AdminOperation, AdminError> {
             ensure_only(obj, op, &[])?;
             Ok(AdminOperation::Games)
         }
+        "rescan_games" => {
+            ensure_only(obj, op, &[])?;
+            Ok(AdminOperation::RescanGames)
+        }
         "game_detail" => {
             ensure_only(obj, op, &["source", "id"])?;
             Ok(AdminOperation::GameDetail {
@@ -760,10 +922,16 @@ pub fn parse_operation(value: &Value) -> Result<AdminOperation, AdminError> {
         }
         "add_profile" => {
             ensure_only(obj, op, &["id", "name", "home"])?;
+            let home = opt_str(obj, "home")?;
+            if let Some(home) = &home {
+                if home.is_empty() {
+                    return Err(invalid("field 'home' must not be empty"));
+                }
+            }
             Ok(AdminOperation::AddProfile {
                 id: req_profile_id(obj, "id")?,
                 name: req_str(obj, "name")?,
-                home: req_str(obj, "home")?,
+                home,
             })
         }
         "add_console" => {
@@ -794,11 +962,52 @@ pub fn parse_operation(value: &Value) -> Result<AdminOperation, AdminError> {
                 no_conhost: opt_bool(obj, "no_conhost")?,
             })
         }
+        "confirm_game" => {
+            ensure_only(
+                obj,
+                op,
+                &[
+                    "id",
+                    "name",
+                    "dir",
+                    "exe",
+                    "args",
+                    "proton",
+                    "no_conhost",
+                    "from",
+                ],
+            )?;
+            Ok(AdminOperation::ConfirmGame {
+                id: req_game_id(obj, "id")?,
+                name: req_str(obj, "name")?,
+                dir: req_str(obj, "dir")?,
+                exe: req_str(obj, "exe")?,
+                args: opt_str_array(obj, "args")?,
+                proton: opt_str(obj, "proton")?,
+                no_conhost: opt_bool(obj, "no_conhost")?,
+                from: opt_detected_id(obj, "from")?,
+            })
+        }
         "remove_game" => {
             ensure_only(obj, op, &["id"])?;
             Ok(AdminOperation::RemoveGame {
                 id: req_game_id(obj, "id")?,
             })
+        }
+        "test_game" => {
+            ensure_only(obj, op, &["console", "id", "profile"])?;
+            Ok(AdminOperation::TestGame {
+                console: req_console(obj)?,
+                id: req_game_id(obj, "id")?,
+                profile: req_profile(obj)?,
+            })
+        }
+        "test_game_result" => {
+            ensure_only(obj, op, &["id", "worked", "reason"])?;
+            let id = req_game_id(obj, "id")?;
+            let worked = req_bool(obj, "worked")?;
+            let reason = opt_test_reason(obj, worked)?;
+            Ok(AdminOperation::TestGameResult { id, worked, reason })
         }
         other => Err(unknown(other)),
     }

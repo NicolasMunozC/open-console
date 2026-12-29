@@ -363,6 +363,189 @@ describe('fake admin bridge', () => {
     expired.dispose();
   });
 
+  it('includes detected, %command%, unavailable, ready and emulator games in the fake listing', async () => {
+    const bridge = make('?connection=ready', { autoConnect: false });
+    const { games } = await bridge.request({ op: 'games' });
+    const local = games.filter((game) => game.source === 'local');
+    const detectedPlain = local.find((game) => game.detected && Array.isArray(game.args) && game.args.length > 0 && game.args.includes('arg with spaces'));
+    expect(detectedPlain).toBeTruthy();
+    expect(detectedPlain.launch_options).toContain('arg with spaces');
+    const command = local.find((game) => game.detected && game.launch_options?.includes('%command%'));
+    expect(command).toBeTruthy();
+    expect(command.args).toBeUndefined();
+    expect(command.reason).toBeTruthy();
+    const unavailable = local.find((game) => game.state === 'unavailable');
+    expect(unavailable).toBeTruthy();
+    expect(unavailable.reason).toBeTruthy();
+    const ready = local.find((game) => game.state === 'ready' && !game.detected);
+    expect(ready).toBeTruthy();
+    const emulator = local.filter((game) => game.detected && game.dir?.includes('RetroArch'));
+    expect(emulator).toHaveLength(2);
+    expect(new Set(emulator.map((game) => game.id)).size).toBe(2);
+    bridge.dispose();
+  });
+
+  it('rescans, confirms with from or a hint, adds ready games, removes and tests with result', async () => {
+    const bridge = make('?connection=ready', { autoConnect: false });
+    const events = [];
+    bridge.onEvent((event) => events.push(event));
+
+    const scanned = await bridge.request({ op: 'rescan_games' });
+    expect(Array.isArray(scanned.games)).toBe(true);
+    const before = scanned.games;
+    const detected = before.find((game) => game.detected && Array.isArray(game.args) && game.args.length > 0);
+    expect(detected).toBeTruthy();
+
+    const confirmed = await bridge.request({
+      op: 'confirm_game',
+      id: detected.id,
+      name: 'Confirmed Detected',
+      dir: detected.dir,
+      exe: detected.exe,
+      args: detected.args,
+      proton: detected.proton,
+      from: detected.id,
+    });
+    expect(confirmed.game).toMatchObject({ id: detected.id, name: 'Confirmed Detected', state: 'pending' });
+    expect(confirmed.linked_shortcut).toBe(detected.id);
+    const afterConfirm = (await bridge.request({ op: 'games' })).games;
+    expect(afterConfirm.some((game) => game.id === detected.id && game.detected === true)).toBe(false);
+    expect(afterConfirm.some((game) => game.id === detected.id && game.state === 'pending')).toBe(true);
+
+    const hinted = await bridge.request({
+      op: 'confirm_game',
+      id: 'retro-custom',
+      name: 'Retro Custom',
+      dir: '/home/ana/Juegos/RetroArch',
+      exe: detected.exe,
+      args: [],
+    });
+    expect(hinted.linked_shortcut).toBeNull();
+    expect(hinted.link_hint?.shortcuts?.length).toBeGreaterThan(0);
+    expect(hinted.hint).toContain('--from');
+
+    const added = await bridge.request({
+      op: 'add_game',
+      id: 'manual-ready',
+      name: 'Manual Ready',
+      dir: '/home/ana/Juegos/Manual',
+      exe: 'Manual.exe',
+      args: ['--one two'],
+      proton: 'GE-Proton11-14',
+    });
+    expect(added.game).toMatchObject({ id: 'manual-ready', state: 'ready' });
+    await expect(
+      bridge.request({
+        op: 'add_game',
+        id: 'manual-ready',
+        name: 'Again',
+        dir: '/home/ana/Juegos/Manual',
+        exe: 'Manual.exe',
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_config' });
+
+    await bridge.request({ op: 'start_console', console: 2 });
+    const launched = await bridge.request({
+      op: 'test_game',
+      console: 2,
+      id: 'manual-ready',
+      profile: 'alex',
+    }).catch((err) => err);
+    expect(launched.code).toBe('game_not_pending');
+
+    const pending = afterConfirm.find((game) => game.id === detected.id);
+    expect(pending).toBeTruthy();
+    await expect(
+      bridge.request({ op: 'test_game', console: 2, id: detected.id, profile: 'bea' }),
+    ).rejects.toMatchObject({ code: 'profile_in_use' });
+    const started = await bridge.request({
+      op: 'test_game',
+      console: 2,
+      id: detected.id,
+      profile: 'alex',
+    });
+    expect(started.test_launch).toEqual({ source: 'local', id: detected.id, profile: 'alex' });
+    const consoles = (await bridge.request({ op: 'consoles' })).consoles;
+    expect(consoles.find((c) => c.index === 2).session.game).toMatchObject({
+      source: 'local',
+      id: detected.id,
+      state: 'running',
+    });
+    const refused = await bridge.request({
+      op: 'test_game_result',
+      id: detected.id,
+      worked: true,
+      reason: 'not allowed',
+    }).catch((err) => err);
+    expect(['invalid_operation', 'bad_request']).toContain(refused.code);
+    const badResult = await bridge.request({
+      op: 'test_game_result',
+      id: detected.id,
+      worked: false,
+      reason: '',
+    }).catch((err) => err);
+    expect(badResult.code).toBe('invalid_operation');
+
+    const failed = await bridge.request({
+      op: 'test_game_result',
+      id: detected.id,
+      worked: false,
+      reason: 'pantalla negra',
+    });
+    expect(failed.game).toMatchObject({ id: detected.id, state: 'pending', reason: 'pantalla negra' });
+    await expect(
+      bridge.request({ op: 'test_game_result', id: detected.id, worked: true }),
+    ).rejects.toMatchObject({ code: 'test_not_started' });
+
+    await bridge.request({
+      op: 'test_game',
+      console: 2,
+      id: detected.id,
+      profile: 'alex',
+    });
+    const worked = await bridge.request({ op: 'test_game_result', id: detected.id, worked: true });
+    expect(worked.game).toMatchObject({ id: detected.id, state: 'ready', reason: null });
+    expect(events.some((event) => event.type === 'games_changed')).toBe(true);
+
+    const removed = await bridge.request({ op: 'remove_game', id: detected.id });
+    expect(removed.removed).toEqual({ id: detected.id });
+    await expect(bridge.request({ op: 'remove_game', id: detected.id })).rejects.toMatchObject({
+      code: 'game_not_found',
+    });
+    bridge.dispose();
+  });
+
+  it('supports test failure and unknown scenarios', async () => {
+    const fail = make('?connection=ready&test=fail', { autoConnect: false });
+    await fail.request({ op: 'confirm_game', id: 'g1', name: 'G1', dir: '/home/ana/Juegos/G1', exe: 'G.exe', args: [] });
+    await fail.request({ op: 'start_console', console: 2 });
+    await expect(
+      fail.request({ op: 'test_game', console: 2, id: 'g1', profile: 'alex' }),
+    ).rejects.toMatchObject({ code: 'game_not_available' });
+    fail.dispose();
+
+    const unknown = make('?connection=ready&test=unknown', { autoConnect: false });
+    await unknown.request({ op: 'confirm_game', id: 'g2', name: 'G2', dir: '/home/ana/Juegos/G2', exe: 'G.exe', args: [] });
+    await unknown.request({ op: 'start_console', console: 2 });
+    await expect(
+      unknown.request({ op: 'test_game', console: 2, id: 'g2', profile: 'alex' }),
+    ).rejects.toMatchObject({ code: 'transport' });
+    unknown.dispose();
+  });
+
+  it('allows add_profile without home and rejects an empty home', async () => {
+    const bridge = make('?connection=ready', { autoConnect: false });
+    const added = await bridge.request({ op: 'add_profile', id: 'default-home', name: 'Default Home' });
+    expect(added.profile).toEqual({ id: 'default-home', name: 'Default Home' });
+    expect(
+      (await bridge.request({ op: 'profiles' })).profiles.some((p) => p.id === 'default-home'),
+    ).toBe(true);
+    await expect(
+      bridge.request({ op: 'add_profile', id: 'empty-home', name: 'Empty', home: '' }),
+    ).rejects.toMatchObject({ code: 'invalid_config' });
+    bridge.dispose();
+  });
+
   it('stops timers and callbacks on dispose', () => {
     const bridge = make();
     const connections = [];

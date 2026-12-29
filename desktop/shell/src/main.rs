@@ -171,13 +171,17 @@ fn operation_name(operation: &oc_admin::AdminOperation) -> &'static str {
         oc_admin::AdminOperation::UnpairDevice { .. } => "unpair_device",
         oc_admin::AdminOperation::UnpairAll { .. } => "unpair_all",
         oc_admin::AdminOperation::Games => "games",
+        oc_admin::AdminOperation::RescanGames => "rescan_games",
         oc_admin::AdminOperation::GameDetail { .. } => "game_detail",
         oc_admin::AdminOperation::ReloadConfig => "reload_config",
         oc_admin::AdminOperation::AddProfile { .. } => "add_profile",
         oc_admin::AdminOperation::AddConsole { .. } => "add_console",
         oc_admin::AdminOperation::RemoveConsole { .. } => "remove_console",
         oc_admin::AdminOperation::AddGame { .. } => "add_game",
+        oc_admin::AdminOperation::ConfirmGame { .. } => "confirm_game",
         oc_admin::AdminOperation::RemoveGame { .. } => "remove_game",
+        oc_admin::AdminOperation::TestGame { .. } => "test_game",
+        oc_admin::AdminOperation::TestGameResult { .. } => "test_game_result",
     }
 }
 

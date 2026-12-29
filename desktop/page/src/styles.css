@@ -1230,3 +1230,191 @@ code,
   color: var(--quiet);
   line-height: 1.5;
 }
+
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.games-note {
+  margin-top: -8px;
+  margin-bottom: 14px;
+}
+
+.game-group {
+  margin-top: 18px;
+}
+
+.game-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.game-group-head h2 {
+  font-size: 16px;
+  font-weight: 800;
+}
+
+.gcard {
+  background: var(--surface);
+  border: var(--bw) solid var(--edge);
+  border-radius: var(--r-panel);
+  margin-bottom: 12px;
+  overflow: hidden;
+}
+
+.gcard.open {
+  border-color: var(--quiet);
+}
+
+.ghead {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 14px 18px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+
+.ghead:hover {
+  background: var(--surface-2);
+}
+
+.ghead .grow {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.ghead .gname {
+  font-size: 16px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.ghead .gsub {
+  font-size: 13px;
+  color: var(--muted);
+  margin-top: 1px;
+}
+
+.ghead .toggle {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.gbody {
+  padding: 4px 18px 18px;
+  border-top: var(--bw) solid var(--edge);
+}
+
+.game-summary {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 5px 14px;
+  margin-top: 14px;
+  font-size: 13px;
+}
+
+.game-summary dt {
+  color: var(--quiet);
+}
+
+.game-summary dd {
+  margin: 0;
+  color: var(--desc);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.game-actions {
+  margin-top: 14px;
+}
+
+.game-launch-options {
+  margin-top: 10px;
+}
+
+.game-launch-title {
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+.game-launch-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.game-form-wrap {
+  margin-top: 10px;
+}
+
+.game-form-title {
+  font-size: 16px;
+  font-weight: 800;
+}
+
+.game-form-lede {
+  margin-top: 4px;
+}
+
+.game-args {
+  min-height: 92px;
+  resize: vertical;
+  font-family: ui-monospace, "DejaVu Sans Mono", "Liberation Mono", monospace;
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.game-test-panel {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: var(--bw) solid var(--edge);
+}
+
+.game-sec-title {
+  font-size: 11.5px;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--muted);
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+
+.game-test-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.game-test-reason {
+  margin-top: 10px;
+  max-width: 360px;
+}
+
+.link-hint {
+  margin-top: 14px;
+}
+
+.link-hint p {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
+.games-foot {
+  margin-top: 14px;
+}

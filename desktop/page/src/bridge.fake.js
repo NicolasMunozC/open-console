@@ -20,13 +20,17 @@ const ALLOWED_OPERATIONS = new Set([
   'unpair_device',
   'unpair_all',
   'games',
+  'rescan_games',
   'game_detail',
   'reload_config',
   'add_profile',
   'add_console',
   'remove_console',
   'add_game',
+  'confirm_game',
   'remove_game',
+  'test_game',
+  'test_game_result',
 ]);
 
 const FAKE_PROFILES = Object.freeze([
@@ -141,8 +145,159 @@ const FAKE_GAMES = Object.freeze([
     fully_installed: true,
     state: 'ready',
     reason: null,
+    dir: '/home/ana/Juegos/Example local game',
+    exe: 'Example.exe',
+    proton: 'Proton - Experimental',
+    detected: false,
+  },
+  {
+    source: 'local',
+    id: 'graveyard-keeper',
+    name: 'Graveyard Keeper',
+    fully_installed: true,
+    state: 'pending',
+    reason: 'Steam launch options are imported as game arguments; review them before playing',
+    dir: '/home/ana/Juegos/Graveyard Keeper',
+    exe: 'Graveyard Keeper.exe',
+    proton: 'GE-Proton11-14',
+    detected: true,
+    launch_options: '-screen-fullscreen 0 "arg with spaces"',
+    args: ['-screen-fullscreen', '0', 'arg with spaces'],
+  },
+  {
+    source: 'local',
+    id: 'hades-command',
+    name: 'Hades',
+    fully_installed: true,
+    state: 'pending',
+    reason:
+      'launch options contain %command% and cannot be imported as arguments; fill them in by hand',
+    dir: '/home/ana/Juegos/Hades',
+    exe: 'Hades.exe',
+    proton: 'GE-Proton11-14',
+    detected: true,
+    launch_options: 'PROTON_LOG=1 WINEDLLOVERRIDES="winmm=n,b" %command% --skip',
+  },
+  {
+    source: 'local',
+    id: 'slay-the-spire',
+    name: 'Slay the Spire',
+    fully_installed: true,
+    state: 'unavailable',
+    reason: "game folder does not exist: '/home/ana/Juegos/Slay the Spire'",
+    dir: '/home/ana/Juegos/Slay the Spire',
+    exe: 'SlayTheSpire.exe',
+    proton: 'GE-Proton11-14',
+    detected: true,
+  },
+  {
+    source: 'local',
+    id: 'retro-mario',
+    name: 'Emulador — Super Mario World',
+    fully_installed: true,
+    state: 'pending',
+    reason: 'Steam launch options are imported as game arguments; review them before playing',
+    dir: '/home/ana/Juegos/RetroArch',
+    exe: 'retroarch.exe',
+    proton: 'Proton - Experimental',
+    detected: true,
+    launch_options: '-L cores/snes9x_libretro.so "D:\\roms\\Super Mario World.sfc"',
+    args: ['-L', 'cores/snes9x_libretro.so', 'D:\\roms\\Super Mario World.sfc'],
+  },
+  {
+    source: 'local',
+    id: 'retro-zelda',
+    name: 'Emulador — A Link to the Past',
+    fully_installed: true,
+    state: 'pending',
+    reason: 'Steam launch options are imported as game arguments; review them before playing',
+    dir: '/home/ana/Juegos/RetroArch',
+    exe: 'retroarch.exe',
+    proton: 'Proton - Experimental',
+    detected: true,
+    launch_options: '-L cores/snes9x_libretro.so "D:\\roms\\A Link to the Past.sfc"',
+    args: ['-L', 'cores/snes9x_libretro.so', 'D:\\roms\\A Link to the Past.sfc'],
   },
 ]);
+
+function gameIdError(id) {
+  if (typeof id !== 'string') {
+    return { code: 'invalid_operation', message: "field 'id' must be a string" };
+  }
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) {
+    return {
+      code: 'invalid_operation',
+      message: `invalid game id '${id}': must be 1-32 characters of a-z, 0-9, '-' or '_', starting with a letter or digit`,
+    };
+  }
+  return null;
+}
+
+function validateFakeGame(op, { confirm = false } = {}) {
+  const idError = gameIdError(op.id);
+  if (idError) return idError;
+  if (typeof op.name !== 'string' || !op.name.trim()) {
+    return { code: 'invalid_config', message: `game '${op.id}' name must not be empty`, status: 400 };
+  }
+  if (typeof op.dir !== 'string' || !op.dir) {
+    return { code: 'invalid_config', message: 'game dir must not be empty', status: 400 };
+  }
+  if (!op.dir.startsWith('/')) {
+    return {
+      code: 'invalid_config',
+      message: `game dir must be an absolute path: '${op.dir}'`,
+      status: 400,
+    };
+  }
+  if (op.dir.split('/').includes('..')) {
+    return {
+      code: 'invalid_config',
+      message: `game dir must not contain '..': '${op.dir}'`,
+      status: 400,
+    };
+  }
+  if (typeof op.exe !== 'string' || !op.exe) {
+    return {
+      code: 'invalid_config',
+      message: `game '${op.id}' exe must not be empty`,
+      status: 400,
+    };
+  }
+  if (op.exe.includes('\\')) {
+    return {
+      code: 'invalid_config',
+      message: `game '${op.id}' exe must use '/' as path separator (no '\\'): '${op.exe}'`,
+      status: 400,
+    };
+  }
+  if (Array.isArray(op.args) && op.args.length > 64) {
+    return {
+      code: 'invalid_config',
+      message: `game '${op.id}' has too many arguments (max 64)`,
+      status: 400,
+    };
+  }
+  if (op.proton !== undefined && op.proton !== null) {
+    if (
+      typeof op.proton !== 'string' ||
+      !op.proton ||
+      op.proton.includes('/') ||
+      op.proton.includes(':') ||
+      op.proton.includes(',')
+    ) {
+      return {
+        code: 'invalid_config',
+        message: `invalid Proton tool name '${String(op.proton)}'`,
+        status: 400,
+      };
+    }
+  }
+  if (confirm && op.from !== undefined && op.from !== null) {
+    const fromError = gameIdError(op.from);
+    if (fromError) return { ...fromError, message: `invalid detected shortcut id '${op.from}'` };
+  }
+  return null;
+}
 
 const CONNECTIONS = ['connecting', 'ready', 'rebuilding', 'stopped'];
 
@@ -354,9 +509,14 @@ export function createFakeBridge(options = {}) {
   const firewallScenario = params.get('firewall') || '';
   const doctorScenario = params.get('doctor') || 'ok';
   const savesEmpty = params.get('saves') === 'empty';
+  const testScenario = params.get('test') || 'ok';
+  const testResultScenario = params.get('test_result') || '';
+  const testDelay = Number(params.get('test_ms')) || 0;
   let connection = initialConnection(query);
   let consoles = params.get('consoles') === 'empty' ? [] : clone(FAKE_CONSOLES);
   let profiles = params.get('profiles') === 'empty' ? [] : clone(FAKE_PROFILES);
+  let games = params.get('games') === 'empty' ? [] : clone(FAKE_GAMES);
+  const testAttempts = new Map();
   const savesByProfile = new Map();
   const devicesByConsole = new Map([[1, [{ name: 'Tablet del salón', uuid: 'tablet-salon', enabled: true }]], [2, []]]);
   const waitingByConsole = new Map();
@@ -516,13 +676,14 @@ export function createFakeBridge(options = {}) {
       case 'consoles':
         return { consoles: clone(consoles) };
       case 'games':
-        return { games: clone(FAKE_GAMES) };
+      case 'rescan_games':
+        return { games: clone(games) };
       case 'game_detail': {
-        const game = FAKE_GAMES.find((g) => g.source === op.source && g.id === op.id);
+        const game = games.find((g) => g.source === op.source && g.id === op.id);
         return {
           ...(game ?? { source: op.source, id: op.id, name: '', fully_installed: false }),
-          state: 'ready',
-          reason: null,
+          state: game?.state || 'ready',
+          reason: game?.reason ?? null,
           images: {},
         };
       }
@@ -552,12 +713,15 @@ export function createFakeBridge(options = {}) {
       if (idError) return Promise.reject(idError);
       const id = op.id;
       const name = typeof op.name === 'string' ? op.name.trim() : '';
-      const home = typeof op.home === 'string' ? op.home : '';
       const invalid = (message) =>
         Promise.reject({ code: 'invalid_config', message, status: 400 });
       if (!name) return invalid(`profile '${id}' name must not be empty`);
-      if (!home.startsWith('/')) {
-        return invalid(`profile home must be an absolute path: '${home}'`);
+      if (op.home === undefined || op.home === null) {
+        // The daemon creates a default home when the field is absent.
+      } else if (typeof op.home !== 'string' || op.home === '') {
+        return invalid(`profile home must not be empty`);
+      } else if (!op.home.startsWith('/')) {
+        return invalid(`profile home must be an absolute path: '${op.home}'`);
       }
       if (profiles.some((profile) => profile.id === id)) {
         return invalid(`profile '${id}' already exists`);
@@ -638,6 +802,357 @@ export function createFakeBridge(options = {}) {
         );
       }
       return Promise.resolve(finish());
+    }
+    if (op.op === 'rescan_games') {
+      return Promise.resolve({ games: clone(games) });
+    }
+    if (op.op === 'add_game') {
+      const validation = validateFakeGame(op);
+      if (validation) return Promise.reject(validation);
+      if (games.some((game) => game.source === 'local' && game.id === op.id)) {
+        return Promise.reject({
+          code: 'invalid_config',
+          message: `game '${op.id}' already exists`,
+          status: 400,
+        });
+      }
+      const added = {
+        source: 'local',
+        id: op.id,
+        name: op.name.trim(),
+        fully_installed: true,
+        state: 'ready',
+        reason: null,
+        dir: op.dir,
+        exe: op.exe,
+        proton: typeof op.proton === 'string' && op.proton ? op.proton : 'Proton - Experimental',
+        detected: false,
+        args: Array.isArray(op.args) ? clone(op.args) : [],
+      };
+      games = [...games, added];
+      emitEvent({ type: 'games_changed', seq: ++seq, source: 'local', id: added.id });
+      return Promise.resolve({ game: { id: added.id, name: added.name, state: 'ready' } });
+    }
+    if (op.op === 'confirm_game') {
+      const validation = validateFakeGame(op, { confirm: true });
+      if (validation) return Promise.reject(validation);
+      const from =
+        typeof op.from === 'string' && op.from
+          ? op.from
+          : games.find((game) => game.source === 'local' && game.id === op.id && game.detected)?.id ||
+            null;
+      const linkedEntry = from
+        ? games.find((game) => game.source === 'local' && game.id === from && game.detected)
+        : null;
+      if (from && !linkedEntry) {
+        return Promise.reject({
+          code: 'invalid_config',
+          message: `detected shortcut '${from}' was not found; use an id from the detected list`,
+          status: 400,
+        });
+      }
+      const existing = games.find((game) => game.source === 'local' && game.id === op.id && !game.detected);
+      if (existing && existing.state === 'ready') {
+        return Promise.reject({
+          code: 'invalid_config',
+          message: `game '${op.id}' already exists`,
+          status: 400,
+        });
+      }
+      const proton =
+        (typeof op.proton === 'string' && op.proton) ||
+        linkedEntry?.proton ||
+        existing?.proton ||
+        'Proton - Experimental';
+      const resolvedArgs = Array.isArray(op.args)
+        ? clone(op.args)
+        : Array.isArray(linkedEntry?.args)
+          ? clone(linkedEntry.args)
+          : Array.isArray(existing?.args)
+            ? clone(existing.args)
+            : [];
+      const confirmed = {
+        source: 'local',
+        id: op.id,
+        name: op.name.trim(),
+        fully_installed: true,
+        state: 'pending',
+        reason: null,
+        dir: op.dir,
+        exe: op.exe,
+        proton,
+        detected: false,
+        args: resolvedArgs,
+      };
+      const next = games.filter((game) => {
+        if (game.source !== 'local') return true;
+        if (linkedEntry && game.id === linkedEntry.id) return false;
+        if (game.id === op.id && !game.detected) return false;
+        return true;
+      });
+      next.push(confirmed);
+      games = next;
+      const hintShortcuts = linkedEntry
+        ? []
+        : games
+            .filter(
+              (game) =>
+                game.source === 'local' &&
+                game.detected === true &&
+                game.id !== op.id &&
+                game.dir === op.dir,
+            )
+            .map((game) => ({ id: game.id, name: game.name }));
+      const response = {
+        game: { id: confirmed.id, name: confirmed.name, state: 'pending' },
+        linked_shortcut: linkedEntry ? linkedEntry.id : null,
+      };
+      if (hintShortcuts.length > 0) {
+        const list = hintShortcuts
+          .map((shortcut) => `'${shortcut.id}' ('${shortcut.name}')`)
+          .join(', ');
+        const message = `detected shortcut ${list} in the same folder; link one with: ocd game confirm ${op.id} --from <detected-id>`;
+        response.hint = message;
+        response.link_hint = { shortcuts: hintShortcuts, message };
+      }
+      emitEvent({ type: 'games_changed', seq: ++seq, source: 'local', id: confirmed.id });
+      return Promise.resolve(response);
+    }
+    if (op.op === 'remove_game') {
+      const idError = gameIdError(op.id);
+      if (idError) return Promise.reject(idError);
+      const game = games.find(
+        (entry) => entry.source === 'local' && entry.id === op.id && entry.detected !== true,
+      );
+      if (!game) {
+        return Promise.reject({
+          code: 'game_not_found',
+          message: `game 'local:${op.id}' not found`,
+          status: 404,
+        });
+      }
+      games = games.filter((entry) => entry !== game);
+      emitEvent({ type: 'games_changed', seq: ++seq, source: 'local', id: op.id });
+      return Promise.resolve({ removed: { id: op.id } });
+    }
+    if (op.op === 'test_game') {
+      const idError = gameIdError(op.id);
+      if (idError) return Promise.reject(idError);
+      const consoleItem = consoleByIndex(Number(op.console));
+      if (!consoleItem) {
+        return Promise.reject({
+          code: 'console_not_found',
+          message: `console ${Number(op.console)} not found`,
+          status: 404,
+        });
+      }
+      if (!consoleItem.running) return Promise.reject(stoppedError(Number(op.console)));
+      const game = games.find((entry) => entry.source === 'local' && entry.id === op.id);
+      if (!game || game.detected === true) {
+        return Promise.reject({
+          code: 'game_not_found',
+          message: `game 'local:${op.id}' does not exist`,
+          status: 404,
+        });
+      }
+      if (game.state === 'ready') {
+        return Promise.reject({
+          code: 'game_not_pending',
+          message: `game '${op.id}' is not pending`,
+          status: 409,
+        });
+      }
+      if (game.state === 'unavailable') {
+        return Promise.reject({
+          code: 'game_not_ready',
+          message: `game '${op.id}' is unavailable in console ${op.console}: ${game.reason || 'not available'}`,
+          status: 409,
+        });
+      }
+      if (testAttempts.has(op.id)) {
+        return Promise.reject({
+          code: 'test_in_progress',
+          message: `game '${op.id}' already has a test launch in progress; report its result with game test-ok or game test-fail first`,
+          status: 409,
+        });
+      }
+      const session = consoleItem.session && typeof consoleItem.session === 'object' ? consoleItem.session : {};
+      if (session.game) {
+        return Promise.reject({
+          code: 'game_running',
+          message: `game ${session.game.source}:${session.game.id} is already running; close it first`,
+          status: 409,
+        });
+      }
+      const profile = profiles.find((entry) => entry.id === op.profile);
+      if (!profile) {
+        return Promise.reject({
+          code: 'profile_not_found',
+          message: `profile '${op.profile}' not found`,
+          status: 404,
+        });
+      }
+      if (session.state === 'active' && session.profile && session.profile !== op.profile) {
+        return Promise.reject({
+          code: 'profile_in_use',
+          message: `console ${op.console} is already using profile '${session.profile}'; release it before testing with profile '${op.profile}'`,
+          status: 409,
+        });
+      }
+      if (profile.state === 'in_use' && !(session.state === 'active' && session.profile === profile.id)) {
+        return Promise.reject({
+          code: 'profile_in_use',
+          message: `profile '${profile.id}' is in use in console ${profile.console || 1}`,
+          status: 409,
+        });
+      }
+      if (profile.state === 'conflict' || profile.state === 'unknown') {
+        return Promise.reject({
+          code: 'profile_may_be_in_use',
+          message: `profile '${profile.id}' may be in use`,
+          status: 409,
+        });
+      }
+      if (testScenario === 'fail') {
+        return Promise.reject({
+          code: 'game_not_available',
+          message: `game '${op.id}' is not available in console ${op.console}; restart the console and try again`,
+          status: 409,
+        });
+      }
+      const finish = () => {
+        if (testScenario === 'unknown') {
+          return Promise.reject({
+            code: 'transport',
+            message: 'cannot read from daemon: connection reset by peer',
+          });
+        }
+        testAttempts.set(op.id, { console: Number(op.console), profile: op.profile });
+        consoleItem.session = {
+          state: 'active',
+          profile: op.profile,
+          access: 'play',
+          game: { source: 'local', id: game.id, name: game.name, state: 'running' },
+        };
+        emitEvent({
+          type: 'game',
+          seq: ++seq,
+          console: Number(op.console),
+          source: 'local',
+          id: op.id,
+          state: 'running',
+        });
+        return {
+          console: Number(op.console),
+          test_launch: { source: 'local', id: op.id, profile: op.profile },
+        };
+      };
+      if (testDelay > 0) {
+        return new Promise((resolve, reject) =>
+          later(() => {
+            try {
+              Promise.resolve(finish()).then(resolve, reject);
+            } catch (err) {
+              reject(err);
+            }
+          }, testDelay),
+        );
+      }
+      return Promise.resolve().then(finish);
+    }
+    if (op.op === 'test_game_result') {
+      const idError = gameIdError(op.id);
+      if (idError) return Promise.reject(idError);
+      if (typeof op.worked !== 'boolean') {
+        return Promise.reject({
+          code: 'invalid_operation',
+          message: "field 'worked' must be a boolean",
+        });
+      }
+      if (op.worked && op.reason !== undefined && op.reason !== null) {
+        return Promise.reject({
+          code: 'invalid_operation',
+          message: "field 'reason' is only valid when 'worked' is false",
+        });
+      }
+      if (op.reason !== undefined && op.reason !== null) {
+        if (typeof op.reason !== 'string' || !op.reason.trim()) {
+          return Promise.reject({
+            code: 'invalid_operation',
+            message: "field 'reason' must not be empty",
+          });
+        }
+        if (op.reason.length > 512 || /[\x00-\x1f\x7f]/.test(op.reason)) {
+          return Promise.reject({
+            code: 'invalid_operation',
+            message: "field 'reason' must be at most 512 characters without control characters",
+          });
+        }
+      }
+      const game = games.find((entry) => entry.source === 'local' && entry.id === op.id);
+      if (!game) {
+        return Promise.reject({
+          code: 'game_not_found',
+          message: `game '${op.id}' does not exist`,
+          status: 404,
+        });
+      }
+      if (game.state !== 'pending') {
+        return Promise.reject({
+          code: 'game_not_pending',
+          message: `game '${op.id}' is not pending`,
+          status: 409,
+        });
+      }
+      if (testResultScenario === 'unknown') {
+        return Promise.reject({
+          code: 'transport',
+          message: 'cannot read from daemon: connection reset by peer',
+        });
+      }
+      if (testResultScenario === 'refused') {
+        return Promise.reject({
+          code: 'test_not_started',
+          message: `game '${op.id}' has no test launch to report for its current definition; run 'ocd game test' first`,
+          status: 409,
+        });
+      }
+      const attempt = testAttempts.get(op.id);
+      if (!attempt) {
+        return Promise.reject({
+          code: 'test_not_started',
+          message: `game '${op.id}' has no test launch to report; run 'ocd game test' first`,
+          status: 409,
+        });
+      }
+      testAttempts.delete(op.id);
+      const reason = op.worked
+        ? null
+        : typeof op.reason === 'string' && op.reason.trim()
+          ? op.reason.trim()
+          : 'the test launch did not work';
+      game.state = op.worked ? 'ready' : 'pending';
+      game.reason = reason;
+      const consoleItem = consoleByIndex(attempt.console);
+      if (consoleItem && consoleItem.session?.game?.id === op.id) {
+        consoleItem.session = {
+          state: 'active',
+          profile: attempt.profile,
+          access: 'play',
+        };
+        emitEvent({
+          type: 'game_ended',
+          seq: ++seq,
+          console: attempt.console,
+          source: 'local',
+          id: op.id,
+          reason: 'exited',
+        });
+      }
+      emitEvent({ type: 'games_changed', seq: ++seq, source: 'local', id: op.id });
+      return Promise.resolve({
+        game: { id: game.id, name: game.name, state: game.state, reason: game.reason },
+      });
     }
     if (op.op === 'add_console') {
       if (op.name !== undefined && op.name !== null && typeof op.name !== 'string') {

@@ -15,6 +15,7 @@
  * @property {string | null} rebuild_error
  * @property {string | null} version
  * @property {Discovery | null} discovery
+ * @property {number} resyncSeq
  * @property {Profile[]} profiles
  * @property {Console[]} consoles
  * @property {Game[]} games
@@ -50,6 +51,7 @@ export function createAdminStore({ bridge }) {
     rebuild_error: null,
     version: null,
     discovery: null,
+    resyncSeq: 0,
     profiles: [],
     consoles: [],
     games: [],
@@ -428,6 +430,7 @@ export function createAdminStore({ bridge }) {
     if (!event || typeof event !== 'object' || typeof event.type !== 'string') return;
     switch (event.type) {
       case 'resync':
+        state.resyncSeq += 1;
         invalidateAll();
         if (state.connection === 'ready' && state.ready) {
           void refreshAll();
@@ -474,6 +477,11 @@ export function createAdminStore({ bridge }) {
           state.stale[`game_detail:${event.source}:${event.id}`] = true;
         }
         notify();
+        break;
+      case 'games_changed':
+        invalidate('games');
+        notify();
+        if (state.connection === 'ready' && state.ready) void refresh('games');
         break;
       default:
         invalidateAll();
