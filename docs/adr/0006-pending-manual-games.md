@@ -53,14 +53,21 @@ without breaking old configs or slots.
    (`POST /games/local/{id}/test-result`, `ocd game test-ok`/`test-fail`)
    reports whether it worked. Worked requires a prior test launch and a valid
    game, then clears pending fields; failed keeps it pending with the reason
-   and requires a new test before approval. The test-launch marker is persisted
-   in the config and written before the launch request starts, so failed reports
-   arriving while launch is in flight always find it; a daemon restart keeps it
-   only while the launched game is still observed, and clears it when the game
-   is gone (session idle) because the outcome is unknown and a new test is
-   required. State-only changes (pending↔ready, reason, test marker) do not
-   remount a running console; changing the folder, executable, arguments or
-   Proton of a mounted game still requires stopping the console.
+   and requires a new test before approval. A test is a daemon-owned attempt
+   with phases `starting` (in memory only, recorded before the pick) and
+   `launched` (set only after the launch succeeds and only if the same attempt
+   is still current and not failed; only this phase is persisted, with its
+   definition fingerprint). The whole precheck+pick+launch+record sequence runs
+   in a daemon-owned task, so a client disconnecting never skips recording or
+   cleanup; attempt identity prevents an older completion from promoting or
+   removing a newer attempt. Any failure at any moment removes the attempt.
+   A daemon restart drops every in-memory `starting` attempt; a persisted
+   `launched` marker is kept only while the launched game is still observed,
+   and cleared when the game is gone (session idle) because the outcome is
+   unknown and a new test is required. State-only changes (pending↔ready,
+   reason, test marker) do not remount a running console; changing the folder,
+   executable, arguments or Proton of a mounted game still requires stopping
+   the console.
 4. **Slots and events.** Slot `/games`, slot details and slot launches only
    accept `ready` games; non-ready local games are refused with a clear
    `game_not_ready` error and never expose host paths on slot sockets. Admin
@@ -84,27 +91,39 @@ without breaking old configs or slots.
    game remembers only the canonical shortcut executable path (never an account
    id), matched by executable, id, name or folder, so confirming with the
    user's own id, a new name and an edited exe never lists both the game and
-   the shortcut it came from.
+   the shortcut it came from. The folder fallback applies only when exactly one
+   detected shortcut is in that folder and it is not already linked to another
+   configured game; otherwise no link is stored, nothing is hidden and no
+   Proton is taken from that shortcut.
 6. **Test launch and approval are strict.** A test launch checks everything
    (console running, game pending/available/mounted with its current
    definition, no open game, profile mounted and free or already active on that
    console) before changing anything: another active profile or any open game
    is refused with 409 and the running game/profile stay; concurrent test
-   launches for the same game are refused with `test_in_progress`. The
-   `test_launched` marker is written before the launch request starts so a
-   failed/ended report arriving while launch is still in flight clears it, and
-   approval requires a test attempt known to have launched and not known to
-   have failed, whatever the order of launch return and reports. A launch
-   error/timeout, failed launch, one ending before running, or a daemon restart
-   with the game gone (session idle) clears the marker and requires a new test;
-   a normal success or a normal close before approval keeps it approvable. The
-   marker is tied to a definition fingerprint and an approval must belong to
-   the current definition. Console launch metadata carries the same definition
-   fingerprint, so confirming with the daemon stopped while a console runs
-   cannot test the old definition: the console must be restarted. Metadata
-   written by the previous daemon without a `definition` field is still
-   accepted for normal ready-game launches as before; test launches require
-   the field.
+   launches for the same game are refused with `test_in_progress`. A test is an
+   explicit attempt with two phases: `starting` (recorded in memory before the
+   pick) and `launched` (set only after launch succeeds, only if that same
+   attempt identity is still current and not failed; persisted with the
+   definition fingerprint). The whole pick+launch+record sequence runs in a
+   daemon-owned task independent of the client connection; any failure at any
+   moment (pick, launch error/timeout, failed/ended report before or after
+   launch returns, cancellation) removes the attempt, and an older attempt's
+   completion can never promote or remove a newer one. Only `launched` with the
+   same definition can be approved; `starting` never can. A daemon restart
+   drops in-memory `starting` attempts; a persisted `launched` marker is
+   reconciled: game gone (session idle) clears it and requires a new test, game
+   still observed keeps it, and a normal close before approval stays
+   approvable. `ocd game test-ok` requires the running daemon: with it stopped
+   it refuses with exit 1 telling to start it (`systemctl --user start ocd.service`)
+   and run the test again if needed; offline confirm/edit still work and always
+   drop any attempt when the definition changes. Console launch metadata
+   carries the same definition fingerprint, so confirming with the daemon
+   stopped while a console runs cannot test the old definition: the console
+   must be restarted. Metadata written by the previous daemon without a
+   `definition` field is still accepted for normal ready-game launches as
+   before; test launches require the field, and unreadable, symlinked,
+   non-regular or over-limit metadata refuses the launch with a clear reason
+   instead of skipping the check.
 7. **Unowned folders inside Steam's `common/`.** A local game folder strictly
    inside the configured `steamapps/common/` is allowed only when no
    appmanifest `installdir` overlaps it and it is not a Steam tool folder; if

@@ -337,15 +337,20 @@ pub fn detected_shortcut_for_input(
     dir: &Path,
     exe: &str,
 ) -> Option<(Option<String>, String)> {
+    struct ShortcutMatch {
+        identity: String,
+        proton: Option<String>,
+        exe_matches: bool,
+        id_matches: bool,
+        folder_name_matches: bool,
+        folder_matches: bool,
+    }
     let library = config.steamapps_path().ok()?;
     let steam_root = steam_root_from_steamapps(&library);
     let input_dir = fs::canonicalize(dir).unwrap_or_else(|_| resolved_home(dir));
     let input_exe_identity = executable_identity(&input_dir.join(exe));
     let input_name = sanitize_name(name);
-    let mut by_exe = None;
-    let mut by_id = None;
-    let mut by_folder_name = None;
-    let mut by_folder = None;
+    let mut matches = Vec::new();
     for shortcut in oc_steam::scan_shortcuts(&steam_root) {
         let Some(shortcut_name) = sanitize_name(&shortcut.app_name) else {
             continue;
@@ -380,19 +385,46 @@ pub fn detected_shortcut_for_input(
             continue;
         }
         let (proton, _) = shortcut_proton_and_notes(config, &library, &shortcut);
-        let candidate = (proton, identity_text);
-        if exe_matches {
+        matches.push(ShortcutMatch {
+            identity: identity_text,
+            proton,
+            exe_matches,
+            id_matches,
+            folder_name_matches,
+            folder_matches,
+        });
+    }
+    let mut by_exe = None;
+    let mut by_id = None;
+    let mut by_folder_name = None;
+    for found in &matches {
+        let candidate = (found.proton.clone(), found.identity.clone());
+        if found.exe_matches {
             by_exe.get_or_insert(candidate.clone());
         }
-        if id_matches {
+        if found.id_matches {
             by_id.get_or_insert(candidate.clone());
         }
-        if folder_name_matches {
-            by_folder_name.get_or_insert(candidate.clone());
-        }
-        if folder_matches {
-            by_folder.get_or_insert(candidate);
+        if found.folder_name_matches {
+            by_folder_name.get_or_insert(candidate);
         }
     }
+    let folder_matches: Vec<&ShortcutMatch> = matches
+        .iter()
+        .filter(|found| found.folder_matches)
+        .collect();
+    let by_folder = if folder_matches.len() == 1 {
+        let only = folder_matches[0];
+        let linked_elsewhere = config.games.iter().any(|game| {
+            game.id != id && game.detected_shortcut.as_deref() == Some(only.identity.as_str())
+        });
+        if linked_elsewhere {
+            None
+        } else {
+            Some((only.proton.clone(), only.identity.clone()))
+        }
+    } else {
+        None
+    };
     by_exe.or(by_id).or(by_folder_name).or(by_folder)
 }

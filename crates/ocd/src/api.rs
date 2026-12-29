@@ -412,7 +412,8 @@ impl From<OrchestratorError> for ApiError {
             OrchestratorError::GameNotFound { .. } => {
                 ApiError::new(StatusCode::NOT_FOUND, "game_not_found", message)
             }
-            OrchestratorError::GameNotAvailable { .. } => {
+            OrchestratorError::GameNotAvailable { .. }
+            | OrchestratorError::GameNotAvailableWithReason { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "game_not_available", message)
             }
             OrchestratorError::GameNotReady { .. } => {

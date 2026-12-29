@@ -7,16 +7,17 @@ use crate::console::{
     remove_console_from_config,
 };
 use crate::daemon::{
-    background_command_timeout, console_name, read_timeout, DaemonState, EventScope,
-    EventSubscription, RequestPriority, MAX_BODY_BYTES,
+    background_command_timeout, console_name, drop_test_attempt, read_timeout, DaemonState,
+    EventScope, EventSubscription, RequestPriority, TestAttemptPhase, MAX_BODY_BYTES,
 };
 use crate::details::{details_language, details_online};
 use crate::error::OcdError;
 use crate::images::{resolve_image, ResolvedImage};
 use crate::local_game::{
     add_local_game_in_config, clear_local_game_test_reason_in_config, confirm_local_game_in_config,
-    mark_local_game_test_launched_in_config, record_local_game_test_result_in_config,
-    remove_local_game_from_config, validate_game_id, LocalGameInput,
+    local_game_definition_fingerprint, mark_local_game_test_launched_in_config,
+    record_local_game_test_result_in_config, remove_local_game_from_config, validate_game_id,
+    LocalGameInput,
 };
 use crate::orchestrator::{
     normalize_stage_and_progress, valid_game_id_token, valid_game_source_token, GameReport,
@@ -47,7 +48,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 const MAX_WS_MESSAGE_BYTES: usize = 1024;
 const MAX_WS_FRAME_BYTES: usize = 1024;
@@ -947,11 +948,33 @@ async fn slot_game_state(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Val
         stage,
         progress,
     };
+    let report_source = report.source.clone();
+    let report_id = report.id.clone();
+    let report_ended = matches!(report.state, ReportedGame::Ended { .. });
     let changed = ctx
         .daemon
         .orchestrator
         .apply_game_report(console, report)
         .map_err(ApiError::from)?;
+    if !changed && report_ended && report_source == "local" {
+        let starting = {
+            let attempts = ctx
+                .daemon
+                .test_attempts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            matches!(
+                attempts.get(&report_id).map(|attempt| attempt.phase),
+                Some(TestAttemptPhase::Starting)
+            )
+        };
+        if starting {
+            let (_, marker_cleared) = drop_test_attempt(&ctx.daemon, &report_id, None);
+            if marker_cleared {
+                ctx.daemon.publish_games_changed("local", &report_id);
+            }
+        }
+    }
     Ok(Json(json!({"ok": true, "changed": changed})))
 }
 
@@ -1534,6 +1557,7 @@ async fn config_confirm_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json
         })
     })
     .await?;
+    ctx.daemon.sync_test_attempts_with_config();
     ctx.daemon.publish_games_changed("local", &id);
     Ok(Json(value))
 }
@@ -1564,8 +1588,45 @@ async fn local_game_test_result(
     let value = run_config_task(&ctx.daemon, move |daemon| {
         let path = daemon.config_path.clone();
         let orchestrator = daemon.orchestrator.clone();
+        let mut attempts = daemon
+            .test_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
             let mut config = load_config(&path).map_err(ApiError::from)?;
+            if let Some(game_config) = config.games.iter().find(|game| game.id == id_task) {
+                if game_config.state == crate::config::LocalGameState::Pending {
+                    let Some(attempt) = attempts.get(&id_task) else {
+                        return Err(config_validation_error(OcdError::failure(format!(
+                            "game '{id_task}' has no test launch to report; run 'ocd game test' first"
+                        ))));
+                    };
+                    match attempt.phase {
+                        TestAttemptPhase::Starting => {
+                            return Err(ApiError::new(
+                                StatusCode::CONFLICT,
+                                "test_not_started",
+                                format!(
+                                    "game '{id_task}' test launch is still starting; wait for it to start before reporting a result"
+                                ),
+                            ));
+                        }
+                        TestAttemptPhase::Launched => {
+                            let current_definition =
+                                local_game_definition_fingerprint(game_config);
+                            if attempt.definition != current_definition
+                                || !game_config.test_launched
+                                || game_config.test_definition.as_deref()
+                                    != Some(current_definition.as_str())
+                            {
+                                return Err(config_validation_error(OcdError::failure(format!(
+                                    "game '{id_task}' has no test launch to report for its current definition; run 'ocd game test' first"
+                                ))));
+                            }
+                        }
+                    }
+                }
+            }
             let game = record_local_game_test_result_in_config(
                 &mut config,
                 &id_task,
@@ -1581,6 +1642,7 @@ async fn local_game_test_result(
                     Ok(())
                 })
                 .map_err(ApiError::from)?;
+            attempts.remove(&id_task, None);
             Ok((
                 json!({"game": {
                     "id": game.id,
@@ -1597,6 +1659,169 @@ async fn local_game_test_result(
     Ok(Json(value))
 }
 
+fn test_in_progress(id: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "test_in_progress",
+        format!(
+            "game '{id}' already has a test launch in progress; report its result with game test-ok or game test-fail first"
+        ),
+    )
+}
+
+async fn promote_test_attempt(
+    daemon: &Arc<DaemonState>,
+    id: String,
+    attempt_id: u64,
+) -> Result<bool, ApiError> {
+    let id_task = id.clone();
+    let value = run_config_task(daemon, move |daemon| {
+        let path = daemon.config_path.clone();
+        let orchestrator = daemon.orchestrator.clone();
+        let mut attempts = daemon
+            .test_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = attempts.get(&id_task).cloned();
+        let Some(current) = current else {
+            return Ok((false, orchestrator.config_snapshot()));
+        };
+        if current.id != attempt_id || current.phase != TestAttemptPhase::Starting {
+            return Ok((false, orchestrator.config_snapshot()));
+        }
+        with_config_lock(&path, || -> Result<(bool, Config), ApiError> {
+            let mut config = load_config(&path).map_err(ApiError::from)?;
+            let Some(game) = config.games.iter().find(|game| game.id == id_task) else {
+                attempts.remove(&id_task, Some(attempt_id));
+                return Ok((false, orchestrator.config_snapshot()));
+            };
+            let current_definition = local_game_definition_fingerprint(game);
+            if game.state != crate::config::LocalGameState::Pending
+                || current_definition != current.definition
+            {
+                attempts.remove(&id_task, Some(attempt_id));
+                return Ok((false, orchestrator.config_snapshot()));
+            }
+            mark_local_game_test_launched_in_config(&mut config, &id_task)
+                .map_err(config_validation_error)?;
+            let _ = clear_local_game_test_reason_in_config(&mut config, &id_task);
+            let persist_path = path.clone();
+            let applied = orchestrator
+                .persist_and_reload_config(config, move |cfg| {
+                    write_config_atomic(&persist_path, cfg)?;
+                    crate::daemon::maybe_pause_after_config_write();
+                    Ok(())
+                })
+                .map_err(ApiError::from)?;
+            attempts.promote(&id_task, attempt_id, &current_definition);
+            Ok((true, applied))
+        })
+    })
+    .await?;
+    Ok(value)
+}
+
+enum TestSetup {
+    Launched,
+    InProgress,
+}
+
+async fn run_admin_test_launch_task(
+    daemon: Arc<DaemonState>,
+    console: u32,
+    id: String,
+    profile: String,
+    _test_guard: OwnedMutexGuard<()>,
+) -> Result<Json<Value>, ApiError> {
+    if daemon
+        .test_attempts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&id)
+        .is_some()
+    {
+        return Err(test_in_progress(&id));
+    }
+    let attempt_slot = Arc::new(std::sync::Mutex::new(None::<u64>));
+    let slot_for_op = attempt_slot.clone();
+    let daemon_for_register = daemon.clone();
+    let id_for_op = id.clone();
+    let profile_for_op = profile.clone();
+    let setup = run_orchestrator(
+        &daemon,
+        console,
+        false,
+        RequestPriority::User,
+        move |orch| {
+            let needs_pick = orch.prepare_test_launch(console, &id_for_op, &profile_for_op)?;
+            let config = orch.config_snapshot();
+            let Some(game) = config.games.iter().find(|game| game.id == id_for_op) else {
+                return Err(OrchestratorError::GameNotFound {
+                    source: "local".to_string(),
+                    id: id_for_op,
+                });
+            };
+            let definition = local_game_definition_fingerprint(game);
+            let attempt_id = match daemon_for_register
+                .test_attempts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .begin(&id_for_op, definition)
+            {
+                Ok(attempt_id) => attempt_id,
+                Err(()) => return Ok(TestSetup::InProgress),
+            };
+            *slot_for_op
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(attempt_id);
+            if needs_pick {
+                orch.pick(
+                    console,
+                    &profile_for_op,
+                    crate::registry::LibraryAccess::Play,
+                )?;
+            }
+            orch.launch_for_test(console, &id_for_op)?;
+            Ok(TestSetup::Launched)
+        },
+    )
+    .await;
+    let attempt_id = *attempt_slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match setup {
+        Ok(TestSetup::InProgress) => Err(test_in_progress(&id)),
+        Ok(TestSetup::Launched) => {
+            if let Some(attempt_id) = attempt_id {
+                match promote_test_attempt(&daemon, id.clone(), attempt_id).await {
+                    Ok(true) => daemon.publish_games_changed("local", &id),
+                    Ok(false) => {}
+                    Err(err) => {
+                        let (_, marker_cleared) = drop_test_attempt(&daemon, &id, Some(attempt_id));
+                        if marker_cleared {
+                            daemon.publish_games_changed("local", &id);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(Json(json!({
+                "console": console,
+                "test_launch": {"source": "local", "id": id, "profile": profile},
+            })))
+        }
+        Err(err) => {
+            if let Some(attempt_id) = attempt_id {
+                let (_, marker_cleared) = drop_test_attempt(&daemon, &id, Some(attempt_id));
+                if marker_cleared {
+                    daemon.publish_games_changed("local", &id);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 async fn admin_test_launch(
     State(ctx): State<Ctx>,
     AxumPath((n, game_id)): AxumPath<(String, String)>,
@@ -1610,123 +1835,23 @@ async fn admin_test_launch(
     if request.profile.is_empty() {
         return Err(ApiError::bad_request("profile id must not be empty"));
     }
-    let profile = request.profile.clone();
-    let id = game_id.clone();
-    let id_for_task = game_id;
-    let profile_for_task = profile.clone();
-    let console_for_task = console;
-    let _test_guard = ctx.daemon.test_launch_lock.lock().await;
-    let already_pending = ctx
-        .daemon
-        .orchestrator
-        .config_snapshot()
-        .games
-        .iter()
-        .any(|game| {
-            game.id == id
-                && game.state == crate::config::LocalGameState::Pending
-                && game.test_launched
-        });
-    if already_pending {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "test_in_progress",
-            format!(
-                "game '{id}' already has a test launch in progress; report its result with game test-ok or game test-fail first"
-            ),
-        ));
-    }
-    let id_for_precheck = id.clone();
-    let profile_for_precheck = profile.clone();
-    run_orchestrator(
-        &ctx.daemon,
+    let test_guard = ctx.daemon.test_launch_lock.clone().lock_owned().await;
+    let daemon = ctx.daemon.clone();
+    let task = tokio::spawn(run_admin_test_launch_task(
+        daemon,
         console,
-        false,
-        RequestPriority::User,
-        move |orch| {
-            orch.prepare_test_launch(console, &id_for_precheck, &profile_for_precheck)
-                .map(|_| ())
-        },
-    )
-    .await?;
-    // Record the attempt before launch so a failed/ended report arriving while
-    // the launch request is still in flight can clear it.
-    let id_for_mark = id.clone();
-    run_config_task(&ctx.daemon, move |daemon| {
-        let path = daemon.config_path.clone();
-        let orchestrator = daemon.orchestrator.clone();
-        with_config_lock(&path, || -> Result<((), Config), ApiError> {
-            let mut config = load_config(&path).map_err(ApiError::from)?;
-            mark_local_game_test_launched_in_config(&mut config, &id_for_mark)
-                .map_err(config_validation_error)?;
-            let persist_path = path.clone();
-            let applied = orchestrator
-                .persist_and_reload_config(config, move |cfg| {
-                    write_config_atomic(&persist_path, cfg)?;
-                    crate::daemon::maybe_pause_after_config_write();
-                    Ok(())
-                })
-                .map_err(ApiError::from)?;
-            Ok(((), applied))
-        })
-    })
-    .await?;
-    let id_for_orch = id.clone();
-    let profile_for_orch = profile.clone();
-    let launch_result = run_orchestrator(
-        &ctx.daemon,
-        console,
-        false,
-        RequestPriority::User,
-        move |orch| {
-            let needs_pick = orch.prepare_test_launch(console, &id_for_orch, &profile_for_orch)?;
-            if needs_pick {
-                orch.pick(
-                    console,
-                    &profile_for_orch,
-                    crate::registry::LibraryAccess::Play,
-                )?;
-            }
-            orch.launch_for_test(console, &id_for_orch)
-        },
-    )
-    .await;
-    if let Err(err) = launch_result {
-        if matches!(
-            crate::local_game::clear_local_game_test_launch(&ctx.daemon.config_path, &id),
-            Ok(true)
-        ) {
-            ctx.daemon.orchestrator.clear_test_launch_in_memory(&id);
-            ctx.daemon.publish_games_changed("local", &id);
-        }
-        return Err(err);
+        game_id,
+        request.profile,
+        test_guard,
+    ));
+    match task.await {
+        Ok(result) => result,
+        Err(_) => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "test launch task failed",
+        )),
     }
-    let id_for_reason = id_for_task.clone();
-    run_config_task(&ctx.daemon, move |daemon| {
-        let path = daemon.config_path.clone();
-        let orchestrator = daemon.orchestrator.clone();
-        with_config_lock(&path, || -> Result<((), Config), ApiError> {
-            let mut config = load_config(&path).map_err(ApiError::from)?;
-            if !clear_local_game_test_reason_in_config(&mut config, &id_for_reason) {
-                return Ok(((), config));
-            }
-            let persist_path = path.clone();
-            let applied = orchestrator
-                .persist_and_reload_config(config, move |cfg| {
-                    write_config_atomic(&persist_path, cfg)?;
-                    crate::daemon::maybe_pause_after_config_write();
-                    Ok(())
-                })
-                .map_err(ApiError::from)?;
-            Ok(((), applied))
-        })
-    })
-    .await?;
-    ctx.daemon.publish_games_changed("local", &id);
-    Ok(Json(json!({
-        "console": console_for_task,
-        "test_launch": {"source": "local", "id": id_for_task, "profile": profile_for_task},
-    })))
 }
 
 async fn config_remove_game(
@@ -1755,6 +1880,7 @@ async fn config_remove_game(
         })
     })
     .await?;
+    ctx.daemon.sync_test_attempts_with_config();
     ctx.daemon.publish_games_changed("local", &id);
     Ok(Json(value))
 }
@@ -1904,6 +2030,7 @@ async fn reload_config(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> 
         ))
     })
     .await?;
+    ctx.daemon.sync_test_attempts_with_config();
     Ok(Json(value))
 }
 

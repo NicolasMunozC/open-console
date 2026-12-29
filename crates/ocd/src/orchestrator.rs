@@ -343,6 +343,11 @@ pub enum OrchestratorError {
         console: u32,
         game: String,
     },
+    GameNotAvailableWithReason {
+        console: u32,
+        game: String,
+        reason: String,
+    },
     GameNotReady {
         console: u32,
         game: String,
@@ -427,6 +432,14 @@ impl fmt::Display for OrchestratorError {
             Self::GameNotAvailable { console, game } => write!(
                 f,
                 "game '{game}' is not available in console {console}; restart the console and try again"
+            ),
+            Self::GameNotAvailableWithReason {
+                console,
+                game,
+                reason,
+            } => write!(
+                f,
+                "game '{game}' is not available in console {console}: {reason}; restart the console and try again"
             ),
             Self::GameNotReady {
                 console,
@@ -1804,13 +1817,13 @@ impl Orchestrator {
         crate::local_game::local_game_metadata_matches(&path, game)
     }
 
-    fn mounted_game_ready_launch_allowed(
+    fn mounted_game_ready_launch_check(
         &self,
         console: u32,
         game: &crate::config::LocalGame,
-    ) -> bool {
+    ) -> Result<(), String> {
         let path = self.mounted_game_metadata_path(console, &game.id);
-        crate::local_game::local_game_ready_launch_allowed(&path, game)
+        crate::local_game::local_game_ready_launch_check(&path, game)
     }
 
     /// Clear a pending game's persisted test marker in the in-memory config
@@ -2058,15 +2071,23 @@ impl Orchestrator {
                     game: id.to_string(),
                 });
             }
-            let definition_ok = if test_launch {
-                self.mounted_game_definition_matches(console, configured)
+            let definition_check = if test_launch {
+                if self.mounted_game_definition_matches(console, configured) {
+                    Ok(())
+                } else {
+                    Err(
+                        "the mounted local game definition does not match the current definition"
+                            .to_string(),
+                    )
+                }
             } else {
-                self.mounted_game_ready_launch_allowed(console, configured)
+                self.mounted_game_ready_launch_check(console, configured)
             };
-            if !definition_ok {
-                return Err(OrchestratorError::GameNotAvailable {
+            if let Err(reason) = definition_check {
+                return Err(OrchestratorError::GameNotAvailableWithReason {
                     console,
                     game: id.to_string(),
+                    reason,
                 });
             }
         }

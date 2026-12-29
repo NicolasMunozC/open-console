@@ -1043,39 +1043,70 @@ pub fn local_game_definition_fingerprint(game: &LocalGame) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+const MAX_LOCAL_GAME_METADATA_BYTES: u64 = 64 * 1024;
+
 /// Read the `definition` field from a console's local-game launch metadata
-/// file written at console start (read-only, regular file, bounded). Returns
-/// `None` when there is no usable metadata file or it has no definition field
-/// (console started by an older daemon).
-fn local_game_metadata_definition(metadata_path: &Path) -> Option<String> {
-    let meta = fs::symlink_metadata(metadata_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
-        return None;
+/// file written at console start (read-only, regular file, bounded). A
+/// missing file or a valid file without a definition field (console started
+/// by an older daemon) returns `Ok(None)`; an unreadable, non-regular,
+/// symlinked or oversized file is refused instead of skipping the check.
+fn local_game_metadata_definition(metadata_path: &Path) -> Result<Option<String>, String> {
+    let meta = match fs::symlink_metadata(metadata_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "cannot inspect the local game launch metadata: {err}"
+            ))
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err("the local game launch metadata is a symlink".to_string());
     }
-    let bytes = fs::read(metadata_path).ok()?;
+    if !meta.is_file() {
+        return Err("the local game launch metadata is not a regular file".to_string());
+    }
+    if meta.len() > MAX_LOCAL_GAME_METADATA_BYTES {
+        return Err(format!(
+            "the local game launch metadata is larger than the {MAX_LOCAL_GAME_METADATA_BYTES}-byte limit"
+        ));
+    }
+    let bytes = fs::read(metadata_path)
+        .map_err(|err| format!("cannot read the local game launch metadata: {err}"))?;
+    if bytes.len() as u64 > MAX_LOCAL_GAME_METADATA_BYTES {
+        return Err(format!(
+            "the local game launch metadata is larger than the {MAX_LOCAL_GAME_METADATA_BYTES}-byte limit"
+        ));
+    }
     let mut fields = bytes.split(|byte| *byte == 0);
     while let (Some(key), Some(value)) = (fields.next(), fields.next()) {
         if key == b"definition" {
-            return Some(String::from_utf8_lossy(value).into_owned());
+            return Ok(Some(String::from_utf8_lossy(value).into_owned()));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Strict check used for test launches: the metadata must carry the current
 /// definition fingerprint.
 pub fn local_game_metadata_matches(metadata_path: &Path, game: &LocalGame) -> bool {
     let expected = local_game_definition_fingerprint(game);
-    local_game_metadata_definition(metadata_path).is_some_and(|value| value == expected)
+    matches!(
+        local_game_metadata_definition(metadata_path),
+        Ok(Some(value)) if value == expected
+    )
 }
 
-/// Ready-game launch check: when the metadata carries a definition it must
-/// match; metadata written by an older daemon without that field still lets a
-/// ready game launch as before.
-pub fn local_game_ready_launch_allowed(metadata_path: &Path, game: &LocalGame) -> bool {
-    match local_game_metadata_definition(metadata_path) {
-        Some(value) => value == local_game_definition_fingerprint(game),
-        None => true,
+/// Ready-game launch check: metadata written by an older daemon without a
+/// definition field still lets a ready game launch as before, while a present
+/// definition must match and unreadable or oversized metadata is refused.
+pub fn local_game_ready_launch_check(metadata_path: &Path, game: &LocalGame) -> Result<(), String> {
+    match local_game_metadata_definition(metadata_path)? {
+        None => Ok(()),
+        Some(value) if value == local_game_definition_fingerprint(game) => Ok(()),
+        Some(_) => Err(
+            "the mounted local game definition does not match the current definition".to_string(),
+        ),
     }
 }
 

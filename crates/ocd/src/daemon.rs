@@ -155,6 +155,117 @@ struct EventInner {
     last_state: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestAttemptPhase {
+    Starting,
+    Launched,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TestAttempt {
+    pub id: u64,
+    pub definition: String,
+    pub phase: TestAttemptPhase,
+}
+
+#[derive(Default)]
+pub(crate) struct TestAttemptRegistry {
+    next_id: u64,
+    attempts: HashMap<String, TestAttempt>,
+}
+
+impl TestAttemptRegistry {
+    pub(crate) fn get(&self, id: &str) -> Option<&TestAttempt> {
+        self.attempts.get(id)
+    }
+
+    pub(crate) fn begin(&mut self, id: &str, definition: String) -> Result<u64, ()> {
+        if self.attempts.contains_key(id) {
+            return Err(());
+        }
+        self.next_id += 1;
+        let attempt_id = self.next_id;
+        self.attempts.insert(
+            id.to_string(),
+            TestAttempt {
+                id: attempt_id,
+                definition,
+                phase: TestAttemptPhase::Starting,
+            },
+        );
+        Ok(attempt_id)
+    }
+
+    pub(crate) fn insert_launched(&mut self, id: &str, definition: String) -> u64 {
+        self.next_id += 1;
+        let attempt_id = self.next_id;
+        self.attempts.insert(
+            id.to_string(),
+            TestAttempt {
+                id: attempt_id,
+                definition,
+                phase: TestAttemptPhase::Launched,
+            },
+        );
+        attempt_id
+    }
+
+    pub(crate) fn promote(&mut self, id: &str, attempt_id: u64, definition: &str) -> bool {
+        let Some(attempt) = self.attempts.get_mut(id) else {
+            return false;
+        };
+        if attempt.id != attempt_id
+            || attempt.phase != TestAttemptPhase::Starting
+            || attempt.definition != definition
+        {
+            return false;
+        }
+        attempt.phase = TestAttemptPhase::Launched;
+        true
+    }
+
+    pub(crate) fn remove(&mut self, id: &str, attempt_id: Option<u64>) -> Option<TestAttempt> {
+        match self.attempts.get(id) {
+            Some(attempt) if attempt_id.is_none() || attempt_id == Some(attempt.id) => {
+                self.attempts.remove(id)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.attempts.clear();
+    }
+
+    fn keep_matching_config(&mut self, games: &[crate::config::LocalGame]) {
+        let ids: Vec<String> = self.attempts.keys().cloned().collect();
+        for id in ids {
+            let keep = match self.attempts.get(&id) {
+                Some(attempt) => games
+                    .iter()
+                    .find(|game| {
+                        game.id == id && game.state == crate::config::LocalGameState::Pending
+                    })
+                    .is_some_and(|game| {
+                        let current = crate::local_game::local_game_definition_fingerprint(game);
+                        match attempt.phase {
+                            TestAttemptPhase::Starting => attempt.definition == current,
+                            TestAttemptPhase::Launched => {
+                                game.test_launched
+                                    && game.test_definition.as_deref() == Some(current.as_str())
+                                    && attempt.definition == current
+                            }
+                        }
+                    }),
+                None => false,
+            };
+            if !keep {
+                self.attempts.remove(&id);
+            }
+        }
+    }
+}
+
 pub struct DaemonState {
     pub orchestrator: Arc<Orchestrator>,
     pub runtime_dir: PathBuf,
@@ -175,7 +286,8 @@ pub struct DaemonState {
     library_check_inflight: AtomicBool,
     recheck_wake: Notify,
     pub shutdown: watch::Receiver<bool>,
-    pub test_launch_lock: tokio::sync::Mutex<()>,
+    pub test_launch_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) test_attempts: Mutex<TestAttemptRegistry>,
 }
 
 pub struct ConsoleOpGuard {
@@ -246,12 +358,24 @@ impl DaemonState {
             library_check_inflight: AtomicBool::new(false),
             recheck_wake: Notify::new(),
             shutdown,
-            test_launch_lock: tokio::sync::Mutex::new(()),
+            test_launch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            test_attempts: Mutex::new(TestAttemptRegistry::default()),
         })
     }
 
     pub fn ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
+    }
+
+    /// Drop attempts whose pending game was removed, replaced or whose
+    /// definition no longer matches the persisted config.
+    pub(crate) fn sync_test_attempts_with_config(&self) {
+        let config = self.orchestrator.config_snapshot();
+        let mut attempts = self
+            .test_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        attempts.keep_matching_config(&config.games);
     }
 
     pub fn rebuild_error(&self) -> Option<String> {
@@ -1506,40 +1630,36 @@ pub fn run_serve() -> Result<(), OcdError> {
         }
     }));
     let weak_game_state = Arc::downgrade(&state);
-    let clear_orchestrator = orchestrator.clone();
     orchestrator.set_game_observer(Arc::new(move |change| {
         if let Some(state) = weak_game_state.upgrade() {
-            let clear_id = match &change {
-                GameChange::Ended {
-                    source,
-                    id,
-                    reason,
-                    reached_running,
-                    ..
-                } if source == "local"
-                    && (*reason == GameEndReason::Failed || !*reached_running) =>
-                {
-                    let pending_marker =
-                        clear_orchestrator
-                            .config_snapshot()
-                            .games
-                            .iter()
-                            .any(|game| {
-                                game.id == *id
-                                    && game.state == crate::config::LocalGameState::Pending
-                                    && game.test_launched
-                            });
-                    pending_marker.then(|| id.clone())
-                }
-                _ => None,
-            };
-            if let Some(id) = clear_id {
-                if matches!(
-                    crate::local_game::clear_local_game_test_launch(&state.config_path, &id),
-                    Ok(true)
-                ) {
-                    clear_orchestrator.clear_test_launch_in_memory(&id);
-                    state.publish_games_changed("local", &id);
+            if let GameChange::Ended {
+                source,
+                id,
+                reason,
+                reached_running,
+                ..
+            } = &change
+            {
+                if source == "local" {
+                    let remove = {
+                        let attempts = state
+                            .test_attempts
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        match attempts.get(id).map(|attempt| attempt.phase) {
+                            Some(TestAttemptPhase::Starting) => true,
+                            Some(TestAttemptPhase::Launched) => {
+                                *reason == GameEndReason::Failed || !*reached_running
+                            }
+                            None => *reason == GameEndReason::Failed || !*reached_running,
+                        }
+                    };
+                    if remove {
+                        let (_, marker_cleared) = drop_test_attempt(&state, id, None);
+                        if marker_cleared {
+                            state.publish_games_changed("local", id);
+                        }
+                    }
                 }
             }
             state.publish_game_event(change);
@@ -1615,30 +1735,91 @@ async fn serve_async(
     Ok(())
 }
 
-/// After a restart, a pending game's persisted test marker is only kept when
-/// the test game is still observed on a console. If the game is gone (for
-/// example the session is idle), the outcome is unknown, so the marker is
-/// cleared and approval requires a new test.
-fn clear_orphan_test_markers(state: &Arc<DaemonState>) {
+/// Remove an in-memory test attempt (matching `attempt_id` when given) and
+/// any persisted launched marker for the same game. Returns whether an
+/// attempt was removed and whether the config marker was cleared.
+pub(crate) fn drop_test_attempt(
+    daemon: &DaemonState,
+    id: &str,
+    attempt_id: Option<u64>,
+) -> (bool, bool) {
+    let mut attempts = daemon
+        .test_attempts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let matches = match attempts.get(id) {
+        Some(attempt) => attempt_id.is_none() || attempt_id == Some(attempt.id),
+        None => attempt_id.is_none(),
+    };
+    if !matches {
+        return (false, false);
+    }
+    let removed = attempts.remove(id, attempt_id).is_some();
+    let had_marker = daemon
+        .orchestrator
+        .config_snapshot()
+        .games
+        .iter()
+        .any(|game| {
+            game.id == id
+                && game.state == crate::config::LocalGameState::Pending
+                && (game.test_launched || game.test_definition.is_some())
+        });
+    let mut marker_cleared = false;
+    if had_marker
+        && matches!(
+            crate::local_game::clear_local_game_test_launch(&daemon.config_path, id),
+            Ok(true)
+        )
+    {
+        daemon.orchestrator.clear_test_launch_in_memory(id);
+        marker_cleared = true;
+    }
+    (removed, marker_cleared)
+}
+
+/// After a restart, persisted test markers are treated as `launched` (the
+/// `starting` phase is in memory only and never survives a restart). A
+/// launched attempt is kept only when its definition matches and the game is
+/// still observed on a console; a game gone (session idle) has an unknown
+/// outcome, so the marker is cleared and approval requires a new test.
+fn reconcile_test_attempts_on_start(state: &Arc<DaemonState>) {
     let config = state.orchestrator.config_snapshot();
+    let mut kept = Vec::new();
     let mut cleared = Vec::new();
     for game in &config.games {
         if game.state != crate::config::LocalGameState::Pending
             || (!game.test_launched && game.test_definition.is_none())
-            || state.orchestrator.tracks_game("local", &game.id)
         {
             continue;
         }
-        if matches!(
-            crate::local_game::clear_local_game_test_launch(&state.config_path, &game.id),
-            Ok(true)
-        ) {
-            state.orchestrator.clear_test_launch_in_memory(&game.id);
+        let definition = crate::local_game::local_game_definition_fingerprint(game);
+        let valid_launched =
+            game.test_launched && game.test_definition.as_deref() == Some(definition.as_str());
+        if valid_launched && state.orchestrator.tracks_game("local", &game.id) {
+            kept.push((game.id.clone(), definition));
+        } else {
             cleared.push(game.id.clone());
         }
     }
+    {
+        let mut attempts = state
+            .test_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        attempts.clear();
+        for (id, definition) in kept {
+            attempts.insert_launched(&id, definition);
+        }
+    }
     for id in cleared {
-        state.publish_games_changed("local", &id);
+        if matches!(
+            crate::local_game::clear_local_game_test_launch(&state.config_path, &id),
+            Ok(true)
+        ) {
+            state.orchestrator.clear_test_launch_in_memory(&id);
+            state.publish_games_changed("local", &id);
+        }
     }
 }
 
@@ -1656,7 +1837,7 @@ async fn rebuild_loop(state: Arc<DaemonState>, mut shutdown: watch::Receiver<boo
             ));
         match result {
             Ok(_) => {
-                clear_orphan_test_markers(&state);
+                reconcile_test_attempts_on_start(&state);
                 state.mark_ready(Ok(()));
                 return;
             }

@@ -44,6 +44,7 @@ commands:\n\
 \x20 game test <id> --console <n> --profile <profile>\n\
 \x20             test launch a pending game on a running console\n\
 \x20 game test-ok <id>\n\
+\x20             approve a launched test (requires the running daemon)\n\
 \x20 game test-fail <id> [--reason <text>]\n\
 \x20             report the test launch result\n\
 \x20 game remove <id>\n\
@@ -729,34 +730,43 @@ fn game_test_result(args: &[String], worked: bool) -> Result<(), OcdError> {
         json!({ "worked": false })
     }
     .to_string();
+    if worked {
+        admin_call(
+            "POST",
+            &format!("/games/local/{id}/test-result"),
+            Some(&body),
+        )
+        .map_err(|err| match err {
+            OcdError::Failure(message) if message.starts_with("no daemon is running") => {
+                OcdError::failure(format!(
+                    "{message}; start it with 'systemctl --user start ocd.service' and run the test again if needed"
+                ))
+            }
+            other => other,
+        })?;
+        println!("game '{id}' is ready");
+        return Ok(());
+    }
     if let Some(value) = admin_call_if_running(
         "POST",
         &format!("/games/local/{id}/test-result"),
         Some(&body),
     )? {
-        if worked {
-            println!("game '{id}' is ready");
-        } else {
-            let stored = value
-                .pointer("/game/reason")
-                .and_then(Value::as_str)
-                .unwrap_or("the test launch did not work");
-            println!("game '{id}' stays pending: {stored}");
-        }
+        let stored = value
+            .pointer("/game/reason")
+            .and_then(Value::as_str)
+            .unwrap_or("the test launch did not work");
+        println!("game '{id}' stays pending: {stored}");
         return Ok(());
     }
     let path = config_path_from_env()?;
     let game = record_local_game_test_result(&path, &id, worked, reason)?;
-    if worked {
-        println!("game '{id}' is ready");
-    } else {
-        println!(
-            "game '{id}' stays pending: {}",
-            game.reason
-                .as_deref()
-                .unwrap_or("the test launch did not work")
-        );
-    }
+    println!(
+        "game '{id}' stays pending: {}",
+        game.reason
+            .as_deref()
+            .unwrap_or("the test launch did not work")
+    );
     Ok(())
 }
 
