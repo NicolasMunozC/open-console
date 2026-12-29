@@ -1668,6 +1668,25 @@ fn paired_device_json(device: &pairing::PairedDevice) -> Value {
     })
 }
 
+fn pairing_device_summary(device: &pairing::PairedDevice) -> Value {
+    json!({
+        "name": device.name,
+        "uuid": device.uuid,
+    })
+}
+
+fn pairing_outcome_fields(outcome: &pairing::PairOutcome, console: u32) -> Value {
+    json!({
+        "console": console,
+        "paired": outcome.device.as_ref().map(paired_device_json),
+        "confirmed": outcome.confirmed,
+        "previously_paired": outcome.previously_paired,
+        "replaced": outcome.replaced.iter().map(pairing_device_summary).collect::<Vec<_>>(),
+        "remaining": outcome.remaining.iter().map(pairing_device_summary).collect::<Vec<_>>(),
+        "unverified": outcome.unverified.iter().map(pairing_device_summary).collect::<Vec<_>>(),
+    })
+}
+
 async fn admin_pairing_requests(
     State(ctx): State<Ctx>,
     AxumPath(n): AxumPath<String>,
@@ -1791,19 +1810,13 @@ async fn admin_pairing_pin(
         )
     })
     .await?;
-    Ok(Json(json!({
-        "console": console,
-        "paired": paired_device_json(&outcome.device),
-        "previously_paired": outcome.previously_paired,
-        "replaced": outcome.replaced.iter().map(|device| json!({
-            "name": device.name,
-            "uuid": device.uuid,
-        })).collect::<Vec<_>>(),
-        "remaining": outcome.remaining.iter().map(|device| json!({
-            "name": device.name,
-            "uuid": device.uuid,
-        })).collect::<Vec<_>>(),
-    })))
+    let fields = pairing_outcome_fields(&outcome, console);
+    if let Some(failure) = outcome.failure {
+        let mut api = ApiError::from(failure.error).with_fields(fields);
+        api.message = failure.message;
+        return Err(api);
+    }
+    Ok(Json(fields))
 }
 
 async fn admin_pairing_devices(

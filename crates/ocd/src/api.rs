@@ -12,13 +12,14 @@ use crate::runtime::{HelperError, RuntimeError};
 use crate::saves::SavesError;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[derive(Debug, Clone)]
 pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
+    pub extra: Option<Value>,
 }
 
 impl ApiError {
@@ -27,7 +28,13 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            extra: None,
         }
+    }
+
+    pub fn with_fields(mut self, fields: Value) -> Self {
+        self.extra = Some(fields);
+        self
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {
@@ -43,6 +50,14 @@ impl ApiError {
     }
 
     pub fn to_json(&self) -> serde_json::Value {
+        if let Some(Value::Object(fields)) = &self.extra {
+            let mut object = fields.clone();
+            object.insert(
+                "error".to_string(),
+                json!({"code": self.code, "message": self.message}),
+            );
+            return Value::Object(object);
+        }
         json!({"error": {"code": self.code, "message": self.message}})
     }
 }
@@ -146,6 +161,9 @@ impl From<PairingError> for ApiError {
             }
             PairingError::ConsoleHasDevice { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "console_has_device", message)
+            }
+            PairingError::MalformedDeviceList { .. } => {
+                ApiError::new(StatusCode::BAD_GATEWAY, "sunshine_bad_response", message)
             }
             PairingError::Busy { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "pairing_busy", message)
@@ -486,5 +504,6 @@ pub fn slot_error(err: ApiError) -> ApiError {
         status: err.status,
         code: err.code,
         message: safe,
+        extra: None,
     }
 }

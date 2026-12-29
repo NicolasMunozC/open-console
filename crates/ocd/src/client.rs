@@ -185,22 +185,36 @@ pub fn admin_call_unbounded(
     admin_value(request_unbounded(method, path, body))
 }
 
-fn admin_value(response: Result<Response, RequestError>) -> Result<Value, OcdError> {
-    let response = response.map_err(|err| match err {
-        RequestError::NotRunning { socket, reason } => OcdError::failure(format!(
-            "no daemon is running at {} ({reason})",
-            socket.display()
-        )),
-        RequestError::Failed(message) => OcdError::failure(message),
-    })?;
-    if !is_success(&response) {
-        return Err(OcdError::failure(error_message(&response)));
-    }
+/// Returns the raw HTTP response (success or error) with the JSON body
+/// available for callers that need additive fields on error answers.
+pub fn admin_response(method: &str, path: &str, body: Option<&str>) -> Result<Response, OcdError> {
+    request(method, path, body).map_err(request_to_ocd_error)
+}
+
+pub fn parse_admin_body(response: &Response) -> Result<Value, OcdError> {
     if response.body.trim().is_empty() {
         return Ok(Value::Null);
     }
     serde_json::from_str(&response.body)
         .map_err(|err| OcdError::failure(format!("invalid response from daemon: {err}")))
+}
+
+fn request_to_ocd_error(err: RequestError) -> OcdError {
+    match err {
+        RequestError::NotRunning { socket, reason } => OcdError::failure(format!(
+            "no daemon is running at {} ({reason})",
+            socket.display()
+        )),
+        RequestError::Failed(message) => OcdError::failure(message),
+    }
+}
+
+fn admin_value(response: Result<Response, RequestError>) -> Result<Value, OcdError> {
+    let response = response.map_err(request_to_ocd_error)?;
+    if !is_success(&response) {
+        return Err(OcdError::failure(error_message(&response)));
+    }
+    parse_admin_body(&response)
 }
 
 /// Like [`admin_call`], but returns `Ok(None)` when no daemon is running.
