@@ -14,9 +14,13 @@ const FIREWALL_ERRORS = {
     'Se canceló la petición de contraseña',
     'No se abrió el firewall porque se canceló el aviso de contraseña del sistema. La consola sigue creada; puedes volver a intentarlo cuando quieras.',
   ],
-  firewall_not_authorized: [
+  firewall_no_agent: [
     'No hay un agente de autenticación',
     'No hay un agente de autenticación gráfico (polkit) disponible para pedir la contraseña del sistema. Instálalo o abre los puertos con el comando indicado en una terminal.',
+  ],
+  firewall_not_authorized: [
+    'No se concedió la autorización',
+    'El sistema no concedió la autorización para abrir el firewall y no indica el motivo. Puedes volver a intentarlo o abrir los puertos con el comando indicado en una terminal.',
   ],
   firewall_helper_missing: [
     'El ayudante del firewall no está instalado',

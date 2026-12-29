@@ -191,6 +191,27 @@ fn helper_stderr_detail_is_bounded_and_cancelled_does_not_include_detail() {
 }
 
 #[test]
+fn exit_127_tells_a_missing_agent_from_a_refusal() {
+    let temp = TempDir::new();
+    let log = temp.path().join("args.log");
+    let helper = fake_helper(temp.path());
+    for (stderr, code) in [
+        (
+            "Error executing command as another user: No authentication agent found.",
+            "firewall_no_agent",
+        ),
+        (
+            "Error executing command as another user: Not authorized",
+            "firewall_not_authorized",
+        ),
+    ] {
+        let pkexec = fake_pkexec(temp.path(), &log, 127, stderr);
+        let err = open_with_retry(1, &pkexec, &helper).expect_err("must fail");
+        assert_eq!(err.code, code, "{stderr}");
+    }
+}
+
+#[test]
 fn missing_pkexec_returns_a_distinct_typed_failure() {
     let temp = TempDir::new();
     let helper = fake_helper(temp.path());
@@ -223,7 +244,7 @@ fn pkexec_runs_with_disabled_internal_agent_and_closed_stdin() {
         temp.path(),
         "fake-pkexec",
         &format!(
-            "printf '%s\\n' \"$@\" >> \"{log_display}\"\nif [ -t 0 ]; then echo stdin-tty >> \"{log_display}\"; else echo stdin-closed >> \"{log_display}\"; fi\nexit 0"
+            "printf '%s\\n' \"$@\" >> \"{log_display}\"\nif [ -t 0 ]; then echo stdin-tty >> \"{log_display}\"; else echo stdin-closed >> \"{log_display}\"; fi\nprintf 'lc_all=%s\\n' \"$LC_ALL\" >> \"{log_display}\"\nexit 0"
         ),
     );
     let helper = fake_helper(temp.path());
@@ -232,6 +253,7 @@ fn pkexec_runs_with_disabled_internal_agent_and_closed_stdin() {
     assert_eq!(lines[0], "--disable-internal-agent");
     assert!(lines.iter().any(|line| line == "stdin-closed"));
     assert!(!lines.iter().any(|line| line == "stdin-tty"));
+    assert!(lines.iter().any(|line| line == "lc_all=C"));
 }
 
 #[test]

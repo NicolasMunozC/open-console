@@ -35,7 +35,7 @@
    * @typedef {{ code: string, message: string, status?: number, outcome?: any }} ErrorShape
    * @typedef {{ epoch: number, token: number, busy: 'start' | 'stop' | null, lastAction: 'start' | 'stop' | null, error: ErrorShape | null, warnings: string[], syncing: boolean, confirmedRunning: boolean | null }} Feedback
    * @typedef {{ epoch: number, connectionSession: number, runningPeriod: number, attemptSeq: number, status: 'loading' | 'known' | 'unknown', devices: any[], error: ErrorShape | null }} DevicesEntry
-   * @typedef {{ epoch: number, token: number, status: 'pending' | 'opening' | 'open' | 'needs', error: ErrorShape | null }} FirewallEntry
+   * @typedef {{ epoch: number, token: number, status: 'pending' | 'opening' | 'open' | 'needs', error: ErrorShape | null, setupComplete?: boolean }} FirewallEntry
    * @typedef {{ epoch: number, notice: { kind: 'ok' | 'err' | 'info', title: string, body: string, code?: string | null } }} NoticeEntry
    * @typedef {{ epoch: number, token: number, busyUuid: string | null, error: ErrorShape | null }} UnpairEntry
    * @typedef {{ index: number, epoch: number, token: number, requests: any[], selectedId: string | null, submitting: boolean, error: ErrorShape | null, startedRunning: boolean }} PairingEntry
@@ -902,7 +902,7 @@
     const epoch = epochOf(index);
     firewalls = {
       ...firewalls,
-      [index]: { epoch, status: 'pending', error: null, token: 0 },
+      [index]: { epoch, status: 'pending', error: null, token: 0, setupComplete: false },
     };
     runningPeriods.delete(index);
     invalidateDevices(index, epoch);
@@ -940,9 +940,10 @@
     if (!entry || entry.status === 'opening' || entry.status === 'open') return;
     const token = ++firewallSeq;
     const item = (viewState.consoles || []).find((current) => current.index === index);
+    const setupComplete = entry.setupComplete === true;
     firewalls = {
       ...firewalls,
-      [index]: { epoch, status: 'opening', error: null, token },
+      [index]: { epoch, status: 'opening', error: null, token, setupComplete },
     };
     announce(
       `Abriendo el firewall de ${item?.name || `consola ${index}`}. Te pedirá la contraseña de tu usuario.`,
@@ -954,7 +955,7 @@
       if (!current || current.token !== token) return;
       firewalls = {
         ...firewalls,
-        [index]: { epoch, status: 'open', error: null, token },
+        [index]: { epoch, status: 'open', error: null, token, setupComplete: current.setupComplete === true },
       };
       announce(`Firewall abierto para ${item?.name || `consola ${index}`}`);
     } catch (err) {
@@ -964,11 +965,33 @@
       const error = normalizeError(err);
       firewalls = {
         ...firewalls,
-        [index]: { epoch, status: 'needs', error, token },
+        [index]: { epoch, status: 'needs', error, token, setupComplete: current.setupComplete === true },
       };
       announce(`No se pudo abrir el firewall de ${item?.name || `consola ${index}`}`);
     }
   }
+
+  /** @param {number} index @param {number} epoch */
+  function markSetupComplete(index, epoch) {
+    if (!alive || !sameInstance(index, epoch)) return;
+    const current = entryFor(firewalls, index, epoch);
+    if (!current || current.setupComplete === true) return;
+    firewalls = { ...firewalls, [index]: { ...current, setupComplete: true } };
+  }
+
+  $effect(() => {
+    void instanceTick;
+    void linkSession;
+    void devices;
+    for (const raw of viewState.consoles || []) {
+      const index = raw.index;
+      const epoch = epochOf(index);
+      const entry = visibleDeviceEntry(index, epoch);
+      if (entry && entry.status === 'known' && entry.devices.length > 0) {
+        markSetupComplete(index, epoch);
+      }
+    }
+  });
 
   /** @param {number} index */
   function skipFirewallNow(index) {
@@ -977,7 +1000,13 @@
     if (!entry || entry.status !== 'pending') return;
     firewalls = {
       ...firewalls,
-      [index]: { epoch, status: 'needs', error: null, token: entry.token },
+      [index]: {
+        epoch,
+        status: 'needs',
+        error: null,
+        token: entry.token,
+        setupComplete: entry.setupComplete === true,
+      },
     };
   }
 
@@ -1423,6 +1452,7 @@
         const outcome = parsePairingOutcome(rawError);
         const content = pairingErrorMessage(error, outcome);
         const outcomePaired = outcome.confirmed === true && outcome.paired;
+        if (outcomePaired) markSetupComplete(index, epoch);
         const terminal = error.code === 'console_not_running' || error.code === 'console_not_found';
         if (error.code === 'console_has_device') {
           clearPollTimer();
@@ -1478,6 +1508,7 @@
         return;
       }
       const outcome = parsePairingOutcome(result);
+      if (outcome.confirmed === true && outcome.paired) markSetupComplete(index, epoch);
       if (outcome.confirmed === false || !outcome.paired) {
         const error = {
           code: 'pairing_not_confirmed',

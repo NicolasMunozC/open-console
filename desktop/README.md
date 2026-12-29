@@ -104,10 +104,16 @@ Tauri commands (page -> host):
   with the fixed arguments `open <console>`, no shell and no other page input.
   The daemon stays unprivileged and the app never asks for or handles the
   system password; pkexec shows its own prompt. Failures return `{ code, message }`
-  with distinct codes (`firewall_cancelled`, `firewall_not_authorized`,
-  `firewall_helper_missing`, `firewall_unknown_firewall`, `firewall_partial`,
-  `firewall_conflict`, `firewall_root_required`, `firewall_failed`,
-  `firewall_not_started`, `firewall_timeout`, `firewall_pending`). The helper
+  with distinct codes (`firewall_cancelled`, `firewall_no_agent`,
+  `firewall_not_authorized`, `firewall_helper_missing`,
+  `firewall_unknown_firewall`, `firewall_partial`, `firewall_conflict`,
+  `firewall_root_required`, `firewall_failed`, `firewall_not_started`,
+  `firewall_timeout`, `firewall_pending`). pkexec runs with `LC_ALL=C`, so
+  exit 127 is classified from its stable stderr: "No authentication agent
+  found" is `firewall_no_agent`, any other 127 is the neutral
+  `firewall_not_authorized`; only a dismissed prompt (126) is
+  `firewall_cancelled`. pkexec itself gives the helper a minimal safe
+  environment (pkexec(1)). The helper
   output is read with a bounded capture and a generous deadline (5 minutes,
   since the system password prompt can wait). On deadline the call returns at
   once with the outcome reported as unknown; a detached thread reaps the child
@@ -337,8 +343,12 @@ The consoles view implements S1, S2, S3 and S7 without a replace flow:
   label, never the app's synthesized English messages. While a PIN is
   submitting the submitting state stays visible even if the next poll drops
   that request, and a pairing error that closes the panel because a device is
-  now listed is shown on the card. The firewall open notice treats unknown
-  device state as not done and hides only once a device is listed.
+  now listed is shown on the card. The firewall open notice is only for
+  first-time setup of a console created in this session: once a device has
+  been listed or pairing succeeded for that console instance the notice is
+  gone for good (remembered in the instance state, surviving later stops and
+  unknown/empty refreshes), and while the device list is unknown it never
+  claims pairing is missing.
 
 ## Profiles and saves view (T5)
 

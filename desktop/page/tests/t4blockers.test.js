@@ -158,3 +158,24 @@ describe('T4 N2', () => {
     expect(text(card(h, 1))).not.toContain('Ya solo falta');
   });
 });
+
+
+describe('T4 F1', () => {
+  it('never says pairing is missing after a paired console is turned off', async () => {
+    let consoles = [], list = [];
+    const b = bridge([], () => list);
+    b.setResponse('consoles', () => ({ consoles }));
+    b.setHandler('add_console', () => { consoles = [con(1, false)]; return { console: con(1, false) }; });
+    b.setHandler('start_console', () => { consoles = [con(1, true)]; return { running: true }; });
+    b.setHandler('stop_console', () => { consoles = [con(1, false)]; return { running: false }; });
+    b.setHandler('pairing_pin', () => { list = [dev('n')]; return { paired: dev('n'), remaining: [] }; });
+    const h = await boot(b);
+    await click(h, btn(h.target, 'Crear mi primera consola'));
+    await click(h, btn(h.target, 'Crear consola'));
+    await click(h, btn(card(h, 1), 'Abrir el firewall'));
+    await click(h, btn(card(h, 1), 'Encender consola C1'));
+    await submit(h);
+    await click(h, btn(card(h, 1), 'Apagar consola C1'));
+    expect(text(card(h, 1))).not.toContain('emparejar el dispositivo');
+  });
+});

@@ -139,10 +139,22 @@ fn exit_error(code: Option<i32>, detail: String) -> FirewallError {
     };
     match code {
         Some(126) => FirewallError::cancelled(),
-        Some(127) => FirewallError::new(
-            "firewall_not_authorized",
-            "not authorized or no authentication agent (pkexec exit 127)",
-        ),
+        Some(127) => {
+            if detail
+                .to_ascii_lowercase()
+                .contains("no authentication agent found")
+            {
+                FirewallError::new(
+                    "firewall_no_agent",
+                    "no authentication agent found (pkexec exit 127)",
+                )
+            } else {
+                FirewallError::new(
+                    "firewall_not_authorized",
+                    "authorization was not granted (pkexec exit 127)",
+                )
+            }
+        }
         Some(1) => FirewallError::new(
             "firewall_failed",
             with_detail("helper failed (helper exit 1)".to_string()),
@@ -368,6 +380,7 @@ fn open_console_firewall_with_kill(
     // No terminal prompt: only the graphical polkit agent may ask for the
     // password, with stdin closed and a separate session/process group.
     command
+        .env("LC_ALL", "C")
         .arg("--disable-internal-agent")
         .arg(helper)
         .arg("open")

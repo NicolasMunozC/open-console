@@ -284,9 +284,8 @@ describe('create console and firewall', () => {
     await click(h, button(card(h.target, 1), 'Abrir el firewall'));
     await settle(16);
     await h.sync(() => {});
-    expect(text(card(h.target, 1))).toContain(
-      'Ya solo faltan encender la consola y emparejar el dispositivo.',
-    );
+    expect(text(card(h.target, 1))).toContain('Ya solo falta encender la consola.');
+    expect(text(card(h.target, 1))).not.toContain('emparejar el dispositivo');
 
     bridge.setResponse('consoles', {
       consoles: [
@@ -1554,8 +1553,8 @@ describe('T4 advisories', () => {
 
     bridge.setFirewallHandler(() =>
       Promise.reject({
-        code: 'firewall_not_authorized',
-        message: 'not authorized or no authentication agent (pkexec exit 127)',
+        code: 'firewall_no_agent',
+        message: 'no authentication agent found (pkexec exit 127)',
       }),
     );
     await click(h, button(card(h.target, 1), 'Abrir el firewall'));
@@ -1565,7 +1564,21 @@ describe('T4 advisories', () => {
     expect(view).toContain('No hay un agente de autenticación');
     expect(view).toContain('ocd console firewall 1 open');
     expect(view).not.toContain('Detalle del ayudante del firewall');
-    expect(view).not.toContain('not authorized or no authentication agent');
+    expect(view).not.toContain('no authentication agent found');
+
+    bridge.setFirewallHandler(() =>
+      Promise.reject({
+        code: 'firewall_not_authorized',
+        message: 'authorization was not granted (pkexec exit 127)',
+      }),
+    );
+    await click(h, button(card(h.target, 1), 'Reintentar abrir el firewall'));
+    await settle(16);
+    await h.sync(() => {});
+    view = text(card(h.target, 1));
+    expect(view).toContain('No se concedió la autorización');
+    expect(view).not.toContain('No hay un agente de autenticación');
+    expect(view).toContain('ocd console firewall 1 open');
 
     bridge.setFirewallHandler(() =>
       Promise.reject({
