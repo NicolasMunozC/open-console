@@ -66,6 +66,14 @@ async function openDoctor(h) {
   return doctorSection(h.target);
 }
 
+function doctorCheck(id, status = 'ok', found = 'ok', fix = null, commands = []) {
+  return { id, status, found, fix, commands };
+}
+
+function doctorStdout(checks) {
+  return `${JSON.stringify({ version: 1, checks })}\n`;
+}
+
 function allOkStdout() {
   const ids = [
     ['config', 'valid (/home/ana/.config/open-console/config.toml)'],
@@ -89,7 +97,7 @@ function allOkStdout() {
     ['service', 'installed and active (/home/ana/.config/systemd/user/ocd.service)'],
     ['daemon', 'daemon is running'],
   ];
-  return ids.map(([id, found]) => `ok\t${id}\t${found}`).join('\n') + '\n';
+  return doctorStdout(ids.map(([id, found]) => doctorCheck(id, 'ok', found)));
 }
 
 function runResult(overrides = {}) {
@@ -104,13 +112,31 @@ function runResult(overrides = {}) {
   };
 }
 
-const MIXED_STDOUT = [
-  'ok\tconfig\tvalid',
-  'fail\tcdi\tthe CDI spec is stale\tsudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml',
-  'skip\tfirewall_ports\tconsole 1 firewall status not checked\tocd console firewall 1 status',
-  'warn\tdaemon\tdaemon is not running\tstart it with: systemctl --user start ocd.service',
-  'ok\tdisk_space\tshared filesystem with 20.0 GiB free',
-].join('\n') + '\n';
+const MIXED_STDOUT = doctorStdout([
+  doctorCheck('config', 'ok', 'valid'),
+  doctorCheck(
+    'cdi',
+    'fail',
+    'the CDI spec is stale',
+    'sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml',
+    ['sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml'],
+  ),
+  doctorCheck(
+    'firewall_ports',
+    'skip',
+    'console 1 firewall status not checked',
+    'ocd console firewall 1 status',
+    ['ocd console firewall 1 status'],
+  ),
+  doctorCheck(
+    'daemon',
+    'warn',
+    'daemon is not running',
+    'start it with: systemctl --user start ocd.service',
+    ['systemctl --user start ocd.service'],
+  ),
+  doctorCheck('disk_space', 'ok', 'shared filesystem with 20.0 GiB free'),
+]);
 
 describe('doctor view', () => {
   it('runs with a running state without fake progress, shows all ok, when it ran and can run again', async () => {
@@ -192,37 +218,50 @@ describe('doctor view', () => {
     expect(button(section, 'Copiar comando')).toBeTruthy();
   });
 
-  it('shows unknown ids, unknown statuses and malformed lines as they are and never turns them ok', async () => {
+  it('keeps unknown check ids truthful and rejects invalid statuses or shapes', async () => {
     const bridge = makeManualBridge();
     const h = await bootReady(bridge);
     const section = await openDoctor(h);
-    const stdout = [
-      'ok\tconfig\tvalid',
-      'warn\tfuture_check\tnew warning\tfix future',
-      'mystery\todd_check\todd found\todd fix',
-      'not a tab line at all',
-      'ok\tbroken_shape',
-    ].join('\n') + '\n';
-    bridge.setDoctorHandler(() => Promise.resolve(runResult({ stdout })));
+    bridge.setDoctorHandler(() =>
+      Promise.resolve(
+        runResult({
+          stdout: doctorStdout([
+            doctorCheck('config', 'ok', 'valid'),
+            doctorCheck('future_check', 'warn', 'new warning', 'fix future'),
+          ]),
+        }),
+      ),
+    );
     await click(h, button(section, 'Revisar el PC'));
     await settle(24);
     await h.sync(() => {});
-    const view = text(section);
+    let view = text(section);
     expect(view).toContain('future_check');
-    expect(view).toContain('odd_check');
-    expect(view).toContain('mystery');
-    expect(view).toContain('not a tab line at all');
-    expect(view).toContain('sin reconocer');
+    expect(view).toContain('new warning');
     expect(view).not.toContain('Todo listo');
     expect(
       [...section.querySelectorAll('[data-doctor-check]')].map((el) =>
         el.getAttribute('data-doctor-check'),
       ),
     ).toEqual(['warn', 'ok']);
-    const raw = [...section.querySelectorAll('[data-doctor-raw]')].map((el) => el.textContent);
-    expect(raw).toContain('mystery\todd_check\todd found\todd fix');
-    expect(raw).toContain('not a tab line at all');
-    expect(raw).toContain('ok\tbroken_shape');
+
+    bridge.setDoctorHandler(() =>
+      Promise.resolve(
+        runResult({
+          stdout: doctorStdout([
+            doctorCheck('config', 'ok', 'valid'),
+            doctorCheck('odd_check', 'mystery', 'odd found', 'odd fix'),
+          ]),
+        }),
+      ),
+    );
+    await click(h, button(section, 'Volver a revisar'));
+    await settle(24);
+    await h.sync(() => {});
+    view = text(section);
+    expect(section.querySelector('[data-doctor-failure]')).toBeTruthy();
+    expect(view).not.toContain('Todo listo');
+    expect(section.querySelectorAll('[data-doctor-check]')).toHaveLength(0);
   });
 
   it('shows other exits, signals, missing output and bounded stderr truthfully as failures', async () => {
@@ -240,11 +279,11 @@ describe('doctor view', () => {
       },
       {
         run: runResult({ exit_code: 0, stdout: 'garbage without tabs\n', stderr: '' }),
-        fragment: 'no devolvió comprobaciones legibles',
+        fragment: 'resultado válido',
       },
       {
         run: runResult({ exit_code: 0, stdout: '', stderr: '' }),
-        fragment: 'no devolvió comprobaciones legibles',
+        fragment: 'resultado válido',
       },
       {
         run: runResult({
@@ -290,9 +329,9 @@ describe('doctor view', () => {
         fragment: 'usuario o de root',
       },
       {
-        error: { code: 'doctor_unsupported', message: 'installed ocd is older and has no doctor command' },
-        title: 'El ocd instalado no tiene el comando doctor',
-        fragment: 'Actualiza',
+        error: { code: 'doctor_unsupported', message: 'installed ocd is too old for --json' },
+        title: 'El ocd instalado es demasiado antiguo para este botón',
+        fragment: 'terminal',
       },
       {
         error: { code: 'doctor_timeout', message: 'doctor timed out after 60000 ms and was stopped' },
@@ -340,7 +379,7 @@ describe('doctor view', () => {
       runResult({
         exit_code: 1,
         stdout: MIXED_STDOUT,
-        stdout_truncated: true,
+        stderr: 'ocd: doctor found 1 failing check\n',
       }),
     );
     await settle(24);
@@ -348,7 +387,6 @@ describe('doctor view', () => {
     await openDoctor(h);
     const view = text(section);
     expect(view).toContain('1 problema');
-    expect(view).toContain('La salida fue demasiado larga y se recortó');
     expect(bridge.doctorCalls).toBe(1);
   });
 
@@ -437,15 +475,18 @@ describe('fake bridge doctor scenarios', () => {
     const ok = createFakeBridge({ query: '?connection=ready&doctor=ok', autoConnect: false });
     const okRun = await ok.runDoctor();
     expect(okRun.exit_code).toBe(0);
-    expect(okRun.stdout.split('\n').filter(Boolean).every((line) => line.startsWith('ok\t'))).toBe(
-      true,
-    );
+    const okDoc = JSON.parse(okRun.stdout);
+    expect(okDoc.version).toBe(1);
+    expect(okDoc.checks.every((entry) => entry.status === 'ok')).toBe(true);
     ok.dispose();
 
     const problems = createFakeBridge({ query: '?connection=ready&doctor=problems', autoConnect: false });
     const problemRun = await problems.runDoctor();
     expect(problemRun.exit_code).toBe(1);
-    expect(problemRun.stdout).toContain('fail\tcdi\t');
+    const problemDoc = JSON.parse(problemRun.stdout);
+    expect(problemDoc.checks.some((entry) => entry.id === 'cdi' && entry.status === 'fail')).toBe(
+      true,
+    );
     problems.dispose();
 
     for (const scenario of ['warnings', 'skipped', 'unknown', 'malformed', 'huge', 'slow']) {

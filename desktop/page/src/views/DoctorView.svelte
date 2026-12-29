@@ -70,16 +70,18 @@
       </p>
     </div>
     <div class="head-actions">
-      <button
-        type="button"
-        class={`btn ${hasRun ? '' : 'primary large'}`}
-        data-doctor-run
-        disabled={running}
-        aria-busy={running ? 'true' : undefined}
-        onclick={runDoctor}
-      >
-        {running ? 'Revisando…' : hasRun ? 'Volver a revisar' : 'Revisar el PC'}
-      </button>
+      {#key hasRun}
+        <button
+          type="button"
+          class={`btn ${hasRun ? '' : 'primary large'}`}
+          data-doctor-run
+          disabled={running}
+          aria-busy={running ? 'true' : undefined}
+          onclick={runDoctor}
+        >
+          {running ? 'Revisando…' : hasRun ? 'Volver a revisar' : 'Revisar el PC'}
+        </button>
+      {/key}
     </div>
   </div>
 

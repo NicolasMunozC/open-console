@@ -425,7 +425,19 @@ ocd doctor
 
 Each line is tab-separated:
 `<ok|warn|fail|skip>\t<check>\t<what was found>` plus a fourth field with the
-exact fix or check command for `warn`, `fail` and `skip`. Check names are
+exact fix or check command for `warn`, `fail` and `skip`.
+
+For the same checks as one versioned JSON document on stdout, run
+`ocd doctor --json`. It prints `{"version": 1, "checks": [...]}` where each
+check has `id`, `status`, `found`, `fix` (the same human fix/check text, `null`
+for `ok`) and `commands`: an array of exact runnable commands (empty when the
+fix only explains prose or offers alternatives, such as removing one of two
+conflicting CDI specs). Paths inside commands are quoted so they run in both
+bash and fish. Exit code and stderr are exactly the same as `ocd doctor`. The
+desktop app's doctor button uses `ocd doctor --json` and copies one of these
+exact commands; it never guesses commands from the human text. An older `ocd`
+without `--json` is reported as too old for the button, with the instruction to
+run `ocd doctor` in a terminal. Check names are
 `config`, `profiles`, `library`, `image`, `nvidia_driver`, `cdi`, `stale_cdi`,
 `lib32`, `gamepad_groups`, `gamepad_subgid`, `uhid`, `udev_rule`,
 `firewall_helper`, `firewall_policy`, `firewall_ports`, `discovery`, `nvenc`,

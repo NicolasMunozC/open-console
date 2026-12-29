@@ -256,7 +256,7 @@ The following test/development overrides are honored only in debug builds (`carg
 ```bash
 ocd serve
 ocd status
-ocd doctor
+ocd doctor [--json]
 ocd profile add <id> --name <name> --home <abs dir>
 ocd profile list
 ocd profile import-saves <profile> <source> <game> [--replace] [--from <dir>]
@@ -277,7 +277,31 @@ ocd session launch <n> <source> <id>
 ocd games
 ```
 
-- `doctor` takes no arguments and prints one tab-separated line per check: `<ok|warn|fail|skip>\t<check>\t<found>` plus a fourth field with the fix or check command for `warn`, `fail` and `skip`. All printed fields are sanitized in one place so tabs, newlines and other control characters in errors or paths never break the one-line format, and a closed stdout pipe does not panic. Check names are stable: `config`, `profiles`, `library`, `image`, `nvidia_driver`, `cdi`, `stale_cdi`, `lib32`, `gamepad_groups`, `gamepad_subgid`, `uhid`, `udev_rule`, `firewall_helper`, `firewall_policy`, `firewall_ports`, `discovery`, `nvenc`, `disk_space`, `service`, `daemon`. All checks always run, even when the daemon is stopped or the config is invalid. It is read-only: it never changes anything, never asks for a password (never runs `pkexec`/`sudo`, so firewall port state is `skip` naming `ocd console firewall <n> status` when it needs root), never starts Steam or a console and never touches a running console.
+- `doctor [--json]` takes no other arguments. Without `--json` it prints one tab-separated line per check: `<ok|warn|fail|skip>\t<check>\t<found>` plus a fourth field with the fix or check command for `warn`, `fail` and `skip`. With `--json` it prints one versioned JSON document on stdout (`version: 1`) with the same checks in the same order, each with `id`, `status`, `found`, `fix` (the human fix/check text exactly as the fourth column, or `null` for `ok`) and `commands` (an array of exact runnable commands, possibly empty):
+
+  ```json
+  {
+    "version": 1,
+    "checks": [
+      {
+        "id": "stale_cdi",
+        "status": "warn",
+        "found": "CDI spec '/etc/cdi/nvidia-old.yaml' names 620.70.06 but loaded driver is 620.85.02; ...",
+        "fix": "remove the stale file with: sudo rm /etc/cdi/nvidia-old.yaml",
+        "commands": ["sudo rm /etc/cdi/nvidia-old.yaml"]
+      },
+      {
+        "id": "daemon",
+        "status": "warn",
+        "found": "daemon is not running",
+        "fix": "start it with: systemctl --user start ocd.service",
+        "commands": ["systemctl --user start ocd.service"]
+      }
+    ]
+  }
+  ```
+
+  Human text and `commands` come from the same structured source: `commands` never repeats prose, and paths in commands are quoted so each command runs exactly in both bash and fish (for example `sudo rm '/etc/cdi/a b.yaml'` or `sudo rm '/etc/cdi/it'\''s.yaml'`). Commands are only the exact commands named by the check; a fix that offers alternatives (such as removing one of two conflicting CDI specs) or only prose has an empty `commands` array. Exit code and stderr are the same with and without `--json` (exit `1` prints the same one `ocd: doctor found ...` stderr line), and all printed human fields are sanitized in one place so tabs, newlines and other control characters in errors or paths never break the one-line format; a closed stdout pipe does not panic. Check names are stable: `config`, `profiles`, `library`, `image`, `nvidia_driver`, `cdi`, `stale_cdi`, `lib32`, `gamepad_groups`, `gamepad_subgid`, `uhid`, `udev_rule`, `firewall_helper`, `firewall_policy`, `firewall_ports`, `discovery`, `nvenc`, `disk_space`, `service`, `daemon`. All checks always run, even when the daemon is stopped or the config is invalid. It is read-only: it never changes anything, never asks for a password (never runs `pkexec`/`sudo`, so firewall port state is `skip` naming `ocd console firewall <n> status` when it needs root), never starts Steam or a console and never touches a running console.
   - `nvidia_driver` reads the loaded version only from the `NVRM version:` line and accepts two- and three-part versions (for example `550.78` and `620.85.02`).
   - `image` distinguishes a missing image (exit 1 from `podman image exists`, suggesting a rebuild) from missing, broken or timed-out Podman (which never suggests a build). `lib32` runs pacman with `LC_ALL=C`: pacman exit 1 saying `error: package 'lib32-nvidia-utils' was not found` is reported as missing libraries with `sudo pacman -S lib32-nvidia-utils`; any other pacman failure or timeout stays cannot check. Doctor keeps every file pacman lists under `/usr/lib32/` so a listed but missing file is a `fail` naming it (even when all listed files are missing, it reports the missing file rather than claiming the package is not installed); the console start path still calls pacman without that locale override and bind-mounts only existing files.
   - CDI specs are read from `/etc/cdi` and `/var/run/cdi`, only files ending in `.yaml` or `.json` (backups such as `nvidia.yaml.bak-...` are ignored). JSON is parsed with `serde_json` and YAML with `serde-saphyr`, both deserializing into `serde_json::Value`; there is no custom YAML line reader. Only `hostPath` values from top-level and per-device `containerEdits` are collected, never `containerPath`. `cdi`, `stale_cdi` and `nvenc` share one precedence analysis: `/etc/cdi` is read first and `/var/run/cdi` later, so for the requested device (`nvidia.com/gpu=all`) the later directory wins. Two specs in the same directory defining `nvidia.com/gpu=all` make Podman fail to resolve it, so `cdi` fails naming both files and asks to remove one; `stale_cdi` then skips pointing to `cdi`. A stale effective spec is a `fail` whose fix regenerates the spec in the effective directory (so a stale `/var/run/cdi` spec is not shadowed again from `/etc/cdi`). A stale lower-priority spec overridden by a valid higher-priority one is only a `warn` with `sudo rm <file>`, so doctor still exits `0`; a stale spec that only defines other devices (for example an old GPU UUID) is at most a `warn` because it does not affect `nvidia.com/gpu=all`. An unreadable, invalid or non-CDI other `.yaml`/`.json` file (empty, comments only, `null`, `{}`, a scalar, or an object without `kind`) is a `warn` naming that file in `stale_cdi`, with `cdi` still `ok`, whenever a valid spec still provides `nvidia.com/gpu=all`; it is a `fail` only when no valid spec remains. A valid CDI spec of another kind (another vendor) is ignored. `nvenc` only checks that the effective NVIDIA CDI spec includes an existing `libnvidia-encode.so`; its line reports that the library is present for the loaded driver and that real encoding is not tested by doctor, never claiming encoding works from library presence alone.

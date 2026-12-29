@@ -328,9 +328,10 @@ button {
   font-weight: 700;
   line-height: 1.2;
   text-align: center;
-  transition:
-    background var(--motion-fast) var(--ease),
-    border-color var(--motion-fast) var(--ease);
+  /* Do not animate background: switching variants (primary <-> secondary)
+     flips the text colour at once, and a lingering accent background would
+     briefly show light text on orange. Hover still changes the token. */
+  transition: border-color var(--motion-fast) var(--ease);
 }
 
 .btn:hover:not(:disabled) {
@@ -1166,6 +1167,12 @@ code,
 
 .doctor-check.ok .doctor-badge {
   color: var(--quiet);
+}
+
+.doctor-fix {
+  color: var(--desc);
+  font-size: 13.5px;
+  line-height: 1.5;
 }
 
 .doctor-found {

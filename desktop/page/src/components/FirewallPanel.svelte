@@ -9,18 +9,36 @@
     onSkip = () => {},
   } = $props();
 
+  let setupCompleted = $state(false);
+
   const content = $derived(entry?.error ? firewallErrorMessage(entry.error) : null);
   const remedy = $derived(firewallRemedy(item.index));
+  const devicesKnown = $derived(devices?.loaded === true && !devices?.error);
+  const devicesLoading = $derived(devices?.loading === true);
+  const deviceList = $derived(Array.isArray(devices?.devices) ? devices.devices : []);
+  const setupCompleteNow = $derived(
+    entry?.status === 'open' && item.running === true && devicesKnown && deviceList.length > 0,
+  );
+  $effect(() => {
+    if (setupCompleteNow) setupCompleted = true;
+  });
   const missing = $derived.by(() => {
     if (entry?.status !== 'open') return [];
-    const list = Array.isArray(devices?.devices) ? devices.devices : [];
-    const devicesKnown = devices?.loaded === true;
     const missingList = [];
     if (item.running !== true) missingList.push('encender la consola');
-    if (devicesKnown && list.length === 0) missingList.push('emparejar el dispositivo');
+    if (devicesKnown && deviceList.length === 0) missingList.push('emparejar el dispositivo');
     return missingList;
   });
-  const hideOpenNotice = $derived(entry?.status === 'open' && missing.length === 0);
+  const unknownDevices = $derived(
+    entry?.status === 'open' &&
+      item.running === true &&
+      !devicesKnown &&
+      !setupCompleted,
+  );
+  const hideOpenNotice = $derived(
+    setupCompleted ||
+      (entry?.status === 'open' && missing.length === 0 && !unknownDevices),
+  );
 </script>
 
 {#if entry && !hideOpenNotice}
@@ -68,7 +86,14 @@
           <div class="n-title">Firewall abierto para {item.name}</div>
           <div class="n-body">
             Los puertos de la consola {item.index} quedaron abiertos para tu red local.
-            {#if missing.length === 2}
+            {#if unknownDevices}
+              {#if devicesLoading}
+                Comprobando si ya hay un dispositivo emparejado…
+              {:else}
+                No se pudo cargar la lista de dispositivos; no se puede confirmar si ya está
+                emparejado.
+              {/if}
+            {:else if missing.length === 2}
               Ya solo faltan encender la consola y emparejar el dispositivo.
             {:else if missing[0] === 'encender la consola'}
               Ya solo falta encender la consola.
