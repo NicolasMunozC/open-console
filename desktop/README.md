@@ -487,8 +487,11 @@ and one line says they appear by themselves on the consoles.
 - **Groups**: pending (detected or confirmed but not tested), unavailable with
   its reason, and ready. Only ready cards say the consoles can open them;
   pending and unavailable cards say the consoles do not list them yet. The
-  generated/local entries carry `dir`, `exe`, `proton`, `reason`, `detected`
-  and (detected only) `launch_options`/`args` from the admin API. The origin is
+  generated/local entries carry `dir`, `exe`, `proton`, `reason`, `detected`,
+  configured `proton_default` and (detected only) `launch_options`/`args` from
+  the admin API. When `proton_default` is `true` the card shows `Proton por
+  defecto del PC (<effective Proton>)`; when `false` or absent it shows the
+  value as before. The origin is
   «Acceso directo de Steam» only when the API says so (`detected: true` or an
   additive link field); otherwise configured local games show the neutral
   `Juego local`, never claiming «Añadido a mano». Unavailable reasons and
@@ -499,7 +502,14 @@ and one line says they appear by themselves on the consoles.
   `library_unavailable`/`daemon_not_ready`/connection failures and refreshes
   the shared games list from the store afterwards.
 - **Confirm detected**: the form is prefilled with name, folder, executable,
-  Proton and arguments, all editable. Arguments are one row each with
+  Proton and arguments, all editable. When `proton_default` is `true` the
+  Proton field starts empty with the hint `Por defecto del PC: <effective
+  Proton>` instead of prefilling the resolved default as if it were chosen.
+  Detected candidates currently omit `proton_default` in `GET /games`, so the
+  app cannot tell when a detected entry's `proton` is only the PC default;
+  first confirmation keeps sending the shown value (or `""` when emptied) as
+  before until the contract exposes that distinction. Arguments are one row
+  each with
   `Añadir argumento` / `Quitar` buttons: a row is one complete argument, an
   empty row is an empty argument, and spaces or line breaks inside a row survive
   exactly (so `["a b", "", "\"q\""]` and arguments containing newlines
@@ -533,7 +543,11 @@ and one line says they appear by themselves on the consoles.
   from the edit (the daemon keeps them, so an empty argument is never lost) and
   untouched Proton is omitted too (the daemon keeps the stored value instead of
   pinning today's effective default); changing Proton sends the typed text, or
-  `""` when emptied to explicitly use the PC default. Before saving, the form
+  `""` when emptied to explicitly use the PC default. A game that uses the PC
+  default (`proton_default: true`) opens with an empty Proton field and the
+  default hint, so an untouched edit omits Proton and any non-edit confirmation
+  sends `""` (the PC default) instead of pinning the resolved default; typing a
+  Proton value sends it explicitly. Before saving, the form
   warns that changing a ready game makes it pending until it is tested again
   and that consoles stop seeing it; an edit that changes nothing keeps a ready
   game ready and the card says it is still ready, and the answer's real `state`
@@ -615,9 +629,11 @@ and folder but with different ROM arguments. New allow-listed operations
 see the starting state), `?test_result=refused|unknown` (test-result answer)
 and `?consoles=free` (console 1 running with no open game, the whole test happy
 path reachable from a fresh page). `confirm_game` with `edit: true` prefills
-configured games' `args`/`no_conhost`, keeps a ready game ready when nothing
-changes, turns any change into pending, keeps current values for absent
-arguments/conhost/Proton, and treats `proton: ""` as the explicit PC default;
+configured games' `args`/`no_conhost`/`proton_default`, keeps a ready game
+ready when nothing changes, turns any change into pending, keeps current
+values for absent arguments/conhost/Proton, records `proton_default` on
+`add_game`/`confirm_game` (true when no Proton is pinned), and treats
+`proton: ""` as the explicit PC default;
 it refuses edits while the game is open or has a test in progress
 (`test_in_progress`/`game_running`) or when the game does not exist
 (`game_not_found`). `add_profile` without `home` gets a default fake home and an

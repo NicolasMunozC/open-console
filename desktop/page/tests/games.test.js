@@ -1657,6 +1657,171 @@ describe('editing configured games with arguments and conhost (T7 adjustments)',
   });
 });
 
+describe('configured Proton defaults (proton_default)', () => {
+  function gameWithProton(overrides = {}) {
+    return localGame({
+      id: 'default-proton',
+      name: 'Default Proton',
+      state: 'ready',
+      dir: '/home/ana/Juegos/Default Proton',
+      exe: 'Default.exe',
+      proton: 'Proton - Experimental',
+      args: [],
+      no_conhost: false,
+      ...overrides,
+    });
+  }
+
+  it('shows the PC default on the card and leaves the edit field empty with today default hint', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', { games: [gameWithProton({ proton_default: true })] });
+    bridge.setHandler('confirm_game', (op) =>
+      Promise.resolve({ game: { id: op.id, name: op.name, state: 'pending' } }),
+    );
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const opened = await openGameCard(h, 'default-proton', 'Editar datos y volver a probar');
+    expect(text(opened.card)).toContain('Proton por defecto del PC (Proton - Experimental)');
+    await click(h, opened.action);
+    const form = gameCard(h.target, 'default-proton').querySelector('[data-game-form]');
+    expect(field(form, 'Proton').control.value).toBe('');
+    expect(text(form)).toContain('Por defecto del PC: Proton - Experimental');
+    await setValue(h, field(form, 'Nombre del juego').control, 'Default Proton Edited');
+    await click(h, button(form, 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const op = bridge.requests.find((r) => r.op === 'confirm_game');
+    expect(op).toMatchObject({
+      op: 'confirm_game',
+      id: 'default-proton',
+      name: 'Default Proton Edited',
+      edit: true,
+    });
+    expect(op.proton).toBeUndefined();
+  });
+
+  it('keeps pinned and old-daemon values as today and sends a Proton typed over the PC default', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [
+        gameWithProton({ proton_default: true }),
+        gameWithProton({
+          id: 'pinned-proton',
+          name: 'Pinned Proton',
+          proton: 'GE-Proton11-14',
+          proton_default: false,
+        }),
+        gameWithProton({
+          id: 'legacy-proton',
+          name: 'Legacy Proton',
+          proton: 'GE-Proton11-14',
+        }),
+      ],
+    });
+    bridge.setHandler('confirm_game', (op) =>
+      Promise.resolve({ game: { id: op.id, name: op.name, state: 'pending' } }),
+    );
+    const h = await bootReady(bridge);
+    await openGames(h);
+
+    const pinnedOpened = await openGameCard(h, 'pinned-proton', 'Editar datos y volver a probar');
+    const pinnedCard = text(pinnedOpened.card);
+    expect(pinnedCard).toContain('GE-Proton11-14');
+    expect(pinnedCard).not.toContain('Proton por defecto del PC');
+    await click(h, pinnedOpened.action);
+    let form = gameCard(h.target, 'pinned-proton').querySelector('[data-game-form]');
+    expect(field(form, 'Proton').control.value).toBe('GE-Proton11-14');
+    expect(text(form)).not.toContain('Por defecto del PC:');
+    await click(h, button(form, 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const pinnedOp = bridge.requests.find(
+      (r) => r.op === 'confirm_game' && r.id === 'pinned-proton',
+    );
+    expect(pinnedOp).toMatchObject({ op: 'confirm_game', id: 'pinned-proton', edit: true });
+    expect(pinnedOp.proton).toBeUndefined();
+
+    const legacyOpened = await openGameCard(h, 'legacy-proton', 'Editar datos y volver a probar');
+    expect(text(legacyOpened.card)).toContain('GE-Proton11-14');
+    expect(text(legacyOpened.card)).not.toContain('Proton por defecto del PC');
+    await click(h, legacyOpened.action);
+    form = gameCard(h.target, 'legacy-proton').querySelector('[data-game-form]');
+    expect(field(form, 'Proton').control.value).toBe('GE-Proton11-14');
+    expect(text(form)).not.toContain('Por defecto del PC:');
+    await click(h, button(form, 'Cancelar'));
+    await settle();
+
+    const defaultOpened = await openGameCard(h, 'default-proton', 'Editar datos y volver a probar');
+    await click(h, defaultOpened.action);
+    form = gameCard(h.target, 'default-proton').querySelector('[data-game-form]');
+    expect(field(form, 'Proton').control.value).toBe('');
+    await setValue(h, field(form, 'Proton').control, 'GE-Proton11-14');
+    await click(h, button(form, 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const typedOp = bridge.requests.find(
+      (r) => r.op === 'confirm_game' && r.id === 'default-proton',
+    );
+    expect(typedOp).toMatchObject({
+      op: 'confirm_game',
+      id: 'default-proton',
+      edit: true,
+      proton: 'GE-Proton11-14',
+    });
+  });
+
+  it('sends an empty default instead of pinning when confirming a non-edit entry marked as PC default', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [
+        localGame({
+          id: 'det-default',
+          name: 'Detected Default',
+          detected: true,
+          state: 'pending',
+          dir: '/home/ana/Juegos/Detected Default',
+          exe: 'Detected.exe',
+          proton: 'Proton - Experimental',
+          proton_default: true,
+          args: [],
+          launch_options: '',
+        }),
+      ],
+    });
+    bridge.setHandler('confirm_game', (op) =>
+      Promise.resolve({ game: { id: op.id, name: op.name, state: 'pending' } }),
+    );
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const opened = await openGameCard(h, 'det-default', 'Confirmar datos');
+    await click(h, opened.action);
+    const form = gameCard(h.target, 'det-default').querySelector('[data-game-form]');
+    expect(field(form, 'Proton').control.value).toBe('');
+    expect(text(form)).toContain('Por defecto del PC: Proton - Experimental');
+    await click(h, button(form, 'Confirmar juego'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const op = bridge.requests.find((r) => r.op === 'confirm_game');
+    expect(op).toMatchObject({
+      op: 'confirm_game',
+      id: 'det-default',
+      from: 'det-default',
+      proton: '',
+    });
+    expect(op.edit).toBeUndefined();
+  });
+});
+
 describe('games review fixes', () => {
   async function finish(h) {
     await settle(16);

@@ -390,6 +390,7 @@
   function openConfirm(game, trigger = null) {
     if (!game || form?.submitting) return;
     const showOptions = shouldShowLaunchOptions(game);
+    const usesDefaultProton = game.proton_default === true;
     rememberOpener(trigger);
     form = {
       key: `confirm:${game.id}:${++formSeq}`,
@@ -402,10 +403,11 @@
         name: game.name || '',
         dir: game.dir || '',
         exe: game.exe || '',
-        proton: game.proton || '',
+        proton: usesDefaultProton ? '' : game.proton || '',
         args: Array.isArray(game.args) ? [...game.args] : [],
         noConhost: game.no_conhost === true,
       },
+      protonDefault: usesDefaultProton ? game.proton || '' : null,
       launchOptions: showOptions ? game.launch_options : null,
       launchReason: showOptions ? game.reason || null : null,
       argsUnknown: false,
@@ -420,6 +422,7 @@
     if (!game || form?.submitting) return;
     const hasArgs = Array.isArray(game.args);
     const hasNoConhost = typeof game.no_conhost === 'boolean';
+    const usesDefaultProton = game.proton_default === true;
     rememberOpener(trigger);
     form = {
       key: `edit:${game.id}:${++formSeq}`,
@@ -432,10 +435,11 @@
         name: game.name || '',
         dir: game.dir || '',
         exe: game.exe || '',
-        proton: game.proton || '',
+        proton: usesDefaultProton ? '' : game.proton || '',
         args: hasArgs ? [...game.args] : [],
         noConhost: hasNoConhost ? game.no_conhost === true : false,
       },
+      protonDefault: usesDefaultProton ? game.proton || '' : null,
       launchOptions: null,
       launchReason: null,
       argsUnknown: !hasArgs,
@@ -456,6 +460,7 @@
       detectedId: null,
       fingerprint: null,
       initial: { id: '', name: '', dir: '', exe: '', proton: '', args: [], noConhost: false },
+      protonDefault: null,
       launchOptions: null,
       launchReason: null,
       argsUnknown: false,
@@ -1062,6 +1067,7 @@
           initial={form.initial}
           launchOptions={null}
           launchReason={null}
+          protonDefault={null}
           argsUnknown={false}
           staleMessage={null}
           busy={form.submitting}
@@ -1100,6 +1106,7 @@
                   initial={form.initial}
                   launchOptions={form.launchOptions}
                   launchReason={form.launchReason}
+                  protonDefault={form.protonDefault}
                   argsUnknown={form.argsUnknown}
                   staleMessage={formStaleMessage}
                   busy={form.submitting}
@@ -1237,7 +1244,7 @@
                 <dt>Ejecutable</dt>
                 <dd>{game.exe || '—'}</dd>
                 <dt>Proton</dt>
-                <dd>{protonLabel(game.proton)}</dd>
+                <dd>{protonLabel(game.proton, game.proton_default === true)}</dd>
                 {#if argsSummary(game) !== null}
                   <dt>Argumentos</dt>
                   <dd>{argsSummary(game)}</dd>

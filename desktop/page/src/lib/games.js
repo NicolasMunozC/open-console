@@ -28,8 +28,12 @@ export function gameSourceLabel(game) {
   return 'Juego local';
 }
 
-/** @param {unknown} value */
-export function protonLabel(value) {
+/** @param {unknown} value @param {boolean} [protonDefault] */
+export function protonLabel(value, protonDefault = false) {
+  if (protonDefault === true) {
+    const name = typeof value === 'string' && value.trim() ? value.trim() : '';
+    return name ? `Proton por defecto del PC (${name})` : 'Proton por defecto del PC';
+  }
   if (typeof value === 'string' && value.trim()) return value;
   return 'El que use el PC por defecto';
 }
@@ -84,6 +88,7 @@ export function gameFingerprint(game) {
     dir: game.dir || null,
     exe: game.exe || null,
     proton: game.proton || null,
+    proton_default: typeof game.proton_default === 'boolean' ? game.proton_default : null,
     detected: game.detected === true,
     launch_options: game.launch_options ?? null,
     args: Array.isArray(game.args) ? game.args : null,

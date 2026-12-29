@@ -129,6 +129,8 @@ function importFailure(code) {
   };
 }
 
+const FAKE_DEFAULT_PROTON = 'Proton - Experimental';
+
 const FAKE_GAMES = Object.freeze([
   {
     source: 'steam',
@@ -147,7 +149,8 @@ const FAKE_GAMES = Object.freeze([
     reason: null,
     dir: '/home/ana/Juegos/Example local game',
     exe: 'Example.exe',
-    proton: 'Proton - Experimental',
+    proton: FAKE_DEFAULT_PROTON,
+    proton_default: false,
     detected: false,
     args: ['--windowed'],
     no_conhost: true,
@@ -832,6 +835,7 @@ export function createFakeBridge(options = {}) {
           status: 400,
         });
       }
+      const addedUsesDefault = typeof op.proton !== 'string' || !op.proton;
       const added = {
         source: 'local',
         id: op.id,
@@ -841,7 +845,8 @@ export function createFakeBridge(options = {}) {
         reason: null,
         dir: op.dir,
         exe: op.exe,
-        proton: typeof op.proton === 'string' && op.proton ? op.proton : 'Proton - Experimental',
+        proton: addedUsesDefault ? FAKE_DEFAULT_PROTON : op.proton,
+        proton_default: addedUsesDefault,
         detected: false,
         args: Array.isArray(op.args) ? clone(op.args) : [],
         no_conhost: op.no_conhost === true,
@@ -917,20 +922,39 @@ export function createFakeBridge(options = {}) {
         });
       }
       const existingArgs = Array.isArray(existing?.args) ? clone(existing.args) : [];
-      const existingProton = existing?.proton || 'Proton - Experimental';
+      const existingProton = existing?.proton || FAKE_DEFAULT_PROTON;
+      const existingProtonDefault = existing?.proton_default === true;
       const existingNoConhost = existing?.no_conhost === true;
       let proton;
+      let protonDefault;
       if (edit) {
-        if (op.proton === undefined) proton = existingProton;
-        else if (typeof op.proton === 'string' && op.proton) proton = op.proton;
-        else proton = 'Proton - Experimental';
+        if (op.proton === undefined) {
+          proton = existingProton;
+          protonDefault = existingProtonDefault;
+        } else if (typeof op.proton === 'string' && op.proton) {
+          proton = op.proton;
+          protonDefault = false;
+        } else {
+          proton = FAKE_DEFAULT_PROTON;
+          protonDefault = true;
+        }
       } else if (typeof op.proton === 'string') {
-        proton = op.proton || 'Proton - Experimental';
+        if (op.proton) {
+          proton = op.proton;
+          protonDefault = false;
+        } else {
+          proton = FAKE_DEFAULT_PROTON;
+          protonDefault = true;
+        }
+      } else if (linkedEntry) {
+        proton = linkedEntry.proton || FAKE_DEFAULT_PROTON;
+        protonDefault = linkedEntry.proton_default === true;
+      } else if (existing) {
+        proton = existingProton;
+        protonDefault = existingProtonDefault;
       } else {
-        proton =
-          linkedEntry?.proton ||
-          existing?.proton ||
-          'Proton - Experimental';
+        proton = FAKE_DEFAULT_PROTON;
+        protonDefault = true;
       }
       const resolvedArgs = edit
         ? Array.isArray(op.args)
@@ -955,6 +979,7 @@ export function createFakeBridge(options = {}) {
         existing.exe === op.exe &&
         sameValues(existingArgs, resolvedArgs) &&
         existingProton === proton &&
+        existingProtonDefault === protonDefault &&
         existingNoConhost === resolvedNoConhost;
       const state = edit
         ? existing.state === 'ready' && unchanged
@@ -971,6 +996,7 @@ export function createFakeBridge(options = {}) {
         dir: op.dir,
         exe: op.exe,
         proton,
+        proton_default: protonDefault,
         detected: false,
         args: resolvedArgs,
         no_conhost: resolvedNoConhost,

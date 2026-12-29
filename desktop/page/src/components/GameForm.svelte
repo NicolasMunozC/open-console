@@ -7,6 +7,7 @@
     initial = { id: '', name: '', dir: '', exe: '', proton: '', args: [], noConhost: false },
     launchOptions = null,
     launchReason = null,
+    protonDefault = null,
     argsUnknown = false,
     staleMessage = null,
     busy = false,
@@ -251,6 +252,11 @@
         aria-invalid={error?.field === 'proton' ? 'true' : undefined}
         disabled={busy}
       />
+      {#if protonDefault !== null && protonDefault !== undefined}
+        <div class="hint" data-proton-default>
+          {protonDefault ? `Por defecto del PC: ${protonDefault}` : 'Por defecto del PC'}
+        </div>
+      {/if}
       <div class="hint">
         Nombre de la carpeta del Proton instalado (por ejemplo GE-Proton11-14). Déjalo vacío para
         usar el Proton por defecto del PC.
