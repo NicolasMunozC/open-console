@@ -5,7 +5,8 @@ page (`desktop/page`). It talks to `ocd` only over the admin Unix socket
 `$XDG_RUNTIME_DIR/open-console/ocd.sock` and the WebSocket `/events`; it never
 opens TCP and never connects to a console slot socket. The current page has the
 consoles view (T3/T4: power, create console, firewall, devices and PIN
-pairing) and the profiles and saves view (T5) inside the scaffold from T2:
+pairing), the profiles and saves view (T5) and the doctor view (T8) inside the
+scaffold from T2:
 admin client, bridge, connection state, event invalidation and tests.
 
 ## Layout
@@ -18,12 +19,13 @@ desktop/
     src/bridge.fake.js  in-memory fake bridge for browser development and tests
     src/store.js        JSDoc-typed store: connection state + event invalidation
     src/App.svelte      frame: header, daemon state, section list + confirm dialog host
-    src/views/          section views (ConsolesView for T3, ProfilesView for T5)
+    src/views/          section views (ConsolesView for T3, ProfilesView for T5,
+                        DoctorView for T8)
     src/components/     ConsoleCard, CreateConsoleForm, FirewallPanel, DeviceSection,
                         PairingPanel, ProfileCard, ProfileSaves, NewProfileForm,
-                        SectionHost and ConfirmDialog components
+                        DoctorResult, DoctorCheckCard, SectionHost and ConfirmDialog
     src/lib/            plain .js text/state/focus/inert helpers (incl. profiles.js,
-                        pairing.js and consoleAdmin.js)
+                        pairing.js, consoleAdmin.js, doctor.js and clipboard.js)
     src/styles.css      shared admin UI tokens and common component styles
     tests/              Vitest (jsdom) store, bridge, app, view and build checks
   shell/                Tauri 2 host, own Cargo workspace and Cargo.lock
@@ -113,6 +115,14 @@ Tauri commands (page -> host):
   `ocd` binary because the app already has the daemon-validated console number
   and must keep fixed absolute paths and a fake-helper test seam; the CLI's
   extra config-file read and English output are not needed here.
+- `run_doctor()`: no arguments from the page. Resolves and validates the
+  installed `~/.local/bin/ocd` (regular executable, owned by the user or root,
+  not writable by others) and runs it with the single fixed argument `doctor`
+  — no shell, no page input, stdin closed, bounded stdout/stderr and time,
+  timed-out child killed and reaped, one run at a time. Errors have codes
+  `doctor_binary_missing`, `doctor_binary_untrusted`, `doctor_unsupported`,
+  `doctor_timeout`, `doctor_busy` and `doctor_failed`. See the Doctor view
+  section below.
 
 Events (host -> page):
 
@@ -139,7 +149,10 @@ data on `import_saves`, and supports `?connection=connecting|ready|rebuilding|st
 `console_has_device`), `?pairing=expired` (the waiting request disappears on the
 next poll and the PIN returns `pairing_request_not_found`) and
 `?firewall=cancel|missing|fail` (fake firewall open rejects with
-`firewall_cancelled`, `firewall_helper_missing` or `firewall_failed`). By
+`firewall_cancelled`, `firewall_helper_missing` or `firewall_failed`) and
+`?doctor=ok|problems|warnings|skipped|unknown|malformed|huge|exit2|signal|no-output|missing|not-executable|old|timeout|busy|slow`
+(plus `?doctor_ms=<n>` for `slow`; the last group rejects with the matching
+`doctor_*` error). By
 default the fake bridge adds consoles at the first free index with port
 `28989 + 100*(n-1)`, gives console 1 one paired device, gives a running empty
 console one waiting request (PIN `0000` is rejected with `pin_rejected`, any
@@ -413,6 +426,65 @@ connection; `?import_error=<code>` shows each mapped error (for example
 `game_running_on_pc`, `legacy_profile_layer`, `insufficient_space`,
 `saves_already_present`, `profile_in_use` or any unknown code for the fallback).
 
+## Doctor view (T8)
+
+`Doctor` is registered in `App.svelte`'s `SECTIONS` with `Consolas` and
+`Perfiles` and follows the doctor screen of
+`design/desktop-app/02-consolas-primero.html`. It is read-only and keeps T14's
+contract: it never asks for a password, never changes the host and never
+executes any command shown in the result.
+
+- **Reachable in every connection state**: the tabs are always present, and
+  the connecting, rebuilding and stopped screens keep their full-screen state
+  for the other sections but offer `Ir al doctor`. Switching to the doctor
+  works with the daemon stopped or not ready, and switching section during a
+  run does not cancel it (the view stays mounted and keeps its last result).
+- **Binary rule**: the Tauri command resolves `$HOME/.local/bin/ocd` — the same
+  path the installed user unit runs (`ExecStart=%h/.local/bin/ocd serve` in
+  `packaging/systemd/ocd.service`). Before spawning it validates that the path
+  is a regular file, has an execute bit, is owned by the current user or root,
+  and is not writable by other users; symlinks are followed and the target must
+  satisfy the same rule. Missing or untrusted binaries return a clear Spanish
+  answer (`doctor_binary_missing`, `doctor_binary_untrusted`).
+- **Invocation**: fixed argument `doctor`, no shell, no arguments from the
+  page, stdin closed, deterministic `PATH` matching the unit, stdout capped at
+  128 KiB and stderr at 16 KiB (the readers keep draining so a huge output
+  cannot deadlock). The whole run has a 60 s deadline; on timeout the child is
+  killed (SIGKILL, so a child ignoring SIGTERM stops) and reaped, and a child
+  that leaves the pipe open also ends in `doctor_timeout` instead of hanging
+  the app. Only one run is allowed at a time (`doctor_busy`), and the page also
+  disables the button while running. An older `ocd` without `doctor` (exit 2
+  with the unknown-command/usage text) returns `doctor_unsupported` with a
+  clear "update ocd" answer.
+- **Result**: exit `0` or `1` with at least one parseable tab-separated line is
+  a normal result. The page parses `<status>\t<id>\t<found>[\t<fix>]`,
+  maps the 20 stable check ids to Spanish titles and shows unknown ids with
+  their raw name. Problems (`fail`) come first, then warnings (`warn`), skipped
+  (`skip`) and `ok`; each card shows the found text and the fix/check command
+  exactly as `ocd` printed them (English, clearly labelled as coming from ocd).
+  Unknown statuses, wrong field counts and lines without tabs are shown
+  verbatim under `Líneas sin reconocer`, never dropped and never turned into
+  `ok`. The summary says all well or how many problems/warnings/skips there
+  are and never claims all is well when unrecognised lines exist.
+- **Commands and time**: every fix/check text is shown as selectable text with
+  a `Copiar comando` button (clipboard API with a textarea selection fallback);
+  the app only copies the text and never runs it. The result says
+  `Última revisión: HH:MM:SS` and offers `Volver a revisar`. The running state
+  only says `Revisando el PC…` with no fake progress bar or percentage.
+- **Other failures**: a signal, any exit other than 0/1, a timeout/error from
+  the host, or exit 0/1 with no parseable line is shown as a failure with its
+  truthful cause and bounded stderr/stdout text; nothing is presented as a
+  completed diagnosis.
+- **Fake bridge**: `?doctor=ok|problems|warnings|skipped|unknown|malformed|huge|exit2|signal|no-output|missing|not-executable|old|timeout|busy|slow`
+  (and `?doctor_ms=<n>`) lets the page be reviewed in the browser without
+  touching the installed `ocd`. `?connection=stopped&doctor=problems` shows the
+  doctor from the stopped screen.
+
+The firewall notice on a newly created console now also follows what is left:
+it says both missing steps while the console is off and unpaired, only
+`emparejar el dispositivo` once it is on, only `encender la consola` if it is
+off but already paired, and disappears when the console is on and paired.
+
 ## Build, run and test
 
 Requirements: Node `^22.12` (or `>=24`), `npm`, Rust, and WebKitGTK 2.54 /
@@ -446,6 +518,7 @@ cargo test --manifest-path desktop/shell/Cargo.toml --workspace --locked
 #                ?import_error=game_running_on_pc (or another import error code)
 #                ?pairing=several|none|timeout|has_device|expired
 #                ?firewall=cancel|missing|fail
+#                ?doctor=ok|problems|warnings|skipped|unknown|malformed|huge|exit2|signal|no-output|missing|not-executable|old|timeout|busy|slow
 #                ?consoles=empty (then create one and see the firewall step)
 # For example: http://localhost:5173/?connection=stopped
 #              http://localhost:5173/?consoles=empty
@@ -472,7 +545,9 @@ socket, and the page tests use the fake/manual bridges.
 - Minimal capabilities: only `core:event:allow-listen` and
   `core:event:allow-unlisten`; the page capability list stays unchanged. Custom
   commands are allow-listed admin operations plus the narrow firewall command
-  that accepts only a validated console number.
+  that accepts only a validated console number and `run_doctor`, which takes no
+  page input at all and runs only the validated `~/.local/bin/ocd` with the
+  fixed `doctor` argument (no shell, bounded output/time, one run at a time).
 - The window disables devtools and drag-and-drop, denies permission requests,
   blocks navigation outside the local page, new windows and downloads.
 - The page never gets a free path, method, program or socket name from the

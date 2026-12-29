@@ -4,15 +4,26 @@
   let {
     item,
     entry,
+    devices = null,
     onOpen = () => {},
     onSkip = () => {},
   } = $props();
 
   const content = $derived(entry?.error ? firewallErrorMessage(entry.error) : null);
   const remedy = $derived(firewallRemedy(item.index));
+  const missing = $derived.by(() => {
+    if (entry?.status !== 'open') return [];
+    const list = Array.isArray(devices?.devices) ? devices.devices : [];
+    const devicesKnown = devices?.loaded === true;
+    const missingList = [];
+    if (item.running !== true) missingList.push('encender la consola');
+    if (devicesKnown && list.length === 0) missingList.push('emparejar el dispositivo');
+    return missingList;
+  });
+  const hideOpenNotice = $derived(entry?.status === 'open' && missing.length === 0);
 </script>
 
-{#if entry}
+{#if entry && !hideOpenNotice}
   <div class="card-notice">
     {#if entry.status === 'pending'}
       <div class="notice ok" role="status">
@@ -56,8 +67,14 @@
         <div>
           <div class="n-title">Firewall abierto para {item.name}</div>
           <div class="n-body">
-            Los puertos de la consola {item.index} quedaron abiertos para tu red local. Ya solo
-            falta encender la consola y emparejar el dispositivo.
+            Los puertos de la consola {item.index} quedaron abiertos para tu red local.
+            {#if missing.length === 2}
+              Ya solo faltan encender la consola y emparejar el dispositivo.
+            {:else if missing[0] === 'encender la consola'}
+              Ya solo falta encender la consola.
+            {:else if missing[0] === 'emparejar el dispositivo'}
+              Ya solo falta emparejar el dispositivo.
+            {/if}
           </div>
         </div>
       </div>

@@ -4,6 +4,7 @@
   import { createAdminStore } from './store.js';
   import ConsolesView from './views/ConsolesView.svelte';
   import ProfilesView from './views/ProfilesView.svelte';
+  import DoctorView from './views/DoctorView.svelte';
   import SectionHost from './components/SectionHost.svelte';
   import ConfirmDialog from './components/ConfirmDialog.svelte';
   import { inertWhen } from './lib/inert.js';
@@ -18,6 +19,7 @@
   const SECTIONS = [
     { id: 'consoles', label: 'Consolas', component: ConsolesView },
     { id: 'profiles', label: 'Perfiles', component: ProfilesView },
+    { id: 'doctor', label: 'Doctor', component: DoctorView },
   ];
 
   /** @type {import('./store.js').StoreState} */
@@ -150,13 +152,13 @@
     {@attach inertWhen(activeDialog !== null)}
   >
     {#if adminStore}
-      <div class="sections" hidden={viewMode !== 'ready'}>
+      <div class="sections" hidden={viewMode !== 'ready' && activeSectionId !== 'doctor'}>
         {#each SECTIONS as section (section.id)}
           <div
             class="section"
             id={`section-${section.id}`}
             data-section={section.id}
-            hidden={viewMode !== 'ready' || activeSectionId !== section.id}
+            hidden={(viewMode !== 'ready' && section.id !== 'doctor') || activeSectionId !== section.id}
           >
             <SectionHost
               component={section.component}
@@ -172,44 +174,79 @@
         {/each}
       </div>
     {/if}
-    {#if viewMode === 'stopped'}
-      <div class="down">
-        <div class="down-card">
-          <div class="kicker danger">Servicio</div>
-          <h1>El servicio está parado</h1>
-          <p>
-            La app necesita el servicio de Open Console (ocd) para ver y encender consolas. Se
-            conectará sola cuando el servicio vuelva a estar en marcha.
-          </p>
-        </div>
-      </div>
-    {:else if viewMode === 'rebuilding'}
-      <div class="down">
-        <div class="down-card">
-          <div class="kicker">Servicio</div>
-          <h1>El servicio se está preparando</h1>
-          <p>El servicio está reconstruyendo su estado. La app se conectará sola cuando esté listo.</p>
-          {#if viewState.rebuild_error}
-            <div class="notice err card-notice" role="alert">
-              <div>
-                <div class="n-title">Aviso del servicio</div>
-                <div class="n-body">{viewState.rebuild_error}</div>
-              </div>
+    {#if activeSectionId !== 'doctor'}
+      {#if viewMode === 'stopped'}
+        <div class="down">
+          <div class="down-card">
+            <div class="kicker danger">Servicio</div>
+            <h1>El servicio está parado</h1>
+            <p>
+              La app necesita el servicio de Open Console (ocd) para ver y encender consolas. Se
+              conectará sola cuando el servicio vuelva a estar en marcha.
+            </p>
+            <p class="small muted">
+              Puedes revisar el PC con el doctor aunque el servicio esté parado.
+            </p>
+            <div class="btn-row down-actions">
+              <button
+                type="button"
+                class="btn small"
+                data-go-doctor
+                onclick={() => (activeSectionId = 'doctor')}
+              >
+                Ir al doctor
+              </button>
             </div>
-          {/if}
+          </div>
         </div>
-      </div>
-    {:else if viewMode === 'connecting'}
-      <div class="down">
-        <div class="down-card">
-          <div class="kicker">Servicio</div>
-          <h1>Conectando con el servicio…</h1>
-          <p>
-            Esperando a que el servicio de Open Console esté disponible. Si el servicio estaba en
-            marcha o se reinició, la app se reconectará sola.
-          </p>
+      {:else if viewMode === 'rebuilding'}
+        <div class="down">
+          <div class="down-card">
+            <div class="kicker">Servicio</div>
+            <h1>El servicio se está preparando</h1>
+            <p>El servicio está reconstruyendo su estado. La app se conectará sola cuando esté listo.</p>
+            {#if viewState.rebuild_error}
+              <div class="notice err card-notice" role="alert">
+                <div>
+                  <div class="n-title">Aviso del servicio</div>
+                  <div class="n-body">{viewState.rebuild_error}</div>
+                </div>
+              </div>
+            {/if}
+            <div class="btn-row down-actions">
+              <button
+                type="button"
+                class="btn small"
+                data-go-doctor
+                onclick={() => (activeSectionId = 'doctor')}
+              >
+                Ir al doctor
+              </button>
+            </div>
+          </div>
         </div>
-      </div>
+      {:else if viewMode === 'connecting'}
+        <div class="down">
+          <div class="down-card">
+            <div class="kicker">Servicio</div>
+            <h1>Conectando con el servicio…</h1>
+            <p>
+              Esperando a que el servicio de Open Console esté disponible. Si el servicio estaba en
+              marcha o se reinició, la app se reconectará sola.
+            </p>
+            <div class="btn-row down-actions">
+              <button
+                type="button"
+                class="btn small"
+                data-go-doctor
+                onclick={() => (activeSectionId = 'doctor')}
+              >
+                Ir al doctor
+              </button>
+            </div>
+          </div>
+        </div>
+      {/if}
     {/if}
   </main>
 

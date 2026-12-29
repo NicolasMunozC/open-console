@@ -24,6 +24,16 @@ export function makeManualBridge() {
   const handlers = new Map();
   const firewallCalls = [];
   let firewallHandler = null;
+  let doctorCalls = 0;
+  let doctorHandler = null;
+  const defaultDoctorRun = {
+    exit_code: 0,
+    signal: null,
+    stdout: 'ok\tconfig\tvalid\n',
+    stderr: '',
+    stdout_truncated: false,
+    stderr_truncated: false,
+  };
 
   function responseFor(op) {
     const key = op.op;
@@ -87,6 +97,20 @@ export function makeManualBridge() {
     },
     clearFirewallCalls() {
       firewallCalls.length = 0;
+    },
+    get doctorCalls() {
+      return doctorCalls;
+    },
+    setDoctorHandler(handler) {
+      doctorHandler = handler;
+    },
+    clearDoctorCalls() {
+      doctorCalls = 0;
+    },
+    runDoctor() {
+      doctorCalls += 1;
+      if (doctorHandler) return Promise.resolve().then(() => doctorHandler());
+      return Promise.resolve({ ...defaultDoctorRun });
     },
     openFirewall(console) {
       firewallCalls.push(console);

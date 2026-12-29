@@ -114,6 +114,7 @@
     <FirewallPanel
       {item}
       entry={firewall}
+      {devices}
       onOpen={(button) => onFirewallOpen(button)}
       onSkip={() => onFirewallSkip()}
     />

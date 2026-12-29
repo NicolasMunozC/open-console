@@ -3,6 +3,26 @@
  * Nothing here invents data: every value shown comes from the admin API.
  */
 
+/**
+ * A map keyed by an id from outside (profile or game id) that never resolves a
+ * missing key to Object.prototype. A spread copy loses the null prototype, so
+ * state maps are only copied through copyIdMap.
+ * @template T
+ * @returns {Record<string, T>}
+ */
+export function idMap() {
+  return /** @type {Record<string, T>} */ (Object.create(null));
+}
+
+/**
+ * @template T
+ * @param {Record<string, T>} source
+ * @returns {Record<string, T>}
+ */
+export function copyIdMap(source) {
+  return /** @type {Record<string, T>} */ (Object.assign(idMap(), source));
+}
+
 /** @param {unknown} value */
 export function formatBytes(value) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
@@ -189,7 +209,7 @@ export function replaceConfirmationValid(expected, current) {
   return true;
 }
 
-const IMPORT_ERRORS = {
+const IMPORT_ERRORS = Object.assign(idMap(), {
   saves_already_present: {
     title: 'Ya hay partidas de este juego en el perfil',
     body: 'El perfil ya tiene datos de este juego y esta importación no pidió reemplazarlos. Actualiza la lista y confirma el reemplazo si quieres sustituirlos; la copia anterior se conserva como respaldo y no se borra.',
@@ -256,7 +276,7 @@ const IMPORT_ERRORS = {
     title: 'El servicio falló al copiar las partidas',
     body: 'El servicio falló al leer o escribir durante la importación. Revisa el detalle y vuelve a intentarlo; si el perfil ya tenía partidas de este juego, comprueba la lista antes de repetir.',
   },
-};
+});
 
 /**
  * @param {any} error
@@ -283,7 +303,7 @@ export function importErrorMessage(error, options = {}) {
   };
 }
 
-const SAVES_LIST_ERRORS = {
+const SAVES_LIST_ERRORS = Object.assign(idMap(), {
   legacy_profile_layer: {
     title: 'El perfil tiene una capa de una versión anterior',
     body: 'El servicio no puede leer sus partidas porque el perfil guarda datos de una versión anterior. Crea un perfil nuevo para importar las partidas del PC; no se tocó nada.',
@@ -300,7 +320,7 @@ const SAVES_LIST_ERRORS = {
     title: 'El servicio se está preparando',
     body: 'El servicio todavía no está listo para listar las partidas. Espera a que termine de prepararse y vuelve a intentarlo.',
   },
-};
+});
 
 /** @param {any} error */
 export function savesListErrorMessage(error) {

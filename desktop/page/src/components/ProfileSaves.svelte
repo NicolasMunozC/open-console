@@ -1,6 +1,8 @@
 <script>
   import {
+    copyIdMap,
     formatElapsed,
+    idMap,
     importBlockNotice,
     importErrorMessage,
     importResultContent,
@@ -14,7 +16,7 @@
     profile,
     savesState = null,
     importEntry = null,
-    localPaths = {},
+    localPaths = idMap(),
     onLocalPathChange = () => {},
     now = Date.now(),
     onImport = () => {},
@@ -23,7 +25,7 @@
     onReload = () => {},
   } = $props();
 
-  let localErrors = $state(/** @type {Record<string, string>} */ ({}));
+  let localErrors = $state(/** @type {Record<string, string>} */ (idMap()));
 
   const busy = $derived(importEntry?.status === 'busy');
   const block = $derived(importBlockNotice(profile));
@@ -48,7 +50,7 @@
 
   /** @param {any} game @param {HTMLButtonElement | null} button */
   function importSteam(game, button) {
-    localErrors = {};
+    localErrors = idMap();
     onImport(game, null, button);
   }
 
@@ -56,13 +58,13 @@
   function importLocal(game, button) {
     const value = (localPaths[game.id] || '').trim();
     if (!value) {
-      localErrors = {
+      localErrors = copyIdMap({
         ...localErrors,
         [game.id]: 'Escribe la carpeta del PC que contiene pfx.',
-      };
+      });
       return;
     }
-    localErrors = {};
+    localErrors = idMap();
     onImport(game, value, button);
   }
 
@@ -70,7 +72,7 @@
   function setLocalPath(id, value) {
     onLocalPathChange(id, value);
     if (localErrors[id]) {
-      const next = { ...localErrors };
+      const next = copyIdMap(localErrors);
       delete next[id];
       localErrors = next;
     }

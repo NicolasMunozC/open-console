@@ -6,6 +6,8 @@
   import { normalizeError } from '../lib/errors.js';
   import { shouldRestoreFocus } from '../lib/focus.js';
   import {
+    copyIdMap,
+    idMap,
     importBlockNotice,
     importErrorMessage,
     isConnectionLoss,
@@ -31,9 +33,9 @@
   let selectedProfileId = $state(/** @type {string | null} */ (null));
   let createOpen = $state(false);
   let creating = $state(false);
-  let saves = $state(/** @type {Record<string, SavesEntry>} */ ({}));
-  let localPaths = $state(/** @type {Record<string, string>} */ ({}));
-  let imports = $state(/** @type {Record<string, ImportEntry>} */ ({}));
+  let saves = $state(/** @type {Record<string, SavesEntry>} */ (idMap()));
+  let localPaths = $state(/** @type {Record<string, string>} */ (idMap()));
+  let imports = $state(/** @type {Record<string, ImportEntry>} */ (idMap()));
   let now = $state(Date.now());
   let alive = false;
   let lastReady = false;
@@ -104,7 +106,7 @@
     const current = imports[id];
     if (!current) return;
     if (epoch !== null && current.epoch !== epoch) return;
-    const next = { ...imports };
+    const next = copyIdMap(imports);
     delete next[id];
     imports = next;
   }
@@ -123,7 +125,7 @@
     for (const id of ids) knownProfileIds.add(id);
 
     let importsChanged = false;
-    const nextImports = { ...imports };
+    const nextImports = copyIdMap(imports);
     for (const id of Object.keys(nextImports)) {
       if (!ids.has(id)) {
         delete nextImports[id];
@@ -133,7 +135,7 @@
     if (importsChanged) imports = nextImports;
 
     let savesChanged = false;
-    const nextSaves = { ...saves };
+    const nextSaves = copyIdMap(saves);
     for (const id of Object.keys(nextSaves)) {
       if (!ids.has(id)) {
         delete nextSaves[id];
@@ -173,7 +175,7 @@
       lastReady = ready;
       if (ready) {
         let changed = false;
-        const next = { ...saves };
+        const next = copyIdMap(saves);
         for (const id of Object.keys(next)) {
           if (next[id]) {
             next[id] = { ...next[id], refetchPending: true };
@@ -203,7 +205,7 @@
     savesSeq.set(profileId, seq);
     savesInflight.set(profileId, seq);
     const previous = saves[profileId];
-    saves = {
+    saves = copyIdMap({
       ...saves,
       [profileId]: {
         loading: true,
@@ -212,7 +214,7 @@
         error: null,
         refetchPending: false,
       },
-    };
+    });
     let nextEntry = null;
     try {
       const result = await bridge.request({ op: 'profile_saves', profile: profileId });
@@ -241,10 +243,10 @@
     if (savesSeq.get(profileId) !== seq) return;
     if (!sameProfile(profileId, epoch)) return;
     const pending = saves[profileId]?.refetchPending === true;
-    saves = {
+    saves = copyIdMap({
       ...saves,
       [profileId]: { ...nextEntry, refetchPending: pending },
-    };
+    });
   }
 
   /**
@@ -256,7 +258,7 @@
     const existing = saves[profileId];
     if (!ready || savesInflight.has(profileId)) {
       if (existing) {
-        saves = { ...saves, [profileId]: { ...existing, refetchPending: true } };
+        saves = copyIdMap({ ...saves, [profileId]: { ...existing, refetchPending: true } });
       }
       return;
     }
@@ -334,7 +336,7 @@
 
   /** @param {string} id @param {string} value */
   function setLocalPath(id, value) {
-    localPaths = { ...localPaths, [id]: value };
+    localPaths = copyIdMap({ ...localPaths, [id]: value });
   }
 
   /**
@@ -571,7 +573,7 @@
     const fromPath = typeof from === 'string' && from ? from : null;
     const button = trigger && trigger.isConnected ? trigger : null;
     const hadFocus = Boolean(button && document.activeElement === button);
-    imports = {
+    imports = copyIdMap({
       ...imports,
       [profileId]: {
         status: 'busy',
@@ -584,7 +586,7 @@
         result: null,
         epoch,
       },
-    };
+    });
     now = startedAt;
     announce(`Importando partidas de ${name}…`);
     const operation = {
@@ -608,7 +610,7 @@
       }
       const error = normalizeError(err);
       if (isConnectionLoss(error.code)) {
-        imports = {
+        imports = copyIdMap({
           ...imports,
           [profileId]: {
             status: 'unknown',
@@ -621,13 +623,13 @@
             result: null,
             epoch,
           },
-        };
+        });
         announce(`Resultado desconocido al importar ${name}`);
         refreshSaves(profileId);
         await restoreActionFocus(button, hadFocus);
         return;
       }
-      imports = {
+      imports = copyIdMap({
         ...imports,
         [profileId]: {
           status: 'error',
@@ -640,7 +642,7 @@
           result: null,
           epoch,
         },
-      };
+      });
       const content = importErrorMessage(error, { from: fromPath });
       announce(`${content.title}: ${content.body}`);
       if (error.code === 'profile_not_found' && store) void store.refresh('profiles');
@@ -661,7 +663,7 @@
       typeof result.imported === 'object'
         ? result.imported
         : null;
-    imports = {
+    imports = copyIdMap({
       ...imports,
       [profileId]: {
         status: 'done',
@@ -674,7 +676,7 @@
         result: imported,
         epoch,
       },
-    };
+    });
     const profileName = profileFor(profileId)?.name || profile.name || profileId;
     announce(`Partidas de ${name} importadas al perfil de ${profileName}`);
     refreshSaves(profileId);
