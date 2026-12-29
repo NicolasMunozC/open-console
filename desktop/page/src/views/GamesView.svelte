@@ -8,7 +8,6 @@
     consoleReason,
     copyIdMap,
     externalAttempt,
-    gameArgsText,
     gameFingerprint,
     gameFormError,
     gameName,
@@ -16,7 +15,6 @@
     gameSourceLabel,
     groupLocalGames,
     idMap,
-    parseArgsText,
     profileChoices,
     protonLabel,
     removeErrorMessage,
@@ -52,9 +50,10 @@
   let lastReady = false;
   let attemptSeq = 0;
   let formSeq = 0;
-
-  /** @type {Map<string, { payload: any }>} */
-  const knownPayloads = new Map();
+  /** @type {HTMLElement | null} */
+  let formOpener = null;
+  /** @type {Map<string, any>} */
+  const seenExternal = new Map();
 
   const groups = $derived(groupLocalGames(viewState.games));
   const localList = $derived(
@@ -124,6 +123,30 @@
     };
   }
 
+  /** @param {string} name @param {string | null | undefined} consoleName */
+  function consoleStoppedContent(name, consoleName) {
+    const where = consoleName ? `La consola ${consoleName} se apagó` : 'La consola se apagó';
+    return {
+      title: 'No se sabe si la prueba funcionó',
+      body: `${where} durante la prueba de ${name}, así que el resultado es desconocido y no se da por buena. Enciéndela y tienes que probarlo de nuevo.`,
+      detail: null,
+      code: null,
+      unknown: true,
+    };
+  }
+
+  /** @param {string} name @param {string | null | undefined} consoleName */
+  function testGoneContent(name, consoleName) {
+    const place = consoleName ? ` en ${consoleName}` : '';
+    return {
+      title: 'No se sabe si la prueba funcionó',
+      body: `El servicio ya no informa de la prueba de ${name}${place}, así que el resultado es desconocido y no se da por bueno. Tienes que probarlo de nuevo.`,
+      detail: null,
+      code: null,
+      unknown: true,
+    };
+  }
+
   $effect(() => {
     const ready = viewState.connection === 'ready' && viewState.ready === true;
     if (ready !== lastReady) {
@@ -141,7 +164,8 @@
     const ready = viewState.connection === 'ready' && viewState.ready === true;
     const session = connectionSession;
     const resync = viewState.resyncSeq ?? 0;
-    const ids = new Set(localGamesFrom().map((game) => game.id));
+    const localListNow = localGamesFrom();
+    const ids = new Set(localListNow.map((game) => game.id));
     let changed = false;
     const nextAttempts = copyIdMap(attempts);
     for (const id of Object.keys(nextAttempts)) {
@@ -160,7 +184,28 @@
         game &&
         stateKey(game) === 'pending' &&
         gameFingerprint(game) === attempt.fingerprint;
-      if (live) continue;
+      if (live) {
+        if (Number.isInteger(attempt.consoleIndex)) {
+          const consoleEntry = (viewState.consoles || []).find(
+            (item) => item && item.index === attempt.consoleIndex,
+          );
+          if (!consoleEntry || consoleEntry.running !== true) {
+            const content = consoleStoppedContent(
+              attempt.name || gameName(game),
+              attempt.consoleName,
+            );
+            nextAttempts[id] = {
+              ...attempt,
+              token: (attempt.token ?? 0) + 1,
+              phase: 'unknown',
+              content,
+            };
+            changed = true;
+            announce(content.title);
+          }
+        }
+        continue;
+      }
       const content = attempt.phase === 'submitting' ? unknownResultContent() : unknownLaunchContent();
       nextAttempts[id] = {
         ...attempt,
@@ -171,6 +216,55 @@
       changed = true;
       announce(content.title);
       if (store) void store.refresh('games');
+    }
+
+    // Remember external attempts seen through the API so that when one
+    // disappears (for example because its console was stopped) the person is
+    // told the outcome is unknown instead of being offered approval or silence.
+    for (const game of localListNow) {
+      const ext = externalAttempt(game, viewState.consoles);
+      if (ext) {
+        seenExternal.set(game.id, {
+          consoleIndex: ext.consoleIndex,
+          consoleName: ext.consoleName,
+          name: gameName(game),
+          fingerprint: gameFingerprint(game),
+        });
+        continue;
+      }
+      const seen = seenExternal.get(game.id);
+      if (!seen) continue;
+      seenExternal.delete(game.id);
+      const active = nextAttempts[game.id];
+      if (active && ['starting', 'opened', 'submitting'].includes(active.phase)) continue;
+      if (stateKey(game) !== 'pending') continue;
+      const consoleEntry = Number.isInteger(seen.consoleIndex)
+        ? (viewState.consoles || []).find((item) => item && item.index === seen.consoleIndex)
+        : null;
+      const stopped = Number.isInteger(seen.consoleIndex)
+        ? !consoleEntry || consoleEntry.running !== true
+        : false;
+      const content = stopped
+        ? consoleStoppedContent(seen.name || gameName(game), seen.consoleName)
+        : testGoneContent(seen.name || gameName(game), seen.consoleName);
+      nextAttempts[game.id] = {
+        phase: 'unknown',
+        token: ++attemptSeq,
+        gameId: game.id,
+        name: seen.name || gameName(game),
+        external: true,
+        consoleIndex: seen.consoleIndex,
+        consoleName: seen.consoleName,
+        fingerprint: gameFingerprint(game),
+        connectionSession: session,
+        resyncSeq: resync,
+        content,
+      };
+      changed = true;
+      announce(content.title);
+    }
+    for (const id of [...seenExternal.keys()]) {
+      if (!ids.has(id)) seenExternal.delete(id);
     }
     if (changed) attempts = nextAttempts;
 
@@ -250,21 +344,39 @@
     }
   }
 
-  function knownPayloadFor(game) {
-    const known = knownPayloads.get(game.id);
-    if (!known || !known.payload) return null;
-    const payload = known.payload;
-    if ((payload.name || '') !== (game.name || '')) return null;
-    if ((payload.exe || '') !== (game.exe || '')) return null;
-    if ((payload.proton || '') !== (game.proton || '')) return null;
-    if ((payload.dir || '') !== (game.dir || '')) return null;
-    return payload;
+  /** @param {HTMLElement | null | undefined} trigger */
+  function rememberOpener(trigger) {
+    formOpener = trigger instanceof HTMLElement ? trigger : null;
   }
 
-  /** @param {any} game */
-  function openConfirm(game) {
+  /** @param {HTMLElement | null} opener @param {string | null} gameId */
+  async function restoreFormFocus(opener, gameId) {
+    await tick();
+    if (!alive || dialogOpen) return;
+    const active = document.activeElement;
+    const lost =
+      active === null ||
+      active === document.body ||
+      active === document.documentElement ||
+      (active instanceof HTMLElement && !active.isConnected);
+    if (!lost) return;
+    let target =
+      opener && opener.isConnected && !(opener instanceof HTMLButtonElement && opener.disabled)
+        ? opener
+        : null;
+    if (!target && gameId) {
+      const cards = [...document.querySelectorAll('[data-game-id]')];
+      const card = cards.find((element) => element.getAttribute('data-game-id') === gameId);
+      if (card instanceof HTMLElement) target = card;
+    }
+    if (target) target.focus();
+  }
+
+  /** @param {any} game @param {HTMLElement | null} [trigger] */
+  function openConfirm(game, trigger = null) {
     if (!game || form?.submitting) return;
     const showOptions = shouldShowLaunchOptions(game);
+    rememberOpener(trigger);
     form = {
       key: `confirm:${game.id}:${++formSeq}`,
       mode: 'confirm',
@@ -277,7 +389,7 @@
         dir: game.dir || '',
         exe: game.exe || '',
         proton: game.proton || '',
-        argsText: Array.isArray(game.args) ? gameArgsText(game.args) : '',
+        args: Array.isArray(game.args) ? [...game.args] : [],
         noConhost: game.no_conhost === true,
       },
       launchOptions: showOptions ? game.launch_options : null,
@@ -289,11 +401,12 @@
     };
   }
 
-  /** @param {any} game */
-  function openEdit(game) {
+  /** @param {any} game @param {HTMLElement | null} [trigger] */
+  function openEdit(game, trigger = null) {
     if (!game || form?.submitting) return;
     const hasArgs = Array.isArray(game.args);
     const hasNoConhost = typeof game.no_conhost === 'boolean';
+    rememberOpener(trigger);
     form = {
       key: `edit:${game.id}:${++formSeq}`,
       mode: 'edit',
@@ -306,7 +419,7 @@
         dir: game.dir || '',
         exe: game.exe || '',
         proton: game.proton || '',
-        argsText: hasArgs ? gameArgsText(game.args) : '',
+        args: hasArgs ? [...game.args] : [],
         noConhost: hasNoConhost ? game.no_conhost === true : false,
       },
       launchOptions: null,
@@ -318,15 +431,17 @@
     };
   }
 
-  function openAdd() {
+  /** @param {HTMLElement | null} [trigger] */
+  function openAdd(trigger = null) {
     if (form?.submitting) return;
+    rememberOpener(trigger);
     form = {
       key: `add:${++formSeq}`,
       mode: 'add',
       gameId: null,
       detectedId: null,
       fingerprint: null,
-      initial: { id: '', name: '', dir: '', exe: '', proton: '', argsText: '', noConhost: false },
+      initial: { id: '', name: '', dir: '', exe: '', proton: '', args: [], noConhost: false },
       launchOptions: null,
       launchReason: null,
       argsUnknown: false,
@@ -339,7 +454,11 @@
 
   function cancelForm() {
     if (form?.submitting) return;
+    const opener = formOpener;
+    const gameId = form?.gameId ?? null;
     form = null;
+    formOpener = null;
+    void restoreFormFocus(opener, gameId);
   }
 
   /** @param {any} payload */
@@ -356,22 +475,33 @@
       name: String(payload.name || '').trim(),
       dir: String(payload.dir || '').trim(),
       exe: String(payload.exe || '').trim(),
-      args: parseArgsText(String(payload.argsText || '')),
-      proton: String(payload.proton || '').trim() || null,
-      no_conhost: payload.noConhost === true,
     };
+    const protonValue = String(payload.proton || '').trim();
+    const argsTouched = payload.argsTouched === true;
+    const argsValue = Array.isArray(payload.args) ? payload.args.map((value) => String(value)) : [];
     let operation;
     if (current.mode === 'add') {
-      operation = { op: 'add_game', ...base };
+      operation = {
+        op: 'add_game',
+        ...base,
+        proton: protonValue,
+        no_conhost: payload.noConhost === true,
+        ...(argsTouched ? { args: argsValue } : {}),
+      };
     } else if (current.mode === 'edit') {
+      /** @type {Record<string, any>} */
       const editBase = { ...base };
-      if (current.argsUnknown) delete editBase.args;
-      if (current.noConhostKnown === false) delete editBase.no_conhost;
+      if (argsTouched) editBase.args = argsValue;
+      if (payload.protonTouched === true) editBase.proton = protonValue;
+      if (current.noConhostKnown !== false) editBase.no_conhost = payload.noConhost === true;
       operation = { op: 'confirm_game', ...editBase, edit: true };
     } else {
       operation = {
         op: 'confirm_game',
         ...base,
+        proton: protonValue,
+        no_conhost: payload.noConhost === true,
+        ...(argsTouched ? { args: argsValue } : {}),
         ...(current.detectedId ? { from: current.detectedId } : {}),
       };
     }
@@ -401,8 +531,6 @@
         : null;
     const resultId =
       typeof responseGame?.id === 'string' && responseGame.id ? responseGame.id : base.id;
-    const savedPayload = { ...base, id: resultId };
-    knownPayloads.set(resultId, { payload: savedPayload });
 
     const warning =
       typeof result?.warning === 'string' && result.warning.trim() ? result.warning.trim() : '';
@@ -437,7 +565,6 @@
           gameId: resultId,
           shortcuts,
           message: hintMessage,
-          payload: savedPayload,
           connectionSession,
         },
       });
@@ -448,52 +575,65 @@
         : base.name || resultId;
     const savedState =
       typeof responseGame?.state === 'string' && responseGame.state ? responseGame.state : '';
-    announce(
+    const savedStateText =
+      savedState === 'ready' ? 'listo' : savedState === 'unavailable' ? 'no disponible' : 'pendiente';
+    const savedMessage =
       current.mode === 'add'
         ? `Juego ${savedName} añadido a la lista`
         : current.mode === 'edit' && savedState === 'ready'
-          ? [`Juego ${savedName} guardado y sigue listo`, hintMessage, warning].filter(Boolean).join('. ')
-          : [
-              `Juego ${savedName} guardado como pendiente`,
-              hintMessage,
-              warning,
-            ]
-              .filter(Boolean)
-              .join('. '),
-    );
+          ? `Juego ${savedName} guardado y sigue listo`
+          : `Juego ${savedName} guardado como ${savedStateText}`;
+    announce([savedMessage, hintMessage, warning].filter(Boolean).join('. '));
+    const opener = formOpener;
     form = null;
+    formOpener = null;
     if (store) await store.refreshFresh('games');
+    await restoreFormFocus(opener, resultId);
   }
 
   /** @param {string} gameId @param {string} shortcutId */
   async function linkShortcut(gameId, shortcutId) {
     const hint = linkHints[gameId];
     if (!hint || linkBusy[gameId]) return;
-    if (viewState.connection !== 'ready' || viewState.ready !== true) return;
-    if (hint.connectionSession !== connectionSession) return;
-    const live = findLocalGame(gameId);
-    if (!live || live.detected === true || stateKey(live) !== 'pending') return;
-    const payload = hint.payload;
-    if (
-      (live.name || '') !== (payload.name || '') ||
-      (live.dir || '') !== (payload.dir || '') ||
-      (live.exe || '') !== (payload.exe || '') ||
-      (live.proton || '') !== (payload.proton || '')
-    ) {
-      return;
-    }
     const shortcut = hint.shortcuts.find((item) => item.id === shortcutId) ?? null;
     if (!shortcut) return;
+    if (viewState.connection !== 'ready' || viewState.ready !== true) {
+      const content = gameFormError(
+        normalizeError({ code: 'transport', message: 'the connection to the service was lost' }),
+      );
+      linkNotices = copyIdMap({
+        ...linkNotices,
+        [gameId]: { kind: 'err', ...content },
+      });
+      announce(`${content.title}: ${content.code}`);
+      if (store) void store.refresh('games');
+      return;
+    }
+    const live = findLocalGame(gameId);
+    if (!live || live.detected === true) {
+      const mapped = gameFormError(
+        normalizeError({
+          code: 'game_not_found',
+          message: `game '${gameId}' is no longer in the list`,
+        }),
+      );
+      linkNotices = copyIdMap({
+        ...linkNotices,
+        [gameId]: { kind: 'err', ...mapped },
+      });
+      announce(`${mapped.title}: ${mapped.code}`);
+      if (store) void store.refresh('games');
+      return;
+    }
     linkBusy = copyIdMap({ ...linkBusy, [gameId]: true });
     const operation = {
       op: 'confirm_game',
       id: gameId,
-      name: payload.name,
-      dir: payload.dir,
-      exe: payload.exe,
-      args: payload.args,
-      proton: payload.proton,
+      name: live.name,
+      dir: live.dir,
+      exe: live.exe,
       from: shortcutId,
+      edit: true,
     };
     announce(`Vinculando con ${shortcut.name}…`);
     try {
@@ -514,18 +654,29 @@
       const nextHints = copyIdMap(linkHints);
       delete nextHints[gameId];
       linkHints = nextHints;
+      const linkedState =
+        result && typeof result === 'object' && result.game && typeof result.game === 'object'
+          ? result.game.state
+          : null;
+      const linkedBody =
+        linkedState === 'ready'
+          ? `El juego quedó vinculado con ${shortcut.name} y sigue listo.`
+          : `El juego quedó vinculado con ${shortcut.name}.`;
       linkNotices = copyIdMap({
         ...linkNotices,
         [gameId]: {
           kind: 'ok',
           title: 'Acceso directo vinculado',
-          body: `El juego quedó vinculado con ${shortcut.name}.`,
+          body: linkedBody,
           detail: null,
           code: null,
         },
       });
-      knownPayloads.set(gameId, { payload });
-      announce(`Juego vinculado con ${shortcut.name}`);
+      announce(
+        linkedState === 'ready'
+          ? `Juego vinculado con ${shortcut.name} y sigue listo`
+          : `Juego vinculado con ${shortcut.name}`,
+      );
       if (store) await store.refreshFresh('games');
     } catch (err) {
       if (!alive) return;
@@ -851,7 +1002,7 @@
       >
         {rescanBusy ? 'Buscando…' : 'Buscar juegos'}
       </button>
-      <button type="button" class="btn primary" onclick={openAdd}>+ Añadir a mano</button>
+      <button type="button" class="btn primary" onclick={(event) => openAdd(event.currentTarget)}>+ Añadir a mano</button>
     </div>
   </div>
 
@@ -1104,16 +1255,16 @@
               <div class="btn-row game-actions">
                 {#if game.detected === true}
                   {#if stateKey(game) === 'pending'}
-                    <button type="button" class="btn small primary" onclick={() => openConfirm(game)}>
+                    <button type="button" class="btn small primary" onclick={(event) => openConfirm(game, event.currentTarget)}>
                       Confirmar datos
                     </button>
                   {:else if stateKey(game) === 'unavailable'}
-                    <button type="button" class="btn small primary" onclick={() => openConfirm(game)}>
+                    <button type="button" class="btn small primary" onclick={(event) => openConfirm(game, event.currentTarget)}>
                       Revisar y confirmar
                     </button>
                   {/if}
                 {:else}
-                  <button type="button" class="btn small primary" onclick={() => openEdit(game)}>
+                  <button type="button" class="btn small primary" onclick={(event) => openEdit(game, event.currentTarget)}>
                     {stateKey(game) === 'ready'
                       ? 'Editar datos y volver a probar'
                       : stateKey(game) === 'unavailable'

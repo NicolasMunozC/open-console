@@ -87,12 +87,40 @@ async function openGameCard(h, id, label = 'Abrir') {
 }
 
 function field(root, label) {
+  if (label === 'Argumentos') {
+    const wrapper = root.querySelector('[data-args-field]');
+    expect(wrapper, 'args field').toBeTruthy();
+    return { label: null, control: wrapper.querySelector('textarea'), wrapper };
+  }
   const labels = [...root.querySelectorAll('label')];
   const match = labels.find((el) => (el.textContent || '').replace(/\s+/g, ' ').trim() === label);
   expect(match, `label ${label}`).toBeTruthy();
   const control = root.querySelector(`#${match.getAttribute('for')}`);
   expect(control, `control for ${label}`).toBeTruthy();
   return { label: match, control, wrapper: control.closest('.field') };
+}
+
+function argControls(root) {
+  return [...root.querySelectorAll('[data-arg-row] textarea')];
+}
+
+async function setArguments(h, form, values) {
+  let rows = argControls(form);
+  const add = button(form, 'Añadir argumento');
+  while (rows.length < values.length) {
+    expect(add).toBeTruthy();
+    await click(h, add);
+    rows = argControls(form);
+  }
+  while (rows.length > values.length) {
+    const remove = button(form, `Quitar argumento ${rows.length}`);
+    expect(remove).toBeTruthy();
+    await click(h, remove);
+    rows = argControls(form);
+  }
+  for (let index = 0; index < values.length; index += 1) {
+    await setValue(h, rows[index], values[index]);
+  }
 }
 
 function fieldError(root, label) {
@@ -337,15 +365,14 @@ describe('confirming and adding games', () => {
     const dir = field(form, 'Carpeta del juego en el PC').control;
     const exe = field(form, 'Ejecutable dentro de la carpeta').control;
     const proton = field(form, 'Proton').control;
-    const args = field(form, 'Argumentos (uno por línea)').control;
     expect(name.value).toBe('Detected Plain');
     expect(dir.value).toBe('/home/ana/Juegos/Pending Game');
     expect(exe.value).toBe('Pending.exe');
     expect(proton.value).toBe('GE-Proton11-14');
-    expect(args.value).toBe('--flag\narg with spaces');
+    expect(argControls(form).map((el) => el.value)).toEqual(['--flag', 'arg with spaces']);
 
     await setValue(h, name, 'Confirmed Plain');
-    await setValue(h, args, '--flag\narg with spaces\n  leading space\n--last');
+    await setArguments(h, form, ['--flag', 'arg with spaces', '  leading space', '--last']);
     const submit = button(form, 'Confirmar juego');
     await h.sync(() => {
       submit.click();
@@ -391,7 +418,7 @@ describe('confirming and adding games', () => {
     expect(view).toContain('PROTON_LOG=1 %command% --windowed');
     expect(view).toContain('%command%');
     expect(view).toContain('fill them in by hand');
-    expect(field(form, 'Argumentos (uno por línea)').control.value).toBe('');
+    expect(argControls(form)).toHaveLength(0);
   });
 
   it('maps daemon form errors beside each field with the real code and message', async () => {
@@ -448,7 +475,7 @@ describe('confirming and adding games', () => {
           message: "game 'hades' has too many arguments (max 64)",
           status: 400,
         },
-        label: 'Argumentos (uno por línea)',
+        label: 'Argumentos',
       },
       {
         rejection: {
@@ -563,9 +590,15 @@ describe('confirming and adding games', () => {
     expect(calls[1]).toMatchObject({
       op: 'confirm_game',
       id: 'manual-pending',
+      name: 'Manual Pending',
+      dir: '/home/ana/Juegos/RetroArch',
+      exe: 'retroarch.exe',
       from: 'emu-mario',
+      edit: true,
     });
-    expect(calls[1].args).toEqual(expect.any(Array));
+    expect(calls[1].args).toBeUndefined();
+    expect(calls[1].no_conhost).toBeUndefined();
+    expect(calls[1].proton).toBeUndefined();
   });
 
   it('adds by hand with the same form and sends add_game without from', async () => {
@@ -597,13 +630,12 @@ describe('confirming and adding games', () => {
     const dir = field(form, 'Carpeta del juego en el PC').control;
     const exe = field(form, 'Ejecutable dentro de la carpeta').control;
     const proton = field(form, 'Proton').control;
-    const args = field(form, 'Argumentos (uno por línea)').control;
     await setValue(h, name, 'My Manual Game');
     expect(id.value).toBe('my-manual-game');
     await setValue(h, dir, '/home/ana/Juegos/My Manual Game');
     await setValue(h, exe, 'Game.exe');
     await setValue(h, proton, 'GE-Proton11-14');
-    await setValue(h, args, '--one two\n--three');
+    await setArguments(h, form, ['--one two', '--three']);
     await click(h, button(form, 'Añadir juego'));
     await settle(16);
     await h.sync(() => {});
@@ -1433,9 +1465,7 @@ describe('editing configured games with arguments and conhost (T7 adjustments)',
     expect(text(form)).toContain('volverá a quedar pendiente');
     expect(text(form)).toContain('las consolas dejarán de verlo');
     expect(text(form)).not.toContain('no devuelve los argumentos actuales');
-    expect(field(form, 'Argumentos (uno por línea)').control.value).toBe(
-      '--windowed\narg with spaces',
-    );
+    expect(argControls(form).map((el) => el.value)).toEqual(['--windowed', 'arg with spaces']);
     const conhost = form.querySelector('input[name="no_conhost"]');
     expect(conhost).toBeTruthy();
     expect(conhost.checked).toBe(true);
@@ -1450,10 +1480,10 @@ describe('editing configured games with arguments and conhost (T7 adjustments)',
       id: 'configured',
       name: 'Edited Configured',
       edit: true,
-      args: ['--windowed', 'arg with spaces'],
       no_conhost: true,
-      proton: 'GE-Proton11-14',
     });
+    expect(op.args).toBeUndefined();
+    expect(op.proton).toBeUndefined();
     expect(op.from).toBeUndefined();
     expect(text(gameCard(h.target, 'configured'))).toContain('Pendiente de probar');
 
@@ -1461,7 +1491,7 @@ describe('editing configured games with arguments and conhost (T7 adjustments)',
     await click(h, pendingOpened.action);
     const pendingForm = gameCard(h.target, 'configured-pending').querySelector('[data-game-form]');
     expect(pendingForm.querySelector('input[name="no_conhost"]').checked).toBe(false);
-    expect(field(pendingForm, 'Argumentos (uno por línea)').control.value).toBe('');
+    expect(argControls(pendingForm)).toHaveLength(0);
     await click(h, button(pendingForm, 'Guardar y volver a probar'));
     await settle(16);
     await h.sync(() => {});
@@ -1472,9 +1502,10 @@ describe('editing configured games with arguments and conhost (T7 adjustments)',
       op: 'confirm_game',
       id: 'configured-pending',
       edit: true,
-      args: [],
       no_conhost: false,
     });
+    expect(calls[1].args).toBeUndefined();
+    expect(calls[1].proton).toBeUndefined();
 
     bridge.clearRequests();
     const confirmOpened = await openGameCard(h, 'det-plain', 'Confirmar datos');
@@ -1546,6 +1577,7 @@ describe('editing configured games with arguments and conhost (T7 adjustments)',
     expect(op).toMatchObject({ op: 'confirm_game', id: 'legacy-ready', edit: true });
     expect(op.args).toBeUndefined();
     expect(op.no_conhost).toBeUndefined();
+    expect(op.proton).toBeUndefined();
   });
 
   it('shows the daemon reason for an edit refused because the game is open or being tested', async () => {
@@ -1619,5 +1651,374 @@ describe('editing configured games with arguments and conhost (T7 adjustments)',
     expect(unavailable).toContain('Motivo');
     expect(unavailable).toContain('texto de ocd, en inglés');
     expect(unavailable).toContain("game folder does not exist");
+  });
+});
+
+describe('whole-app verification fixes for games', () => {
+  const game = (x = {}) => ({
+    source: 'local',
+    id: 'g1',
+    name: 'G',
+    fully_installed: true,
+    state: 'pending',
+    reason: null,
+    dir: '/g/x',
+    exe: 'a.exe',
+    proton: 'P',
+    args: ['a b', '', '"q"'],
+    no_conhost: true,
+    ...x,
+  });
+
+  function argControls(form) {
+    return [...form.querySelectorAll('[data-arg-row] textarea')];
+  }
+
+  function pendingGames() {
+    return {
+      games: [
+        game({
+          id: 'pending-game',
+          name: 'Pending Game',
+          detected: false,
+          state: 'pending',
+          dir: '/home/ana/Juegos/Pending Game',
+          exe: 'Pending.exe',
+          proton: 'GE-Proton11-14',
+        }),
+      ],
+    };
+  }
+
+  it('links a shortcut as an edit with the live fields only, preserving no_conhost and args', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', { games: [game()] });
+    let calls = 0;
+    bridge.setHandler('confirm_game', (op) => {
+      calls += 1;
+      if (calls === 1) {
+        bridge.setResponse('games', { games: [game({ dir: '/g/x' })] });
+        return Promise.resolve({
+          game: { id: 'g1', name: 'G', state: 'pending' },
+          linked_shortcut: null,
+          link_hint: {
+            shortcuts: [{ id: 's-1', name: 'S' }],
+            message: "detected shortcut 's-1' ('S') in the same folder",
+          },
+        });
+      }
+      bridge.setResponse('games', {
+        games: [game({ dir: '/g/x', linked_shortcut: 's-1' })],
+      });
+      return Promise.resolve({
+        game: { id: 'g1', name: 'G', state: 'pending' },
+        linked_shortcut: 's-1',
+      });
+    });
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const opened = await openGameCard(h, 'g1', 'Editar datos');
+    await click(h, opened.action);
+    const form = gameCard(h.target, 'g1').querySelector('[data-game-form]');
+    await setValue(h, field(form, 'Carpeta del juego en el PC').control, '/g/x/');
+    await click(h, button(form, 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const linkButton = button(gameCard(h.target, 'g1'), 'Vincular con S');
+    expect(linkButton).toBeTruthy();
+    await click(h, linkButton);
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const linkCalls = bridge.requests.filter((r) => r.op === 'confirm_game');
+    expect(linkCalls).toHaveLength(2);
+    const linkOp = linkCalls[1];
+    expect(linkOp).toMatchObject({
+      op: 'confirm_game',
+      id: 'g1',
+      name: 'G',
+      dir: '/g/x',
+      exe: 'a.exe',
+      from: 's-1',
+      edit: true,
+    });
+    expect(linkOp.args).toBeUndefined();
+    expect(linkOp.no_conhost).toBeUndefined();
+    expect(linkOp.proton).toBeUndefined();
+  });
+
+  it('says when the daemon refuses a shortcut link instead of doing nothing', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', { games: [game()] });
+    let calls = 0;
+    bridge.setHandler('confirm_game', () => {
+      calls += 1;
+      if (calls === 1) {
+        bridge.setResponse('games', { games: [game()] });
+        return Promise.resolve({
+          game: { id: 'g1', name: 'G', state: 'pending' },
+          link_hint: {
+            shortcuts: [{ id: 's-1', name: 'S' }],
+            message: "detected shortcut 's-1' ('S') in the same folder",
+          },
+        });
+      }
+      return Promise.reject({
+        code: 'invalid_config',
+        message: "detected shortcut 's-1' was not found",
+        status: 400,
+      });
+    });
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const opened = await openGameCard(h, 'g1', 'Editar datos');
+    await click(h, opened.action);
+    const form = gameCard(h.target, 'g1').querySelector('[data-game-form]');
+    await click(h, button(form, 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    await click(h, button(gameCard(h.target, 'g1'), 'Vincular con S'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const view = text(gameCard(h.target, 'g1'));
+    expect(view).toContain('No se pudo vincular el acceso directo detectado');
+    expect(view).toContain('invalid_config');
+    expect(view).toContain("detected shortcut 's-1' was not found");
+  });
+
+  it('sends an emptied Proton as an explicit empty string and leaves untouched arguments absent', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', { games: [game()] });
+    bridge.setHandler('confirm_game', (op) =>
+      Promise.resolve({ game: { id: op.id, name: op.name, state: 'pending' } }),
+    );
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const opened = await openGameCard(h, 'g1', 'Editar datos');
+    await click(h, opened.action);
+    const form = gameCard(h.target, 'g1').querySelector('[data-game-form]');
+    expect(argControls(form).map((el) => el.value)).toEqual(['a b', '', '"q"']);
+    await setValue(h, field(form, 'Proton').control, '');
+    await setValue(h, field(form, 'Nombre del juego').control, 'G renamed');
+    await click(h, button(form, 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const op = bridge.requests.find((r) => r.op === 'confirm_game');
+    expect(op).toMatchObject({
+      op: 'confirm_game',
+      id: 'g1',
+      name: 'G renamed',
+      edit: true,
+      proton: '',
+      no_conhost: true,
+    });
+    expect(op.args).toBeUndefined();
+  });
+
+  it('round-trips touched arguments exactly, including an empty one and one with a newline', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', { games: [game()] });
+    bridge.setHandler('confirm_game', (op) =>
+      Promise.resolve({ game: { id: op.id, name: op.name, state: 'pending' } }),
+    );
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const opened = await openGameCard(h, 'g1', 'Editar datos');
+    await click(h, opened.action);
+    const form = gameCard(h.target, 'g1').querySelector('[data-game-form]');
+    const rows = argControls(form);
+    expect(rows).toHaveLength(3);
+    await setValue(h, rows[0], 'line 1\nline 2');
+    await click(h, button(form, 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const op = bridge.requests.find((r) => r.op === 'confirm_game');
+    expect(op.args).toEqual(['line 1\nline 2', '', '"q"']);
+  });
+
+  it('sends an empty Proton from the add form too', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', { games: [] });
+    bridge.setHandler('add_game', (op) =>
+      Promise.resolve({ game: { id: op.id, name: op.name, state: 'ready' } }),
+    );
+    const h = await bootReady(bridge);
+    const section = await openGames(h);
+    await click(h, button(section, '+ Añadir a mano'));
+    const form = section.querySelector('[data-game-form]');
+    await setValue(h, field(form, 'Nombre del juego').control, 'New Game');
+    await setValue(h, field(form, 'Carpeta del juego en el PC').control, '/g/new');
+    await setValue(h, field(form, 'Ejecutable dentro de la carpeta').control, 'new.exe');
+    await click(h, button(form, 'Añadir juego'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const op = bridge.requests.find((r) => r.op === 'add_game');
+    expect(op.proton).toBe('');
+  });
+
+  it('focuses the first field when opening a game form and restores focus on cancel and save', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', { games: [game()] });
+    bridge.setHandler('confirm_game', (op) =>
+      Promise.resolve({ game: { id: op.id, name: op.name, state: 'pending' } }),
+    );
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const opened = await openGameCard(h, 'g1', 'Editar datos');
+    let trigger = opened.action;
+    trigger.focus();
+    await click(h, trigger);
+    let form = gameCard(h.target, 'g1').querySelector('[data-game-form]');
+    expect(document.activeElement).toBe(field(form, 'Nombre del juego').control);
+    await click(h, button(form, 'Cancelar'));
+    const afterCancel = document.activeElement;
+    const cancelCard = gameCard(h.target, 'g1');
+    expect(afterCancel).not.toBe(document.body);
+    expect(
+      afterCancel === trigger ||
+        afterCancel === cancelCard ||
+        (afterCancel instanceof Node && cancelCard.contains(afterCancel)),
+    ).toBe(true);
+
+    const triggerAfterCancel = button(cancelCard, 'Editar datos');
+    expect(triggerAfterCancel).toBeTruthy();
+    triggerAfterCancel.focus();
+    trigger = triggerAfterCancel;
+    await click(h, trigger);
+    form = gameCard(h.target, 'g1').querySelector('[data-game-form]');
+    await click(h, button(form, 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const card = gameCard(h.target, 'g1');
+    const active = document.activeElement;
+    expect(active).not.toBe(document.body);
+    expect(
+      active === trigger ||
+        active === card ||
+        (active instanceof Node && card.contains(active)),
+    ).toBe(true);
+  });
+
+  it('stops offering ¿Funcionó? and says the outcome is unknown when the console stops during a test', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', pendingGames());
+    bridge.setHandler('test_game', () =>
+      Promise.resolve({
+        console: 1,
+        test_launch: { source: 'local', id: 'pending-game', profile: 'alex' },
+      }),
+    );
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const card = gameCard(h.target, 'pending-game');
+    await click(h, card.querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'pending-game'), 'Probar una vez'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    expect(text(gameCard(h.target, 'pending-game'))).toContain('¿Funcionó?');
+
+    const stoppedConsoles = {
+      consoles: [
+        { index: 1, name: 'TV comedor', port: 28989, running: false, session: { state: 'idle' } },
+        CONSOLES.consoles[1],
+      ],
+    };
+    bridge.setResponse('consoles', stoppedConsoles);
+    await h.sync(() =>
+      bridge.emitEvent({
+        type: 'state',
+        seq: 61,
+        snapshot: {
+          ready: true,
+          rebuild_error: null,
+          profiles: PROFILES.profiles,
+          consoles: stoppedConsoles.consoles,
+        },
+      }),
+    );
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const view = text(gameCard(h.target, 'pending-game'));
+    expect(view).not.toContain('¿Funcionó?');
+    expect(view).not.toContain('Sí, funciona');
+    expect(view).toContain('No se sabe si la prueba funcionó');
+    expect(view).toContain('probar');
+  });
+
+  it('marks an external test unknown and stops offering ¿Funcionó? when its console stops', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', {
+      consoles: [
+        {
+          index: 1,
+          name: 'TV comedor',
+          port: 28989,
+          running: true,
+          session: {
+            state: 'active',
+            profile: 'alex',
+            access: 'play',
+            game: { source: 'local', id: 'pending-game', name: 'Pending Game', state: 'running' },
+          },
+        },
+      ],
+    });
+    bridge.setResponse('games', pendingGames());
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const card = gameCard(h.target, 'pending-game');
+    await click(h, card.querySelector('.ghead'));
+    expect(text(gameCard(h.target, 'pending-game'))).toMatch(/¿funcionó\?/i);
+
+    const stoppedConsoles = {
+      consoles: [
+        { index: 1, name: 'TV comedor', port: 28989, running: false, session: { state: 'idle' } },
+      ],
+    };
+    bridge.setResponse('consoles', stoppedConsoles);
+    await h.sync(() =>
+      bridge.emitEvent({
+        type: 'state',
+        seq: 62,
+        snapshot: {
+          ready: true,
+          rebuild_error: null,
+          profiles: PROFILES.profiles,
+          consoles: stoppedConsoles.consoles,
+        },
+      }),
+    );
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const view = text(gameCard(h.target, 'pending-game'));
+    expect(view).not.toMatch(/¿funcionó\?/i);
+    expect(view).not.toContain('Sí, funciona');
+    expect(view).toContain('No se sabe si la prueba funcionó');
+    expect(view).toContain('probar');
   });
 });

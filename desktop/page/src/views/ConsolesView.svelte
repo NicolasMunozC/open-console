@@ -36,7 +36,7 @@
    * @typedef {{ epoch: number, token: number, busy: 'start' | 'stop' | null, lastAction: 'start' | 'stop' | null, error: ErrorShape | null, warnings: string[], syncing: boolean, confirmedRunning: boolean | null }} Feedback
    * @typedef {{ epoch: number, connectionSession: number, runningPeriod: number, attemptSeq: number, status: 'loading' | 'known' | 'unknown', devices: any[], error: ErrorShape | null }} DevicesEntry
    * @typedef {{ epoch: number, token: number, status: 'pending' | 'opening' | 'open' | 'needs', error: ErrorShape | null, setupComplete?: boolean }} FirewallEntry
-   * @typedef {{ epoch: number, notice: { kind: 'ok' | 'err' | 'info', title: string, body: string, code?: string | null } }} NoticeEntry
+   * @typedef {{ epoch: number, notice: { kind: 'ok' | 'err' | 'info', title: string, body: string, code?: string | null, pairingSuccess?: boolean } }} NoticeEntry
    * @typedef {{ epoch: number, token: number, busyUuid: string | null, error: ErrorShape | null, errorTarget?: string | null }} UnpairEntry
    * @typedef {{ index: number, epoch: number, token: number, requests: any[], unreadableRequests: number, selectedId: string | null, submitting: boolean, error: ErrorShape | null, startedRunning: boolean, pollTimeouts: number, pollError: boolean }} PairingEntry
    * @typedef {{ index: number, name: string, port: number, token: number }} CreatedPending
@@ -412,6 +412,13 @@
     const next = { ...notices };
     delete next[index];
     notices = next;
+  }
+
+  /** @param {number} index */
+  function clearPairingSuccessNotice(index) {
+    const entry = notices[index];
+    if (!entry?.notice?.pairingSuccess) return;
+    clearNotice(index);
   }
 
   /** @param {number} index */
@@ -842,6 +849,7 @@
         confirmedRunning: running,
       });
       if (action === 'start') invalidateDevices(index, epoch);
+      if (action === 'stop') clearPairingSuccessNotice(index);
       announce(action === 'start' ? `${current.name} encendida` : `${current.name} apagada`);
       let refreshed = true;
       if (store && (viewState.connection === 'ready' || viewState.connection === 'rebuilding')) {
@@ -1174,6 +1182,19 @@
         markSetupComplete(index, epoch);
       }
     }
+    for (const key of Object.keys(notices)) {
+      const index = Number(key);
+      const entry = notices[key];
+      if (!entry?.notice?.pairingSuccess) continue;
+      if (entry.epoch !== epochOf(index) || !effectiveRunningFor(index, epochOf(index))) {
+        clearPairingSuccessNotice(index);
+        continue;
+      }
+      const dev = visibleDeviceEntry(index, epochOf(index));
+      if (dev && dev.status === 'known' && dev.devices.length === 0) {
+        clearPairingSuccessNotice(index);
+      }
+    }
   });
 
   /** @param {number} index */
@@ -1321,6 +1342,7 @@
       if (!alive || !sameInstance(index, epoch)) return;
       if (unpairFor(index).token !== token) return;
       setUnpair(index, epoch, { busyUuid: null, error: null, errorTarget: null, token });
+      clearPairingSuccessNotice(index);
       announce(`${deviceName} se desemparejó de ${consoleName}`);
     } catch (err) {
       if (!alive || !sameInstance(index, epoch)) return;
@@ -1353,6 +1375,7 @@
       if (!alive || !sameInstance(index, epoch)) return;
       if (unpairFor(index).token !== token) return;
       setUnpair(index, epoch, { busyUuid: null, error: null, errorTarget: null, token });
+      clearPairingSuccessNotice(index);
       announce(`${names} se desemparejaron de ${consoleName}`);
     } catch (err) {
       if (!alive || !sameInstance(index, epoch)) return;
@@ -1542,16 +1565,22 @@
       };
       return;
     }
+    const previousIds = new Set((entry.requests || []).map((request) => request.id));
+    const hasNewRequest = requests.some((request) => !previousIds.has(request.id));
     let selectedId =
       entry.selectedId && requests.some((request) => request.id === entry.selectedId)
         ? entry.selectedId
         : null;
     let error = entry.pollError ? null : entry.error;
+    if (hasNewRequest && error) error = null;
     if (entry.selectedId && !selectedId) {
-      error = {
-        code: 'pairing_request_not_found',
-        message: 'pairing request expired or cancelled',
-      };
+      const keepWrongPin = entry.error?.code === 'pin_rejected' && !hasNewRequest;
+      if (!keepWrongPin && !hasNewRequest) {
+        error = {
+          code: 'pairing_request_not_found',
+          message: 'pairing request expired or cancelled',
+        };
+      }
     }
     if (!selectedId && requests.length === 1) {
       selectedId = requests[0].id;
@@ -1628,7 +1657,7 @@
     }
   });
 
-  /** @param {any} outcome @param {string} fallbackName @param {string} consoleName @returns {{ kind: 'ok' | 'info' | 'err', title: string, body: string, code: string | null }} */
+  /** @param {any} outcome @param {string} fallbackName @param {string} consoleName @returns {{ kind: 'ok' | 'info' | 'err', title: string, body: string, code: string | null, pairingSuccess: boolean }} */
   function pairedSuccessContent(outcome, fallbackName, consoleName) {
     const name = outcome.paired?.name || fallbackName || 'El dispositivo';
     const remainingNames = (outcome.remaining || [])
@@ -1650,7 +1679,13 @@
       kind = 'info';
       body = `Ya puede conectarse. No se pudo confirmar si se quitaron estos dispositivos anteriores: ${unverifiedNames}. Revisa la lista de dispositivos de la consola.`;
     }
-    return { kind, title: `${name} se emparejó con ${consoleName}`, body, code: null };
+    return {
+      kind,
+      title: `${name} se emparejó con ${consoleName}`,
+      body,
+      code: null,
+      pairingSuccess: true,
+    };
   }
 
   /** @param {string} pin */

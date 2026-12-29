@@ -451,10 +451,7 @@ async fn every_allow_listed_operation_matches_the_documented_route_and_body() {
                 "id":"detected-game",
                 "name":"Detected Game",
                 "dir":"/home/example/Juegos/Detected Game",
-                "exe":"Detected Game.exe",
-                "args":[],
-                "proton":null,
-                "no_conhost":false
+                "exe":"Detected Game.exe"
             })),
         ),
         (
@@ -738,4 +735,72 @@ async fn confirm_game_edit_flag_is_validated_and_sent_only_when_true() {
         let err = parse_operation(&bad).expect_err("edit must be a boolean");
         assert_eq!(err.code(), "invalid_operation", "{bad}");
     }
+}
+
+#[test]
+fn game_fields_absent_stay_absent_and_empty_proton_is_explicit() {
+    let confirm_missing = parse_operation(&json!({
+        "op": "confirm_game",
+        "id": "g1",
+        "name": "G",
+        "dir": "/g/x",
+        "exe": "a.exe",
+        "edit": true,
+        "from": "s-1"
+    }))
+    .expect("confirm without optional fields");
+    let body = confirm_missing.spec().body.expect("confirm body");
+    assert_eq!(body["id"], json!("g1"));
+    assert_eq!(body["edit"], json!(true));
+    assert_eq!(body["from"], json!("s-1"));
+    assert!(body.get("args").is_none(), "absent args must stay absent");
+    assert!(
+        body.get("no_conhost").is_none(),
+        "absent no_conhost must stay absent"
+    );
+    assert!(body.get("proton").is_none());
+
+    let confirm_explicit = parse_operation(&json!({
+        "op": "confirm_game",
+        "id": "g1",
+        "name": "G",
+        "dir": "/g/x",
+        "exe": "a.exe",
+        "edit": true,
+        "args": ["a b", "", "line 1\nline 2"],
+        "proton": "",
+        "no_conhost": false
+    }))
+    .expect("confirm with explicit empty proton and args");
+    let body = confirm_explicit.spec().body.expect("confirm body");
+    assert_eq!(body["args"], json!(["a b", "", "line 1\nline 2"]));
+    assert_eq!(body["proton"], json!(""));
+    assert_eq!(body["no_conhost"], json!(false));
+
+    let add_empty_proton = parse_operation(&json!({
+        "op": "add_game",
+        "id": "g2",
+        "name": "G2",
+        "dir": "/g/y",
+        "exe": "b.exe",
+        "proton": ""
+    }))
+    .expect("add_game with explicit empty proton");
+    let body = add_empty_proton.spec().body.expect("add_game body");
+    assert_eq!(body["proton"], json!(""));
+    assert!(body.get("args").is_none());
+    assert!(body.get("no_conhost").is_none());
+
+    let confirm_absent = parse_operation(&json!({
+        "op": "confirm_game",
+        "id": "g1",
+        "name": "G",
+        "dir": "/g/x",
+        "exe": "a.exe"
+    }))
+    .expect("confirm without optional fields");
+    let body = confirm_absent.spec().body.expect("confirm body");
+    assert!(body.get("args").is_none());
+    assert!(body.get("no_conhost").is_none());
+    assert!(body.get("proton").is_none());
 }

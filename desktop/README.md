@@ -248,12 +248,12 @@ in `design/system.md`, in Spanish, using only what the admin API returns.
   are dropped without ghost errors when it returns. The store and bridge are
   created once in `App.svelte` and passed to the active section so later views
   can reuse them.
-- Empty state when there are no configured consoles, with no create button or
-  dead tabs/buttons. `App.svelte` carries a small data-driven section list now
-  with `Consolas` and `Perfiles` buttons (`aria-current="page"`, keyboard
-  native); views stay mounted and hidden when inactive so other sections and
-  running work survive navigation. Creating consoles, pairing, games and doctor
-  are T4, T7 and T8.
+- Empty state when there are no configured consoles offers `Crear mi primera
+  consola` (and the header offers `+ Nueva consola` once a console exists).
+  `App.svelte` carries a data-driven section list with `Consolas`, `Perfiles`,
+  `Juegos` and `Doctor` (`aria-current="page"`, keyboard native); views stay
+  mounted and hidden when inactive so other sections and running work survive
+  navigation.
 - Keyboard and mouse accessible: visible `:focus-visible` rings, labelled
   buttons and dialogs (`role="dialog"`, `aria-modal`, focus on cancel, Tab trap
   and focus containment), live regions for daemon state and action
@@ -358,11 +358,14 @@ The consoles view implements S1, S2, S3 and S7 without a replace flow:
   after a PIN was sent, always followed by a devices refresh; a pairing result
   is applied to its console even if another panel was opened meanwhile (other
   panels cannot start while a PIN is submitting). A typed PIN is cleared when
-  the selected request changes, an expired request message is not erased just
-  because one new request replaces it, and all waiting requests stay listed
-  after auto-selection. On success the panel closes, devices are refreshed, the
-  card shows the device and a notice says the console is ready, with no dead
-  ends. Create errors use Spanish titles/bodies with the daemon message only as
+  the selected request changes. A wrong PIN keeps its clear message
+  (`pin_rejected`, saying Moonlight will show a new PIN/request) instead of
+  turning into an expired-request message; any new request clears old pairing
+  messages, and all waiting requests stay listed after auto-selection. On
+  success the panel closes, devices are refreshed, the card shows the device
+  and a notice says the console is ready, with no dead ends; that ready notice
+  disappears as soon as it stops being true (after unpairing or when the
+  console is turned off). Create errors use Spanish titles/bodies with the daemon message only as
   a labelled detail; a timeout or lost connection says the outcome is unknown
   and refetches consoles. Exit 3 firewall suggestions from the helper are shown
   as readable text; only the helper's own output appears under the helper-detail
@@ -384,14 +387,14 @@ conflict/unknown and the importing reservation). The empty state says there are
 no profiles yet and offers the create form; the list refreshes after creating.
 
 Creating a profile asks for the visible name, the id (derived from the name
-until edited) and the home folder, and sends `add_profile` (`POST
-/config/profiles`). The home must be an existing directory typed by the person:
-the current daemon validates and registers it in place and neither creates a
-directory nor exposes a default profile-home base or the `$HOME` path, so this
-view does not invent a "new default home" nor add a file-picker dependency; a
-daemon API change would be needed to offer that option. The submit button and
-`+ Nuevo perfil` are disabled and guarded against double clicks while the request
-runs;
+until edited) and the home choice, and sends `add_profile` (`POST
+/config/profiles`). By default it omits `home`: the daemon creates or safely
+reuses the private default folder `$XDG_DATA_HOME/open-console-profiles/<id>`
+(or `$HOME/.local/share/open-console-profiles/<id>`; see ADR 0007). The person
+can instead choose an existing folder and type its path, which the daemon
+validates and registers in place; this view adds no file-picker dependency.
+The submit button and `+ Nuevo perfil` are disabled and guarded against double
+clicks while the request runs;
 an invalid profile id refused by the shell (`invalid_operation`) is shown next
 to the id field with the daemon's profile-id rule (never a `game id` message),
 the daemon's `invalid_config` validation errors are translated to Spanish and
@@ -496,17 +499,27 @@ and one line says they appear by themselves on the consoles.
   `library_unavailable`/`daemon_not_ready`/connection failures and refreshes
   the shared games list from the store afterwards.
 - **Confirm detected**: the form is prefilled with name, folder, executable,
-  Proton and arguments, all editable. Arguments are edited one per line/row
-  and each line is sent verbatim (spaces survive; blank lines are ignored).
-  When the daemon could not turn `launch_options` into `args` (`%command%`,
-  environment assignments, unbalanced quotes…), the complete
-  `launch_options` string and its reason are shown next to the empty
-  arguments field. The form always sends `from: <detected-id>` (the detected
-  entry's original id) so linking is explicit. Confirming stores the game as
-  `pending`; `linked_shortcut`, `hint` and `link_hint` in the answer are
-  handled: the hint names other detected shortcuts in the same folder and
-  offers a `Vincular con <name>` button that confirms the same data with
-  `from: <shortcut-id>` after checking the live entry/connection facts.
+  Proton and arguments, all editable. Arguments are one row each with
+  `Añadir argumento` / `Quitar` buttons: a row is one complete argument, an
+  empty row is an empty argument, and spaces or line breaks inside a row survive
+  exactly (so `["a b", "", "\"q\""]` and arguments containing newlines
+  round-trip without loss). An untouched arguments field is omitted from the
+  request so the daemon uses the detected arguments; editing any row sends the
+  exact list. When the daemon could not turn `launch_options` into `args`
+  (`%command%`, environment assignments, unbalanced quotes…), the complete
+  `launch_options` string and its reason are shown next to the empty arguments
+  rows. The form always sends `from: <detected-id>` (the detected entry's
+  original id) so linking is explicit, and sends the Proton field as shown
+  (`""` when emptied explicitly selects the PC default). Opening a game form
+  focuses its first field; cancelling or saving returns focus to the control
+  that opened it or to the card. Confirming stores the game as `pending`;
+  `linked_shortcut`, `hint` and `link_hint` in the answer are handled: the hint
+  names other detected shortcuts in the same folder and offers a `Vincular con
+  <name>` button. Linking is an edit: it sends only `edit: true`, the latest
+  required fields from `GET /games` (name, folder, executable) and `from`,
+  leaving `args`, `no_conhost` and `proton` absent so they are kept; it has no
+  local comparison that can silently skip, and a missing game or daemon refusal
+  is shown on the card.
 - **Add by hand**: `+ Añadir a mano` uses the same form and sends the
   allow-listed `add_game` (`POST /config/games`, no `from`), which adds a
   `ready` game at once as documented in `docs/API.md`; the form says so before
@@ -515,19 +528,23 @@ and one line says they appear by themselves on the consoles.
   `confirm_game` with `edit: true` (sent for edits only, never for confirm or
   add) and without `from`; configured games from `GET /games` carry `args` and
   `no_conhost`, so the form is prefilled with them (plus name, folder,
-  executable and Proton) and the person can edit arguments one per line and
-  the `Desactivar conhost (conhost.exe=d)` option. Before saving, the form warns
-  that changing a ready game makes it pending until it is tested again and that
-  consoles stop seeing it; an edit that changes nothing keeps a ready game ready
-  and the card says it is still ready. The answer's real `state` drives the
-  result and announcement. With an older daemon that does not return `args` or
-  `no_conhost`, the form keeps a truthful notice that current arguments are not
-  returned and omits those fields from the edit request (the new daemon keeps
-  current values for absent `args`/`no_conhost`/`proton`; explicit values
-  replace them). A confirm answer's additive `warning` (for example launch
-  options that could not be carried) is shown as text from ocd in English. The
-  daemon refuses edits while the game is open or being tested or for a changed
-  folder or mounted game; its real code and message stay beside the form.
+  executable and Proton) and the person can edit arguments by rows and the
+  `Desactivar conhost (conhost.exe=d)` option. Untouched arguments are omitted
+  from the edit (the daemon keeps them, so an empty argument is never lost) and
+  untouched Proton is omitted too (the daemon keeps the stored value instead of
+  pinning today's effective default); changing Proton sends the typed text, or
+  `""` when emptied to explicitly use the PC default. Before saving, the form
+  warns that changing a ready game makes it pending until it is tested again
+  and that consoles stop seeing it; an edit that changes nothing keeps a ready
+  game ready and the card says it is still ready, and the answer's real `state`
+  always drives the result and announcement (a link-only edit can stay ready).
+  With an older daemon that does not return `args` or `no_conhost`, the form
+  keeps a truthful notice that current arguments are not returned and omits
+  those untouched fields from the edit request. A confirm answer's additive
+  `warning` (for example launch options that could not be carried) is shown as
+  text from ocd in English. The daemon refuses edits while the game is open or
+  being tested or for a changed folder or mounted game; its real code and
+  message stay beside the form.
 - **Field errors**: `invalid_config`/`invalid_operation`/`invalid_game_id`
   messages from the daemon are mapped to the folder, executable, name, id,
   arguments or Proton field, showing the daemon's real message as
@@ -548,8 +565,10 @@ and one line says they appear by themselves on the consoles.
   opened (`¿Funcionó?` with `Sí, funciona` / `No` and an optional failure
   reason), failed with the mapped Spanish reason/code, refused result with
   `Probar de nuevo`, and outcome unknown when the connection leaves ready,
-  the daemon resyncs/restarts or the answer is a connection loss — never
-  claimed as success. `Sí, funciona` sends `test_game_result` `worked:true`
+  the daemon resyncs/restarts, the answer is a connection loss or the console
+  is stopped during the test (approval is no longer offered and it says the
+  outcome is unknown and must be tested again) — never claimed as success.
+  `Sí, funciona` sends `test_game_result` `worked:true`
   only after an explicit click and only for the attempt just seen (token,
   connection session, resync sequence and game fingerprint bound); only then
   is the game ready. `No` sends `worked:false` (with the optional reason) and
@@ -598,8 +617,9 @@ and `?consoles=free` (console 1 running with no open game, the whole test happy
 path reachable from a fresh page). `confirm_game` with `edit: true` prefills
 configured games' `args`/`no_conhost`, keeps a ready game ready when nothing
 changes, turns any change into pending, keeps current values for absent
-arguments/conhost/Proton, and refuses edits while the game is open or has a test
-in progress (`test_in_progress`/`game_running`) or when the game does not exist
+arguments/conhost/Proton, and treats `proton: ""` as the explicit PC default;
+it refuses edits while the game is open or has a test in progress
+(`test_in_progress`/`game_running`) or when the game does not exist
 (`game_not_found`). `add_profile` without `home` gets a default fake home and an
 empty home is rejected.
 

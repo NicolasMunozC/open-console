@@ -321,3 +321,130 @@ describe('consoles advisories', () => {
     expect(text(view)).toContain('cuando vuelva la conexión');
   });
 });
+
+describe('whole-app verification advisories', () => {
+  const dev = (uuid, name = uuid) => ({ name, uuid, enabled: true });
+
+  it('clears the pairing-ready notice after unpairing and after the console is turned off', async () => {
+    const b = makeManualBridge();
+    let list = [];
+    b.setResponse('devices', () => ({ devices: list }));
+    b.setResponse('pairing_requests', { requests: [{ id: R, name: 'deck', address: '' }] });
+    const consoles = [con(1, true)];
+    b.setHandler('consoles', () => ({ consoles }));
+    b.setHandler('pairing_pin', () => {
+      list = [dev('u-deck', 'deck')];
+      return { paired: dev('u-deck', 'deck'), remaining: [] };
+    });
+    b.setHandler('unpair_device', () => {
+      list = [];
+      return { removed: true };
+    });
+    b.setHandler('stop_console', () => {
+      consoles[0] = con(1, false);
+      return { console: 1, running: false };
+    });
+    const h = await boot(b, [con(1, true)]);
+    await click(h, btn(card(h, 1), 'Emparejar dispositivo en C1'));
+    await settle(20);
+    await h.sync(() => {});
+    const input = card(h, 1).querySelector('input[name="pin"]');
+    await h.sync(() => {
+      input.value = '1234';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click(h, btn(card(h, 1), 'Emparejar'));
+    await flush(h, 3);
+    expect(text(card(h, 1))).toContain('se emparejó con C1');
+    expect(text(card(h, 1))).toContain('lista para usarse');
+
+    await click(h, btn(card(h, 1), 'Desemparejar deck de C1'));
+    await click(h, btn(h.target.querySelector('[role="dialog"]'), 'Sí, desemparejar'));
+    await flush(h, 3);
+    expect(text(card(h, 1))).not.toContain('se emparejó con C1');
+    expect(text(card(h, 1))).not.toContain('lista para usarse');
+  });
+
+  it('clears the pairing-ready notice when the console turns off', async () => {
+    const b = makeManualBridge();
+    let list = [];
+    b.setResponse('devices', () => ({ devices: list }));
+    b.setResponse('pairing_requests', { requests: [{ id: R, name: 'deck', address: '' }] });
+    const consoles = [con(1, true)];
+    b.setHandler('consoles', () => ({ consoles }));
+    b.setHandler('pairing_pin', () => {
+      list = [dev('u-deck', 'deck')];
+      return { paired: dev('u-deck', 'deck'), remaining: [] };
+    });
+    b.setHandler('stop_console', () => {
+      consoles[0] = con(1, false);
+      return { console: 1, running: false };
+    });
+    const h = await boot(b, [con(1, true)]);
+    await click(h, btn(card(h, 1), 'Emparejar dispositivo en C1'));
+    await settle(20);
+    await h.sync(() => {});
+    const input = card(h, 1).querySelector('input[name="pin"]');
+    await h.sync(() => {
+      input.value = '1234';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click(h, btn(card(h, 1), 'Emparejar'));
+    await flush(h, 3);
+    expect(text(card(h, 1))).toContain('se emparejó con C1');
+    const stop = btn(card(h, 1), 'Apagar consola C1');
+    await click(h, stop);
+    await flush(h, 3);
+    expect(text(card(h, 1))).not.toContain('se emparejó con C1');
+    expect(text(card(h, 1))).not.toContain('lista para usarse');
+  });
+
+  it('keeps the wrong-PIN message until a new request arrives and clears old messages on the new one', async () => {
+    vi.useFakeTimers();
+    try {
+      const b = makeManualBridge();
+      b.setResponse('devices', { devices: [] });
+      let requests = [{ id: R, name: 'deck', address: '' }];
+      b.setResponse('pairing_requests', () => ({ requests }));
+      b.setFailure('pairing_pin', { code: 'pin_rejected', message: 'wrong pin', status: 409 });
+      const h = await boot(b, [con(1, true)]);
+      await click(h, btn(card(h, 1), 'Emparejar dispositivo en C1'));
+      await settle(20);
+      await h.sync(() => {});
+      expect(text(card(h, 1))).toContain('deck quiere emparejarse con C1');
+      const input = card(h, 1).querySelector('input[name="pin"]');
+      await h.sync(() => {
+        input.value = '1234';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await click(h, btn(card(h, 1), 'Emparejar'));
+      await settle(20);
+      await h.sync(() => {});
+      let view = text(card(h, 1));
+      expect(view).toContain('Ese PIN no vale');
+      expect(view).not.toContain('La solicitud de PIN expiró');
+
+      // The old request disappears; no new one yet: the wrong-PIN message stays.
+      requests = [];
+      await vi.advanceTimersByTimeAsync(1600);
+      await settle(20);
+      await h.sync(() => {});
+      view = text(card(h, 1));
+      expect(view).not.toContain('La solicitud de PIN expiró');
+      expect(view).toContain('Ese PIN no vale');
+
+      // Moonlight now shows a new request: old messages are cleared.
+      const R2 = 'fedcba9876543210fedcba9876543210';
+      requests = [{ id: R2, name: 'phone', address: '' }];
+      await vi.advanceTimersByTimeAsync(1600);
+      await settle(20);
+      await h.sync(() => {});
+      view = text(card(h, 1));
+      expect(view).toContain('phone quiere emparejarse con C1');
+      expect(view).not.toContain('Ese PIN no vale');
+      expect(view).not.toContain('La solicitud de PIN expiró');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

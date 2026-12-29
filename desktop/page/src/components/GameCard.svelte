@@ -15,6 +15,7 @@
   class={`gcard${expanded ? ' open' : ''}`}
   data-game-id={game.id}
   data-game-state={stateKey(game)}
+  tabindex="-1"
 >
   <button
     type="button"

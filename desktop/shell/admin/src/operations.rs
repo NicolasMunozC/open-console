@@ -107,18 +107,18 @@ pub enum AdminOperation {
         name: String,
         dir: String,
         exe: String,
-        args: Vec<String>,
+        args: Option<Vec<String>>,
         proton: Option<String>,
-        no_conhost: bool,
+        no_conhost: Option<bool>,
     },
     ConfirmGame {
         id: String,
         name: String,
         dir: String,
         exe: String,
-        args: Vec<String>,
+        args: Option<Vec<String>>,
         proton: Option<String>,
-        no_conhost: bool,
+        no_conhost: Option<bool>,
         from: Option<String>,
         edit: bool,
     },
@@ -298,20 +298,29 @@ impl AdminOperation {
                 args,
                 proton,
                 no_conhost,
-            } => RequestSpec {
-                method: "POST",
-                path: "/config/games".to_string(),
-                body: Some(json!({
+            } => {
+                let mut body = json!({
                     "id": id,
                     "name": name,
                     "dir": dir,
                     "exe": exe,
-                    "args": args,
-                    "proton": proton,
-                    "no_conhost": no_conhost,
-                })),
-                timeout: TimeoutClass::Normal,
-            },
+                });
+                if let Some(args) = args {
+                    body["args"] = json!(args);
+                }
+                if let Some(proton) = proton {
+                    body["proton"] = json!(proton);
+                }
+                if let Some(no_conhost) = no_conhost {
+                    body["no_conhost"] = json!(no_conhost);
+                }
+                RequestSpec {
+                    method: "POST",
+                    path: "/config/games".to_string(),
+                    body: Some(body),
+                    timeout: TimeoutClass::Normal,
+                }
+            }
             AdminOperation::ConfirmGame {
                 id,
                 name,
@@ -328,10 +337,16 @@ impl AdminOperation {
                     "name": name,
                     "dir": dir,
                     "exe": exe,
-                    "args": args,
-                    "proton": proton,
-                    "no_conhost": no_conhost,
                 });
+                if let Some(args) = args {
+                    body["args"] = json!(args);
+                }
+                if let Some(proton) = proton {
+                    body["proton"] = json!(proton);
+                }
+                if let Some(no_conhost) = no_conhost {
+                    body["no_conhost"] = json!(no_conhost);
+                }
                 if let Some(from) = from {
                     body["from"] = json!(from);
                 }
@@ -636,6 +651,14 @@ fn opt_bool(obj: &Map<String, Value>, key: &str) -> Result<bool, AdminError> {
     }
 }
 
+fn opt_bool_value(obj: &Map<String, Value>, key: &str) -> Result<Option<bool>, AdminError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(invalid(format!("field '{key}' must be a boolean"))),
+    }
+}
+
 fn req_bool(obj: &Map<String, Value>, key: &str) -> Result<bool, AdminError> {
     match obj.get(key) {
         Some(Value::Bool(value)) => Ok(*value),
@@ -643,9 +666,9 @@ fn req_bool(obj: &Map<String, Value>, key: &str) -> Result<bool, AdminError> {
     }
 }
 
-fn opt_str_array(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>, AdminError> {
+fn opt_str_array(obj: &Map<String, Value>, key: &str) -> Result<Option<Vec<String>>, AdminError> {
     match obj.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::Array(items)) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
@@ -654,7 +677,7 @@ fn opt_str_array(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>, Adm
                     .ok_or_else(|| invalid(format!("field '{key}' must contain strings")))?;
                 out.push(text.to_string());
             }
-            Ok(out)
+            Ok(Some(out))
         }
         Some(_) => Err(invalid(format!(
             "field '{key}' must be an array of strings"
@@ -966,7 +989,7 @@ pub fn parse_operation(value: &Value) -> Result<AdminOperation, AdminError> {
                 exe: req_str(obj, "exe")?,
                 args: opt_str_array(obj, "args")?,
                 proton: opt_str(obj, "proton")?,
-                no_conhost: opt_bool(obj, "no_conhost")?,
+                no_conhost: opt_bool_value(obj, "no_conhost")?,
             })
         }
         "confirm_game" => {
@@ -992,7 +1015,7 @@ pub fn parse_operation(value: &Value) -> Result<AdminOperation, AdminError> {
                 exe: req_str(obj, "exe")?,
                 args: opt_str_array(obj, "args")?,
                 proton: opt_str(obj, "proton")?,
-                no_conhost: opt_bool(obj, "no_conhost")?,
+                no_conhost: opt_bool_value(obj, "no_conhost")?,
                 from: opt_detected_id(obj, "from")?,
                 edit: opt_bool(obj, "edit")?,
             })

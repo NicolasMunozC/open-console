@@ -282,7 +282,6 @@ function validateFakeGame(op, { confirm = false } = {}) {
   if (op.proton !== undefined && op.proton !== null) {
     if (
       typeof op.proton !== 'string' ||
-      !op.proton ||
       op.proton.includes('/') ||
       op.proton.includes(':') ||
       op.proton.includes(',')
@@ -845,6 +844,7 @@ export function createFakeBridge(options = {}) {
         proton: typeof op.proton === 'string' && op.proton ? op.proton : 'Proton - Experimental',
         detected: false,
         args: Array.isArray(op.args) ? clone(op.args) : [],
+        no_conhost: op.no_conhost === true,
       };
       games = [...games, added];
       emitEvent({ type: 'games_changed', seq: ++seq, source: 'local', id: added.id });
@@ -924,9 +924,10 @@ export function createFakeBridge(options = {}) {
         if (op.proton === undefined) proton = existingProton;
         else if (typeof op.proton === 'string' && op.proton) proton = op.proton;
         else proton = 'Proton - Experimental';
+      } else if (typeof op.proton === 'string') {
+        proton = op.proton || 'Proton - Experimental';
       } else {
         proton =
-          (typeof op.proton === 'string' && op.proton) ||
           linkedEntry?.proton ||
           existing?.proton ||
           'Proton - Experimental';

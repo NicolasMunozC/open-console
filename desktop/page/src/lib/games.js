@@ -68,22 +68,6 @@ export function gameStateLine(game) {
   return 'Pendiente · falta probar en una consola';
 }
 
-/** @param {unknown} args */
-export function gameArgsText(args) {
-  if (!Array.isArray(args)) return '';
-  return args.map((arg) => (typeof arg === 'string' ? arg : String(arg))).join('\n');
-}
-
-/**
- * One argument per line/row; spaces inside a line survive exactly.
- * Blank lines are ignored; no trimming of the line content is done.
- * @param {string} text
- */
-export function parseArgsText(text) {
-  if (typeof text !== 'string' || text === '') return [];
-  return text.split(/\r?\n/).filter((line) => line.length > 0);
-}
-
 /** @param {any} game */
 export function shouldShowLaunchOptions(game) {
   if (!game || game.detected !== true) return false;

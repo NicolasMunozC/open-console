@@ -1,10 +1,10 @@
 <script>
-  import { untrack } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { slugifyGameId } from '../lib/games.js';
 
   let {
     mode = 'confirm',
-    initial = { id: '', name: '', dir: '', exe: '', proton: '', argsText: '', noConhost: false },
+    initial = { id: '', name: '', dir: '', exe: '', proton: '', args: [], noConhost: false },
     launchOptions = null,
     launchReason = null,
     argsUnknown = false,
@@ -21,9 +21,41 @@
   let dir = $state(String(seed.initial?.dir || ''));
   let exe = $state(String(seed.initial?.exe || ''));
   let proton = $state(String(seed.initial?.proton || ''));
-  let argsText = $state(String(seed.initial?.argsText || ''));
+  let protonTouched = $state(false);
+  let argSeq = 0;
+  let argsTouched = $state(false);
+  let argRows = $state(
+    (Array.isArray(seed.initial?.args) ? seed.initial.args : []).map((value) => ({
+      key: ++argSeq,
+      value: String(value),
+    })),
+  );
   let noConhost = $state(seed.initial?.noConhost === true);
   let idTouched = $state(seed.mode !== 'add');
+  let formEl = $state(/** @type {HTMLFormElement | null} */ (null));
+
+  onMount(() => {
+    const first = formEl?.querySelector('input:not([disabled]), textarea:not([disabled]), select:not([disabled])');
+    if (first instanceof HTMLElement) first.focus();
+  });
+
+  /** @param {number} key @param {string} value */
+  function updateArg(key, value) {
+    argsTouched = true;
+    argRows = argRows.map((row) => (row.key === key ? { ...row, value } : row));
+  }
+
+  function addArg() {
+    argsTouched = true;
+    argSeq += 1;
+    argRows = [...argRows, { key: argSeq, value: '' }];
+  }
+
+  /** @param {number} key */
+  function removeArg(key) {
+    argsTouched = true;
+    argRows = argRows.filter((row) => row.key !== key);
+  }
 
   const prefix = `${seed.mode}-${seed.initial?.id || 'new'}`;
   const title =
@@ -55,7 +87,17 @@
   function handleSubmit(event) {
     event.preventDefault();
     if (busy || staleMessage) return;
-    onSubmit({ id, name, dir, exe, proton, argsText, noConhost });
+    onSubmit({
+      id,
+      name,
+      dir,
+      exe,
+      proton,
+      protonTouched,
+      args: argRows.map((row) => row.value),
+      argsTouched,
+      noConhost,
+    });
   }
 </script>
 
@@ -86,7 +128,7 @@
       <div>{staleMessage}</div>
     </div>
   {/if}
-  <form class="stack" onsubmit={handleSubmit} novalidate>
+  <form class="stack" onsubmit={handleSubmit} novalidate bind:this={formEl}>
     <div class="field">
       <label for={`${prefix}-name`}>Nombre del juego</label>
       <input
@@ -199,7 +241,10 @@
         id={`${prefix}-proton`}
         name="proton"
         value={proton}
-        oninput={(event) => (proton = event.currentTarget.value)}
+        oninput={(event) => {
+          proton = event.currentTarget.value;
+          protonTouched = true;
+        }}
         placeholder="El que use el PC por defecto"
         aria-invalid={error?.field === 'proton' ? 'true' : undefined}
         disabled={busy}
@@ -220,21 +265,44 @@
       {/if}
     </div>
 
-    <div class="field">
-      <label for={`${prefix}-args`}>Argumentos (uno por línea)</label>
-      <textarea
-        class="input game-args"
-        id={`${prefix}-args`}
-        name="args"
-        rows="4"
-        value={argsText}
-        oninput={(event) => (argsText = event.currentTarget.value)}
-        placeholder={'--windowed\n-r 1920x1080'}
-        aria-invalid={error?.field === 'args' ? 'true' : undefined}
-        disabled={busy}
-      ></textarea>
+    <div class="field" data-args-field>
+      <div class="field-label">Argumentos</div>
+      {#if argRows.length === 0}
+        <div class="hint">Sin argumentos.</div>
+      {/if}
+      {#each argRows as row, index (row.key)}
+        <div class="arg-row" data-arg-row>
+          <label for={`${prefix}-arg-${row.key}`}>Argumento {index + 1}</label>
+          <textarea
+            class="input game-args"
+            id={`${prefix}-arg-${row.key}`}
+            name="args"
+            rows="1"
+            value={row.value}
+            oninput={(event) => updateArg(row.key, event.currentTarget.value)}
+            placeholder="(argumento vacío)"
+            aria-invalid={error?.field === 'args' ? 'true' : undefined}
+            disabled={busy}
+          ></textarea>
+          <button
+            type="button"
+            class="btn small"
+            aria-label={`Quitar argumento ${index + 1}`}
+            onclick={() => removeArg(row.key)}
+            disabled={busy}
+          >
+            Quitar
+          </button>
+        </div>
+      {/each}
+      <div class="btn-row">
+        <button type="button" class="btn small" onclick={addArg} disabled={busy}>
+          Añadir argumento
+        </button>
+      </div>
       <div class="hint">
-        Cada línea es un argumento completo: los espacios dentro de una línea se conservan tal cual.
+        Cada fila es un argumento completo: una fila vacía es un argumento vacío y los espacios o
+        saltos de línea dentro de una fila se conservan tal cual.
       </div>
       {#if error?.field === 'args'}
         <div class="field-error" role="alert">

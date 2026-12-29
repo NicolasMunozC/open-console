@@ -1229,7 +1229,7 @@ describe('T4 advisories', () => {
     expect(input.value).toBe('');
   });
 
-  it('keeps the expired message when one new request replaces the expired one', async () => {
+  it('clears the expired message when one new request replaces the expired one', async () => {
     vi.useFakeTimers();
     try {
       const bridge = makeManualBridge();
@@ -1246,7 +1246,7 @@ describe('T4 advisories', () => {
       await settle(16);
       await h.sync(() => {});
       const view = text(card(h.target, 2));
-      expect(view).toContain('La solicitud de PIN expiró');
+      expect(view).not.toContain('La solicitud de PIN expiró');
       expect(view).toContain('phone quiere emparejarse con Sala');
       expect(card(h.target, 2).querySelector('input[name="pin"]')).toBeTruthy();
     } finally {

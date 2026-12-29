@@ -659,7 +659,8 @@ button {
   gap: 6px;
 }
 
-.field label {
+.field label,
+.field .field-label {
   font-size: 13px;
   font-weight: 700;
 }
@@ -1370,8 +1371,19 @@ code,
   margin-top: 4px;
 }
 
+.arg-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px;
+  align-items: end;
+}
+
+.arg-row label {
+  grid-column: 1 / -1;
+}
+
 .game-args {
-  min-height: 92px;
+  min-height: 38px;
   resize: vertical;
   font-family: ui-monospace, "DejaVu Sans Mono", "Liberation Mono", monospace;
   font-size: 13px;
