@@ -1475,3 +1475,22 @@ describe('T5 blockers', () => {
     expect(missingLocal.body).toContain('La carpeta indicada');
   });
 });
+
+describe('T5 final error text corrections', () => {
+  const error = { code: 'invalid_saves_path', message: 'unsafe saves path: x' };
+  it('does not require pfx for a Steam import', () => {
+    expect(importErrorMessage(error).body).not.toContain('pfx');
+  });
+  it('does not blame the typed folder when the cause is unknown', () => {
+    const { body } = importErrorMessage(error, { from: '/x' });
+    expect(body).not.toContain('rechazó la ruta indicada');
+  });
+  it('does not claim the console state could not be read', () => {
+    const content = importErrorMessage({ code: 'profile_may_be_in_use', message: 'x' });
+    expect(content.body).not.toContain('no se pudo leer');
+  });
+  it('does not claim nothing was copied on insufficient_space', () => {
+    const content = importErrorMessage({ code: 'insufficient_space', message: 'x' });
+    expect(content.body).not.toContain('No se copió nada');
+  });
+});

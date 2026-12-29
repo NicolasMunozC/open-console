@@ -204,7 +204,7 @@ const IMPORT_ERRORS = {
   },
   insufficient_space: {
     title: 'No hay espacio suficiente en el PC',
-    body: 'El servicio necesita espacio libre en el disco donde guarda sus datos para copiar las partidas; el destino es su carpeta de datos, no la carpeta del perfil. Libera espacio en ese disco y vuelve a intentar la importación. No se copió nada.',
+    body: 'El servicio necesita espacio libre en el disco donde guarda sus datos para copiar las partidas; el destino es su carpeta de datos, no la carpeta del perfil. Libera espacio en ese disco y vuelve a intentar la importación.',
   },
   profile_in_use: {
     title: 'El perfil está en uso',
@@ -212,7 +212,7 @@ const IMPORT_ERRORS = {
   },
   profile_may_be_in_use: {
     title: 'No se sabe si el perfil está en uso',
-    body: 'El estado de una consola no se pudo leer, así que el servicio no puede confirmar que el perfil esté libre. Espera a que la consola se actualice o revísala en Consolas y vuelve a intentarlo. No se copió nada.',
+    body: 'No se sabe con certeza si el perfil está en uso: una consola podría estar usándolo y su estado aún no es seguro (por ejemplo, mientras se está deteniendo o en pausa). Espera a que la consola se actualice o revísala en Consolas y vuelve a intentarlo. No se copió nada.',
   },
   saves_not_found: {
     title: 'No hay partidas para importar en el PC',
@@ -233,8 +233,8 @@ const IMPORT_ERRORS = {
     title: 'La ruta de las partidas no es válida',
     body: (context) =>
       context.from
-        ? 'El servicio rechazó la ruta indicada para la importación. Revisa el detalle del servicio: para una carpeta del PC debe ser una ruta absoluta sin «..», una carpeta real (no un enlace simbólico) y contener una carpeta pfx real; revisa también que las rutas del perfil en el servicio sean reales. Corrige la ruta y vuelve a intentarlo.'
-        : 'El servicio rechazó una ruta de la importación. Revisa el detalle del servicio: las rutas de origen y las carpetas del perfil en el servicio deben ser carpetas reales, sin enlaces simbólicos, y la carpeta del PC debe contener una carpeta pfx real. Corrige la ruta y vuelve a intentarlo.',
+        ? 'El servicio rechazó una ruta de la importación, en el PC o en el perfil. Revisa el detalle del servicio: si indicaste una carpeta del PC, debe ser una ruta absoluta sin «..», una carpeta real (no un enlace simbólico) y contener una carpeta pfx real; y ni el origen ni las rutas del perfil deben ser enlaces simbólicos ni dejar de ser carpetas reales. Corrige lo que indique el detalle y vuelve a intentarlo.'
+        : 'El servicio rechazó una ruta de la importación, en el PC o en el perfil. Revisa el detalle del servicio: ni el origen ni las rutas del perfil deben ser enlaces simbólicos y deben ser carpetas reales (el marcador del perfil, un archivo regular). Corrige lo que indique el detalle y vuelve a intentarlo.',
   },
   bad_request: {
     title: 'La petición de importación no es válida',
