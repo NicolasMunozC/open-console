@@ -1837,7 +1837,8 @@ impl Orchestrator {
         game: &crate::config::LocalGame,
     ) -> bool {
         let path = self.mounted_game_metadata_path(console, &game.id);
-        crate::local_game::local_game_metadata_matches(&path, game)
+        let config = self.config_snapshot();
+        crate::local_game::local_game_metadata_matches(&path, &config, game)
     }
 
     fn mounted_game_ready_launch_check(
@@ -1846,7 +1847,8 @@ impl Orchestrator {
         game: &crate::config::LocalGame,
     ) -> Result<(), String> {
         let path = self.mounted_game_metadata_path(console, &game.id);
-        crate::local_game::local_game_ready_launch_check(&path, game)
+        let config = self.config_snapshot();
+        crate::local_game::local_game_ready_launch_check(&path, &config, game)
     }
 
     /// Mirror a test-bookkeeping update (state, reason, marker/definition) into

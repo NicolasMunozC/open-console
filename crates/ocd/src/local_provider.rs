@@ -23,14 +23,12 @@ pub fn local_game_summaries(config: &Config) -> Vec<GameSummary> {
                 reason: status.reason,
                 dir: Some(game.dir.clone()),
                 exe: Some(game.exe.clone()),
-                proton: game
-                    .proton
-                    .clone()
-                    .or_else(|| crate::local_game::resolve_default_proton(config)),
+                proton: crate::local_game::effective_proton_for_config(config, game),
                 detected: false,
                 launch_options: None,
                 args: Some(game.args.clone()),
                 no_conhost: Some(game.no_conhost),
+                proton_default: Some(game.proton.is_none()),
             }
         })
         .collect();
@@ -49,6 +47,7 @@ pub fn local_game_summaries(config: &Config) -> Vec<GameSummary> {
             launch_options: None,
             args: None,
             no_conhost: None,
+            proton_default: None,
         });
     }
     games.extend(crate::game_detect::detected_local_games(config));

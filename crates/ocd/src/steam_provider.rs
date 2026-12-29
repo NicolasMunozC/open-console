@@ -162,6 +162,7 @@ impl GameProvider for SteamProvider {
                 launch_options: None,
                 args: None,
                 no_conhost: None,
+                proton_default: None,
             })
             .collect())
     }

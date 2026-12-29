@@ -1337,6 +1337,9 @@ async fn game_detail(
             if let Some(no_conhost) = summary.no_conhost {
                 object.insert("no_conhost".to_string(), Value::Bool(no_conhost));
             }
+            if let Some(proton_default) = summary.proton_default {
+                object.insert("proton_default".to_string(), Value::Bool(proton_default));
+            }
             if summary.detected {
                 object.insert("detected".to_string(), Value::Bool(true));
             }
@@ -1803,7 +1806,7 @@ async fn local_game_test_result(
                         }
                         TestAttemptPhase::Launched => {
                             let current_definition =
-                                local_game_definition_fingerprint(game_config);
+                                local_game_definition_fingerprint(config, game_config);
                             if attempt.definition != current_definition
                                 || !game_config.test_launched
                                 || game_config.test_definition.as_deref()
@@ -1883,7 +1886,7 @@ async fn promote_test_attempt(
             let Some(game) = config.games.iter().find(|game| game.id == id) else {
                 return Ok(false);
             };
-            let current_definition = local_game_definition_fingerprint(game);
+            let current_definition = local_game_definition_fingerprint(config, game);
             if game.state != crate::config::LocalGameState::Pending
                 || current_definition != current.definition
             {
@@ -1972,7 +1975,7 @@ async fn run_admin_test_launch_task(
                     id: id_for_op,
                 });
             };
-            let definition = local_game_definition_fingerprint(game);
+            let definition = local_game_definition_fingerprint(&config, game);
             let attempt_id = match daemon_for_register
                 .test_attempts
                 .lock()

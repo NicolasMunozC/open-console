@@ -286,17 +286,19 @@ impl TestAttemptRegistry {
         self.cancellations.clear();
     }
 
-    fn keep_matching_config(&mut self, games: &[crate::config::LocalGame]) {
+    fn keep_matching_config(&mut self, config: &crate::config::Config) {
         let ids: Vec<String> = self.attempts.keys().cloned().collect();
         for id in ids {
             let keep = match self.attempts.get(&id) {
-                Some(attempt) => games
+                Some(attempt) => config
+                    .games
                     .iter()
                     .find(|game| {
                         game.id == id && game.state == crate::config::LocalGameState::Pending
                     })
                     .is_some_and(|game| {
-                        let current = crate::local_game::local_game_definition_fingerprint(game);
+                        let current =
+                            crate::local_game::local_game_definition_fingerprint(config, game);
                         match attempt.phase {
                             TestAttemptPhase::Starting => attempt.definition == current,
                             TestAttemptPhase::Launched => {
@@ -428,7 +430,7 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let config = self.orchestrator.config_snapshot();
-        attempts.keep_matching_config(&config.games);
+        attempts.keep_matching_config(&config);
     }
 
     pub(crate) fn cancel_starting_test_attempts_for_console(
@@ -2027,7 +2029,7 @@ fn reconcile_test_attempts_on_start(state: &Arc<DaemonState>) {
         {
             continue;
         }
-        let definition = crate::local_game::local_game_definition_fingerprint(game);
+        let definition = crate::local_game::local_game_definition_fingerprint(&config, game);
         let valid_launched =
             game.test_launched && game.test_definition.as_deref() == Some(definition.as_str());
         if valid_launched && state.orchestrator.tracks_game("local", &game.id) {

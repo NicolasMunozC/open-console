@@ -596,6 +596,7 @@ pub fn detected_local_games(config: &Config) -> Vec<GameSummary> {
             launch_options: entry.launch_options,
             args: entry.args,
             no_conhost: None,
+            proton_default: None,
         });
     }
     detected
@@ -804,20 +805,26 @@ pub fn link_hint_message(game: &LocalGame, hints: &[LinkHint], edit: bool) -> Op
         .any(|arg| arg.chars().any(char::is_control));
     if edit {
         prefix.push_str(" --edit");
-    } else {
-        if let Some(proton) = &game.proton {
+    }
+    match &game.proton {
+        Some(proton) => {
             prefix.push_str(" --proton ");
             prefix.push_str(&shell_quote_if_needed(proton));
         }
-        if !control_args {
+        None => prefix.push_str(" --proton ''"),
+    }
+    if !control_args {
+        if game.args.is_empty() {
+            prefix.push_str(" --no-args");
+        } else {
             for arg in &game.args {
                 prefix.push_str(" --arg ");
                 prefix.push_str(&shell_quote(arg));
             }
         }
-        if game.no_conhost {
-            prefix.push_str(" --no-conhost");
-        }
+    }
+    if game.no_conhost {
+        prefix.push_str(" --no-conhost");
     }
     let commands = hints
         .iter()

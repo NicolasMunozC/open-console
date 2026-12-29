@@ -6596,8 +6596,9 @@ fn unchanged_edit_uses_effective_proton_and_keeps_absent_proton_absent() {
     assert_eq!(d.admin_local_game("noproton").unwrap()["state"], "ready");
     assert_eq!(fs::read(&config_path).unwrap(), before);
 
-    // Naming the effective default explicitly is also unchanged, and the
-    // stored absent proton stays absent.
+    // Naming the effective default explicitly pins it: the console runs the
+    // same Proton, so the game stays ready, but the config did change and the
+    // edit is not reported as unchanged.
     let out = d.cli(&[
         "game",
         "confirm",
@@ -6613,9 +6614,23 @@ fn unchanged_edit_uses_effective_proton_and_keeps_absent_proton_absent() {
         "Proton - Experimental",
     ]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert_eq!(stdout(&out), "game 'noproton2' is unchanged\n");
-    assert_eq!(d.admin_local_game("noproton2").unwrap()["state"], "ready");
-    assert_eq!(fs::read(&config_path).unwrap(), before);
+    assert!(
+        !stdout(&out).to_lowercase().contains("unchanged"),
+        "{}",
+        stdout(&out)
+    );
+    let game2 = d.admin_local_game("noproton2").unwrap();
+    assert_eq!(game2["state"], "ready", "{game2}");
+    assert_eq!(game2["proton"], "Proton - Experimental", "{game2}");
+    assert_eq!(game2["proton_default"], false, "{game2}");
+    let after_pin = fs::read(&config_path).unwrap();
+    assert_ne!(after_pin, before);
+    let text = String::from_utf8_lossy(&after_pin);
+    let entry2 = text.split("id = \"noproton2\"").nth(1).unwrap();
+    assert!(
+        entry2.contains("proton = \"Proton - Experimental\""),
+        "{entry2}"
+    );
 
     // A real definition change keeps the absent proton absent.
     let out = d.cli(&[
@@ -6635,9 +6650,14 @@ fn unchanged_edit_uses_effective_proton_and_keeps_absent_proton_absent() {
     assert_eq!(game["state"], "pending", "{game}");
     assert_eq!(game["name"], "No Proton Renamed", "{game}");
     assert_eq!(game["proton"], "Proton - Experimental", "{game}");
-    let text = fs::read_to_string(&config_path).unwrap();
-    let entry = text.split("id = \"noproton\"").nth(1).unwrap();
-    assert!(!entry.contains("proton ="), "{entry}");
+    let config: toml::Value = toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    let entry = config["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"].as_str() == Some("noproton"))
+        .unwrap();
+    assert!(entry.get("proton").is_none(), "{entry}");
 }
 
 #[test]
@@ -7179,4 +7199,316 @@ fn empty_proton_selects_the_pc_default_for_add_edit_and_first_confirm() {
         .find(|g| g["id"].as_str() == Some(detected_id.as_str()))
         .unwrap();
     assert!(entry.get("proton").is_none(), "{entry}");
+}
+
+fn launch_metadata(root: &Path, id: &str) -> Option<String> {
+    for e in fs::read_dir(root).ok()?.flatten() {
+        let kind = e.file_type().ok()?;
+        if kind.is_dir() {
+            if let Some(found) = launch_metadata(&e.path(), id) {
+                return Some(found);
+            }
+        } else if kind.is_file() && e.file_name() == id {
+            let text = String::from_utf8_lossy(&fs::read(e.path()).ok()?).into_owned();
+            if text.starts_with("runner\0") {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn a_default_proton_game_gives_the_console_a_real_tool() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "P", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "add",
+        "pd",
+        "--name",
+        "P",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    d.start_console(1);
+    let meta = launch_metadata(d.world.temp.path(), "pd").unwrap();
+    assert!(meta.contains("proton\0Proton - Experimental\0"), "{meta:?}");
+    // Exact metadata pair format parsed by images/console/sources/local.
+    assert!(meta.starts_with("runner\0proton\0"), "{meta:?}");
+    assert!(
+        meta.contains("proton\0Proton - Experimental\0exe\0game.exe\0"),
+        "{meta:?}"
+    );
+}
+
+#[test]
+fn changing_the_pc_default_proton_requires_a_console_restart() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "P", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "add",
+        "pd-change",
+        "--name",
+        "P",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    d.start_console(1);
+    let pick = d.admin("POST", "/consoles/1/profile", Some(r#"{"profile":"a"}"#));
+    assert_eq!(pick.status, 200, "{}", pick.body);
+    let common = d.world.home.join(".local/share/Steam/steamapps/common");
+    fs::rename(
+        common.join("Proton - Experimental"),
+        d.world.home.join("Proton - Experimental moved"),
+    )
+    .unwrap();
+    let before = fs::read(d.world.config_path()).unwrap();
+    let response = d.admin(
+        "POST",
+        "/consoles/1/launch",
+        Some(r#"{"source":"local","id":"pd-change"}"#),
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "game_not_available");
+    let body = response.json();
+    let message = body["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("definition") && message.contains("restart the console"),
+        "{message}"
+    );
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+}
+
+#[test]
+fn pasting_the_link_hint_keeps_no_args_and_the_default_proton() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "H", "game.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[ShortcutFixture {
+            name: "Sh",
+            exe: dir.join("game.exe"),
+            start: dir.clone(),
+            proton: Some("GE-Proton11-14"),
+            app_id: None,
+            launch_options: "-fromshortcut",
+        }],
+    );
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "h",
+        "--name",
+        "H",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "",
+        "--no-args",
+    ]);
+    let text = stdout(&out);
+    let command = text
+        .split("link one with: ")
+        .nth(1)
+        .unwrap()
+        .trim()
+        .replacen("ocd", TestEnv::ocd_binary(), 1);
+    let pasted = d
+        .world
+        .command("bash")
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert_eq!(pasted.status.code(), Some(0), "{}", stderr(&pasted));
+    let game = &fs::read_to_string(d.world.config_path()).unwrap();
+    assert!(!game.contains("-fromshortcut"), "{game}");
+    assert!(!game.contains("GE-Proton11-14"), "{game}");
+}
+
+#[test]
+fn an_explicit_default_proton_replaces_a_pin() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "U", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "add",
+        "u",
+        "--name",
+        "U",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "Proton - Experimental",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "u",
+        "--edit",
+        "--name",
+        "U",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        !stdout(&out).to_lowercase().contains("unchanged"),
+        "{}",
+        stdout(&out)
+    );
+    let config = fs::read_to_string(d.world.config_path()).unwrap();
+    assert!(
+        !config.contains("proton = \"Proton - Experimental\""),
+        "{config}"
+    );
+    let game = d.admin_local_game("u").unwrap();
+    assert_eq!(game["state"], "ready", "{game}");
+    assert_eq!(game["proton"], "Proton - Experimental", "{game}");
+    assert_eq!(game["proton_default"], true, "{game}");
+}
+
+#[test]
+fn explicit_pinned_proton_over_default_stays_ready_but_is_not_unchanged() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Pinned", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "add",
+        "pinned",
+        "--name",
+        "Pinned",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        d.admin_local_game("pinned").unwrap()["proton_default"],
+        true
+    );
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "pinned",
+        "--edit",
+        "--name",
+        "Pinned",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "Proton - Experimental",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        !stdout(&out).to_lowercase().contains("unchanged"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("updated game 'pinned' (ready)"),
+        "{}",
+        stdout(&out)
+    );
+    let config = fs::read_to_string(d.world.config_path()).unwrap();
+    assert!(
+        config.contains("proton = \"Proton - Experimental\""),
+        "{config}"
+    );
+    let game = d.admin_local_game("pinned").unwrap();
+    assert_eq!(game["state"], "ready", "{game}");
+    assert_eq!(game["proton_default"], false, "{game}");
+    // Pasting the same pinned value again is unchanged.
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "pinned",
+        "--edit",
+        "--name",
+        "Pinned",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "Proton - Experimental",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "game 'pinned' is unchanged\n");
+}
+
+#[test]
+fn raw_unreadable_args_are_refused_on_edit_without_explicit_args() {
+    let mut d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Raw Args", "game.exe");
+    let mut config = fs::read_to_string(d.world.config_path()).unwrap();
+    config.push_str(&format!(
+        "\n[[games]]\nid = \"raw-args\"\nname = \"Raw Args\"\ndir = \"{}\"\nexe = \"game.exe\"\nargs = [\"-keep\", 5]\nwat = 1\n",
+        fs::canonicalize(&dir).unwrap().display()
+    ));
+    fs::write(d.world.config_path(), config).unwrap();
+    d.restart();
+    let before = fs::read(d.world.config_path()).unwrap();
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "raw-args",
+        "--edit",
+        "--name",
+        "Raw Args",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stderr(&out).to_lowercase().contains("args"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "raw-args",
+        "--edit",
+        "--name",
+        "Raw Args",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--no-args",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let game = d.admin_local_game("raw-args").unwrap();
+    assert_eq!(game["state"], "pending", "{game}");
+    assert_eq!(game["args"], json!([]), "{game}");
 }
