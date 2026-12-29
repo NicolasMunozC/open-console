@@ -67,6 +67,37 @@ without breaking old configs or slots.
    admin answers. A `games_changed` event is published to connected clients
    whenever the admin adds, confirms, removes or records a test result.
 
+5. **Follow-up after independent verification.** Stored shortcut appids are
+   converted from Steam's signed int32 to unsigned keys so the chosen
+   `CompatToolMapping` entry matches; internal tool names resolve through each
+   tool's `compatibilitytool.vdf`/`toolmanifest.vdf` and Steam's own names map
+   only to installed tools, falling back to the PC default Proton with a clear
+   reason instead of guessing a nonexistent tool; `LaunchOptions` are named in
+   the reason and never run; one non-UTF-8 shortcut name is skipped without
+   hiding the account's other shortcuts; Unicode direction overrides are
+   stripped. Confirm without `--proton` keeps the detected shortcut's Proton,
+   and a confirmed game remembers only the canonical shortcut executable path
+   (never an account id) so editing its exe does not list the shortcut twice.
+6. **Test launch and approval are strict.** A test launch checks everything
+   (console running, game pending/available/mounted with its current
+   definition, no open game, profile mounted and free or already active on that
+   console) before changing anything: another active profile or any open game
+   is refused with 409 and the running game/profile stay; concurrent test
+   launches for the same game are refused with `test_in_progress`. The
+   `test_launched` marker is tied to a definition fingerprint, a failed launch
+   or one ending before running clears it, and an approval must belong to the
+   current definition. Console launch metadata carries the same definition
+   fingerprint, so confirming with the daemon stopped while a console runs
+   cannot test the old definition: the console must be restarted.
+7. **Unowned folders inside Steam's `common/`.** A local game folder strictly
+   inside the configured `steamapps/common/` is allowed only when no
+   appmanifest `installdir` overlaps it and it is not a Steam tool folder; it
+   is mounted read-only exactly like any other local game (writes still go to
+   the profile's own layer). The library itself, `common` itself, tool folders
+   and folders of installed Steam games remain refused. This refines ADR 0005
+   after the owner's real shortcuts showed two Windows games installed there;
+   Steam files are never modified.
+
 ## Consequences
 
 - Positive: manual games can be discovered without writing Steam config or
@@ -74,9 +105,10 @@ without breaking old configs or slots.
   protected by an explicit ready boundary; every transition and refusal is
   testable through the public CLI/admin API.
 - Negative / limits: detection currently supports only Steam non-Steam
-  shortcuts and maps Proton from `CompatToolMapping` using known non-Steam
-  appid forms and aliases (falling back to the configured default); launch
-  options are not imported as arguments; pending and ready games are mounted at
+  shortcuts and maps Proton from `CompatToolMapping` using stored appids, known
+  non-Steam appid forms, internal tool names from the tools' own manifests and
+  Steam's own aliases (falling back to the configured default with a reason);
+  launch options are not imported as arguments and are named in the reason; pending and ready games are mounted at
   console start, so a game confirmed after a console started needs a console
   restart before its test launch; removing a mounted pending game also requires
   stopping the console; a malformed shortcut file is skipped silently.

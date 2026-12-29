@@ -103,10 +103,11 @@ impl<'a> Parser<'a> {
         };
         let bytes = &self.input[start..end];
         self.pos = end + 1;
-        String::from_utf8(bytes.to_vec()).map_err(|_| BinaryParseError {
-            offset: start,
-            message: format!("{what} is not valid UTF-8"),
-        })
+        // Invalid UTF-8 in one string (for example one shortcut name) must
+        // not discard the whole document and hide the other entries. Decode
+        // lossily; callers that care can reject the replacement character.
+        let _ = what;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
     fn count_entry(&mut self) -> Result<(), BinaryParseError> {
@@ -149,7 +150,11 @@ impl<'a> Parser<'a> {
                 0x02 => {
                     let key = self.read_cstring("key")?;
                     let bytes = self.read_exact(4)?;
-                    let value = i32::from_le_bytes(bytes.try_into().expect("4 bytes"));
+                    // Steam stores a non-Steam shortcut's `AppId` as a signed
+                    // int32 whose high bit is set; CompatToolMapping keys are
+                    // the unsigned 32-bit decimal form. Represent the bit
+                    // pattern unsigned so the two can be matched.
+                    let value = i32::from_le_bytes(bytes.try_into().expect("4 bytes")) as u32;
                     self.count_entry()?;
                     block.entries.push((key, Value::String(value.to_string())));
                 }

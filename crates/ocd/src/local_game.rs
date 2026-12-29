@@ -184,7 +184,7 @@ pub fn validate_local_game_static(game: &LocalGame) -> Result<(), String> {
         }
     }
     if game.state == crate::config::LocalGameState::Ready
-        && (game.reason.is_some() || game.test_launched)
+        && (game.reason.is_some() || game.test_launched || game.test_definition.is_some())
     {
         return Err(format!(
             "game '{}' is ready and must not have a pending reason or test_launched flag",
@@ -217,6 +217,126 @@ pub fn validate_local_game_against_host(
         config_dir,
         runtime_dir.as_deref(),
     )
+}
+
+/// Read `installdir` values from every readable appmanifest in one library.
+/// Manifests are bounded and parsed read-only; malformed ones are skipped.
+fn steam_manifest_installdirs(library: &Path) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let Ok(entries) = fs::read_dir(library) else {
+        return dirs;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if !name.starts_with("appmanifest_") || !name.ends_with(".acf") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() > oc_steam::MAX_STEAM_CONFIG_BYTES
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.len() as u64 > oc_steam::MAX_STEAM_CONFIG_BYTES {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let Ok(doc) = oc_steam::parse_vdf(&text) else {
+            continue;
+        };
+        let Some(app) = doc.get_block("AppState") else {
+            continue;
+        };
+        let Some(installdir) = app.get_str("installdir").map(str::trim) else {
+            continue;
+        };
+        if installdir.is_empty()
+            || installdir == "."
+            || installdir == ".."
+            || installdir.contains('/')
+            || installdir.contains('\\')
+            || installdir.contains('\0')
+        {
+            continue;
+        }
+        dirs.push(installdir.to_string());
+    }
+    dirs
+}
+
+fn steam_tool_marker_between(dir: &Path, common: &Path) -> bool {
+    let mut current = Some(dir);
+    while let Some(path) = current {
+        if path == common {
+            break;
+        }
+        if path.join("toolmanifest.vdf").is_file() || path.join("compatibilitytool.vdf").is_file() {
+            return true;
+        }
+        if !path.starts_with(common) {
+            break;
+        }
+        current = path.parent();
+    }
+    false
+}
+
+/// A local game folder may live inside `<steamapps>/common/` only when it is
+/// strictly inside `common`, is not a Steam tool folder and belongs to no
+/// installed Steam app (no appmanifest `installdir` overlaps it). The folder
+/// is mounted read-only like any other local game, so Steam files are never
+/// modified.
+fn validate_game_dir_against_steam_library(
+    id: &str,
+    resolved: &Path,
+    library: &Path,
+) -> Result<(), String> {
+    if !paths_overlap(resolved, library) {
+        return Ok(());
+    }
+    let common = library.join("common");
+    let common_resolved = resolved_home(&common);
+    let library_message = || {
+        format!(
+            "game '{id}' dir '{}' overlaps the Steam library '{}'",
+            resolved.display(),
+            library.display()
+        )
+    };
+    if resolved == library || resolved == common_resolved {
+        return Err(library_message());
+    }
+    if !resolved.starts_with(&common_resolved) {
+        return Err(library_message());
+    }
+    if steam_tool_marker_between(resolved, &common_resolved) {
+        return Err(format!(
+            "game '{id}' dir '{}' is inside a Steam tool folder in the Steam library '{}'",
+            resolved.display(),
+            library.display()
+        ));
+    }
+    for installdir in steam_manifest_installdirs(library) {
+        let game_dir = resolved_home(&common.join(installdir));
+        if paths_overlap(resolved, &game_dir) {
+            return Err(format!(
+                "game '{id}' dir '{}' overlaps Steam app folder '{}' in the Steam library '{}'",
+                resolved.display(),
+                game_dir.display(),
+                library.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -316,13 +436,7 @@ pub fn validate_local_game_host_checks(
     }
     if let Some(library) = library {
         let library = resolved_home(library);
-        if paths_overlap(&resolved, &library) {
-            return Err(format!(
-                "game '{id}' dir '{}' overlaps the Steam library '{}'",
-                resolved.display(),
-                library.display()
-            ));
-        }
+        validate_game_dir_against_steam_library(id, &resolved, &library)?;
     }
     for other in games {
         if other.id == id {
@@ -391,46 +505,215 @@ pub fn find_proton_tool(config: &Config, name: &str) -> Option<PathBuf> {
     find_proton_tool_at(&library, name)
 }
 
-/// Resolve a Steam `CompatToolMapping` tool name (for example
-/// `proton_experimental`, `proton_11` or a compatibility tool directory name)
-/// to the tool directory name the PC actually has.
-pub fn resolve_compat_mapping_tool(library: &Path, raw: &str) -> String {
-    let raw = raw.trim();
-    if find_proton_tool_at(library, raw).is_some() {
-        return raw.to_string();
+fn read_tool_vdf(path: &Path) -> Option<oc_steam::Block> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() > oc_steam::MAX_STEAM_CONFIG_BYTES
+    {
+        return None;
     }
-    let lower = raw.to_ascii_lowercase();
-    if lower == "proton_experimental" {
-        return "Proton - Experimental".to_string();
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() as u64 > oc_steam::MAX_STEAM_CONFIG_BYTES {
+        return None;
     }
-    if let Some(digits) = lower.strip_prefix("proton_") {
-        if !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit()) {
-            let wanted = digits.parse::<u32>().ok();
-            let common = library.join("common");
-            let mut matches: Vec<String> = Vec::new();
-            if let (Some(wanted), Ok(entries)) = (wanted, fs::read_dir(&common)) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let Some(rest) = name.strip_prefix("Proton ") else {
-                        continue;
-                    };
-                    let first = rest
-                        .split(|ch: char| !ch.is_ascii_digit())
-                        .find(|part| !part.is_empty())
-                        .and_then(|part| part.parse::<u32>().ok());
-                    if first == Some(wanted) && tool_exists_at(&common.join(&name)) {
-                        matches.push(name);
+    let text = String::from_utf8_lossy(&bytes);
+    oc_steam::parse_vdf(&text).ok()
+}
+
+fn installed_tool_dirs(library: &Path) -> std::collections::BTreeMap<String, PathBuf> {
+    let mut tools = std::collections::BTreeMap::new();
+    let common = library.join("common");
+    let compat = compat_tools_dir_for_steamapps(library);
+    for parent in [common, compat] {
+        let Ok(entries) = fs::read_dir(&parent) else {
+            continue;
+        };
+        let mut names: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(OsStr::to_str).map(str::to_string) else {
+                continue;
+            };
+            if validate_proton_name(&name).is_ok() && tool_exists_at(&path) {
+                names.push((name, path));
+            }
+        }
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in names {
+            tools.entry(name).or_insert(path);
+        }
+    }
+    tools
+}
+
+fn internal_tool_names(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(doc) = read_tool_vdf(&dir.join("compatibilitytool.vdf")) {
+        if let Some(compat_tools) = doc
+            .get_block("compatibilitytools")
+            .and_then(|block| block.get_block("compat_tools"))
+        {
+            for (key, value) in compat_tools.entries() {
+                let key = key.trim();
+                if matches!(value, oc_steam::Value::Block(_))
+                    && validate_proton_name(key).is_ok()
+                    && !names.iter().any(|existing| existing == key)
+                {
+                    names.push(key.to_string());
+                }
+            }
+        }
+    }
+    if let Some(doc) = read_tool_vdf(&dir.join("toolmanifest.vdf")) {
+        if let Some(manifest) = doc.get_block("manifest") {
+            for key in ["internal_name", "compat_tool_name", "tool_name", "name"] {
+                if let Some(value) = manifest.get_str(key) {
+                    let value = value.trim();
+                    if validate_proton_name(value).is_ok()
+                        && !names.iter().any(|existing| existing == value)
+                    {
+                        names.push(value.to_string());
                     }
                 }
             }
-            matches.sort();
-            if let Some(name) = matches.into_iter().next() {
-                return name;
-            }
-            return format!("Proton {digits}");
         }
     }
-    raw.to_string()
+    names
+}
+
+fn proton_folder_version(name: &str) -> Option<Vec<u32>> {
+    let rest = name.strip_prefix("Proton ")?;
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() {
+            current.push(ch);
+        } else if ch == '.' && !current.is_empty() {
+            parts.push(current.parse::<u32>().ok()?);
+            current.clear();
+        } else {
+            break;
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current.parse::<u32>().ok()?);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts)
+    }
+}
+
+fn highest_stable_proton(tools: &std::collections::BTreeMap<String, PathBuf>) -> Option<String> {
+    let mut candidates: Vec<(Vec<u32>, String)> = Vec::new();
+    for name in tools.keys() {
+        if name.contains("Beta") || name.contains("Experimental") {
+            continue;
+        }
+        if let Some(version) = proton_folder_version(name) {
+            candidates.push((version, name.clone()));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.pop().map(|(_, name)| name)
+}
+
+fn match_proton_version(
+    tools: &std::collections::BTreeMap<String, PathBuf>,
+    wanted: &str,
+) -> Option<String> {
+    if wanted.is_empty()
+        || !wanted.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+        || wanted.starts_with('.')
+        || wanted.ends_with('.')
+    {
+        return None;
+    }
+    let dotted: Option<Vec<u32>> = if wanted.contains('.') {
+        let parsed: Option<Vec<u32>> = wanted
+            .split('.')
+            .map(|part| part.parse::<u32>().ok())
+            .collect();
+        Some(parsed?)
+    } else {
+        None
+    };
+    let mut matches: Vec<(bool, String)> = Vec::new();
+    for name in tools.keys() {
+        let Some(parts) = proton_folder_version(name) else {
+            continue;
+        };
+        let matched = if let Some(wanted_parts) = &dotted {
+            parts.starts_with(wanted_parts)
+        } else if let Ok(number) = wanted.parse::<u32>() {
+            parts.first() == Some(&number)
+                || (parts.len() > 1
+                    && parts.iter().map(u32::to_string).collect::<String>() == wanted)
+        } else {
+            false
+        };
+        if matched {
+            let preferred = !name.contains("Beta");
+            matches.push((preferred, name.clone()));
+        }
+    }
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    matches.into_iter().next().map(|(_, name)| name)
+}
+
+/// Resolve a Steam `CompatToolMapping` internal tool name to the directory
+/// name the PC actually has. Internal names come from each tool's own
+/// `compatibilitytool.vdf`/`toolmanifest.vdf`; Steam's own names
+/// (`proton_experimental`, `proton-stable`/`proton_stable`,
+/// `proton_hotfix`/`proton_hotfix`, `proton_<version>`) are matched only to an
+/// installed tool. Returns `None` when it cannot be resolved instead of
+/// guessing a nonexistent tool name.
+pub fn resolve_compat_mapping_tool(library: &Path, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let tools = installed_tool_dirs(library);
+    if tools.contains_key(raw) {
+        return Some(raw.to_string());
+    }
+    for (folder, dir) in &tools {
+        if internal_tool_names(dir).iter().any(|name| name == raw) {
+            return Some(folder.clone());
+        }
+    }
+    for (folder, dir) in &tools {
+        if internal_tool_names(dir)
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(raw))
+        {
+            return Some(folder.clone());
+        }
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower == "proton_experimental" {
+        return if tools.contains_key("Proton - Experimental") {
+            Some("Proton - Experimental".to_string())
+        } else {
+            None
+        };
+    }
+    if lower == "proton_stable"
+        || lower == "proton-stable"
+        || lower == "proton_hotfix"
+        || lower == "proton-hotfix"
+    {
+        return highest_stable_proton(&tools);
+    }
+    if let Some(version) = lower
+        .strip_prefix("proton_")
+        .or_else(|| lower.strip_prefix("proton-"))
+    {
+        return match_proton_version(&tools, version);
+    }
+    None
 }
 
 fn version_key(name: &str) -> Vec<u32> {
@@ -704,6 +987,53 @@ pub fn local_game_status(config: &Config, game: &LocalGame) -> LocalGameStatus {
     }
 }
 
+/// Stable fingerprint of a local game's launch definition. Marker fields
+/// (`state`, `reason`, `test_launched`, `test_definition`, `detected_shortcut`)
+/// are not part of the definition.
+pub fn local_game_definition_fingerprint(game: &LocalGame) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(b"local-game-definition-v1\0");
+    let mut push = |bytes: &[u8]| {
+        hasher.update(bytes);
+        hasher.update(b"\0");
+    };
+    push(game.id.as_bytes());
+    push(game.name.as_bytes());
+    push(game.dir.as_os_str().as_bytes());
+    push(game.exe.as_bytes());
+    for arg in &game.args {
+        push(arg.as_bytes());
+    }
+    push(b"--args-end--");
+    push(game.proton.as_deref().unwrap_or("").as_bytes());
+    push(game.runner.as_bytes());
+    push(if game.no_conhost { b"1" } else { b"0" });
+    format!("{:x}", hasher.finalize())
+}
+
+/// Read the `definition` field from a console's local-game launch metadata
+/// file written at console start (read-only, regular file, bounded).
+pub fn local_game_metadata_matches(metadata_path: &Path, game: &LocalGame) -> bool {
+    let expected = local_game_definition_fingerprint(game);
+    let Ok(meta) = fs::symlink_metadata(metadata_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
+        return false;
+    }
+    let Ok(bytes) = fs::read(metadata_path) else {
+        return false;
+    };
+    let mut fields = bytes.split(|byte| *byte == 0);
+    while let (Some(key), Some(value)) = (fields.next(), fields.next()) {
+        if key == b"definition" {
+            return value == expected.as_bytes();
+        }
+    }
+    false
+}
+
 /// Validate a new hand-added game against the filesystem and candidate
 /// config without mutating it.
 pub fn validate_local_game_for_config(
@@ -879,6 +1209,8 @@ fn validate_local_game_for_config_inner(
         state,
         reason: None,
         test_launched: false,
+        test_definition: None,
+        detected_shortcut: None,
     })
 }
 
@@ -903,12 +1235,38 @@ pub fn confirm_local_game_in_config(
     config: &mut Config,
     input: &LocalGameInput,
 ) -> Result<LocalGame, OcdError> {
-    let game = validate_local_game_for_config_inner(
+    let mut input = input.clone();
+    let existing_shortcut = config
+        .games
+        .iter()
+        .find(|entry| entry.id == input.id)
+        .and_then(|entry| entry.detected_shortcut.clone());
+    let detected = crate::game_detect::detected_shortcut_for_input(
         config,
-        input,
+        &input.id,
+        &input.name,
+        Path::new(&input.dir),
+        &input.exe,
+    );
+    if input.proton.is_none() {
+        if let Some((Some(proton), _)) = &detected {
+            input.proton = Some(proton.clone());
+        }
+    }
+    let shortcut_link = existing_shortcut.or_else(|| {
+        detected
+            .as_ref()
+            .map(|(_, shortcut_exe)| shortcut_exe.clone())
+    });
+    let mut game = validate_local_game_for_config_inner(
+        config,
+        &input,
         crate::config::LocalGameState::Pending,
         true,
     )?;
+    if shortcut_link.is_some() {
+        game.detected_shortcut = shortcut_link;
+    }
     if let Some(index) = config.games.iter().position(|entry| entry.id == game.id) {
         config.games[index] = game.clone();
     } else {
@@ -938,7 +1296,9 @@ pub fn mark_local_game_test_launched_in_config(
     if config.games[index].state != crate::config::LocalGameState::Pending {
         return Err(OcdError::failure(format!("game '{id}' is not pending")));
     }
+    let definition = local_game_definition_fingerprint(&config.games[index]);
     config.games[index].test_launched = true;
+    config.games[index].test_definition = Some(definition);
     config.games[index].reason = None;
     Ok(config.games[index].clone())
 }
@@ -983,6 +1343,12 @@ pub fn record_local_game_test_result_in_config(
             "game '{id}' has no test launch to report; run 'ocd game test' first"
         )));
     }
+    let current_definition = local_game_definition_fingerprint(&game);
+    if game.test_definition.as_deref() != Some(current_definition.as_str()) {
+        return Err(OcdError::failure(format!(
+            "game '{id}' has no test launch to report for its current definition; run 'ocd game test' first"
+        )));
+    }
     if worked {
         if let Some(unavailable) = local_game_unavailable_reason(config, &game) {
             return Err(OcdError::failure(format!(
@@ -992,6 +1358,7 @@ pub fn record_local_game_test_result_in_config(
         game.state = crate::config::LocalGameState::Ready;
         game.reason = None;
         game.test_launched = false;
+        game.test_definition = None;
     } else {
         let reason = match reason {
             Some(raw) => validate_test_failure_reason(id, &raw)?,
@@ -999,9 +1366,38 @@ pub fn record_local_game_test_result_in_config(
         };
         game.reason = Some(reason);
         game.test_launched = false;
+        game.test_definition = None;
     }
     config.games[index] = game.clone();
     Ok(game)
+}
+
+/// Clear a pending game's test-launch marker when the launch failed or ended
+/// before the game reached running. Returns whether the config changed.
+pub fn clear_local_game_test_launch(config_path: &Path, id: &str) -> Result<bool, OcdError> {
+    crate::store::with_config_lock(config_path, || -> Result<bool, OcdError> {
+        let mut config = crate::config::load_config(config_path)?;
+        let Some(game) = config
+            .games
+            .iter_mut()
+            .find(|game| game.id == id && game.state == crate::config::LocalGameState::Pending)
+        else {
+            return Ok(false);
+        };
+        if !game.test_launched && game.test_definition.is_none() {
+            return Ok(false);
+        }
+        game.test_launched = false;
+        game.test_definition = None;
+        config.validate().map_err(|message| {
+            OcdError::failure(format!(
+                "invalid config {}: {message}",
+                config_path.display()
+            ))
+        })?;
+        crate::store::write_config_atomic(config_path, &config)?;
+        Ok(true)
+    })
 }
 
 pub fn record_local_game_test_result(

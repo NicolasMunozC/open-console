@@ -8,7 +8,7 @@ use crate::discovery::Discovery;
 use crate::error::OcdError;
 use crate::games::GamesCache;
 use crate::library::LibraryWarning;
-use crate::orchestrator::{GameChange, GameRecord, Orchestrator};
+use crate::orchestrator::{GameChange, GameEndReason, GameRecord, Orchestrator};
 use crate::providers::{default_registry, ProviderRegistry};
 use crate::registry::{ProfileState, RegistrySnapshot, SessionState};
 use crate::runtime::{PodmanRuntime, RuntimeConfig};
@@ -175,6 +175,7 @@ pub struct DaemonState {
     library_check_inflight: AtomicBool,
     recheck_wake: Notify,
     pub shutdown: watch::Receiver<bool>,
+    pub test_launch_lock: tokio::sync::Mutex<()>,
 }
 
 pub struct ConsoleOpGuard {
@@ -245,6 +246,7 @@ impl DaemonState {
             library_check_inflight: AtomicBool::new(false),
             recheck_wake: Notify::new(),
             shutdown,
+            test_launch_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -525,6 +527,7 @@ impl DaemonState {
                 name,
                 reason,
                 message,
+                ..
             } => {
                 let mut object = json!({
                     "type": "game_ended",
@@ -1503,8 +1506,42 @@ pub fn run_serve() -> Result<(), OcdError> {
         }
     }));
     let weak_game_state = Arc::downgrade(&state);
+    let clear_orchestrator = orchestrator.clone();
     orchestrator.set_game_observer(Arc::new(move |change| {
         if let Some(state) = weak_game_state.upgrade() {
+            let clear_id = match &change {
+                GameChange::Ended {
+                    source,
+                    id,
+                    reason,
+                    reached_running,
+                    ..
+                } if source == "local"
+                    && (*reason == GameEndReason::Failed || !*reached_running) =>
+                {
+                    let pending_marker =
+                        clear_orchestrator
+                            .config_snapshot()
+                            .games
+                            .iter()
+                            .any(|game| {
+                                game.id == *id
+                                    && game.state == crate::config::LocalGameState::Pending
+                                    && game.test_launched
+                            });
+                    pending_marker.then(|| id.clone())
+                }
+                _ => None,
+            };
+            if let Some(id) = clear_id {
+                if matches!(
+                    crate::local_game::clear_local_game_test_launch(&state.config_path, &id),
+                    Ok(true)
+                ) {
+                    clear_orchestrator.clear_test_launch_in_memory(&id);
+                    state.publish_games_changed("local", &id);
+                }
+            }
             state.publish_game_event(change);
         }
     }));

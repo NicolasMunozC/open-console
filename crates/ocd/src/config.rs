@@ -588,6 +588,14 @@ pub struct LocalGame {
     /// not been reported yet. Never set for ready games.
     #[serde(default, skip_serializing_if = "is_false")]
     pub test_launched: bool,
+    /// Fingerprint of the game definition the current test launch ran. Kept
+    /// internal and omitted unless a test launch is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_definition: Option<String>,
+    /// Canonical executable path of the detected Steam shortcut this game
+    /// came from; never contains an account id or Steam account directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_shortcut: Option<String>,
 }
 
 impl Config {

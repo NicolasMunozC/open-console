@@ -1612,63 +1612,47 @@ async fn admin_test_launch(
     }
     let profile = request.profile.clone();
     let id = game_id.clone();
-    let id_for_orch = game_id.clone();
     let id_for_task = game_id;
-    let profile_for_orch = profile.clone();
-    let profile_for_task = profile;
-    let console_for_orch = console;
+    let profile_for_task = profile.clone();
     let console_for_task = console;
+    let _test_guard = ctx.daemon.test_launch_lock.lock().await;
+    let already_pending = ctx
+        .daemon
+        .orchestrator
+        .config_snapshot()
+        .games
+        .iter()
+        .any(|game| {
+            game.id == id
+                && game.state == crate::config::LocalGameState::Pending
+                && game.test_launched
+        });
+    if already_pending {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "test_in_progress",
+            format!(
+                "game '{id}' already has a test launch in progress; report its result with game test-ok or game test-fail first"
+            ),
+        ));
+    }
+    let id_for_orch = id.clone();
+    let profile_for_orch = profile.clone();
     run_orchestrator(
         &ctx.daemon,
         console,
         false,
         RequestPriority::User,
         move |orch| {
-            let config = orch.config_snapshot();
-            let Some(game) = config.games.iter().find(|game| game.id == id_for_orch) else {
-                return Err(OrchestratorError::GameNotFound {
-                    source: "local".to_string(),
-                    id: id_for_orch,
-                });
-            };
-            if game.state != crate::config::LocalGameState::Pending {
-                return Err(OrchestratorError::GameNotPending { id: id_for_orch });
+            let needs_pick = orch.prepare_test_launch(console, &id_for_orch, &profile_for_orch)?;
+            if needs_pick {
+                orch.pick(
+                    console,
+                    &profile_for_orch,
+                    crate::registry::LibraryAccess::Play,
+                )?;
             }
-            let status = crate::local_game::local_game_status(&config, game);
-            if status.state == "unavailable" {
-                return Err(OrchestratorError::GameNotReady {
-                    console: console_for_orch,
-                    game: id_for_orch,
-                    state: "unavailable".to_string(),
-                    reason: status.reason,
-                });
-            }
-            let snapshot = orch.snapshot();
-            let session = snapshot
-                .sessions
-                .iter()
-                .find(|session| session.console == console_for_orch)
-                .map(|session| session.state.clone())
-                .unwrap_or(crate::registry::SessionState::Idle);
-            match session {
-                crate::registry::SessionState::Active(held) if held.profile == profile_for_orch => {
-                }
-                crate::registry::SessionState::Active(_) => {
-                    orch.switch(
-                        console_for_orch,
-                        &profile_for_orch,
-                        crate::registry::LibraryAccess::Play,
-                    )?;
-                }
-                _ => {
-                    orch.pick(
-                        console_for_orch,
-                        &profile_for_orch,
-                        crate::registry::LibraryAccess::Play,
-                    )?;
-                }
-            }
-            orch.launch_for_test(console_for_orch, &id_for_orch)
+            orch.launch_for_test(console, &id_for_orch)
         },
     )
     .await?;

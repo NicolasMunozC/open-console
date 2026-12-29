@@ -1779,3 +1779,125 @@ fn local_import_from_shell_cwd_inside_prefix_is_not_blocked_by_that_shell() {
         stderr(&out)
     );
 }
+
+#[test]
+fn unowned_folder_inside_steam_common_is_allowed_and_mounted_read_only() {
+    let daemon = Daemon::new();
+    let library = daemon.world.home.join(".local/share/Steam/steamapps");
+    let game_dir = library.join("common/Manual Windows Game");
+    fs::create_dir_all(&game_dir).unwrap();
+    let exe = game_dir.join("Manual.exe");
+    fs::write(&exe, b"manual exe bytes\n").unwrap();
+    let before_exe = fs::read(&exe).unwrap();
+    let canonical = fs::canonicalize(&game_dir).unwrap();
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "manual-win",
+        "--name",
+        "Manual Windows Game",
+        "--dir",
+        arg(&game_dir),
+        "--exe",
+        "Manual.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "added game 'manual-win'\n");
+    let response = daemon.admin("GET", "/games", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let game = response.json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["source"] == "local" && g["id"] == "manual-win")
+        .cloned()
+        .expect("manual game listed");
+    assert_eq!(game["state"], "ready", "{game}");
+    assert_eq!(game["dir"], canonical.display().to_string(), "{game}");
+
+    daemon.fake.clear_log();
+    let response = daemon.admin("POST", "/consoles/1/start", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let run = daemon
+        .fake
+        .invocations()
+        .into_iter()
+        .find(|call| call.first().map(String::as_str) == Some("run"))
+        .expect("podman run");
+    let mount = format!(
+        "type=bind,\"source={}\",destination=/run/oc-games/manual-win,ro",
+        canonical.display()
+    );
+    assert!(
+        run.windows(2).any(|w| w[0] == "--mount" && w[1] == mount),
+        "{run:?}"
+    );
+    assert_eq!(fs::read(&exe).unwrap(), before_exe);
+}
+
+#[test]
+fn steam_library_common_tools_and_installed_games_stay_refused_for_local_games() {
+    let env = TestEnv::new();
+    let library = add_steam_library(&env);
+    let common = library.join("common");
+    let installed = common.join("Installed Steam Game");
+    fs::create_dir_all(&installed).unwrap();
+    fs::write(installed.join("installed.exe"), b"installed\n").unwrap();
+    let nested = installed.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("nested.exe"), b"nested\n").unwrap();
+    fs::write(
+        library.join("appmanifest_555.acf"),
+        "\"AppState\"\n{\n  \"appid\" \"555\"\n  \"installdir\" \"Installed Steam Game\"\n}\n",
+    )
+    .unwrap();
+    let compatdata = library.join("compatdata/10");
+    fs::create_dir_all(&compatdata).unwrap();
+    fs::write(compatdata.join("game.exe"), b"compatdata\n").unwrap();
+    let before_config = fs::read(env.config_path()).ok();
+
+    let cases = [
+        ("lib-root", library.clone(), "appmanifest_555.acf"),
+        ("common-root", common.clone(), "appmanifest_555.acf"),
+        (
+            "proton-tool",
+            common.join("Proton - Experimental"),
+            "proton",
+        ),
+        (
+            "runtime-tool",
+            common.join("SteamLinuxRuntime_4"),
+            "appmanifest_4183110.acf",
+        ),
+        ("installed-game", installed.clone(), "installed.exe"),
+        ("inside-installed", nested.clone(), "nested.exe"),
+        ("library-data", compatdata.clone(), "game.exe"),
+    ];
+    for (id, dir, exe) in cases {
+        let out = env.ocd(&[
+            "game",
+            "add",
+            id,
+            "--name",
+            id,
+            "--dir",
+            arg(&dir),
+            "--exe",
+            exe,
+            "--proton",
+            "GE-Proton11-14",
+        ]);
+        assert_eq!(out.status.code(), Some(1), "case {id}: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "case {id}");
+        let err = stderr(&out);
+        assert!(
+            err.to_lowercase().contains("steam")
+                || err.to_lowercase().contains("library")
+                || err.to_lowercase().contains("common"),
+            "case {id}: {err}"
+        );
+        assert_eq!(fs::read(env.config_path()).ok(), before_config, "case {id}");
+    }
+}

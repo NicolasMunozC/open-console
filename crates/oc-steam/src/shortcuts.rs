@@ -206,7 +206,11 @@ pub fn scan_shortcuts(steam_root: &Path) -> Vec<Shortcut> {
     for block in shortcut_blocks(steam_root) {
         let app_name = block.get_str("AppName").unwrap_or("").to_string();
         let exe = block.get_str("Exe").unwrap_or("").to_string();
-        if app_name.trim().is_empty() || exe.trim().is_empty() {
+        if app_name.trim().is_empty()
+            || exe.trim().is_empty()
+            || app_name.contains('\u{FFFD}')
+            || exe.contains('\u{FFFD}')
+        {
             continue;
         }
         let start_dir = block.get_str("StartDir").unwrap_or("").to_string();

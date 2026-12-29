@@ -421,6 +421,9 @@ impl From<OrchestratorError> for ApiError {
             OrchestratorError::GameNotPending { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "game_not_pending", message)
             }
+            OrchestratorError::TestProfileInUse { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "profile_in_use", message)
+            }
             OrchestratorError::NoGame { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "no_game", message)
             }
