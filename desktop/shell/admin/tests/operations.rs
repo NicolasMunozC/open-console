@@ -121,6 +121,39 @@ fn unknown_or_malformed_operations_are_refused_without_a_path_or_method() {
 }
 
 #[test]
+fn pin_never_appears_in_parse_errors() {
+    let pin = "4821";
+    let cases = [
+        (json!({"op": "pairing_pin", "console": 9, "pin": pin}), pin),
+        (
+            json!({"op": "pairing_pin", "console": 1, "pin": "48219"}),
+            "48219",
+        ),
+        (
+            json!({"op": "pairing_pin", "console": 1, "pin": pin, "name": 9}),
+            pin,
+        ),
+        (
+            json!({"op": "pairing_pin", "console": 1, "pin": pin, "request": "zz"}),
+            pin,
+        ),
+        (
+            json!({"op": "pairing_pin", "console": 1, "pin": pin, "extra": true}),
+            pin,
+        ),
+    ];
+    for (value, secret) in cases {
+        let err = parse_operation(&value).expect_err(&format!("{value} must be refused"));
+        for rendered in [format!("{err}"), format!("{err:?}"), format!("{err:#?}")] {
+            assert!(
+                !rendered.contains(secret),
+                "PIN leaked in parse error for {value}: {rendered}"
+            );
+        }
+    }
+}
+
+#[test]
 fn admin_socket_path_uses_xdg_runtime_layout_never_tcp_or_slot() {
     let path = admin_socket_path(Path::new("/run/user/1000"));
     assert_eq!(

@@ -1,6 +1,6 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createAdminStore } from '../src/store.js';
-import { makeManualBridge, ops, settle } from './helpers.js';
+import { defaultResponses, makeManualBridge, ops, settle } from './helpers.js';
 
 let cleanup = [];
 afterEach(() => {
@@ -418,6 +418,39 @@ describe('admin store in-flight invalidation and errors', () => {
     expect(store.getState().error).toBeNull();
   });
 
+  it('a later state snapshot clears the previous error of the resource it refreshes', async () => {
+    const bridge = makeManualBridge();
+    const store = makeStore(bridge);
+    await readyWithData(bridge, store);
+
+    bridge.setFailure('consoles', {
+      code: 'podman_unavailable',
+      message: 'podman failed',
+      status: 503,
+    });
+    await store.refresh('consoles');
+    expect(store.getState().errors.consoles).toBeDefined();
+    expect(store.getState().stale.consoles).toBe(true);
+
+    bridge.emitEvent({
+      type: 'state',
+      seq: 60,
+      snapshot: {
+        ready: true,
+        rebuild_error: null,
+        profiles: [{ id: 'alex', name: 'Alex', state: 'free' }],
+        consoles: [{ index: 2, name: 'Sala', port: 29089, running: true }],
+      },
+    });
+    await settle();
+
+    const state = store.getState();
+    expect(state.consoles.map((c) => c.index)).toEqual([2]);
+    expect(state.stale.consoles).toBe(false);
+    expect(state.errors.consoles).toBeUndefined();
+    expect(state.error).toBeNull();
+  });
+
   it('a replayed snapshot never makes a stopped daemon ready nor old data fresh', async () => {
     const bridge = makeManualBridge();
     const store = makeStore(bridge);
@@ -464,5 +497,265 @@ describe('admin store in-flight invalidation and errors', () => {
     expect(state.connection).toBe('stopped');
     expect(state.ready).toBe(false);
     expect(state.stale.profiles).toBe(true);
+  });
+});
+
+const RESOURCE_EVENTS = {
+  status: (bridge) => bridge.emitEvent({ type: 'resync', reason: 'reconnected' }),
+  profiles: (bridge) => bridge.emitEvent({ type: 'resync', reason: 'reconnected' }),
+  consoles: (bridge) =>
+    bridge.emitEvent({
+      type: 'game',
+      seq: 70,
+      console: 1,
+      source: 'steam',
+      id: '332310',
+      state: 'running',
+    }),
+  games: (bridge) =>
+    bridge.emitEvent({
+      type: 'library_warning',
+      seq: 71,
+      warning: { kind: 'changed', console: 1, appid: 332310 },
+    }),
+};
+
+describe('admin store refresh with events mid-fetch (regression)', () => {
+  for (const resource of ['status', 'profiles', 'consoles', 'games']) {
+    for (const outcome of ['resolve', 'reject']) {
+      it(`${resource} ${outcome}: an event mid-fetch causes exactly one more fetch and ends not stale`, async () => {
+        const bridge = makeManualBridge();
+        const store = makeStore(bridge);
+        await readyWithData(bridge, store);
+
+        const pending = [];
+        let calls = 0;
+        bridge.setHandler(resource, () => {
+          calls += 1;
+          if (calls === 1) {
+            const next = deferred();
+            pending.push(next);
+            return next.promise;
+          }
+          return Promise.resolve(defaultResponses[resource]);
+        });
+
+        const first = store.refresh(resource);
+        await settle();
+        expect(calls).toBe(1);
+
+        RESOURCE_EVENTS[resource](bridge);
+        await settle();
+
+        if (outcome === 'resolve') {
+          pending[0].resolve(defaultResponses[resource]);
+        } else {
+          pending[0].reject({
+            code: 'daemon_not_ready',
+            message: 'daemon is still rebuilding after startup',
+            status: 503,
+          });
+        }
+        await first;
+        await settle();
+
+        expect(ops(bridge.requests).filter((op) => op === resource)).toHaveLength(2);
+        expect(calls).toBe(2);
+        const state = store.getState();
+        expect(state.stale[resource]).toBe(false);
+        expect(state.errors[resource]).toBeUndefined();
+      });
+    }
+  }
+
+  it('accepts in-flight answers while invalidations keep arriving without losing the last refetch', async () => {
+    const bridge = makeManualBridge();
+    const store = makeStore(bridge);
+    await readyWithData(bridge, store);
+
+    const pending = [];
+    let calls = 0;
+    bridge.setHandler('consoles', () => {
+      calls += 1;
+      const next = deferred();
+      pending.push(next);
+      return next.promise;
+    });
+
+    const first = store.refresh('consoles');
+    await settle();
+    for (let round = 0; round < 3; round += 1) {
+      bridge.emitEvent({
+        type: 'game',
+        seq: 80 + round,
+        console: 1,
+        source: 'steam',
+        id: '332310',
+        state: 'running',
+      });
+      await settle();
+      expect(calls).toBe(round + 1);
+      pending[round].resolve({
+        consoles: [
+          {
+            index: 10 + round,
+            name: `Ronda ${round}`,
+            port: 28989 + round * 100,
+            running: true,
+            session: { state: 'idle' },
+          },
+        ],
+      });
+      await settle();
+      expect(store.getState().consoles[0].index).toBe(10 + round);
+      expect(store.getState().stale.consoles).toBe(true);
+    }
+
+    expect(calls).toBe(4);
+    pending[3].resolve({
+      consoles: [
+        { index: 99, name: 'Final', port: 29999, running: false, session: { state: 'idle' } },
+      ],
+    });
+    await settle();
+    expect(store.getState().consoles[0].index).toBe(99);
+    expect(store.getState().stale.consoles).toBe(false);
+    await first;
+    expect(ops(bridge.requests).filter((op) => op === 'consoles')).toHaveLength(4);
+  });
+});
+
+describe('admin store retry of transient refresh failures', () => {
+  it('retries with bounded backoff while the daemon is ready and stops after success', async () => {
+    vi.useFakeTimers();
+    try {
+      const bridge = makeManualBridge();
+      const store = makeStore(bridge);
+      await readyWithData(bridge, store);
+      bridge.clearRequests();
+
+      let attempts = 0;
+      bridge.setHandler('consoles', () => {
+        attempts += 1;
+        if (attempts <= 3) {
+          return Promise.reject({
+            code: 'podman_unavailable',
+            message: 'podman is not answering',
+            status: 503,
+          });
+        }
+        return Promise.resolve({
+          consoles: [
+            { index: 5, name: 'Recovered', port: 28989, running: true, session: { state: 'idle' } },
+          ],
+        });
+      });
+
+      await store.refresh('consoles');
+      expect(ops(bridge.requests).filter((op) => op === 'consoles')).toHaveLength(1);
+      expect(store.getState().stale.consoles).toBe(true);
+      expect(store.getState().errors.consoles?.code).toBe('podman_unavailable');
+
+      await vi.advanceTimersByTimeAsync(249);
+      await settle();
+      expect(ops(bridge.requests).filter((op) => op === 'consoles')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await settle();
+      expect(ops(bridge.requests).filter((op) => op === 'consoles')).toHaveLength(2);
+
+      await vi.advanceTimersByTimeAsync(499);
+      await settle();
+      expect(ops(bridge.requests).filter((op) => op === 'consoles')).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await settle();
+      expect(ops(bridge.requests).filter((op) => op === 'consoles')).toHaveLength(3);
+
+      await vi.advanceTimersByTimeAsync(999);
+      await settle();
+      expect(ops(bridge.requests).filter((op) => op === 'consoles')).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1);
+      await settle();
+      expect(ops(bridge.requests).filter((op) => op === 'consoles')).toHaveLength(4);
+      expect(store.getState().stale.consoles).toBe(false);
+      expect(store.getState().consoles[0].name).toBe('Recovered');
+      expect(store.getState().errors.consoles).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await settle();
+      expect(ops(bridge.requests).filter((op) => op === 'consoles')).toHaveLength(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('caps the backoff and never overlaps retry timers', async () => {
+    vi.useFakeTimers();
+    try {
+      const bridge = makeManualBridge();
+      const store = makeStore(bridge);
+      await readyWithData(bridge, store);
+      bridge.clearRequests();
+      bridge.setFailure('games', {
+        code: 'library_unavailable',
+        message: 'library is not answering',
+        status: 503,
+      });
+
+      await store.refresh('games');
+      let calls = 1;
+      expect(ops(bridge.requests).filter((op) => op === 'games')).toHaveLength(calls);
+      expect(vi.getTimerCount()).toBe(1);
+
+      for (const delay of [250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        await settle();
+        expect(ops(bridge.requests).filter((op) => op === 'games')).toHaveLength(calls);
+        await vi.advanceTimersByTimeAsync(1);
+        await settle();
+        calls += 1;
+        expect(ops(bridge.requests).filter((op) => op === 'games')).toHaveLength(calls);
+        expect(vi.getTimerCount()).toBe(1);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops retrying when the connection is no longer ready or the store is disposed', async () => {
+    vi.useFakeTimers();
+    try {
+      const bridge = makeManualBridge();
+      const store = makeStore(bridge);
+      await readyWithData(bridge, store);
+      bridge.clearRequests();
+      bridge.setFailure('status', {
+        code: 'daemon_not_ready',
+        message: 'daemon is still rebuilding',
+        status: 503,
+      });
+
+      await store.refresh('status');
+      expect(ops(bridge.requests).filter((op) => op === 'status')).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(1);
+
+      bridge.emitConnection('stopped');
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await settle();
+      expect(ops(bridge.requests).filter((op) => op === 'status')).toHaveLength(1);
+
+      bridge.emitConnection('ready');
+      await settle(16);
+      await settle(16);
+      expect(vi.getTimerCount()).toBe(1);
+      const beforeDispose = ops(bridge.requests).filter((op) => op === 'status').length;
+      store.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await settle();
+      expect(ops(bridge.requests).filter((op) => op === 'status')).toHaveLength(beforeDispose);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

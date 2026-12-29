@@ -3,6 +3,8 @@
  * @typedef {{ id: string, name: string, state: string, console?: number, console_name?: string, message?: string }} Profile
  * @typedef {{ index: number, name: string, port: number, running: boolean, session?: Record<string, unknown> }} Console
  * @typedef {{ source: string, id: string, name: string, fully_installed: boolean, state?: string, reason?: string | null }} Game
+ * @typedef {{ console?: number, name?: string, port?: number, state?: string, announced_name?: string | null, reason?: string | null }} DiscoveryConsole
+ * @typedef {{ enabled?: boolean, state?: string, reason?: string | null, consoles?: DiscoveryConsole[] }} Discovery
  * @typedef {{ code: string, message: string, status?: number }} AdminErrorShape
  * @typedef {{ type: string, seq?: number, snapshot?: Record<string, unknown>, source?: string, id?: string, [key: string]: unknown }} AdminEvent
  * @typedef {{ op: string, [key: string]: unknown }} AdminOperation
@@ -11,6 +13,8 @@
  * @property {ConnectionState} connection
  * @property {boolean} ready
  * @property {string | null} rebuild_error
+ * @property {string | null} version
+ * @property {Discovery | null} discovery
  * @property {Profile[]} profiles
  * @property {Console[]} consoles
  * @property {Game[]} games
@@ -22,6 +26,8 @@
 
 /** @type {readonly string[]} */
 const RESOURCES = ['status', 'profiles', 'consoles', 'games'];
+const RETRY_BASE_MS = 250;
+const RETRY_MAX_MS = 30_000;
 
 /** @type {Record<string, AdminOperation>} */
 const OPERATIONS = {
@@ -41,6 +47,8 @@ export function createAdminStore({ bridge }) {
     connection: 'connecting',
     ready: false,
     rebuild_error: null,
+    version: null,
+    discovery: null,
     profiles: [],
     consoles: [],
     games: [],
@@ -60,8 +68,15 @@ export function createAdminStore({ bridge }) {
   const inflight = new Map();
   /** @type {Map<string, number>} */
   const generations = new Map();
+  /** @type {Map<string, number>} */
+  const dataRevisions = new Map();
+  /** @type {Map<string, ReturnType<typeof setTimeout>>} */
+  const retryTimers = new Map();
+  /** @type {Map<string, number>} */
+  const retryDelays = new Map();
   /** @type {string | null} */
   let lastErrorResource = null;
+  let disposed = false;
 
   /** @returns {StoreState} */
   function getState() {
@@ -112,6 +127,11 @@ export function createAdminStore({ bridge }) {
   }
 
   /** @param {string} resource */
+  function bumpData(resource) {
+    dataRevisions.set(resource, (dataRevisions.get(resource) || 0) + 1);
+  }
+
+  /** @param {string} resource */
   function markStale(resource) {
     state.stale[resource] = true;
     bump(resource);
@@ -125,6 +145,44 @@ export function createAdminStore({ bridge }) {
     state.errors[resource] = error;
     lastErrorResource = resource;
     state.error = error;
+  }
+
+  /** @param {string} resource */
+  function clearRetryTimer(resource) {
+    const timer = retryTimers.get(resource);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      retryTimers.delete(resource);
+    }
+  }
+
+  /** @param {string} resource */
+  function resetRetry(resource) {
+    clearRetryTimer(resource);
+    retryDelays.delete(resource);
+  }
+
+  function clearAllRetries() {
+    for (const timer of retryTimers.values()) clearTimeout(timer);
+    retryTimers.clear();
+    retryDelays.clear();
+  }
+
+  function retryLive() {
+    return !disposed && state.connection === 'ready' && state.ready;
+  }
+
+  /** @param {string} resource */
+  function scheduleRetry(resource) {
+    if (!retryLive() || retryTimers.has(resource)) return;
+    const delay = retryDelays.get(resource) ?? RETRY_BASE_MS;
+    retryDelays.set(resource, Math.min(delay * 2, RETRY_MAX_MS));
+    const timer = setTimeout(() => {
+      retryTimers.delete(resource);
+      if (!retryLive()) return;
+      void refresh(resource);
+    }, delay);
+    retryTimers.set(resource, timer);
   }
 
   /** @param {string} resource */
@@ -154,9 +212,19 @@ export function createAdminStore({ bridge }) {
     if (!value || typeof value !== 'object') return;
     const data = /** @type {Record<string, unknown>} */ (value);
     if (resource === 'status') {
-      if (typeof data.ready === 'boolean') state.ready = data.ready;
+      if (typeof data.ready === 'boolean') {
+        state.ready = data.ready;
+        if (!data.ready) clearAllRetries();
+      }
       if (Object.hasOwn(data, 'rebuild_error')) {
         state.rebuild_error = typeof data.rebuild_error === 'string' ? data.rebuild_error : null;
+      }
+      if (typeof data.version === 'string') state.version = data.version;
+      if (Object.hasOwn(data, 'discovery')) {
+        state.discovery =
+          data.discovery && typeof data.discovery === 'object' && !Array.isArray(data.discovery)
+            ? /** @type {Discovery} */ (data.discovery)
+            : null;
       }
       return;
     }
@@ -181,20 +249,28 @@ export function createAdminStore({ bridge }) {
     if (!RESOURCES.includes(resource)) return Promise.resolve(false);
     const running = inflight.get(resource);
     if (running) return running;
+    clearRetryTimer(resource);
     const generation = generations.get(resource) || 0;
+    const dataRevision = dataRevisions.get(resource) || 0;
     const operation = OPERATIONS[resource];
     const promise = Promise.resolve()
       .then(() => bridge.request(operation))
       .then(
         (value) => {
-          if ((generations.get(resource) || 0) !== generation) return 'superseded';
+          if ((dataRevisions.get(resource) || 0) !== dataRevision) return 'superseded';
           applyResource(resource, value);
-          state.stale[resource] = false;
+          bumpData(resource);
+          // An event invalidated the resource while this answer was in flight:
+          // accept the answer, keep it stale and let the follow-up fetch win.
+          if ((generations.get(resource) || 0) === generation) {
+            state.stale[resource] = false;
+          }
           clearResourceError(resource);
+          resetRetry(resource);
           return 'applied';
         },
         (err) => {
-          if ((generations.get(resource) || 0) !== generation) return 'superseded';
+          if ((dataRevisions.get(resource) || 0) !== dataRevision) return 'superseded';
           setResourceError(resource, normalizeError(err));
           state.stale[resource] = true;
           return 'failed';
@@ -207,6 +283,8 @@ export function createAdminStore({ bridge }) {
         const live = state.connection === 'ready' || state.connection === 'rebuilding';
         if (live && state.stale[resource] && current !== generation) {
           void refresh(resource);
+        } else if (result === 'failed') {
+          scheduleRetry(resource);
         }
         return result === 'applied';
       });
@@ -226,6 +304,7 @@ export function createAdminStore({ bridge }) {
       : 'connecting';
     if (connection === state.connection) return;
     state.connection = connection;
+    clearAllRetries();
     if (connection === 'ready') {
       state.ready = true;
       invalidateAll();
@@ -254,6 +333,7 @@ export function createAdminStore({ bridge }) {
     if (typeof snapshot.ready === 'boolean') {
       if (snapshot.ready === false) {
         state.ready = false;
+        clearAllRetries();
       } else if (connection === 'ready') {
         state.ready = true;
       }
@@ -262,19 +342,36 @@ export function createAdminStore({ bridge }) {
       state.rebuild_error =
         typeof snapshot.rebuild_error === 'string' ? snapshot.rebuild_error : null;
     }
+    if (typeof snapshot.version === 'string') state.version = snapshot.version;
+    if (
+      snapshot.discovery &&
+      typeof snapshot.discovery === 'object' &&
+      !Array.isArray(snapshot.discovery)
+    ) {
+      state.discovery = /** @type {Discovery} */ (snapshot.discovery);
+    }
     if (Array.isArray(snapshot.profiles)) {
       state.profiles = /** @type {Profile[]} */ (snapshot.profiles);
       state.stale.profiles = false;
       bump('profiles');
+      bumpData('profiles');
+      clearResourceError('profiles');
+      resetRetry('profiles');
     }
     if (Array.isArray(snapshot.consoles)) {
       state.consoles = /** @type {Console[]} */ (snapshot.consoles);
       state.stale.consoles = false;
       bump('consoles');
+      bumpData('consoles');
+      clearResourceError('consoles');
+      resetRetry('consoles');
     }
     if (typeof snapshot.ready === 'boolean') {
       state.stale.status = false;
       bump('status');
+      bumpData('status');
+      clearResourceError('status');
+      resetRetry('status');
     }
     return true;
   }
@@ -358,6 +455,8 @@ export function createAdminStore({ bridge }) {
     invalidate,
     invalidateAll,
     dispose() {
+      disposed = true;
+      clearAllRetries();
       try {
         if (typeof offConnection === 'function') offConnection();
       } catch {

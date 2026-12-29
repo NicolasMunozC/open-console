@@ -103,6 +103,145 @@ describe('Tauri admin bridge adapter', () => {
   });
 });
 
+async function flushMicrotasks(rounds = 12) {
+  for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+}
+
+describe('Tauri bridge admin_ready retry', () => {
+  it('retries admin_ready with backoff on a healthy host and recovers', async () => {
+    vi.useFakeTimers();
+    try {
+      const listeners = new Map();
+      const unlistened = [];
+      const readyCalls = [];
+      const invoke = vi.fn(async (cmd) => {
+        if (cmd === 'admin_ready') {
+          readyCalls.push(Date.now());
+          if (readyCalls.length <= 2) throw new Error('host busy');
+        }
+        return null;
+      });
+      const listen = vi.fn(async (event, handler) => {
+        listeners.set(event, handler);
+        return () => {
+          listeners.delete(event);
+          unlistened.push(event);
+        };
+      });
+
+      const b = createTauriBridge({ invoke, listen });
+      const states = [];
+      const events = [];
+      const offConnection = b.onConnection((state) => states.push(state));
+      const offEvent = b.onEvent((event) => events.push(event));
+      await flushMicrotasks();
+
+      expect(readyCalls).toHaveLength(1);
+      expect(listeners.size).toBe(2);
+      expect(listeners.get('admin:connection')).toBeTypeOf('function');
+
+      await vi.advanceTimersByTimeAsync(249);
+      await flushMicrotasks();
+      expect(readyCalls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await flushMicrotasks();
+      expect(readyCalls).toHaveLength(2);
+
+      await vi.advanceTimersByTimeAsync(499);
+      await flushMicrotasks();
+      expect(readyCalls).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await flushMicrotasks();
+      expect(readyCalls).toHaveLength(3);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flushMicrotasks();
+      expect(readyCalls).toHaveLength(3);
+      expect(listeners.size).toBe(2);
+
+      listeners.get('admin:connection')({ payload: 'stopped' });
+      const event = { type: 'state', seq: 1, snapshot: { ready: false } };
+      listeners.get('admin:event')({ payload: event });
+      expect(states).toEqual(['stopped']);
+      expect(events).toEqual([event]);
+
+      offConnection();
+      offEvent();
+      await flushMicrotasks();
+      expect(unlistened.sort()).toEqual(['admin:connection', 'admin:event']);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('caps admin_ready retry backoff and stops retrying when the last subscriber leaves', async () => {
+    vi.useFakeTimers();
+    try {
+      const listeners = new Map();
+      let readyCalls = 0;
+      const invoke = vi.fn(async (cmd) => {
+        if (cmd === 'admin_ready') {
+          readyCalls += 1;
+          throw new Error('host still busy');
+        }
+        return null;
+      });
+      const listen = vi.fn(async (event, handler) => {
+        listeners.set(event, handler);
+        return () => listeners.delete(event);
+      });
+      const b = createTauriBridge({ invoke, listen });
+      const off = b.onConnection(() => {});
+      await flushMicrotasks();
+      expect(readyCalls).toBe(1);
+
+      for (const delay of [250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+        const before = readyCalls;
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        await flushMicrotasks();
+        expect(readyCalls).toBe(before);
+        await vi.advanceTimersByTimeAsync(1);
+        await flushMicrotasks();
+        expect(readyCalls).toBe(before + 1);
+      }
+
+      off();
+      await flushMicrotasks();
+      const stoppedAt = readyCalls;
+      expect(listeners.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flushMicrotasks();
+      expect(readyCalls).toBe(stoppedAt);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not retry when Tauri is absent (listen fails)', async () => {
+    vi.useFakeTimers();
+    try {
+      const listen = vi.fn(async () => {
+        throw new Error('no tauri');
+      });
+      const invoke = vi.fn(async () => null);
+      const b = createTauriBridge({ invoke, listen });
+      b.onConnection(() => {});
+      await flushMicrotasks();
+      expect(listen).toHaveBeenCalledTimes(1);
+      expect(invoke).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flushMicrotasks();
+      expect(listen).toHaveBeenCalledTimes(1);
+      expect(invoke).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('Tauri bridge start/stop races', () => {
   it('cleans up when unsubscribed while listen is pending and never duplicates listeners', async () => {
     const active = new Map();

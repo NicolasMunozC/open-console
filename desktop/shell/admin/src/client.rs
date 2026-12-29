@@ -528,6 +528,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chunked_parser_waits_for_prefixes_rejects_bad_sizes_and_decodes_with_trailers() {
+        for raw in [
+            &b"3\r\n{\"a\r\n4;ext=1\r\n\":1}\r\n0\r\n\r\n"[..],
+            &b"7\r\n{\"a\":1}\r\n0\r\nX: y\r\nZ: w\r\n\r\n"[..],
+        ] {
+            for len in 0..raw.len() {
+                let parsed = parse_chunked(&raw[..len], 100);
+                assert!(
+                    matches!(parsed, Ok(None)),
+                    "prefix of {} bytes of {:?} must be incomplete, got {parsed:?}",
+                    len,
+                    String::from_utf8_lossy(raw)
+                );
+            }
+            let decoded = parse_chunked(raw, 100)
+                .expect("full chunked body must parse")
+                .expect("full chunked body must be complete");
+            assert_eq!(decoded, b"{\"a\":1}");
+        }
+
+        let bad: &[&[u8]] = &[
+            b"zz\r\n",
+            b"\r\n",
+            b"-1\r\n",
+            b"2\r\nabXX",
+            b"ffffffffffffffff\r\n",
+            b"65\r\n",
+        ];
+        for raw in bad {
+            let parsed = parse_chunked(raw, 100);
+            assert!(
+                parsed.is_err(),
+                "bad chunk size {:?} must be an error, got {parsed:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
     fn runtime_dir_must_be_absolute_and_set() {
         assert!(matches!(
             admin_socket_path_from_value(None),

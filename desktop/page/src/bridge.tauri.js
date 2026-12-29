@@ -27,6 +27,9 @@ function normalizeError(err) {
   return { code: 'host_unavailable', message };
 }
 
+const READY_RETRY_BASE_MS = 250;
+const READY_RETRY_MAX_MS = 30_000;
+
 export function createTauriBridge({ invoke = realInvoke, listen = realListen } = {}) {
   const connectionCallbacks = new Set();
   const eventCallbacks = new Set();
@@ -34,6 +37,8 @@ export function createTauriBridge({ invoke = realInvoke, listen = realListen } =
   let sessionCounter = 0;
   let session = 0;
   let unlisteners = [];
+  let readyRetryTimer = null;
+  let readyRetryDelayMs = READY_RETRY_BASE_MS;
 
   function isActive() {
     return connectionCallbacks.size > 0 || eventCallbacks.size > 0;
@@ -49,18 +54,43 @@ export function createTauriBridge({ invoke = realInvoke, listen = realListen } =
     }
   }
 
+  function clearReadyRetry() {
+    if (readyRetryTimer !== null) {
+      clearTimeout(readyRetryTimer);
+      readyRetryTimer = null;
+    }
+    readyRetryDelayMs = READY_RETRY_BASE_MS;
+  }
+
   function stopIfIdle() {
     if (isActive() || session === 0) return;
     session = 0;
+    clearReadyRetry();
     removeListeners(unlisteners);
+  }
+
+  async function announceReady(token) {
+    if (session !== token || !isActive()) return;
+    try {
+      await invoke('admin_ready');
+      if (session === token) readyRetryDelayMs = READY_RETRY_BASE_MS;
+    } catch {
+      if (session !== token || !isActive()) return;
+      const delay = readyRetryDelayMs;
+      readyRetryDelayMs = Math.min(delay * 2, READY_RETRY_MAX_MS);
+      readyRetryTimer = setTimeout(() => {
+        readyRetryTimer = null;
+        void announceReady(token);
+      }, delay);
+    }
   }
 
   async function start() {
     if (session !== 0) return;
     const token = ++sessionCounter;
     session = token;
+    readyRetryDelayMs = READY_RETRY_BASE_MS;
     const offs = [];
-    let ok = false;
     try {
       const offConnection = await listen('admin:connection', (event) => {
         if (session !== token) return;
@@ -69,7 +99,11 @@ export function createTauriBridge({ invoke = realInvoke, listen = realListen } =
         for (const cb of [...connectionCallbacks]) cb(state);
       });
       if (typeof offConnection === 'function') offs.push(offConnection);
-      if (session !== token || !isActive()) return;
+      if (session !== token || !isActive()) {
+        if (session === token) session = 0;
+        removeListeners(offs);
+        return;
+      }
 
       const offEvent = await listen('admin:event', (event) => {
         if (session !== token) return;
@@ -77,25 +111,22 @@ export function createTauriBridge({ invoke = realInvoke, listen = realListen } =
         for (const cb of [...eventCallbacks]) cb(payload);
       });
       if (typeof offEvent === 'function') offs.push(offEvent);
-      if (session !== token || !isActive()) return;
+      if (session !== token || !isActive()) {
+        if (session === token) session = 0;
+        removeListeners(offs);
+        return;
+      }
 
       unlisteners = offs.splice(0);
-      await invoke('admin_ready');
-      ok = true;
     } catch {
       // Tauri is absent (for example the built page opened in a browser);
-      // the page keeps its connection screen without crashing.
-    } finally {
-      if (session === token) {
-        if (!ok || !isActive()) {
-          session = 0;
-          removeListeners(unlisteners);
-          removeListeners(offs);
-        }
-      } else {
-        removeListeners(offs);
-      }
+      // there is no host to retry against, so keep the connection screen.
+      if (session === token) session = 0;
+      removeListeners(offs);
+      removeListeners(unlisteners);
+      return;
     }
+    await announceReady(token);
   }
 
   function ensureStarted() {
