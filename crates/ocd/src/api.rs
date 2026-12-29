@@ -433,8 +433,18 @@ impl From<OrchestratorError> for ApiError {
             OrchestratorError::GameNotFound { .. } => {
                 ApiError::new(StatusCode::NOT_FOUND, "game_not_found", message)
             }
-            OrchestratorError::GameNotAvailable { .. } => {
+            OrchestratorError::GameNotAvailable { .. }
+            | OrchestratorError::GameNotAvailableWithReason { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "game_not_available", message)
+            }
+            OrchestratorError::GameNotReady { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "game_not_ready", message)
+            }
+            OrchestratorError::GameNotPending { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "game_not_pending", message)
+            }
+            OrchestratorError::TestProfileInUse { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "profile_in_use", message)
             }
             OrchestratorError::NoGame { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "no_game", message)
@@ -491,6 +501,14 @@ pub fn slot_error(err: ApiError) -> ApiError {
         "game_not_available" => {
             "the game is not available in this console; restart the console".to_string()
         }
+        "game_not_ready" => {
+            if err.message.contains("pending") {
+                "the game is pending confirmation on the PC".to_string()
+            } else {
+                "the game is not ready to launch".to_string()
+            }
+        }
+        "game_not_pending" => "the game is not pending".to_string(),
         "update_not_available" => "Update is not available yet".to_string(),
         "library_in_use" => "the library is in use".to_string(),
         "port_busy" => "the console cannot start because a port is busy".to_string(),

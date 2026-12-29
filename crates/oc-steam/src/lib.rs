@@ -72,6 +72,8 @@
 //! order, with manifest files sorted by file name). Games and tools are
 //! ordered case-insensitively by name, then by appid.
 
+pub mod binary_vdf;
+pub mod shortcuts;
 pub mod vdf;
 
 use std::collections::{HashMap, HashSet};
@@ -82,6 +84,11 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+pub use binary_vdf::{
+    parse_binary, BinaryParseError, MAX_BINARY_ENTRIES, MAX_BINARY_NESTING_DEPTH,
+    MAX_BINARY_STRING_BYTES, MAX_BINARY_VDF_BYTES,
+};
+pub use shortcuts::{scan_shortcuts, shortcut_watch_paths, Shortcut, MAX_STEAM_CONFIG_BYTES};
 pub use vdf::{parse as parse_vdf, Block, ParseError, Value, MAX_NESTING_DEPTH};
 
 /// `StateFlags` bit 2: Steam wants to update the app.

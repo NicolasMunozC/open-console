@@ -6,7 +6,8 @@
 pub(crate) fn is_invisible_format(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200B}'
+        '\u{061C}'
+            | '\u{200B}'
             | '\u{200E}'
             | '\u{200F}'
             | '\u{202A}'..='\u{202E}'

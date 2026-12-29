@@ -2092,6 +2092,10 @@ impl PodmanRuntime {
                 bytes.push(0);
             };
             push_pair("runner", &game.runner);
+            push_pair(
+                "definition",
+                &crate::local_game::local_game_definition_fingerprint(game),
+            );
             push_pair("proton", game.proton.as_deref().unwrap_or("-"));
             push_pair("exe", &game.exe);
             push_pair("no_conhost", if game.no_conhost { "1" } else { "0" });

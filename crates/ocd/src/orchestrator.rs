@@ -148,6 +148,8 @@ pub struct GameRecord {
     /// True once the player asked to close this game (close-game, profile
     /// release/change or console stop), so the end reason is `closed`.
     pub close_requested: bool,
+    /// True only once the game was actually observed running.
+    pub reached_running: bool,
 }
 
 impl GameRecord {
@@ -189,6 +191,7 @@ pub enum GameChange {
         name: Option<String>,
         reason: GameEndReason,
         message: Option<String>,
+        reached_running: bool,
     },
 }
 
@@ -304,21 +307,75 @@ pub enum OrchestratorError {
     UpdateNotAvailable,
     NotRebuilt,
     RebuildAlreadyDone,
-    UnknownConsole { console: u32 },
-    ConsoleNotRunning { console: u32 },
-    ConsoleAlreadyRunning { console: u32 },
-    ConsoleHasSession { console: u32 },
-    ConsoleNotUnknown { console: u32 },
-    ConsolePending { console: u32 },
-    ContractMismatch { console: u32 },
-    LaunchRequiresActive { console: u32 },
-    GameRunning { console: u32, game: String },
-    GameNotFound { source: String, id: String },
-    GameNotAvailable { console: u32, game: String },
-    NoGame { console: u32 },
-    GameMismatch { console: u32 },
-    ProfileHomeMissing { profile: String, path: PathBuf },
-    ProfileNotMounted { console: u32, profile: String },
+    UnknownConsole {
+        console: u32,
+    },
+    ConsoleNotRunning {
+        console: u32,
+    },
+    ConsoleAlreadyRunning {
+        console: u32,
+    },
+    ConsoleHasSession {
+        console: u32,
+    },
+    ConsoleNotUnknown {
+        console: u32,
+    },
+    ConsolePending {
+        console: u32,
+    },
+    ContractMismatch {
+        console: u32,
+    },
+    LaunchRequiresActive {
+        console: u32,
+    },
+    GameRunning {
+        console: u32,
+        game: String,
+    },
+    GameNotFound {
+        source: String,
+        id: String,
+    },
+    GameNotAvailable {
+        console: u32,
+        game: String,
+    },
+    GameNotAvailableWithReason {
+        console: u32,
+        game: String,
+        reason: String,
+    },
+    GameNotReady {
+        console: u32,
+        game: String,
+        state: String,
+        reason: Option<String>,
+    },
+    GameNotPending {
+        id: String,
+    },
+    TestProfileInUse {
+        console: u32,
+        current: String,
+        requested: String,
+    },
+    NoGame {
+        console: u32,
+    },
+    GameMismatch {
+        console: u32,
+    },
+    ProfileHomeMissing {
+        profile: String,
+        path: PathBuf,
+    },
+    ProfileNotMounted {
+        console: u32,
+        profile: String,
+    },
     ConfigReload(String),
     ConfigWrite(String),
 }
@@ -375,6 +432,44 @@ impl fmt::Display for OrchestratorError {
             Self::GameNotAvailable { console, game } => write!(
                 f,
                 "game '{game}' is not available in console {console}; restart the console and try again"
+            ),
+            Self::GameNotAvailableWithReason {
+                console,
+                game,
+                reason,
+            } => write!(
+                f,
+                "game '{game}' is not available in console {console}: {reason}; restart the console and try again"
+            ),
+            Self::GameNotReady {
+                console,
+                game,
+                state,
+                reason,
+            } => {
+                if state == "pending" {
+                    write!(
+                        f,
+                        "game '{game}' is pending confirmation on the PC and cannot be launched in console {console}"
+                    )
+                } else {
+                    match reason {
+                        Some(reason) => write!(
+                            f,
+                            "game '{game}' is unavailable in console {console}: {reason}"
+                        ),
+                        None => write!(f, "game '{game}' is not ready in console {console}"),
+                    }
+                }
+            }
+            Self::GameNotPending { id } => write!(f, "game '{id}' is not pending"),
+            Self::TestProfileInUse {
+                console,
+                current,
+                requested,
+            } => write!(
+                f,
+                "console {console} is already using profile '{current}'; release it before testing with profile '{requested}'"
             ),
             Self::NoGame { console } => write!(f, "console {console} has no game to close"),
             Self::GameMismatch { console } => {
@@ -503,6 +598,17 @@ fn recheck_aborted() -> OrchestratorError {
     )
 }
 
+fn same_game_definition(a: &crate::config::LocalGame, b: &crate::config::LocalGame) -> bool {
+    a.id == b.id
+        && a.name == b.name
+        && a.dir == b.dir
+        && a.exe == b.exe
+        && a.args == b.args
+        && a.proton == b.proton
+        && a.runner == b.runner
+        && a.no_conhost == b.no_conhost
+}
+
 fn config_is_additions_only(current: &Config, candidate: &Config) -> bool {
     if current.library != candidate.library {
         return false;
@@ -604,6 +710,14 @@ impl Orchestrator {
         self.lock_state().games.get(&console).cloned()
     }
 
+    /// True when any console currently tracks a game with this source and id.
+    pub fn tracks_game(&self, source: &str, id: &str) -> bool {
+        self.lock_state()
+            .games
+            .values()
+            .any(|game| game.source == source && game.id == id)
+    }
+
     /// A launch while a running game is closing is refused with game_running
     /// even while the close operation still holds the console gate.
     pub fn closing_game_error(&self, console: u32) -> Option<OrchestratorError> {
@@ -663,6 +777,7 @@ impl Orchestrator {
                 } else {
                     None
                 },
+                reached_running: game.reached_running,
             });
             self.notify_state_observer();
             true
@@ -774,6 +889,7 @@ impl Orchestrator {
                         stage,
                         progress,
                         close_requested: stage == Some(GameStage::ClosingGame),
+                        reached_running: matches!(state, GameState::Running | GameState::Closing),
                     },
                 );
             }
@@ -800,6 +916,7 @@ impl Orchestrator {
                     stage: next_stage,
                     progress: next_progress,
                     close_requested,
+                    reached_running: game.reached_running || next_state == GameState::Running,
                     ..game.clone()
                 };
                 if !Self::game_visible_eq(&game, &next)
@@ -988,8 +1105,11 @@ impl Orchestrator {
             }
         }
         for old in &current.games {
-            let changed = !candidate.games.iter().any(|new| new == old);
-            if !changed {
+            let same_definition = candidate
+                .games
+                .iter()
+                .any(|new| same_game_definition(old, new));
+            if same_definition {
                 continue;
             }
             let mounted = running
@@ -1677,6 +1797,196 @@ impl Orchestrator {
         source: GameSource,
         id: &str,
     ) -> Result<(), OrchestratorError> {
+        self.launch_inner(console, source, id, false)
+    }
+
+    fn mounted_game_metadata_path(&self, console: u32, game_id: &str) -> PathBuf {
+        self.data_dir()
+            .join("consoles")
+            .join(console.to_string())
+            .join("local-games-meta")
+            .join(game_id)
+    }
+
+    fn mounted_game_definition_matches(
+        &self,
+        console: u32,
+        game: &crate::config::LocalGame,
+    ) -> bool {
+        let path = self.mounted_game_metadata_path(console, &game.id);
+        crate::local_game::local_game_metadata_matches(&path, game)
+    }
+
+    fn mounted_game_ready_launch_check(
+        &self,
+        console: u32,
+        game: &crate::config::LocalGame,
+    ) -> Result<(), String> {
+        let path = self.mounted_game_metadata_path(console, &game.id);
+        crate::local_game::local_game_ready_launch_check(&path, game)
+    }
+
+    /// Mirror a test-bookkeeping update (state, reason, marker/definition) into
+    /// the in-memory config snapshot without treating it as a configuration
+    /// change or touching the runtime.
+    pub fn apply_local_game_bookkeeping(&self, updated: &crate::config::LocalGame) -> bool {
+        let mut config = self
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(game) = config.games.iter_mut().find(|game| game.id == updated.id) else {
+            return false;
+        };
+        game.state = updated.state;
+        game.reason = updated.reason.clone();
+        game.test_launched = updated.test_launched;
+        game.test_definition = updated.test_definition.clone();
+        true
+    }
+
+    /// Precheck every condition for an admin test launch before changing the
+    /// console's profile or game: the game must be pending/available/mounted
+    /// with the current definition, no game may be open, and the requested
+    /// profile must be free (or already active on this console). Returns true
+    /// when an idle console needs a pick for `profile`.
+    pub fn prepare_test_launch(
+        &self,
+        console: u32,
+        id: &str,
+        profile: &str,
+    ) -> Result<bool, OrchestratorError> {
+        let _op = self
+            .rebuild_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.begin_operation()?;
+        let config = self.config_snapshot();
+        let Some(game) = config.games.iter().find(|game| game.id == id) else {
+            return Err(OrchestratorError::GameNotFound {
+                source: "local".to_string(),
+                id: id.to_string(),
+            });
+        };
+        if game.state != crate::config::LocalGameState::Pending {
+            return Err(OrchestratorError::GameNotPending { id: id.to_string() });
+        }
+        let status = crate::local_game::local_game_status(&config, game);
+        if status.state == "unavailable" {
+            return Err(OrchestratorError::GameNotReady {
+                console,
+                game: id.to_string(),
+                state: "unavailable".to_string(),
+                reason: status.reason,
+            });
+        }
+        let lock = self.console_lock(console);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = self
+            .resolve_running_entry(console)?
+            .ok_or(OrchestratorError::ConsoleNotRunning { console })?;
+        self.ensure_contract_compatible(console, &entry)?;
+        if let Some(open) = self.game_for(console) {
+            let same_test_game =
+                open.source == "local" && open.id == id && open.state != GameState::Closing;
+            if !same_test_game {
+                let mut labelled = open;
+                if labelled.name.is_none() {
+                    labelled.name = self.lookup_game_name(&labelled.source, &labelled.id);
+                }
+                return Err(OrchestratorError::GameRunning {
+                    console,
+                    game: labelled.label(),
+                });
+            }
+        }
+        if !entry.mounted_games.contains(id) || !self.mounted_game_definition_matches(console, game)
+        {
+            return Err(OrchestratorError::GameNotAvailable {
+                console,
+                game: id.to_string(),
+            });
+        }
+        self.check_profile_mounted_and_home(console, profile, &entry)?;
+        let snapshot = self.registry.snapshot();
+        let session = snapshot
+            .sessions
+            .iter()
+            .find(|session| session.console == console)
+            .map(|session| session.state.clone())
+            .unwrap_or(crate::registry::SessionState::Idle);
+        let active_same = match &session {
+            crate::registry::SessionState::Active(held) => {
+                if held.profile != profile {
+                    return Err(OrchestratorError::TestProfileInUse {
+                        console,
+                        current: held.profile.clone(),
+                        requested: profile.to_string(),
+                    });
+                }
+                true
+            }
+            crate::registry::SessionState::Idle => false,
+            _ => return Err(OrchestratorError::ConsoleHasSession { console }),
+        };
+        let Some(profile_snapshot) = snapshot
+            .profiles
+            .iter()
+            .find(|entry| entry.profile == profile)
+        else {
+            return Err(crate::registry::RegistryError::UnknownProfile {
+                profile: profile.to_string(),
+            }
+            .into());
+        };
+        match &profile_snapshot.state {
+            crate::registry::ProfileState::Free => {}
+            crate::registry::ProfileState::InUse { console: holder }
+                if *holder == console && active_same => {}
+            crate::registry::ProfileState::InUse { console: holder } => {
+                return Err(crate::registry::RegistryError::ProfileInUse {
+                    profile: profile.to_string(),
+                    console: *holder,
+                }
+                .into())
+            }
+            crate::registry::ProfileState::Unknown { console: holder } => {
+                return Err(crate::registry::RegistryError::ProfileMayBeInUse {
+                    profile: profile.to_string(),
+                    console: *holder,
+                }
+                .into())
+            }
+            crate::registry::ProfileState::Conflict { consoles } => {
+                return Err(crate::registry::RegistryError::ProfileInUse {
+                    profile: profile.to_string(),
+                    console: consoles.first().copied().unwrap_or(console),
+                }
+                .into())
+            }
+            crate::registry::ProfileState::Importing => {
+                return Err(crate::registry::RegistryError::ProfileImporting {
+                    profile: profile.to_string(),
+                }
+                .into())
+            }
+        }
+        Ok(!active_same)
+    }
+
+    /// Admin-only test launch for a pending local game. It uses the same
+    /// launch path as a normal launch, allowing the pending game to open
+    /// even though slots cannot list or launch it.
+    pub fn launch_for_test(&self, console: u32, id: &str) -> Result<(), OrchestratorError> {
+        self.launch_inner(console, GameSource::Local, id, true)
+    }
+
+    fn launch_inner(
+        &self,
+        console: u32,
+        source: GameSource,
+        id: &str,
+        test_launch: bool,
+    ) -> Result<(), OrchestratorError> {
         let _op = self
             .rebuild_lock
             .read()
@@ -1695,6 +2005,21 @@ impl Orchestrator {
         let entry = self
             .resolve_running_entry(console)?
             .ok_or(OrchestratorError::ConsoleNotRunning { console })?;
+        let source_name = source.name().to_string();
+        if source == GameSource::Local && !test_launch {
+            let config = self.config_snapshot();
+            if let Some(configured) = config.games.iter().find(|game| game.id == id) {
+                let status = crate::local_game::local_game_status(&config, configured);
+                if status.state != "ready" {
+                    return Err(OrchestratorError::GameNotReady {
+                        console,
+                        game: id.to_string(),
+                        state: status.state.to_string(),
+                        reason: status.reason,
+                    });
+                }
+            }
+        }
         let snapshot = self.registry.snapshot();
         let active = snapshot
             .sessions
@@ -1705,13 +2030,33 @@ impl Orchestrator {
         if !active {
             return Err(OrchestratorError::LaunchRequiresActive { console });
         }
-        let source_name = source.name().to_string();
         if source == GameSource::Local {
             let config = self.config_snapshot();
-            if !config.games.iter().any(|game| game.id == id) {
+            let Some(configured) = config.games.iter().find(|game| game.id == id) else {
                 return Err(OrchestratorError::GameNotFound {
                     source: source_name,
                     id: id.to_string(),
+                });
+            };
+            let status = crate::local_game::local_game_status(&config, configured);
+            if test_launch {
+                if configured.state != crate::config::LocalGameState::Pending {
+                    return Err(OrchestratorError::GameNotPending { id: id.to_string() });
+                }
+                if status.state == "unavailable" {
+                    return Err(OrchestratorError::GameNotReady {
+                        console,
+                        game: id.to_string(),
+                        state: "unavailable".to_string(),
+                        reason: status.reason,
+                    });
+                }
+            } else if status.state != "ready" {
+                return Err(OrchestratorError::GameNotReady {
+                    console,
+                    game: id.to_string(),
+                    state: status.state.to_string(),
+                    reason: status.reason,
                 });
             }
             let mounted = {
@@ -1725,6 +2070,25 @@ impl Orchestrator {
                 return Err(OrchestratorError::GameNotAvailable {
                     console,
                     game: id.to_string(),
+                });
+            }
+            let definition_check = if test_launch {
+                if self.mounted_game_definition_matches(console, configured) {
+                    Ok(())
+                } else {
+                    Err(
+                        "the mounted local game definition does not match the current definition"
+                            .to_string(),
+                    )
+                }
+            } else {
+                self.mounted_game_ready_launch_check(console, configured)
+            };
+            if let Err(reason) = definition_check {
+                return Err(OrchestratorError::GameNotAvailableWithReason {
+                    console,
+                    game: id.to_string(),
+                    reason,
                 });
             }
         }
@@ -1757,6 +2121,7 @@ impl Orchestrator {
                     stage: None,
                     progress: None,
                     close_requested: false,
+                    reached_running: false,
                 },
             );
         }
@@ -1817,6 +2182,7 @@ impl Orchestrator {
                 }
             }
             ReportedGame::Running => {
+                next.reached_running = true;
                 if current.state == GameState::Opening {
                     next.state = GameState::Running;
                     next.attention = report.attention;
@@ -2353,6 +2719,11 @@ impl Orchestrator {
                                                             progress,
                                                             close_requested: stage
                                                                 == Some(GameStage::ClosingGame),
+                                                            reached_running: matches!(
+                                                                state,
+                                                                GameState::Running
+                                                                    | GameState::Closing
+                                                            ),
                                                         },
                                                     );
                                                 }
