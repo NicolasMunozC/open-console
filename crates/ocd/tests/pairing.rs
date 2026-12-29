@@ -60,14 +60,14 @@ impl Response {
     }
 }
 
-fn admin_request(
+fn try_admin_request(
     socket: &Path,
     method: &str,
     target: &str,
     body: Option<&str>,
     timeout: Duration,
-) -> Response {
-    let mut stream = UnixStream::connect(socket).expect("connect admin socket");
+) -> std::io::Result<Response> {
+    let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(timeout)).unwrap();
     stream.set_write_timeout(Some(timeout)).unwrap();
     let payload = body.unwrap_or("");
@@ -75,9 +75,9 @@ fn admin_request(
         "{method} {target} HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
         payload.len()
     );
-    stream.write_all(request.as_bytes()).expect("write request");
+    stream.write_all(request.as_bytes())?;
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).expect("read response");
+    stream.read_to_end(&mut raw)?;
     let text = String::from_utf8_lossy(&raw);
     let (head, resp_body) = text.split_once("\r\n\r\n").expect("http response");
     let status = head
@@ -86,10 +86,21 @@ fn admin_request(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|value| value.parse::<u16>().ok())
         .unwrap_or(0);
-    Response {
+    Ok(Response {
         status,
         body: resp_body.to_string(),
-    }
+    })
+}
+
+fn admin_request(
+    socket: &Path,
+    method: &str,
+    target: &str,
+    body: Option<&str>,
+    timeout: Duration,
+) -> Response {
+    try_admin_request(socket, method, target, body, timeout)
+        .unwrap_or_else(|err| panic!("admin request {method} {target}: {err}"))
 }
 
 fn run_openssl(world: &TestEnv, args: &[&str]) {
@@ -442,14 +453,14 @@ impl Fixture {
 
     fn wait_ready(&self) {
         wait_until("daemon ready", || {
-            match admin_request(
+            match try_admin_request(
                 &self.world.admin_socket(),
                 "GET",
                 "/status",
                 None,
                 Duration::from_secs(2),
             ) {
-                response if response.status == 200 => response
+                Ok(response) if response.status == 200 => response
                     .json()
                     .get("ready")
                     .and_then(Value::as_bool)
@@ -1218,18 +1229,27 @@ fn pairing_reports_wrong_pin_timeout_and_hanging_sunshine() {
     let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"4321"}"#));
     assert_eq!(response.status, 504);
     assert_eq!(response.error_code(), "pairing_timeout");
-    assert!(response.error_message().contains("timed out"));
-    assert!(response.error_message().contains("PIN may be wrong"));
+    let body = response.json();
+    assert_eq!(body["confirmed"], false);
+    assert!(body["paired"].is_null());
+    assert_eq!(body["replaced"], json!([]));
+    assert_eq!(body["remaining"], json!([]));
+    assert_eq!(body["unverified"], json!([]));
+    let message = response.error_message();
+    assert!(message.contains("timed out"), "{message}");
+    assert!(message.contains("may have been recorded late"), "{message}");
+    assert!(message.contains("ocd console devices 1"), "{message}");
+    assert!(!message.contains("PIN may be wrong"), "{message}");
     assert!(fixture.state_devices().is_empty());
 
     let out = fixture.world.ocd(&["console", "pair", "1", "4321"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
-    assert_eq!(
-        stderr(&out),
-        "ocd: pairing for console 1 timed out; the PIN may be wrong or Moonlight stopped waiting\n"
-    );
-    assert!(!stderr(&out).contains("4321"));
+    let err = stderr(&out);
+    assert!(err.contains("timed out"), "{err}");
+    assert!(err.contains("may have been recorded late"), "{err}");
+    assert!(err.contains("ocd console devices 1"), "{err}");
+    assert!(!err.contains("4321"), "{err}");
 
     // Mapping error codes for malformed API input.
     for (body, code, needle) in [
@@ -1368,9 +1388,16 @@ fn pairing_requires_a_new_device_record_not_only_the_answer() {
     let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
     assert_eq!(response.status, 502);
     assert_eq!(response.error_code(), "pairing_not_confirmed");
+    let body = response.json();
+    assert_eq!(body["confirmed"], false);
+    assert!(body["paired"].is_null());
+    assert_eq!(body["replaced"], json!([]));
+    assert_eq!(body["remaining"], json!([]));
+    assert_eq!(body["unverified"], json!([]));
     assert!(response
         .error_message()
         .contains("did not record a new paired device"));
+    assert!(response.error_message().contains("ocd console devices 1"));
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "confirmation wait took {:?}",
@@ -2168,6 +2195,7 @@ fn pairing_pins_the_console_certificate_and_keeps_credentials_away_from_impostor
     };
     let fake_script = fixture_script();
     let stderr = fs::File::create(f.control.join("impostor-stderr.log")).unwrap();
+    let _ = fs::remove_file(f.control.join("port"));
     let _impostor = ChildGuard(
         f.world
             .command("/usr/bin/python3")
@@ -2193,7 +2221,8 @@ fn pairing_pins_the_console_certificate_and_keeps_credentials_away_from_impostor
     let _ = fs::remove_file(f.control.join("requests.log"));
     let cacert = fs::read(&f.certs.server_cert).unwrap();
     fs::write(&f.cacert_path, cacert).unwrap();
-    std::thread::sleep(Duration::from_millis(150));
+    // wait for the impostor to finish loading its certificate and listen
+    wait_until("impostor sunshine port", || f.control.join("port").exists());
     let response = f.admin("GET", "/consoles/1/devices", None);
     assert_eq!(response.status, 502, "{}", response.body);
     assert_eq!(
@@ -2293,7 +2322,7 @@ fn pairing_checks_console_identity_before_every_step() {
         "name": "deck",
         "address": "192.168.1.50",
         "expected_pin": "1234",
-        "delay_ms": 500,
+        "delay_ms": 1500,
         "new_uuid": NEW_UUID,
         "client_cert_file": f.certs.client_a_cert,
     })]);
@@ -2902,6 +2931,405 @@ fn cli_replace_reports_each_user_visible_outcome_with_exit_codes() {
     let state = fixture.state_devices();
     assert_eq!(state.len(), 2, "state: {state:?}");
     fixture.clear_control("unpair_fail");
+}
+
+#[test]
+fn replace_with_unreadable_list_after_removal_reports_the_truth() {
+    let fixture = Fixture::new(&[]);
+    fixture.start_console();
+    fixture.set_state_devices(vec![
+        json!({"name":"phone","cert":"old-cert","uuid":OLD_UUID,"enabled":"true"}),
+    ]);
+    fixture.pending(vec![pending_entry(
+        REQUEST_ONE,
+        "tablet",
+        "192.168.1.50",
+        "1234",
+        &fixture.certs.client_a_cert,
+    )]);
+    fixture.set_control("list_fail_after_unpair");
+    let out = fixture
+        .world
+        .ocd(&["console", "pair", "1", "1234", "--replace"]);
+    let state = fixture.state_devices();
+    assert_eq!(state.len(), 1, "state: {state:?}");
+    assert_eq!(state[0]["uuid"], NEW_UUID);
+    let err = stderr(&out);
+    assert!(!err.contains("could not be removed"), "{err}");
+    assert!(!err.contains("same certificate"), "{err}");
+    assert!(!err.contains("pair again"), "{err}");
+    assert!(
+        out.status.code() == Some(0) || err.contains("was paired"),
+        "{err}"
+    );
+}
+
+#[test]
+fn replace_reports_unverified_old_devices_when_post_removal_list_is_unreadable() {
+    let fixture = Fixture::new(&[]);
+    fixture.start_console();
+    fixture.set_state_devices(vec![
+        json!({"name":"phone","cert":"old-cert","uuid":OLD_UUID,"enabled":"true"}),
+    ]);
+    fixture.pending(vec![pending_entry(
+        REQUEST_ONE,
+        "tablet",
+        "192.168.1.50",
+        "1234",
+        &fixture.certs.client_a_cert,
+    )]);
+    fixture.set_control("list_fail_after_unpair");
+
+    let response = fixture.admin(
+        "POST",
+        "/consoles/1/pairing/pin",
+        Some(r#"{"pin":"1234","replace":true}"#),
+    );
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert_eq!(response.error_code(), "pairing_duplicate_cleanup_failed");
+    let body = response.json();
+    assert_eq!(body["confirmed"], true);
+    assert_eq!(body["paired"]["uuid"], NEW_UUID);
+    assert_eq!(body["replaced"], json!([]));
+    assert_eq!(body["remaining"], json!([]));
+    assert_eq!(
+        body["unverified"],
+        json!([{"name":"phone","uuid":OLD_UUID}])
+    );
+    let message = response.error_message();
+    assert!(message.contains("was paired"), "{message}");
+    assert!(message.contains(OLD_UUID), "{message}");
+    assert!(message.contains("unverified"), "{message}");
+    assert!(message.contains("ocd console devices 1"), "{message}");
+    assert!(!message.contains("could not be removed"), "{message}");
+    assert!(!message.contains("same certificate"), "{message}");
+    assert!(!message.contains("pair again"), "{message}");
+    let state = fixture.state_devices();
+    assert_eq!(state.len(), 1, "state: {state:?}");
+    assert_eq!(state[0]["uuid"], NEW_UUID);
+}
+
+#[test]
+fn post_pin_unconfirmed_outcomes_state_what_is_known() {
+    // The device list cannot be read while confirming the new device.
+    let fixture = Fixture::new(&[]);
+    fixture.start_console();
+    fixture.set_state_devices(vec![
+        json!({"name":"phone","cert":"old-cert","uuid":OLD_UUID,"enabled":"true"}),
+    ]);
+    fixture.pending(vec![pending_entry(
+        REQUEST_ONE,
+        "tablet",
+        "192.168.1.50",
+        "1234",
+        &fixture.certs.client_a_cert,
+    )]);
+    fixture.set_control("list_fail_after_pin");
+    let response = fixture.admin(
+        "POST",
+        "/consoles/1/pairing/pin",
+        Some(r#"{"pin":"1234","replace":true}"#),
+    );
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert_eq!(response.error_code(), "sunshine_unexpected_response");
+    let body = response.json();
+    assert_eq!(body["confirmed"], false);
+    assert!(body["paired"].is_null());
+    assert_eq!(body["replaced"], json!([]));
+    assert_eq!(body["remaining"], json!([{"name":"phone","uuid":OLD_UUID}]));
+    assert_eq!(body["unverified"], json!([]));
+    let message = response.error_message();
+    assert!(message.contains("was accepted"), "{message}");
+    assert!(message.contains("may have been recorded"), "{message}");
+    assert!(message.contains(OLD_UUID), "{message}");
+    assert!(message.contains("ocd console devices 1"), "{message}");
+    assert!(!message.contains("unpair"), "{message}");
+    assert!(!message.contains("pair again"), "{message}");
+    assert_eq!(fixture.state_devices().len(), 2);
+
+    // The new device is confirmed, but Sunshine state cannot be read.
+    let fixture = Fixture::new(&[("OCD_PAIRING_CONFIRM_TIMEOUT_MS", "120")]);
+    fixture.start_console();
+    fixture.set_state_devices(vec![
+        json!({"name":"phone","cert":"old-cert","uuid":OLD_UUID,"enabled":"true"}),
+    ]);
+    fixture.pending(vec![json!({
+        "id": REQUEST_ONE,
+        "name": "tablet",
+        "address": "192.168.1.50",
+        "expected_pin": "1234",
+        "new_uuid": NEW_UUID,
+    })]);
+    let response = fixture.admin(
+        "POST",
+        "/consoles/1/pairing/pin",
+        Some(r#"{"pin":"1234","replace":true}"#),
+    );
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert_eq!(response.error_code(), "sunshine_state_unavailable");
+    let body = response.json();
+    assert_eq!(body["confirmed"], true);
+    assert_eq!(body["paired"]["uuid"], NEW_UUID);
+    assert_eq!(body["replaced"], json!([]));
+    assert_eq!(body["remaining"], json!([{"name":"phone","uuid":OLD_UUID}]));
+    assert_eq!(body["unverified"], json!([]));
+    let message = response.error_message();
+    assert!(message.contains("was paired"), "{message}");
+    assert!(message.contains(OLD_UUID), "{message}");
+    assert!(message.contains("ocd console devices 1"), "{message}");
+    assert!(!message.contains("unpair"), "{message}");
+    assert!(!message.contains("pair again"), "{message}");
+}
+
+#[test]
+fn new_device_missing_after_removal_reports_the_truth() {
+    let fixture = Fixture::new(&[]);
+    fixture.start_console();
+    fixture.set_state_devices(vec![
+        json!({"name":"phone","cert":"old-cert","uuid":OLD_UUID,"enabled":"true"}),
+    ]);
+    fixture.pending(vec![pending_entry(
+        REQUEST_ONE,
+        "tablet",
+        "192.168.1.50",
+        "1234",
+        &fixture.certs.client_a_cert,
+    )]);
+    fs::write(
+        fixture.control.join("list_hide_uuid_after_unpair"),
+        NEW_UUID,
+    )
+    .unwrap();
+
+    let response = fixture.admin(
+        "POST",
+        "/consoles/1/pairing/pin",
+        Some(r#"{"pin":"1234","replace":true}"#),
+    );
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert_eq!(response.error_code(), "pairing_duplicate_cleanup_failed");
+    let body = response.json();
+    assert_eq!(body["confirmed"], false);
+    assert!(body["paired"].is_null());
+    assert_eq!(body["replaced"], json!([{"name":"phone","uuid":OLD_UUID}]));
+    assert_eq!(body["remaining"], json!([]));
+    assert_eq!(body["unverified"], json!([]));
+    let message = response.error_message();
+    assert!(message.contains("was confirmed paired"), "{message}");
+    assert!(message.contains("no longer"), "{message}");
+    assert!(message.contains(OLD_UUID), "{message}");
+    assert!(message.contains("ocd console devices 1"), "{message}");
+    assert!(!message.contains("same certificate"), "{message}");
+    assert!(!message.contains("pair again"), "{message}");
+}
+
+#[test]
+fn console_stopped_during_removal_reports_new_paired_and_unverified_old() {
+    let fixture = Fixture::new(&[("OCD_PAIRING_TIMEOUT_MS", "5000")]);
+    fixture.start_console();
+    fixture.set_state_devices(vec![
+        json!({"name":"phone","cert":"old-cert","uuid":OLD_UUID,"enabled":"true"}),
+    ]);
+    fixture.pending(vec![pending_entry(
+        REQUEST_ONE,
+        "tablet",
+        "192.168.1.50",
+        "1234",
+        &fixture.certs.client_a_cert,
+    )]);
+    fs::write(fixture.control.join("unpair_delay_ms"), "800").unwrap();
+    let socket = fixture.world.admin_socket();
+    let pair = std::thread::spawn(move || {
+        admin_request(
+            &socket,
+            "POST",
+            "/consoles/1/pairing/pin",
+            Some(r#"{"pin":"1234","replace":true}"#),
+            Duration::from_secs(10),
+        )
+    });
+    wait_until("unpair started", || {
+        fixture.control.join("unpair.started").exists()
+    });
+    let stop = fixture.admin("POST", "/consoles/1/stop", None);
+    assert_eq!(stop.status, 200, "{}", stop.body);
+    let response = pair.join().expect("pair thread");
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.error_code(), "console_not_running");
+    let body = response.json();
+    assert_eq!(body["confirmed"], true);
+    assert_eq!(body["paired"]["uuid"], NEW_UUID);
+    assert_eq!(body["replaced"], json!([]));
+    assert_eq!(body["remaining"], json!([]));
+    assert_eq!(
+        body["unverified"],
+        json!([{"name":"phone","uuid":OLD_UUID}])
+    );
+    let message = response.error_message();
+    assert!(message.contains("was paired"), "{message}");
+    assert!(message.contains("stopped"), "{message}");
+    assert!(message.contains(OLD_UUID), "{message}");
+    assert!(message.contains("ocd console devices 1"), "{message}");
+    assert!(!message.contains("pair again"), "{message}");
+}
+
+#[test]
+fn operation_deadline_during_removal_reports_unverified_old_devices() {
+    let fixture = Fixture::new(&[
+        ("OCD_PAIRING_TIMEOUT_MS", "5000"),
+        ("OCD_PAIRING_OPERATION_TIMEOUT_MS", "350"),
+    ]);
+    fixture.start_console();
+    fixture.set_state_devices(vec![
+        json!({"name":"phone","cert":"old-cert","uuid":OLD_UUID,"enabled":"true"}),
+    ]);
+    fixture.pending(vec![pending_entry(
+        REQUEST_ONE,
+        "tablet",
+        "192.168.1.50",
+        "1234",
+        &fixture.certs.client_a_cert,
+    )]);
+    fs::write(fixture.control.join("unpair_delay_ms"), "800").unwrap();
+
+    let started = Instant::now();
+    let response = fixture.admin(
+        "POST",
+        "/consoles/1/pairing/pin",
+        Some(r#"{"pin":"1234","replace":true}"#),
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "deadline removal took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(response.status, 504, "{}", response.body);
+    assert_eq!(response.error_code(), "pairing_timeout");
+    let body = response.json();
+    assert_eq!(body["confirmed"], true);
+    assert_eq!(body["paired"]["uuid"], NEW_UUID);
+    assert_eq!(body["replaced"], json!([]));
+    assert_eq!(body["remaining"], json!([]));
+    assert_eq!(
+        body["unverified"],
+        json!([{"name":"phone","uuid":OLD_UUID}])
+    );
+    let message = response.error_message();
+    assert!(message.contains("was paired"), "{message}");
+    assert!(message.contains("deadline"), "{message}");
+    assert!(message.contains("may still be removed"), "{message}");
+    assert!(message.contains(OLD_UUID), "{message}");
+    assert!(message.contains("ocd console devices 1"), "{message}");
+    assert!(!message.contains("pair again"), "{message}");
+}
+
+#[test]
+fn devices_without_uuid_fail_closed_before_pairing() {
+    let fixture = Fixture::new(&[]);
+    fixture.start_console();
+    fixture.set_state_devices(vec![
+        json!({"name":"ghost","cert":"old-cert","enabled":"true"}),
+    ]);
+    fixture.pending(vec![pending_entry(
+        REQUEST_ONE,
+        "tablet",
+        "192.168.1.50",
+        "1234",
+        &fixture.certs.client_a_cert,
+    )]);
+
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert_eq!(response.error_code(), "sunshine_bad_response");
+    assert!(fixture.pinned_requests().is_empty());
+    let state = fixture.state_devices();
+    assert_eq!(state.len(), 1, "state: {state:?}");
+    assert!(state[0].get("uuid").is_none(), "state: {state:?}");
+
+    let response = fixture.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert_eq!(response.error_code(), "sunshine_bad_response");
+
+    let out = fixture.world.ocd(&["console", "pair", "1", "1234"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(
+        stderr(&out).contains("Sunshine returned an unexpected response"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(fixture.pinned_requests().is_empty());
+}
+
+#[test]
+fn pin_timeout_with_replace_reports_old_devices_remain() {
+    let fixture = Fixture::new(&[("OCD_PAIRING_TIMEOUT_MS", "200")]);
+    fixture.start_console();
+    fixture.set_state_devices(vec![
+        json!({"name":"phone","cert":"old-cert","uuid":OLD_UUID,"enabled":"true"}),
+    ]);
+    fixture.pending(vec![json!({
+        "id": REQUEST_ONE,
+        "name": "tablet",
+        "address": "192.168.1.50",
+        "expected_pin": "1234",
+        "hang": true,
+        "new_uuid": NEW_UUID,
+    })]);
+
+    let response = fixture.admin(
+        "POST",
+        "/consoles/1/pairing/pin",
+        Some(r#"{"pin":"1234","replace":true}"#),
+    );
+    assert_eq!(response.status, 504, "{}", response.body);
+    assert_eq!(response.error_code(), "pairing_timeout");
+    let body = response.json();
+    assert_eq!(body["confirmed"], false);
+    assert!(body["paired"].is_null());
+    assert_eq!(body["replaced"], json!([]));
+    assert_eq!(body["remaining"], json!([{"name":"phone","uuid":OLD_UUID}]));
+    assert_eq!(body["unverified"], json!([]));
+    let message = response.error_message();
+    assert!(message.contains("timed out"), "{message}");
+    assert!(message.contains("may have been recorded late"), "{message}");
+    assert!(message.contains("phone"), "{message}");
+    assert!(message.contains(OLD_UUID), "{message}");
+    assert!(message.contains("ocd console devices 1"), "{message}");
+    let state = fixture.state_devices();
+    assert_eq!(state.len(), 1, "state: {state:?}");
+    assert_eq!(state[0]["uuid"], OLD_UUID);
+    assert_eq!(fixture.pinned_requests().len(), 1);
+}
+
+#[test]
+fn cli_unverified_outcomes_print_facts_and_point_to_devices() {
+    let fixture = Fixture::new(&[]);
+    fixture.start_console();
+    fixture.set_state_devices(vec![
+        json!({"name":"phone","cert":"old-cert","uuid":OLD_UUID,"enabled":"true"}),
+    ]);
+    fixture.pending(vec![pending_entry(
+        REQUEST_ONE,
+        "tablet",
+        "192.168.1.50",
+        "1234",
+        &fixture.certs.client_a_cert,
+    )]);
+    fixture.set_control("list_fail_after_pin");
+    let out = fixture
+        .world
+        .ocd(&["console", "pair", "1", "1234", "--replace"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = stderr(&out);
+    assert!(err.contains("was accepted"), "{err}");
+    assert!(err.contains("may have been recorded"), "{err}");
+    assert!(err.contains("phone") && err.contains(OLD_UUID), "{err}");
+    assert!(err.contains("ocd console devices 1"), "{err}");
+    assert!(!err.contains("1234"), "{err}");
+    assert!(!err.contains("unpair"), "{err}");
+    assert!(!err.contains("pair again"), "{err}");
 }
 
 #[test]

@@ -66,11 +66,34 @@ pub struct PairedDevice {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingFailure {
+    pub error: PairingError,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairOutcome {
-    pub device: PairedDevice,
+    pub device: Option<PairedDevice>,
+    pub confirmed: bool,
+    pub previously_paired: bool,
     pub replaced: Vec<PairedDevice>,
     pub remaining: Vec<PairedDevice>,
-    pub previously_paired: bool,
+    pub unverified: Vec<PairedDevice>,
+    pub failure: Option<PairingFailure>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemovalProvisional {
+    Pending,
+    ReportedRemoved,
+    ReportedNotRemoved,
+    Unverified,
+}
+
+enum RemovalInterrupt {
+    Deadline,
+    Stopped,
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,19 +290,19 @@ impl fmt::Display for PairingError {
             ),
             Self::PairingTimeout { console } => write!(
                 f,
-                "pairing for console {console} timed out; the PIN may be wrong or Moonlight stopped waiting"
+                "pairing for console {console} timed out waiting for Sunshine to answer the PIN"
             ),
             Self::PairingNotConfirmed { console } => write!(
                 f,
-                "console {console} did not record a new paired device; pairing was not confirmed"
+                "console {console} did not record a new paired device before the confirmation wait ended; pairing was not confirmed"
             ),
             Self::DuplicateCleanupFailed { console } => write!(
                 f,
-                "the device was paired to console {console}, but an earlier record with the same certificate could not be removed; unpair devices and pair again"
+                "the paired device for console {console} could not be verified afterwards; check paired devices with ocd console devices {console}"
             ),
             Self::StateUnavailable { console } => write!(
                 f,
-                "the device was paired to console {console}, but Sunshine's state could not be checked for an earlier record; unpair devices and pair again"
+                "the device was paired to console {console}, but Sunshine's state could not be checked; check paired devices with ocd console devices {console}"
             ),
             Self::DeviceNotFound { console, device } => {
                 write!(f, "console {console} has no paired device '{device}'")
@@ -338,6 +361,31 @@ fn device_label(device: &PairedDevice) -> String {
         format!("'<unnamed>' ({})", device.uuid)
     } else {
         format!("'{}' ({})", device.name, device.uuid)
+    }
+}
+
+fn device_list(devices: &[PairedDevice]) -> String {
+    if devices.is_empty() {
+        "none".to_string()
+    } else {
+        devices
+            .iter()
+            .map(device_label)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn old_device_summary(devices: &[PairedDevice]) -> String {
+    if devices.is_empty() {
+        "none".to_string()
+    } else {
+        let noun = if devices.len() == 1 {
+            "old device"
+        } else {
+            "old devices"
+        };
+        format!("{} {noun}: {}", devices.len(), device_list(devices))
     }
 }
 
@@ -1167,26 +1215,27 @@ impl<'a> SunshineClient<'a> {
     }
 
     fn devices(&self) -> Result<Vec<PairedDevice>, PairingError> {
+        let bad_response = || PairingError::SunshineBadResponse {
+            console: self.console,
+        };
         let value =
             self.request_json("GET", "/api/clients/list", None, request_timeout(), false)?;
-        let certs = value.get("named_certs").and_then(Value::as_array).ok_or(
-            PairingError::SunshineBadResponse {
-                console: self.console,
-            },
-        )?;
+        let certs = value
+            .get("named_certs")
+            .and_then(Value::as_array)
+            .ok_or_else(bad_response)?;
         let mut devices = Vec::new();
         for entry in certs {
-            let Some(object) = entry.as_object() else {
-                continue;
-            };
-            let Some(uuid) = object.get("uuid").and_then(Value::as_str) else {
-                continue;
-            };
+            let object = entry.as_object().ok_or_else(bad_response)?;
+            let uuid = object
+                .get("uuid")
+                .and_then(Value::as_str)
+                .ok_or_else(bad_response)?;
             if uuid.is_empty()
                 || uuid.len() > MAX_CLIENT_NAME_BYTES
                 || uuid.chars().any(char::is_control)
             {
-                continue;
+                return Err(bad_response());
             }
             let name = object
                 .get("name")
@@ -1427,17 +1476,79 @@ pub fn pair_device(
     if !valid_client_name(&device_name) {
         return Err(PairingError::SunshineBadResponse { console });
     }
+    let display_name = sanitize_text(&device_name, MAX_CLIENT_NAME_BYTES);
+    let before_clause = if before.is_empty() {
+        "no previous devices were paired".to_string()
+    } else {
+        format!(
+            "the previous devices remain paired: {}",
+            device_list(&before)
+        )
+    };
 
     client.ensure_live()?;
-    if !client.submit_pin(&target.id, pin, &device_name)? {
-        return Err(PairingError::PinRejected { console });
+    let pin_result = client.submit_pin(&target.id, pin, &device_name);
+    match pin_result {
+        Err(error) => {
+            let message = match &error {
+                PairingError::PairingTimeout { .. } => format!(
+                    "pairing for console {console} timed out waiting for Sunshine to answer the PIN; the new device '{display_name}' may have been recorded late; {before_clause}; check paired devices with ocd console devices {console}"
+                ),
+                PairingError::ConsoleNotRunning { .. } => format!(
+                    "console {console} stopped while the PIN was being submitted; the new device '{display_name}' may have been recorded; {before_clause}; check paired devices with ocd console devices {console}"
+                ),
+                _ => format!(
+                    "Sunshine did not confirm the PIN answer for console {console} ({error}); the new device '{display_name}' may have been recorded; {before_clause}; check paired devices with ocd console devices {console}"
+                ),
+            };
+            return Ok(PairOutcome {
+                device: None,
+                confirmed: false,
+                previously_paired: false,
+                replaced: Vec::new(),
+                remaining: before,
+                unverified: Vec::new(),
+                failure: Some(PairingFailure { error, message }),
+            });
+        }
+        Ok(false) => return Err(PairingError::PinRejected { console }),
+        Ok(true) => {}
     }
 
     let before_uuids: BTreeSet<&str> = before.iter().map(|device| device.uuid.as_str()).collect();
     let confirm_deadline = deadline.limit(Instant::now() + confirm_timeout());
     let new_device = loop {
-        client.ensure_live()?;
-        let after = client.devices()?;
+        if let Err(error) = client.ensure_live() {
+            let message = format!(
+                "the PIN for console {console} was accepted, but the console stopped before the new device '{display_name}' could be confirmed; it may have been recorded; {before_clause}; check paired devices with ocd console devices {console}"
+            );
+            return Ok(PairOutcome {
+                device: None,
+                confirmed: false,
+                previously_paired: false,
+                replaced: Vec::new(),
+                remaining: before.clone(),
+                unverified: Vec::new(),
+                failure: Some(PairingFailure { error, message }),
+            });
+        }
+        let after = match client.devices() {
+            Ok(after) => after,
+            Err(error) => {
+                let message = format!(
+                    "the PIN for console {console} was accepted, but the device list could not be read to confirm the new device '{display_name}' ({error}); it may have been recorded late; {before_clause}; check paired devices with ocd console devices {console}"
+                );
+                return Ok(PairOutcome {
+                    device: None,
+                    confirmed: false,
+                    previously_paired: false,
+                    replaced: Vec::new(),
+                    remaining: before.clone(),
+                    unverified: Vec::new(),
+                    failure: Some(PairingFailure { error, message }),
+                });
+            }
+        };
         if let Some(device) = after
             .iter()
             .rev()
@@ -1446,13 +1557,38 @@ pub fn pair_device(
             break device.clone();
         }
         if !sleep_until_poll(confirm_deadline) {
-            return Err(PairingError::PairingNotConfirmed { console });
+            let error = PairingError::PairingNotConfirmed { console };
+            let message = format!(
+                "the PIN for console {console} was accepted, but it did not record a new paired device before the confirmation wait ended; pairing was not confirmed; the new device '{display_name}' may still appear late; {before_clause}; check paired devices with ocd console devices {console}"
+            );
+            return Ok(PairOutcome {
+                device: None,
+                confirmed: false,
+                previously_paired: false,
+                replaced: Vec::new(),
+                remaining: before.clone(),
+                unverified: Vec::new(),
+                failure: Some(PairingFailure { error, message }),
+            });
         }
     };
 
     let state_deadline = deadline.limit(Instant::now() + confirm_timeout());
     let state_devices = loop {
-        client.ensure_live()?;
+        if let Err(error) = client.ensure_live() {
+            let message = format!(
+                "the new device '{display_name}' was paired to console {console}, but the console stopped while checking Sunshine's state; no old devices were removed; {before_clause}; check paired devices with ocd console devices {console}"
+            );
+            return Ok(PairOutcome {
+                device: Some(new_device.clone()),
+                confirmed: true,
+                previously_paired: false,
+                replaced: Vec::new(),
+                remaining: before.clone(),
+                unverified: Vec::new(),
+                failure: Some(PairingFailure { error, message }),
+            });
+        }
         if let Ok(devices) = read_state_devices(data_dir, console) {
             if let Some(current) = devices.iter().find(|entry| entry.uuid == new_device.uuid) {
                 if !normalize_cert(&current.cert).is_empty() {
@@ -1461,14 +1597,40 @@ pub fn pair_device(
             }
         }
         if !sleep_until_poll(state_deadline) {
-            return Err(PairingError::StateUnavailable { console });
+            let error = PairingError::StateUnavailable { console };
+            let message = format!(
+                "the new device '{display_name}' was paired to console {console}, but Sunshine's state could not be read to check for earlier same-certificate records; no old devices were removed; {before_clause}; check paired devices with ocd console devices {console}"
+            );
+            return Ok(PairOutcome {
+                device: Some(new_device.clone()),
+                confirmed: true,
+                previously_paired: false,
+                replaced: Vec::new(),
+                remaining: before.clone(),
+                unverified: Vec::new(),
+                failure: Some(PairingFailure { error, message }),
+            });
         }
     };
-    let new_state = state_devices
+    let Some(new_state) = state_devices
         .iter()
         .find(|entry| entry.uuid == new_device.uuid)
         .cloned()
-        .ok_or(PairingError::StateUnavailable { console })?;
+    else {
+        let error = PairingError::StateUnavailable { console };
+        let message = format!(
+            "the new device '{display_name}' was paired to console {console}, but Sunshine's state could not be read to check for earlier same-certificate records; no old devices were removed; {before_clause}; check paired devices with ocd console devices {console}"
+        );
+        return Ok(PairOutcome {
+            device: Some(new_device.clone()),
+            confirmed: true,
+            previously_paired: false,
+            replaced: Vec::new(),
+            remaining: before.clone(),
+            unverified: Vec::new(),
+            failure: Some(PairingFailure { error, message }),
+        });
+    };
     let normalized_new = normalize_cert(&new_state.cert);
     let duplicate_old: Vec<StateDevice> = state_devices
         .iter()
@@ -1501,65 +1663,201 @@ pub fn pair_device(
         });
     }
 
-    let mut replaced = Vec::new();
-    let mut remaining = Vec::new();
-    if !to_remove.is_empty() {
-        let mut outcomes: Vec<(PairedDevice, bool)> = Vec::new();
-        for old in to_remove {
-            client.ensure_live()?;
-            let payload = json!({"uuid": old.uuid}).to_string();
-            let response = client.request_json(
-                "POST",
-                "/api/clients/unpair",
-                Some(&payload),
-                request_timeout(),
-                false,
-            );
-            let removed = match response {
-                Ok(value) => value.get("status").map(json_truthy).unwrap_or(false),
-                Err(error @ PairingError::ConsoleNotRunning { .. }) => return Err(error),
-                Err(_) => false,
-            };
-            outcomes.push((old, removed));
+    let mut statuses: Vec<(PairedDevice, RemovalProvisional)> = to_remove
+        .into_iter()
+        .map(|device| (device, RemovalProvisional::Pending))
+        .collect();
+    let mut interrupt: Option<RemovalInterrupt> = None;
+    let mut index = 0usize;
+    while index < statuses.len() {
+        if deadline.remaining().is_none() {
+            interrupt = Some(RemovalInterrupt::Deadline);
+            break;
         }
-        match client.devices() {
-            Ok(after_cleanup) => {
-                if !after_cleanup
-                    .iter()
-                    .any(|device| device.uuid == new_device.uuid)
-                {
-                    return Err(PairingError::DuplicateCleanupFailed { console });
-                }
-                for (old, _) in outcomes {
-                    let still_present = after_cleanup.iter().any(|device| device.uuid == old.uuid);
-                    if still_present {
-                        remaining.push(old);
-                    } else {
-                        replaced.push(old);
-                    }
-                }
-            }
-            Err(error @ PairingError::ConsoleNotRunning { .. }) => return Err(error),
-            Err(_) => {
-                if outcomes.iter().any(|(_, removed)| !removed) {
-                    for (old, removed) in outcomes {
-                        if removed {
-                            replaced.push(old);
-                        } else {
-                            remaining.push(old);
-                        }
-                    }
+        if let Err(error) = client.ensure_live() {
+            interrupt = Some(if matches!(error, PairingError::ConsoleNotRunning { .. }) {
+                RemovalInterrupt::Stopped
+            } else {
+                RemovalInterrupt::Error
+            });
+            break;
+        }
+        let old = statuses[index].0.clone();
+        let payload = json!({"uuid": old.uuid}).to_string();
+        match client.request_json(
+            "POST",
+            "/api/clients/unpair",
+            Some(&payload),
+            request_timeout(),
+            false,
+        ) {
+            Ok(value) => {
+                let removed = value.get("status").map(json_truthy).unwrap_or(false);
+                statuses[index].1 = if removed {
+                    RemovalProvisional::ReportedRemoved
                 } else {
-                    return Err(PairingError::DuplicateCleanupFailed { console });
-                }
+                    RemovalProvisional::ReportedNotRemoved
+                };
+                index += 1;
+            }
+            Err(error) => {
+                statuses[index].1 = RemovalProvisional::Unverified;
+                interrupt = Some(if deadline.remaining().is_none() {
+                    RemovalInterrupt::Deadline
+                } else if matches!(error, PairingError::ConsoleNotRunning { .. }) {
+                    RemovalInterrupt::Stopped
+                } else {
+                    RemovalInterrupt::Error
+                });
+                break;
             }
         }
     }
 
+    let mut replaced = Vec::new();
+    let mut remaining = Vec::new();
+    let mut unverified = Vec::new();
+    let mut failure: Option<PairingFailure> = None;
+    let mut confirmed = true;
+    let mut device = Some(new_device.clone());
+
+    let classify_provisional = |statuses: &[(PairedDevice, RemovalProvisional)],
+                                remaining: &mut Vec<PairedDevice>,
+                                unverified: &mut Vec<PairedDevice>| {
+        for (old, status) in statuses {
+            match status {
+                RemovalProvisional::ReportedRemoved | RemovalProvisional::Unverified => {
+                    unverified.push(old.clone());
+                }
+                RemovalProvisional::ReportedNotRemoved | RemovalProvisional::Pending => {
+                    remaining.push(old.clone());
+                }
+            }
+        }
+    };
+
+    if !statuses.is_empty() {
+        if deadline.remaining().is_none() {
+            classify_provisional(&statuses, &mut remaining, &mut unverified);
+            let message = if unverified.is_empty() {
+                format!(
+                    "the new device '{display_name}' was paired to console {console}, but the operation deadline expired while removing old devices; removed: {}; still paired: {}; unverified: {}; check paired devices with ocd console devices {console}",
+                    old_device_summary(&replaced),
+                    old_device_summary(&remaining),
+                    old_device_summary(&unverified)
+                )
+            } else {
+                format!(
+                    "the new device '{display_name}' was paired to console {console}, but the operation deadline expired while removing old devices; an old device whose removal was requested may still be removed shortly after; removed: {}; still paired: {}; unverified: {}; check paired devices with ocd console devices {console}",
+                    old_device_summary(&replaced),
+                    old_device_summary(&remaining),
+                    old_device_summary(&unverified)
+                )
+            };
+            failure = Some(PairingFailure {
+                error: PairingError::PairingTimeout { console },
+                message,
+            });
+        } else if matches!(interrupt, Some(RemovalInterrupt::Stopped)) {
+            classify_provisional(&statuses, &mut remaining, &mut unverified);
+            let message = format!(
+                "the new device '{display_name}' was paired to console {console}, but the console stopped while removing old devices; removed: {}; still paired: {}; unverified: {}; check paired devices with ocd console devices {console}",
+                old_device_summary(&replaced),
+                old_device_summary(&remaining),
+                old_device_summary(&unverified)
+            );
+            failure = Some(PairingFailure {
+                error: PairingError::ConsoleNotRunning { console },
+                message,
+            });
+        } else {
+            match client.devices() {
+                Ok(after_cleanup) => {
+                    for (old, _) in &statuses {
+                        let still_present =
+                            after_cleanup.iter().any(|device| device.uuid == old.uuid);
+                        if still_present {
+                            remaining.push(old.clone());
+                        } else {
+                            replaced.push(old.clone());
+                        }
+                    }
+                    if !after_cleanup
+                        .iter()
+                        .any(|device| device.uuid == new_device.uuid)
+                    {
+                        confirmed = false;
+                        device = None;
+                        failure = Some(PairingFailure {
+                            error: PairingError::DuplicateCleanupFailed { console },
+                            message: format!(
+                                "the new device '{display_name}' was confirmed paired to console {console}, but is no longer in Sunshine's paired-device list after removing old devices; removed: {}; still paired: {}; unverified: {}; check paired devices with ocd console devices {console}",
+                                old_device_summary(&replaced),
+                                old_device_summary(&remaining),
+                                old_device_summary(&unverified)
+                            ),
+                        });
+                    }
+                }
+                Err(error) => {
+                    classify_provisional(&statuses, &mut remaining, &mut unverified);
+                    if deadline.remaining().is_none() {
+                        let message = if unverified.is_empty() {
+                            format!(
+                                "the new device '{display_name}' was paired to console {console}, but the operation deadline expired while removing old devices; removed: {}; still paired: {}; unverified: {}; check paired devices with ocd console devices {console}",
+                                old_device_summary(&replaced),
+                                old_device_summary(&remaining),
+                                old_device_summary(&unverified)
+                            )
+                        } else {
+                            format!(
+                                "the new device '{display_name}' was paired to console {console}, but the operation deadline expired while removing old devices; an old device whose removal was requested may still be removed shortly after; removed: {}; still paired: {}; unverified: {}; check paired devices with ocd console devices {console}",
+                                old_device_summary(&replaced),
+                                old_device_summary(&remaining),
+                                old_device_summary(&unverified)
+                            )
+                        };
+                        failure = Some(PairingFailure {
+                            error: PairingError::PairingTimeout { console },
+                            message,
+                        });
+                    } else if matches!(error, PairingError::ConsoleNotRunning { .. }) {
+                        let message = format!(
+                            "the new device '{display_name}' was paired to console {console}, but the console stopped while removing old devices; removed: {}; still paired: {}; unverified: {}; check paired devices with ocd console devices {console}",
+                            old_device_summary(&replaced),
+                            old_device_summary(&remaining),
+                            old_device_summary(&unverified)
+                        );
+                        failure = Some(PairingFailure {
+                            error: PairingError::ConsoleNotRunning { console },
+                            message,
+                        });
+                    } else if statuses
+                        .iter()
+                        .all(|(_, status)| *status == RemovalProvisional::ReportedRemoved)
+                    {
+                        let message = format!(
+                            "the new device '{display_name}' was paired to console {console}, but the device list could not be read after removing old devices ({error}); removed: {}; still paired: {}; unverified: {}; check paired devices with ocd console devices {console}",
+                            old_device_summary(&replaced),
+                            old_device_summary(&remaining),
+                            old_device_summary(&unverified)
+                        );
+                        failure = Some(PairingFailure {
+                            error: PairingError::DuplicateCleanupFailed { console },
+                            message,
+                        });
+                    }
+                }
+            }
+        }
+    }
     Ok(PairOutcome {
-        device: new_device,
+        device,
+        confirmed,
+        previously_paired,
         replaced,
         remaining,
-        previously_paired,
+        unverified,
+        failure,
     })
 }

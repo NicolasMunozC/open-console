@@ -1,4 +1,7 @@
-use crate::client::{admin_call, admin_call_if_running, admin_call_unbounded};
+use crate::client::{
+    admin_call, admin_call_if_running, admin_call_unbounded, admin_response, error_message,
+    is_success, parse_admin_body,
+};
 use crate::config::{config_path_from_env, data_dir_from_env, load_config};
 use crate::console::{
     add_console, base_port, block_for_base, ephemeral_range_note_for_block, remove_console,
@@ -697,23 +700,44 @@ fn console_pair(args: &[String]) -> Result<(), OcdError> {
     if replace {
         body["replace"] = json!(true);
     }
-    let value = admin_call(
+    let response = admin_response(
         "POST",
         &format!("/consoles/{index}/pairing/pin"),
         Some(&body.to_string()),
     )?;
+    let value = parse_admin_body(&response)?;
+    let success = is_success(&response);
+    if !success {
+        return Err(OcdError::failure(error_message(&response)));
+    }
+    let confirmed = value
+        .get("confirmed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let paired = value.get("paired").cloned().unwrap_or(Value::Null);
     let name = paired.get("name").and_then(Value::as_str).unwrap_or("");
     let replaced = pairing_device_summaries(value.get("replaced"));
     let remaining = pairing_device_summaries(value.get("remaining"));
-    if !remaining.is_empty() {
-        let mut message = format!("paired device '{name}' with console {index}");
+    let unverified = pairing_device_summaries(value.get("unverified"));
+    if confirmed && remaining.is_empty() && unverified.is_empty() {
+        println!("paired device '{name}' with console {index}");
         if !replaced.is_empty() {
-            message.push_str(&format!(
-                "; replaced {}",
-                describe_pairing_devices(&replaced)
-            ));
+            println!("replaced {}", describe_pairing_devices(&replaced));
         }
+        return Ok(());
+    }
+    let mut message = if confirmed {
+        format!("paired device '{name}' with console {index}")
+    } else {
+        format!("pairing for console {index} was not confirmed")
+    };
+    if !replaced.is_empty() {
+        message.push_str(&format!(
+            "; replaced {}",
+            describe_pairing_devices(&replaced)
+        ));
+    }
+    if !remaining.is_empty() {
         message.push_str(&format!(
             ", but could not remove {}; retry with: ",
             describe_pairing_devices(&remaining)
@@ -723,13 +747,14 @@ fn console_pair(args: &[String]) -> Result<(), OcdError> {
             .map(|(_, uuid)| format!("ocd console unpair {index} {uuid}"))
             .collect();
         message.push_str(&retries.join(", "));
-        return Err(OcdError::failure(message));
     }
-    println!("paired device '{name}' with console {index}");
-    if !replaced.is_empty() {
-        println!("replaced {}", describe_pairing_devices(&replaced));
+    if !unverified.is_empty() {
+        message.push_str(&format!(
+            "; unverified whether removed {}; check with ocd console devices {index}",
+            describe_pairing_devices(&unverified)
+        ));
     }
-    Ok(())
+    Err(OcdError::failure(message))
 }
 
 fn pairing_device_summaries(value: Option<&Value>) -> Vec<(String, String)> {

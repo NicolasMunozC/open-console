@@ -160,25 +160,34 @@ class Handler(BaseHTTPRequestHandler):
         self.log_with_body("GET", path, None)
         if not self.require_auth():
             return
-        if path == "/api/clients/list" and os.path.exists(
-            control_path("conflicting_content_length")
-        ):
-            body = b'{"named_certs":[],"status":true}'
-            raw = (
-                b"HTTP/1.1 200 OK\r\n"
-                b"Content-Type: application/json\r\n"
-                b"Content-Length: %d\r\n"
-                b"Content-Length: %d\r\n"
-                b"Connection: close\r\n\r\n"
-                % (len(body), len(body) + 5)
-            ) + body
-            self.close_connection = True
-            try:
-                self.wfile.write(raw)
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
-                pass
-            return
+        if path == "/api/clients/list":
+            if os.path.exists(control_path("list_fail_after_unpair")) and os.path.exists(
+                control_path("unpair.started")
+            ):
+                self.send_json(500, {"status": False})
+                return
+            if os.path.exists(control_path("list_fail_after_pin")) and os.path.exists(
+                control_path("pin.started")
+            ):
+                self.send_json(500, {"status": False})
+                return
+            if os.path.exists(control_path("conflicting_content_length")):
+                body = b'{"named_certs":[],"status":true}'
+                raw = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: %d\r\n"
+                    b"Content-Length: %d\r\n"
+                    b"Connection: close\r\n\r\n"
+                    % (len(body), len(body) + 5)
+                ) + body
+                self.close_connection = True
+                try:
+                    self.wfile.write(raw)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+                    pass
+                return
         if path == "/api/pin":
             if os.path.exists(control_path("hang_get")):
                 time.sleep(30)
@@ -200,6 +209,27 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/clients/list":
             with LOCK:
                 _, devices = state_devices()
+            if os.path.exists(control_path("list_hide_uuid_after_unpair")) and os.path.exists(
+                control_path("unpair.started")
+            ):
+                try:
+                    with open(
+                        control_path("list_hide_uuid_after_unpair"),
+                        "r",
+                        encoding="utf-8",
+                    ) as handle:
+                        hidden = handle.read().strip()
+                except OSError:
+                    hidden = ""
+                if hidden:
+                    devices = [
+                        device
+                        for device in devices
+                        if not (
+                            isinstance(device, dict)
+                            and str(device.get("uuid", "")) == hidden
+                        )
+                    ]
             named_certs = []
             for device in devices:
                 if not isinstance(device, dict):
