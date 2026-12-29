@@ -25,6 +25,10 @@ pub struct GameSummary {
     pub proton: Option<String>,
     /// True for a detected but not-yet-confirmed local game.
     pub detected: bool,
+    /// Detected Steam shortcut launch options, complete and exact.
+    pub launch_options: Option<String>,
+    /// Parsed plain arguments for a detected shortcut, when importable.
+    pub args: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -193,6 +197,8 @@ mod tests {
             exe: None,
             proton: None,
             detected: false,
+            launch_options: None,
+            args: None,
         }
     }
 

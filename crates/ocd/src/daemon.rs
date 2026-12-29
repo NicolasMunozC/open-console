@@ -1713,7 +1713,7 @@ pub fn run_serve() -> Result<(), OcdError> {
     let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
 
     let use_free_probe = crate::test_overrides::var("OCD_PORT_PROBE").as_deref() == Some("free");
-    let (config, orchestrator) = crate::store::with_config_lock(
+    let (config, orchestrator) = crate::store::with_config_lock_startup(
         &config_path,
         || -> Result<(Config, Arc<Orchestrator>), OcdError> {
             let config = load_config(&config_path)?;

@@ -136,6 +136,12 @@ fn scan_games(registry: &ProviderRegistry, config: &Config) -> Result<ScanOutput
             if game.detected {
                 object.insert("detected".into(), json!(true));
             }
+            if let Some(launch_options) = &game.launch_options {
+                object.insert("launch_options".into(), json!(launch_options));
+            }
+            if let Some(args) = &game.args {
+                object.insert("args".into(), json!(args));
+            }
             Value::Object(object)
         })
         .collect();

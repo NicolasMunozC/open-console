@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 const LOCK_FILE_NAME: &str = ".config.lock";
 
@@ -12,11 +13,13 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 /// Hold the config lock around a config operation. The closure runs with the
 /// exclusive lock held and does not read or write the lock file itself.
 ///
-/// Lock order: this cross-process config file lock is held around every
-/// config read that is applied to the daemon snapshot, and around real config
-/// writes and test bookkeeping writes. Daemon-level locks (`reload_lock`,
-/// attempt lock, orchestrator snapshot lock) may be held outside it; never
-/// acquire `reload_lock` or the attempt lock while holding this file lock.
+/// Lock order (outer to inner): optional daemon `reload_lock` and attempt
+/// locks, then this cross-process config file lock, then the orchestrator
+/// snapshot lock. This file lock is held around every config read that is
+/// applied to the daemon snapshot, and around real config writes and test
+/// bookkeeping writes. Never acquire `reload_lock` or the attempt lock while
+/// holding this file lock, and never acquire this file lock while holding the
+/// orchestrator snapshot lock.
 pub(crate) fn with_config_lock<T, E, F>(path: &Path, run: F) -> Result<T, E>
 where
     F: FnOnce() -> Result<T, E>,
@@ -25,6 +28,22 @@ where
     let dir = parent_dir(path).map_err(E::from)?;
     ensure_private_dir(dir).map_err(E::from)?;
     let _lock = acquire_lock(dir).map_err(E::from)?;
+    run()
+}
+
+const STARTUP_LOCK_LOG_AFTER: Duration = Duration::from_secs(3);
+const STARTUP_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Like `with_config_lock`, for daemon startup: logs after 3 s while waiting
+/// and fails clearly after 30 s instead of hanging forever.
+pub(crate) fn with_config_lock_startup<T, E, F>(path: &Path, run: F) -> Result<T, E>
+where
+    F: FnOnce() -> Result<T, E>,
+    E: From<OcdError>,
+{
+    let dir = parent_dir(path).map_err(E::from)?;
+    ensure_private_dir(dir).map_err(E::from)?;
+    let _lock = acquire_lock_startup(dir).map_err(E::from)?;
     run()
 }
 
@@ -103,8 +122,7 @@ fn ensure_private_dir(dir: &Path) -> Result<(), OcdError> {
     Ok(())
 }
 
-fn acquire_lock(dir: &Path) -> Result<fs::File, OcdError> {
-    let lock_path = dir.join(LOCK_FILE_NAME);
+fn open_lock_file(lock_path: &Path) -> Result<fs::File, OcdError> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -112,16 +130,82 @@ fn acquire_lock(dir: &Path) -> Result<fs::File, OcdError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(&lock_path).map_err(|err| {
+    options.open(lock_path).map_err(|err| {
         OcdError::failure(format!(
             "cannot open config lock {}: {err}",
             lock_path.display()
         ))
-    })?;
+    })
+}
+
+fn acquire_lock(dir: &Path) -> Result<fs::File, OcdError> {
+    let lock_path = dir.join(LOCK_FILE_NAME);
+    let file = open_lock_file(&lock_path)?;
     file.lock().map_err(|err| {
         OcdError::failure(format!("cannot lock config {}: {err}", lock_path.display()))
     })?;
     Ok(file)
+}
+
+fn acquire_lock_startup(dir: &Path) -> Result<fs::File, OcdError> {
+    let lock_path = dir.join(LOCK_FILE_NAME);
+    let file = open_lock_file(&lock_path)?;
+    let started = Instant::now();
+    let mut logged = false;
+    loop {
+        match try_lock_exclusive(&file) {
+            Ok(true) => return Ok(file),
+            Ok(false) => {}
+            Err(err) => {
+                return Err(OcdError::failure(format!(
+                    "cannot lock config {}: {err}",
+                    lock_path.display()
+                )))
+            }
+        }
+        let waited = started.elapsed();
+        if !logged && waited >= STARTUP_LOCK_LOG_AFTER {
+            eprintln!(
+                "ocd: waiting for config lock {} (another process is writing config.toml)",
+                lock_path.display()
+            );
+            logged = true;
+        }
+        if waited >= STARTUP_LOCK_TIMEOUT {
+            return Err(OcdError::failure(format!(
+                "timed out after {}s waiting for config lock {}; another process is holding it",
+                STARTUP_LOCK_TIMEOUT.as_secs(),
+                lock_path.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+fn try_lock_exclusive(file: &fs::File) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::WouldBlock {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(not(unix))]
+fn try_lock_exclusive(file: &fs::File) -> io::Result<bool> {
+    file.try_lock().map(|_| true).or_else(|err| {
+        if err.kind() == io::ErrorKind::WouldBlock {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    })
 }
 
 /// Write `config` to a temp file in the same directory, fsync it, and rename

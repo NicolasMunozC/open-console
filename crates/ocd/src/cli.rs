@@ -36,7 +36,7 @@ commands:\n\
 \x20             [--proton <tool>] [--arg <a>]... [--no-conhost]\n\
 \x20             add a non-Steam game from a folder on the PC (ready now)\n\
 \x20 game confirm <id> --name <name> --dir <dir> --exe <relative path>\n\
-\x20             [--proton <tool>] [--arg <a>]... [--no-conhost]\n\
+\x20             [--proton <tool>] [--arg <a>]... [--no-conhost] [--from <detected-id>]\n\
 \x20             confirm a detected game as pending until a test works\n\
 \x20 game list\n\
 \x20 game rescan\n\
@@ -507,6 +507,7 @@ fn parse_local_game_input(args: &[String]) -> Result<LocalGameInput, OcdError> {
     let mut proton: Option<String> = None;
     let mut game_args: Vec<String> = Vec::new();
     let mut no_conhost = false;
+    let mut from: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -550,6 +551,18 @@ fn parse_local_game_input(args: &[String]) -> Result<LocalGameInput, OcdError> {
                 game_args.push(value);
                 i += 2;
             }
+            "--from" => {
+                let value = take_value("--from")?;
+                if value.trim().is_empty() {
+                    return Err(OcdError::usage(
+                        "option '--from' requires a non-empty detected shortcut id",
+                    ));
+                }
+                if from.replace(value).is_some() {
+                    return Err(OcdError::usage("option '--from' given twice"));
+                }
+                i += 2;
+            }
             "--no-conhost" => {
                 if no_conhost {
                     return Err(OcdError::usage("option '--no-conhost' given twice"));
@@ -580,11 +593,17 @@ fn parse_local_game_input(args: &[String]) -> Result<LocalGameInput, OcdError> {
         args: game_args,
         proton,
         no_conhost,
+        from,
     })
 }
 
 fn game_add(args: &[String]) -> Result<(), OcdError> {
     let input = parse_local_game_input(args)?;
+    if input.from.is_some() {
+        return Err(OcdError::usage(
+            "option '--from' is only valid for game confirm",
+        ));
+    }
     let id = input.id.clone();
     let body = json!({
         "id": input.id,
@@ -617,15 +636,22 @@ fn game_confirm(args: &[String]) -> Result<(), OcdError> {
         "args": input.args,
         "proton": input.proton,
         "no_conhost": input.no_conhost,
+        "from": input.from,
     })
     .to_string();
-    if admin_call_if_running("POST", "/config/games/confirm", Some(&body))?.is_some() {
+    if let Some(value) = admin_call_if_running("POST", "/config/games/confirm", Some(&body))? {
         println!("confirmed game '{id}' (pending test)");
+        if let Some(hint) = value.get("hint").and_then(Value::as_str) {
+            println!("hint: {hint}");
+        }
         return Ok(());
     }
     let path = config_path_from_env()?;
-    let confirmed = confirm_local_game(&path, input)?;
-    println!("confirmed game '{}' (pending test)", confirmed.id);
+    let outcome = confirm_local_game(&path, input)?;
+    println!("confirmed game '{}' (pending test)", outcome.game.id);
+    if let Some(hint) = outcome.hint_message(&outcome.game.id) {
+        println!("hint: {hint}");
+    }
     Ok(())
 }
 

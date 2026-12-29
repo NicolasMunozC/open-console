@@ -159,6 +159,8 @@ impl GameProvider for SteamProvider {
                 exe: None,
                 proton: None,
                 detected: false,
+                launch_options: None,
+                args: None,
             })
             .collect())
     }

@@ -22,6 +22,20 @@ pub struct LocalGameInput {
     pub args: Vec<String>,
     pub proton: Option<String>,
     pub no_conhost: bool,
+    pub from: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfirmOutcome {
+    pub game: LocalGame,
+    pub linked_shortcut: Option<String>,
+    pub hints: Vec<crate::game_detect::LinkHint>,
+}
+
+impl ConfirmOutcome {
+    pub fn hint_message(&self, confirmed_id: &str) -> Option<String> {
+        crate::game_detect::link_hint_message(confirmed_id, &self.hints)
+    }
 }
 
 pub fn validate_game_id(id: &str) -> Result<(), String> {
@@ -1339,45 +1353,52 @@ pub fn add_local_game_in_config(
 pub fn confirm_local_game_in_config(
     config: &mut Config,
     input: &LocalGameInput,
-) -> Result<LocalGame, OcdError> {
+) -> Result<ConfirmOutcome, OcdError> {
     let mut input = input.clone();
-    let detected = crate::game_detect::detected_shortcut_for_input(
+    let link = crate::game_detect::resolve_confirm_link(
         config,
         &input.id,
-        &input.name,
         Path::new(&input.dir),
         &input.exe,
         &input.args,
-    );
+        input.from.as_deref(),
+    )
+    .map_err(OcdError::Failure)?;
     if input.proton.is_none() {
-        if let Some((Some(proton), _)) = &detected {
-            input.proton = Some(proton.clone());
+        if let Some(proton) = link
+            .linked
+            .as_ref()
+            .and_then(|linked| linked.proton.clone())
+        {
+            input.proton = Some(proton);
         }
     }
-    let shortcut_link = detected
-        .as_ref()
-        .map(|(_, shortcut_identity)| shortcut_identity.clone());
     let mut game = validate_local_game_for_config_inner(
         config,
         &input,
         crate::config::LocalGameState::Pending,
         true,
     )?;
-    if shortcut_link.is_some() {
-        game.detected_shortcut = shortcut_link;
-    }
+    game.detected_shortcut = link
+        .linked
+        .as_ref()
+        .map(|linked| linked.identity_key.clone());
     if let Some(index) = config.games.iter().position(|entry| entry.id == game.id) {
         config.games[index] = game.clone();
     } else {
         config.games.push(game.clone());
     }
-    Ok(game)
+    Ok(ConfirmOutcome {
+        linked_shortcut: link.linked.as_ref().and_then(|l| l.detected_id.clone()),
+        hints: link.hints,
+        game,
+    })
 }
 
 pub fn confirm_local_game(
     config_path: &Path,
     input: LocalGameInput,
-) -> Result<LocalGame, OcdError> {
+) -> Result<ConfirmOutcome, OcdError> {
     update_config(config_path, |config| {
         confirm_local_game_in_config(config, &input)
     })

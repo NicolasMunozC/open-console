@@ -131,18 +131,167 @@ fn fnv1a_32(bytes: &[u8]) -> u32 {
     hash
 }
 
-fn normalize_launch_options(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+pub const MAX_DETECTED_LAUNCH_OPTIONS_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkHint {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LinkedShortcut {
+    pub detected_id: Option<String>,
+    pub identity_key: String,
+    pub proton: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LinkResolution {
+    pub linked: Option<LinkedShortcut>,
+    pub hints: Vec<LinkHint>,
+}
+
+#[derive(Debug, Clone)]
+struct DetectedShortcut {
+    id: String,
+    name: String,
+    identity_key: String,
+    proton: Option<String>,
+    canonical_dir: PathBuf,
+    exe_identity: PathBuf,
+    rel_exe: String,
+    launch_options: Option<String>,
+    args: Option<Vec<String>>,
+    notes: Vec<String>,
+    unavailable: Option<String>,
+    hidden: bool,
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn parse_windows_command_line(raw: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut args = Vec::new();
+    let mut i = 0;
+    let n = chars.len();
+    while i < n {
+        while i < n && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let mut arg = String::new();
+        let mut in_quotes = false;
+        let mut started = false;
+        while i < n {
+            let ch = chars[i];
+            if ch == '\\' {
+                let start = i;
+                while i < n && chars[i] == '\\' {
+                    i += 1;
+                }
+                let count = i - start;
+                if i < n && chars[i] == '"' {
+                    for _ in 0..count / 2 {
+                        arg.push('\\');
+                    }
+                    if count % 2 == 0 {
+                        in_quotes = !in_quotes;
+                    } else {
+                        arg.push('"');
+                    }
+                    i += 1;
+                    started = true;
+                } else {
+                    for _ in 0..count {
+                        arg.push('\\');
+                    }
+                    started = true;
+                }
+            } else if ch == '"' {
+                in_quotes = !in_quotes;
+                started = true;
+                i += 1;
+            } else if ch.is_whitespace() && !in_quotes {
+                break;
+            } else {
+                arg.push(ch);
+                started = true;
+                i += 1;
+            }
+        }
+        if in_quotes {
+            return None;
+        }
+        if started {
+            args.push(arg);
+        }
+        while i < n && chars[i].is_whitespace() {
+            i += 1;
+        }
+    }
+    Some(args)
+}
+
+fn parse_launch_options(raw: &str) -> Result<Vec<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.to_ascii_lowercase().contains("%command%") {
+        return Err(
+            "Steam launch options use %command% and cannot be imported as plain arguments; fill them in by hand"
+                .to_string(),
+        );
+    }
+    let Some(args) = parse_windows_command_line(trimmed) else {
+        return Err(
+            "Steam launch options have unbalanced quotes and cannot be imported as plain arguments; fill them in by hand"
+                .to_string(),
+        );
+    };
+    if args.iter().any(|arg| is_env_assignment(arg)) {
+        return Err(
+            "Steam launch options contain environment variable assignments and cannot be imported as plain arguments; fill them in by hand"
+                .to_string(),
+        );
+    }
+    if args.len() > 64 {
+        return Err(
+            "Steam launch options have more than 64 arguments and cannot be imported; fill them in by hand"
+                .to_string(),
+        );
+    }
+    if args
+        .iter()
+        .any(|arg| arg.len() > 4096 || arg.contains('\0'))
+    {
+        return Err(
+            "Steam launch options contain an argument that is too long or contains NUL and cannot be imported; fill them in by hand"
+                .to_string(),
+        );
+    }
+    Ok(args)
 }
 
 fn shortcut_identity_key(exe: &Path, folder: &Path, options: &str) -> String {
     use sha1::{Digest, Sha1};
     let mut hasher = Sha1::new();
     hasher.update(b"steam-shortcut-identity-v2\0");
+    let trimmed = options.trim();
     for part in [
         exe.as_os_str().as_bytes(),
         folder.as_os_str().as_bytes(),
-        options.as_bytes(),
+        trimmed.as_bytes(),
     ] {
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part);
@@ -154,15 +303,6 @@ fn candidate_base_id(name: &str, identity_key: &str) -> String {
     let slug = slugify(name);
     let hash = fnv1a_32(identity_key.as_bytes());
     format!("{slug}-{hash:08x}")
-}
-
-fn id_matches_candidate(id: &str, base_id: &str) -> bool {
-    id == base_id
-        || id.strip_prefix(base_id).is_some_and(|suffix| {
-            suffix.strip_prefix('-').is_some_and(|number| {
-                !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit())
-            })
-        })
 }
 
 fn unique_candidate_id(name: &str, identity_key: &str, used: &mut BTreeSet<String>) -> String {
@@ -232,12 +372,6 @@ fn shortcut_proton_and_notes(
         },
         _ => default,
     };
-    if !shortcut.launch_options.trim().is_empty() {
-        let options = crate::text::plain_text(shortcut.launch_options.trim(), 120);
-        notes.push(format!(
-            "Steam launch options '{options}' were not imported as arguments; fill them in before testing or playing"
-        ));
-    }
     (proton, notes)
 }
 
@@ -257,10 +391,12 @@ struct ResolvedShortcut {
     exe_identity: PathBuf,
     canonical_dir: PathBuf,
     rel_exe: String,
-    normalized_options: String,
+    raw_options: String,
     identity_key: String,
     proton: Option<String>,
+    args: Option<Vec<String>>,
     notes: Vec<String>,
+    unavailable: Option<String>,
 }
 
 fn resolve_shortcut(
@@ -290,30 +426,66 @@ fn resolve_shortcut(
         })
         .or_else(|| exe_path.file_name().map(PathBuf::from))?;
     let rel_exe = relative_exe_string(&relative)?;
-    let normalized_options = normalize_launch_options(&shortcut.launch_options);
-    let identity_key = shortcut_identity_key(&exe_identity, &canonical_dir, &normalized_options);
-    let (proton, notes) = shortcut_proton_and_notes(config, library, shortcut);
+    let raw_options = shortcut.launch_options.clone();
+    let identity_key = shortcut_identity_key(&exe_identity, &canonical_dir, &raw_options);
+    let (proton, mut notes) = shortcut_proton_and_notes(config, library, shortcut);
+    let mut unavailable = None;
+    let args = if raw_options.len() > MAX_DETECTED_LAUNCH_OPTIONS_BYTES {
+        unavailable = Some(format!(
+            "Steam launch options are too long ({} bytes; maximum {}); refusing to import them",
+            raw_options.len(),
+            MAX_DETECTED_LAUNCH_OPTIONS_BYTES
+        ));
+        None
+    } else if raw_options.trim().is_empty() {
+        Some(Vec::new())
+    } else {
+        match parse_launch_options(&raw_options) {
+            Ok(parsed) => {
+                notes.push(
+                    "Steam launch options are imported as game arguments; review them before playing"
+                        .to_string(),
+                );
+                Some(parsed)
+            }
+            Err(reason) => {
+                notes.push(reason);
+                None
+            }
+        }
+    };
+    let launch_options = if unavailable.is_some() {
+        None
+    } else {
+        Some(raw_options)
+    };
     Some(ResolvedShortcut {
         name,
         exe_identity,
         canonical_dir,
         rel_exe,
-        normalized_options,
+        raw_options: launch_options.unwrap_or_default(),
         identity_key,
         proton,
+        args,
         notes,
+        unavailable,
     })
 }
 
-fn configured_game_identity(game: &LocalGame) -> String {
+fn configured_game_matches_shortcut(game: &LocalGame, resolved: &ResolvedShortcut) -> bool {
     let dir = fs::canonicalize(&game.dir).unwrap_or_else(|_| resolved_home(&game.dir));
+    if dir != resolved.canonical_dir {
+        return false;
+    }
     let exe_identity = executable_identity(&dir.join(&game.exe));
-    let options = normalize_launch_options(&game.args.join(" "));
-    shortcut_identity_key(&exe_identity, &dir, &options)
+    if exe_identity != resolved.exe_identity {
+        return false;
+    }
+    resolved.args.as_deref() == Some(game.args.as_slice())
 }
 
-/// Read-only scan of Steam shortcuts not already present in the config.
-pub fn detected_local_games(config: &Config) -> Vec<GameSummary> {
+fn detected_entries(config: &Config) -> Vec<DetectedShortcut> {
     let Ok(library) = config.steamapps_path() else {
         return Vec::new();
     };
@@ -326,39 +498,69 @@ pub fn detected_local_games(config: &Config) -> Vec<GameSummary> {
             .then_with(|| a.exe.cmp(&b.exe))
             .then_with(|| a.launch_options.cmp(&b.launch_options))
     });
+    let mut seen = BTreeSet::new();
+    let mut resolved_list = Vec::new();
+    for shortcut in shortcuts {
+        if let Some(resolved) = resolve_shortcut(config, &library, &shortcut) {
+            if seen.insert(resolved.identity_key.clone()) {
+                resolved_list.push(resolved);
+            }
+        }
+    }
     let mut used_ids: BTreeSet<String> = config
         .games
         .iter()
         .map(|game| game.id.clone())
         .chain(config.invalid_games.iter().map(|game| game.id.clone()))
         .collect();
-    let mut hidden_identities: BTreeSet<String> = config
-        .games
-        .iter()
-        .filter_map(|game| game.detected_shortcut.clone())
-        .collect();
-    for game in &config.games {
-        hidden_identities.insert(configured_game_identity(game));
+    let mut entries = Vec::new();
+    for resolved in resolved_list {
+        let id = unique_candidate_id(&resolved.name, &resolved.identity_key, &mut used_ids);
+        let link_owner = config
+            .games
+            .iter()
+            .find(|game| game.detected_shortcut.as_deref() == Some(resolved.identity_key.as_str()))
+            .map(|game| game.id.clone());
+        let configured_duplicate = config
+            .games
+            .iter()
+            .any(|game| configured_game_matches_shortcut(game, &resolved));
+        entries.push(DetectedShortcut {
+            id,
+            name: resolved.name,
+            identity_key: resolved.identity_key,
+            proton: resolved.proton,
+            canonical_dir: resolved.canonical_dir,
+            exe_identity: resolved.exe_identity,
+            rel_exe: resolved.rel_exe,
+            launch_options: if resolved.unavailable.is_some() {
+                None
+            } else {
+                Some(resolved.raw_options)
+            },
+            args: resolved.args,
+            notes: resolved.notes,
+            unavailable: resolved.unavailable,
+            hidden: link_owner.is_some() || configured_duplicate,
+        });
     }
-    let mut seen_identities: BTreeSet<String> = BTreeSet::new();
+    entries
+}
+
+/// Read-only scan of Steam shortcuts not already present in the config.
+pub fn detected_local_games(config: &Config) -> Vec<GameSummary> {
     let mut detected = Vec::new();
-    for shortcut in shortcuts {
-        let Some(resolved) = resolve_shortcut(config, &library, &shortcut) else {
-            continue;
-        };
-        if hidden_identities.contains(&resolved.identity_key)
-            || !seen_identities.insert(resolved.identity_key.clone())
-        {
+    for entry in detected_entries(config) {
+        if entry.hidden {
             continue;
         }
-        let id = unique_candidate_id(&resolved.name, &resolved.identity_key, &mut used_ids);
         let candidate = LocalGame {
-            id: id.clone(),
-            name: resolved.name.clone(),
-            dir: resolved.canonical_dir.clone(),
-            exe: resolved.rel_exe.clone(),
-            args: Vec::new(),
-            proton: resolved.proton.clone(),
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            dir: entry.canonical_dir.clone(),
+            exe: entry.rel_exe.clone(),
+            args: entry.args.clone().unwrap_or_default(),
+            proton: entry.proton.clone(),
             runner: "proton".to_string(),
             no_conhost: false,
             state: LocalGameState::Pending,
@@ -367,140 +569,167 @@ pub fn detected_local_games(config: &Config) -> Vec<GameSummary> {
             test_definition: None,
             detected_shortcut: None,
         };
-        let availability = local_game_unavailable_reason(config, &candidate);
+        let availability = entry
+            .unavailable
+            .clone()
+            .or_else(|| local_game_unavailable_reason(config, &candidate));
         let (state, reason) = match availability {
             Some(availability) => {
                 let mut reason_parts = vec![availability];
-                reason_parts.extend(resolved.notes);
+                reason_parts.extend(entry.notes);
                 ("unavailable", bounded_notes_reason(&reason_parts))
             }
-            None => ("pending", bounded_notes_reason(&resolved.notes)),
+            None => ("pending", bounded_notes_reason(&entry.notes)),
         };
         detected.push(GameSummary {
             source: "local".to_string(),
-            id,
-            name: resolved.name,
+            id: entry.id,
+            name: entry.name,
             fully_installed: true,
             state: state.to_string(),
             reason,
-            dir: Some(resolved.canonical_dir),
-            exe: Some(resolved.rel_exe),
-            proton: resolved.proton,
+            dir: Some(entry.canonical_dir),
+            exe: Some(entry.rel_exe),
+            proton: entry.proton,
             detected: true,
+            launch_options: entry.launch_options,
+            args: entry.args,
         });
     }
     detected
 }
 
-fn unique_unlinked<'a>(
-    matches: &[&'a ResolvedShortcut],
-    linked_elsewhere: &BTreeSet<String>,
-) -> Option<&'a ResolvedShortcut> {
-    let mut unique: BTreeMap<&str, &'a ResolvedShortcut> = BTreeMap::new();
-    for candidate in matches {
-        if !linked_elsewhere.contains(&candidate.identity_key) {
-            unique.insert(candidate.identity_key.as_str(), *candidate);
-        }
-    }
-    if unique.len() == 1 {
-        unique.into_values().next()
-    } else {
-        None
-    }
+fn link_owner_excluding(
+    config: &Config,
+    identity_key: &str,
+    exclude_game_id: &str,
+) -> Option<String> {
+    config
+        .games
+        .iter()
+        .find(|game| {
+            game.id != exclude_game_id && game.detected_shortcut.as_deref() == Some(identity_key)
+        })
+        .map(|game| game.id.clone())
 }
 
-/// Match configured confirm/edit input to a detected Steam shortcut and
-/// return its resolved Proton (if any) plus its identity key (resolved exe +
-/// folder + normalized launch options). The key never contains an account id.
-pub fn detected_shortcut_for_input(
+/// Resolve the explicit link for a confirm/edit. No guessing: explicit
+/// `from`, detected id, retained existing link, or one exact identity match
+/// (same exe + folder + parsed launch options equal to the args).
+pub fn resolve_confirm_link(
     config: &Config,
     id: &str,
-    name: &str,
     dir: &Path,
     exe: &str,
     args: &[String],
-) -> Option<(Option<String>, String)> {
-    let library = config.steamapps_path().ok()?;
-    let steam_root = steam_root_from_steamapps(&library);
-    let input_dir = fs::canonicalize(dir).unwrap_or_else(|_| resolved_home(dir));
-    let input_exe_identity = executable_identity(&input_dir.join(exe));
-    let input_name = sanitize_name(name);
-    let input_options = normalize_launch_options(&args.join(" "));
-    let input_identity_key = shortcut_identity_key(&input_exe_identity, &input_dir, &input_options);
-    let linked_elsewhere: BTreeSet<String> = config
+    from: Option<&str>,
+) -> Result<LinkResolution, String> {
+    let entries = detected_entries(config);
+    let existing_link = config
         .games
         .iter()
-        .filter(|game| game.id != id)
-        .filter_map(|game| game.detected_shortcut.clone())
-        .collect();
-    let mut resolved = Vec::new();
-    for shortcut in oc_steam::scan_shortcuts(&steam_root) {
-        if let Some(resolved_shortcut) = resolve_shortcut(config, &library, &shortcut) {
-            resolved.push(resolved_shortcut);
+        .find(|game| game.id == id)
+        .and_then(|game| game.detected_shortcut.clone());
+    if let Some(from) = from {
+        let from = from.trim();
+        let Some(entry) = entries.iter().find(|entry| entry.id == from) else {
+            return Err(format!(
+                "detected shortcut '{from}' was not found; use an id from the detected list"
+            ));
+        };
+        if let Some(owner) = link_owner_excluding(config, &entry.identity_key, id) {
+            return Err(format!(
+                "detected shortcut '{from}' is already linked to game '{owner}'"
+            ));
+        }
+        return Ok(LinkResolution {
+            linked: Some(LinkedShortcut {
+                detected_id: Some(entry.id.clone()),
+                identity_key: entry.identity_key.clone(),
+                proton: entry.proton.clone(),
+            }),
+            hints: Vec::new(),
+        });
+    }
+    if let Some(link) = existing_link {
+        let entry = entries.iter().find(|entry| entry.identity_key == link);
+        return Ok(LinkResolution {
+            linked: Some(LinkedShortcut {
+                detected_id: entry.map(|entry| entry.id.clone()),
+                identity_key: link,
+                proton: entry.and_then(|entry| entry.proton.clone()),
+            }),
+            hints: Vec::new(),
+        });
+    }
+    if let Some(entry) = entries.iter().find(|entry| entry.id == id) {
+        if link_owner_excluding(config, &entry.identity_key, id).is_none() {
+            return Ok(LinkResolution {
+                linked: Some(LinkedShortcut {
+                    detected_id: Some(entry.id.clone()),
+                    identity_key: entry.identity_key.clone(),
+                    proton: entry.proton.clone(),
+                }),
+                hints: Vec::new(),
+            });
         }
     }
-    resolved.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.identity_key.cmp(&b.identity_key))
-    });
-    if let Some(exact) = resolved
-        .iter()
-        .find(|candidate| candidate.identity_key == input_identity_key)
-    {
-        if linked_elsewhere.contains(&input_identity_key) {
-            return None;
-        }
-        return Some((exact.proton.clone(), exact.identity_key.clone()));
-    }
-    let id_matches: Vec<&ResolvedShortcut> = resolved
-        .iter()
-        .filter(|candidate| {
-            id_matches_candidate(
-                id,
-                &candidate_base_id(&candidate.name, &candidate.identity_key),
-            )
-        })
-        .collect();
-    if !id_matches.is_empty() {
-        return unique_unlinked(&id_matches, &linked_elsewhere)
-            .map(|candidate| (candidate.proton.clone(), candidate.identity_key.clone()));
-    }
-    let mut strong: BTreeMap<&str, &ResolvedShortcut> = BTreeMap::new();
-    let mut folder_candidates: BTreeMap<&str, &ResolvedShortcut> = BTreeMap::new();
-    for candidate in &resolved {
-        if linked_elsewhere.contains(&candidate.identity_key) {
+    let input_dir = fs::canonicalize(dir).unwrap_or_else(|_| resolved_home(dir));
+    let input_exe_identity = executable_identity(&input_dir.join(exe));
+    let mut exact: BTreeMap<&str, &DetectedShortcut> = BTreeMap::new();
+    for entry in &entries {
+        if link_owner_excluding(config, &entry.identity_key, id).is_some() {
             continue;
         }
-        let same_exe = candidate.exe_identity == input_exe_identity;
-        let same_folder = candidate.canonical_dir == input_dir;
-        let same_name = input_name.as_deref() == Some(candidate.name.as_str());
-        let same_rel_exe = candidate.rel_exe == exe;
-        let same_options = candidate.normalized_options == input_options;
-        if (same_exe && same_folder)
-            || (same_folder && same_name)
-            || (same_name && same_rel_exe && same_options)
+        if entry.canonical_dir == input_dir
+            && entry.exe_identity == input_exe_identity
+            && entry.args.as_deref() == Some(args)
         {
-            strong.insert(candidate.identity_key.as_str(), candidate);
-        }
-        if same_folder {
-            folder_candidates.insert(candidate.identity_key.as_str(), candidate);
+            exact.insert(entry.identity_key.as_str(), entry);
         }
     }
-    if strong.len() == 1 {
-        let candidate = strong.values().next().expect("one strong candidate");
-        return Some((candidate.proton.clone(), candidate.identity_key.clone()));
+    if exact.len() == 1 {
+        let entry = exact.values().next().expect("one exact shortcut");
+        return Ok(LinkResolution {
+            linked: Some(LinkedShortcut {
+                detected_id: Some(entry.id.clone()),
+                identity_key: entry.identity_key.clone(),
+                proton: entry.proton.clone(),
+            }),
+            hints: Vec::new(),
+        });
     }
-    if !strong.is_empty() {
+    let hints = entries
+        .iter()
+        .filter(|entry| !entry.hidden && entry.canonical_dir == input_dir)
+        .map(|entry| LinkHint {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+        })
+        .collect();
+    Ok(LinkResolution {
+        linked: None,
+        hints,
+    })
+}
+
+/// Hint for a confirmation that did not link: names detected shortcuts in the
+/// same folder and how to link one with --from.
+pub fn link_hint_message(confirmed_id: &str, hints: &[LinkHint]) -> Option<String> {
+    if hints.is_empty() {
         return None;
     }
-    if folder_candidates.len() == 1 {
-        let candidate = folder_candidates
-            .values()
-            .next()
-            .expect("one folder candidate");
-        return Some((candidate.proton.clone(), candidate.identity_key.clone()));
-    }
-    None
+    let list = hints
+        .iter()
+        .map(|hint| format!("'{}' ('{}')", hint.id, hint.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let label = if hints.len() == 1 {
+        "detected shortcut"
+    } else {
+        "detected shortcuts"
+    };
+    Some(format!(
+        "{label} {list} in the same folder; link one with: ocd game confirm {confirmed_id} --from <detected-id>"
+    ))
 }

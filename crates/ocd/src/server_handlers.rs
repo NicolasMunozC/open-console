@@ -567,6 +567,14 @@ fn slot_orchestrator_error(
         OrchestratorError::GameNotAvailableWithReason { reason, .. } => Some(reason.clone()),
         _ => None,
     };
+    let not_ready_reason = match &err {
+        OrchestratorError::GameNotReady {
+            state,
+            reason: Some(reason),
+            ..
+        } if state == "unavailable" => Some(slot_unavailable_reason(reason)),
+        _ => None,
+    };
     let api = ApiError::from(err);
     if let Some(message) = in_use_message {
         return ApiError { message, ..api };
@@ -578,7 +586,47 @@ fn slot_orchestrator_error(
             format!("the game is not available in this console: {reason}; restart the console"),
         );
     }
+    if let Some(reason) = not_ready_reason {
+        return ApiError::new(
+            StatusCode::CONFLICT,
+            "game_not_ready",
+            format!("the game is not ready to launch: {reason}"),
+        );
+    }
     slot_error(api)
+}
+
+fn slot_unavailable_reason(reason: &str) -> String {
+    let lower = reason.to_lowercase();
+    if lower.contains("game folder does not exist") {
+        "the game folder does not exist".to_string()
+    } else if lower.contains("game folder is a symlink") || lower.contains("resolves differently") {
+        "the game folder changed on disk".to_string()
+    } else if lower.contains("game folder is not a directory") {
+        "the game folder is not a directory".to_string()
+    } else if lower.contains("game exe does not exist") {
+        "the game executable does not exist".to_string()
+    } else if lower.contains("game exe is not a regular file") {
+        "the game executable is not a regular file".to_string()
+    } else if lower.contains("game exe is outside") {
+        "the game executable is outside the game folder".to_string()
+    } else if lower.contains("overlaps") {
+        "the game folder overlaps a forbidden path".to_string()
+    } else if let Some(start) = reason.find('\'') {
+        if lower.contains("proton tool") {
+            if let Some(end) = reason[start + 1..].find('\'') {
+                let name = &reason[start + 1..start + 1 + end];
+                return format!("the configured Proton tool '{name}' is not available");
+            }
+        }
+        "the game is not ready to launch".to_string()
+    } else if lower.contains("no proton tool found") {
+        "no Proton tool is installed".to_string()
+    } else if lower.contains("steam library path is unavailable") {
+        "the Steam library is unavailable".to_string()
+    } else {
+        "the game is not ready to launch".to_string()
+    }
 }
 
 async fn run_orchestrator<T, F>(
@@ -1528,10 +1576,17 @@ struct AddGameRequest {
     proton: Option<String>,
     #[serde(default)]
     no_conhost: bool,
+    #[serde(default)]
+    from: Option<String>,
 }
 
 async fn config_add_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, ApiError> {
     let request: AddGameRequest = parse_json(&body)?;
+    if request.from.is_some() {
+        return Err(ApiError::bad_request(
+            "from is only valid when confirming a detected game",
+        ));
+    }
     let input = LocalGameInput {
         id: request.id.clone(),
         name: request.name.clone(),
@@ -1540,6 +1595,7 @@ async fn config_add_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Val
         args: request.args.clone(),
         proton: request.proton.clone(),
         no_conhost: request.no_conhost,
+        from: None,
     };
     let value = run_config_task(&ctx.daemon, move |daemon| {
         let path = daemon.config_path.clone();
@@ -1578,14 +1634,19 @@ async fn config_confirm_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json
         args: request.args.clone(),
         proton: request.proton.clone(),
         no_conhost: request.no_conhost,
+        from: request.from.clone(),
     };
     let value = run_config_task(&ctx.daemon, move |daemon| {
         let path = daemon.config_path.clone();
         let orchestrator = daemon.orchestrator.clone();
         with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
             let mut config = load_config(&path).map_err(ApiError::from)?;
-            let game = confirm_local_game_in_config(&mut config, &input)
+            let outcome = confirm_local_game_in_config(&mut config, &input)
                 .map_err(config_validation_error)?;
+            let hint = outcome.hint_message(&outcome.game.id);
+            let hinted = outcome.hints.clone();
+            let linked_shortcut = outcome.linked_shortcut.clone();
+            let game = outcome.game;
             let persist_path = path.clone();
             let applied = orchestrator
                 .persist_and_reload_config(config, move |cfg| {
@@ -1594,10 +1655,18 @@ async fn config_confirm_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json
                     Ok(())
                 })
                 .map_err(ApiError::from)?;
-            Ok((
-                json!({"game": {"id": game.id, "name": game.name, "state": game.state.as_str()}}),
-                applied,
-            ))
+            let mut response = json!({
+                "game": {"id": game.id, "name": game.name, "state": game.state.as_str()},
+                "linked_shortcut": linked_shortcut,
+            });
+            if let Some(hint) = hint {
+                response["hint"] = json!(hint);
+                response["link_hint"] = json!({
+                    "shortcuts": hinted.iter().map(|hint| json!({"id": hint.id, "name": hint.name})).collect::<Vec<_>>(),
+                    "message": hint,
+                });
+            }
+            Ok((response, applied))
         })
     })
     .await?;
@@ -1778,6 +1847,16 @@ enum TestSetup {
     InProgress,
 }
 
+async fn drop_test_attempt_async(
+    daemon: Arc<DaemonState>,
+    id: String,
+    attempt_id: Option<u64>,
+) -> bool {
+    tokio::task::spawn_blocking(move || drop_test_attempt(&daemon, &id, attempt_id).1)
+        .await
+        .unwrap_or(false)
+}
+
 async fn run_admin_test_launch_task(
     daemon: Arc<DaemonState>,
     console: u32,
@@ -1848,8 +1927,19 @@ async fn run_admin_test_launch_task(
                 match promote_test_attempt(daemon.clone(), id.clone(), attempt_id).await {
                     Ok(true) => daemon.publish_games_changed("local", &id),
                     Ok(false) => {
-                        let reason = daemon.wait_test_attempt_cancellation(attempt_id);
-                        let (_, marker_cleared) = drop_test_attempt(&daemon, &id, Some(attempt_id));
+                        let reason = {
+                            let daemon = daemon.clone();
+                            tokio::task::spawn_blocking(move || {
+                                daemon.wait_test_attempt_cancellation(attempt_id)
+                            })
+                            .await
+                            .unwrap_or_else(|_| {
+                                "the test launch ended before it could be recorded".to_string()
+                            })
+                        };
+                        let marker_cleared =
+                            drop_test_attempt_async(daemon.clone(), id.clone(), Some(attempt_id))
+                                .await;
                         if marker_cleared {
                             daemon.publish_games_changed("local", &id);
                         }
@@ -1862,7 +1952,9 @@ async fn run_admin_test_launch_task(
                         ));
                     }
                     Err(err) => {
-                        let (_, marker_cleared) = drop_test_attempt(&daemon, &id, Some(attempt_id));
+                        let marker_cleared =
+                            drop_test_attempt_async(daemon.clone(), id.clone(), Some(attempt_id))
+                                .await;
                         if marker_cleared {
                             daemon.publish_games_changed("local", &id);
                         }
@@ -1878,7 +1970,8 @@ async fn run_admin_test_launch_task(
         Err(err) => {
             if let Some(attempt_id) = attempt_id {
                 daemon.discard_test_attempt_cancellation(attempt_id);
-                let (_, marker_cleared) = drop_test_attempt(&daemon, &id, Some(attempt_id));
+                let marker_cleared =
+                    drop_test_attempt_async(daemon.clone(), id.clone(), Some(attempt_id)).await;
                 if marker_cleared {
                     daemon.publish_games_changed("local", &id);
                 }

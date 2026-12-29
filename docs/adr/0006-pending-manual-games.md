@@ -89,19 +89,27 @@ without breaking old configs or slots.
    account's other shortcuts; Unicode direction overrides are stripped. Confirm
    without `--proton` keeps the detected shortcut's Proton, and a confirmed
    game remembers only the shortcut identity (never an account id): the
-   resolved executable plus folder plus normalized launch options, hashed.
-   Display names are not part of identity, so copies in several Steam accounts
-   (or renamed copies) count once, while shortcuts differing only in launch
-   options (for example emulator ROMs on one executable) are distinct
-   candidates with distinct stable candidate ids. Listing/dedup, candidate ids,
-   stored links, folder fallback and hide-after-confirm all use this one
-   identity. Linking prefers the exact identity; after an edit it falls back
-   only when exactly one distinct unlinked candidate is possible, otherwise it
-   links nothing and hides nothing. Two different executables or option
-   variants in one folder never get linked or hidden together. Launch options
-   are not imported as arguments, but are named in the candidate's reason with
-   an instruction to fill them in before testing or playing, so they are never
-   silently dropped.
+   resolved executable plus folder plus the exact launch options string
+   trimmed only at the ends, hashed. Display names are not part of identity, so
+   copies in several Steam accounts (or renamed copies) count once, while
+   shortcuts differing only in launch options (for example emulator ROMs on one
+   executable, or quoted spaces that differ) are distinct candidates with
+   distinct stable candidate ids. Listing/dedup, candidate ids, stored links
+   and hide-after-confirm all use this one identity. Guessing which shortcut a
+   confirmed game came from was removed after repeated wrong hidden games: a
+   game links only when the confirmed id is the detected id, explicit `--from`
+   names it, it already had a link (kept across any edits until removal or
+   another `from`), or one exact identity match compares resolved exe, folder
+   and parsed launch options to the args. Unknown or already-linked `from` is
+   refused; there is no fallback by name, folder, relative exe or unique folder
+   candidate. Without a link both entries stay listed and confirm returns a
+   same-folder `--from` hint. Launch options are carried complete and exact in
+   `launch_options` (no truncation or text rewrite, bounded at 16 KiB with a
+   clear refusal reason) and parsed as Windows-style plain arguments into
+   `args` when representable, so confirming as detected carries them into the
+   game; `%command%`, environment assignments, unbalanced quotes or
+   unrepresentable sizes omit `args` and say in the reason to fill them in by
+   hand, never silently dropping them.
 6. **Test launch and approval are strict.** A test launch checks everything
    (console running, game pending/available/mounted with its current
    definition, no open game, profile mounted and free or already active on that
@@ -165,7 +173,7 @@ without breaking old configs or slots.
   shortcuts and maps Proton from `CompatToolMapping` using stored appids, known
   non-Steam appid forms, internal tool names from the tools' own manifests and
   Steam's own aliases (falling back to the configured default with a reason);
-  launch options are not imported as arguments and are named in the reason; pending and ready games are mounted at
+  launch options are parsed into `args` for plain options and named with a hand-fill reason otherwise; pending and ready games are mounted at
   console start, so a game confirmed after a console started needs a console
   restart before its test launch; removing a mounted pending game also requires
   stopping the console; a malformed shortcut file is skipped silently.
