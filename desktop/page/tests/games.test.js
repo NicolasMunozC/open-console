@@ -1341,3 +1341,283 @@ describe('games view id safety and remove errors', () => {
     expect(gameCard(h.target, 'ready-game')).toBeTruthy();
   });
 });
+
+describe('editing configured games with arguments and conhost (T7 adjustments)', () => {
+  function configured(overrides = {}) {
+    return localGame({
+      id: 'configured',
+      name: 'Configured Game',
+      state: 'ready',
+      dir: '/home/ana/Juegos/Configured',
+      exe: 'Configured.exe',
+      proton: 'GE-Proton11-14',
+      args: ['--windowed', 'arg with spaces'],
+      no_conhost: true,
+      ...overrides,
+    });
+  }
+
+  it('prefills known arguments and no_conhost and sends edit true for edits only', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [
+        configured(),
+        localGame({
+          id: 'configured-pending',
+          name: 'Configured Pending',
+          state: 'pending',
+          dir: '/home/ana/Juegos/Configured Pending',
+          exe: 'Pending.exe',
+          proton: 'Proton - Experimental',
+          args: [],
+          no_conhost: false,
+        }),
+        localGame({
+          id: 'det-plain',
+          name: 'Detected Plain',
+          detected: true,
+          state: 'pending',
+          args: ['--flag'],
+          launch_options: '--flag',
+        }),
+      ],
+    });
+    bridge.setHandler('confirm_game', (op) => {
+      const baseGames = [
+        configured(),
+        localGame({
+          id: 'configured-pending',
+          name: 'Configured Pending',
+          state: 'pending',
+          dir: '/home/ana/Juegos/Configured Pending',
+          exe: 'Pending.exe',
+          proton: 'Proton - Experimental',
+          args: [],
+          no_conhost: false,
+        }),
+        localGame({
+          id: 'det-plain',
+          name: 'Detected Plain',
+          detected: true,
+          state: 'pending',
+          args: ['--flag'],
+          launch_options: '--flag',
+        }),
+      ];
+      bridge.setResponse('games', {
+        games: baseGames.map((game) =>
+          game.id === op.id
+            ? configured({
+                id: op.id,
+                name: op.name,
+                state: 'pending',
+                args: op.args,
+                no_conhost: op.no_conhost,
+                dir: op.dir,
+                exe: op.exe,
+                proton: op.proton,
+              })
+            : game,
+        ).filter((game) => !(game.detected === true && op.from === game.id)),
+      });
+      return Promise.resolve({ game: { id: op.id, name: op.name, state: 'pending' } });
+    });
+    const h = await bootReady(bridge);
+    await openGames(h);
+
+    const opened = await openGameCard(h, 'configured', 'Editar datos y volver a probar');
+    await click(h, opened.action);
+    const form = gameCard(h.target, 'configured').querySelector('[data-game-form]');
+    expect(text(form)).toContain('volverá a quedar pendiente');
+    expect(text(form)).toContain('las consolas dejarán de verlo');
+    expect(text(form)).not.toContain('no devuelve los argumentos actuales');
+    expect(field(form, 'Argumentos (uno por línea)').control.value).toBe(
+      '--windowed\narg with spaces',
+    );
+    const conhost = form.querySelector('input[name="no_conhost"]');
+    expect(conhost).toBeTruthy();
+    expect(conhost.checked).toBe(true);
+    await setValue(h, field(form, 'Nombre del juego').control, 'Edited Configured');
+    await click(h, button(form, 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const op = bridge.requests.find((r) => r.op === 'confirm_game');
+    expect(op).toMatchObject({
+      op: 'confirm_game',
+      id: 'configured',
+      name: 'Edited Configured',
+      edit: true,
+      args: ['--windowed', 'arg with spaces'],
+      no_conhost: true,
+      proton: 'GE-Proton11-14',
+    });
+    expect(op.from).toBeUndefined();
+    expect(text(gameCard(h.target, 'configured'))).toContain('Pendiente de probar');
+
+    const pendingOpened = await openGameCard(h, 'configured-pending', 'Editar datos');
+    await click(h, pendingOpened.action);
+    const pendingForm = gameCard(h.target, 'configured-pending').querySelector('[data-game-form]');
+    expect(pendingForm.querySelector('input[name="no_conhost"]').checked).toBe(false);
+    expect(field(pendingForm, 'Argumentos (uno por línea)').control.value).toBe('');
+    await click(h, button(pendingForm, 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const calls = bridge.requests.filter((r) => r.op === 'confirm_game');
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toMatchObject({
+      op: 'confirm_game',
+      id: 'configured-pending',
+      edit: true,
+      args: [],
+      no_conhost: false,
+    });
+
+    bridge.clearRequests();
+    const confirmOpened = await openGameCard(h, 'det-plain', 'Confirmar datos');
+    await click(h, confirmOpened.action);
+    const confirmForm = gameCard(h.target, 'det-plain').querySelector('[data-game-form]');
+    await click(h, button(confirmForm, 'Confirmar juego'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const confirmed = bridge.requests.find((r) => r.op === 'confirm_game');
+    expect(confirmed.from).toBe('det-plain');
+    expect(confirmed.edit).toBeUndefined();
+  });
+
+  it('keeps a ready game ready when nothing changes and shows the daemon warning', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', { games: [configured()] });
+    bridge.setHandler('confirm_game', () =>
+      Promise.resolve({
+        game: { id: 'configured', name: 'Configured Game', state: 'ready' },
+        warning: "the detected shortcut's launch options were not carried: %command% is not supported",
+      }),
+    );
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const opened = await openGameCard(h, 'configured', 'Editar datos y volver a probar');
+    await click(h, opened.action);
+    const form = gameCard(h.target, 'configured').querySelector('[data-game-form]');
+    await click(h, button(form, 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const view = text(gameCard(h.target, 'configured'));
+    expect(view).toContain('Listo: las consolas pueden abrir');
+    expect(view).not.toContain('Pendiente de probar');
+    expect(view).toContain('Aviso del servicio');
+    expect(view).toContain('texto de ocd, en inglés');
+    expect(view).toContain("launch options were not carried");
+  });
+
+  it('keeps the unknown-arguments notice and omits absent fields with an older daemon', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [
+        localGame({
+          id: 'legacy-ready',
+          name: 'Legacy Ready',
+          state: 'ready',
+        }),
+      ],
+    });
+    bridge.setHandler('confirm_game', () =>
+      Promise.resolve({ game: { id: 'legacy-ready', name: 'Legacy Ready', state: 'pending' } }),
+    );
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const opened = await openGameCard(h, 'legacy-ready', 'Editar datos y volver a probar');
+    await click(h, opened.action);
+    const form = gameCard(h.target, 'legacy-ready').querySelector('[data-game-form]');
+    expect(text(form)).toContain('no devuelve los argumentos actuales');
+    await click(h, button(form, 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    const op = bridge.requests.find((r) => r.op === 'confirm_game');
+    expect(op).toMatchObject({ op: 'confirm_game', id: 'legacy-ready', edit: true });
+    expect(op.args).toBeUndefined();
+    expect(op.no_conhost).toBeUndefined();
+  });
+
+  it('shows the daemon reason for an edit refused because the game is open or being tested', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', { games: [configured()] });
+    bridge.setFailure('confirm_game', {
+      code: 'config_in_use',
+      message: "game 'configured' is open on console 1; close it before editing",
+      status: 409,
+    });
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const opened = await openGameCard(h, 'configured', 'Editar datos y volver a probar');
+    await click(h, opened.action);
+    const form = () => gameCard(h.target, 'configured').querySelector('[data-game-form]');
+    await click(h, button(form(), 'Guardar y volver a probar'));
+    await settle(16);
+    await h.sync(() => {});
+    const view = text(form());
+    expect(view).toContain('config_in_use');
+    expect(view).toContain('is open on console 1');
+    expect(gameCard(h.target, 'configured')).toBeTruthy();
+  });
+
+  it('labels daemon reasons as from ocd and uses a neutral origin unless the API says it', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [
+        configured({ id: 'plain-local' }),
+        configured({
+          id: 'linked-local',
+          linked_shortcut: 'det-origin',
+        }),
+        localGame({
+          id: 'det-pending',
+          name: 'Detected Pending',
+          detected: true,
+          reason: 'Steam launch options are imported as game arguments; review them before playing',
+          args: [],
+          launch_options: '',
+        }),
+        localGame({
+          id: 'missing-game',
+          name: 'Missing Game',
+          state: 'unavailable',
+          reason: "game folder does not exist: '/home/ana/Juegos/gone'",
+        }),
+      ],
+    });
+    const h = await bootReady(bridge);
+    await openGames(h);
+    await openGameCard(h, 'plain-local');
+    expect(text(gameCard(h.target, 'plain-local'))).toContain('Juego local');
+    expect(text(gameCard(h.target, 'plain-local'))).not.toContain('Añadido a mano');
+
+    await openGameCard(h, 'linked-local');
+    expect(text(gameCard(h.target, 'linked-local'))).toContain('Acceso directo de Steam');
+
+    await openGameCard(h, 'det-pending');
+    const detected = text(gameCard(h.target, 'det-pending'));
+    expect(detected).toContain('Aviso de detección');
+    expect(detected).toContain('texto de ocd, en inglés');
+    expect(detected).toContain('Steam launch options are imported');
+
+    await openGameCard(h, 'missing-game');
+    const unavailable = text(gameCard(h.target, 'missing-game'));
+    expect(unavailable).toContain('Motivo');
+    expect(unavailable).toContain('texto de ocd, en inglés');
+    expect(unavailable).toContain("game folder does not exist");
+  });
+});

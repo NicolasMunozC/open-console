@@ -17,7 +17,15 @@ export function gameName(game) {
 /** @param {any} game */
 export function gameSourceLabel(game) {
   if (game?.detected === true) return 'Acceso directo de Steam';
-  return 'Añadido a mano';
+  const origin = typeof game?.origin === 'string' ? game.origin.trim() : '';
+  if (origin) return origin;
+  for (const key of ['linked_shortcut', 'shortcut', 'from_shortcut', 'detected_shortcut', 'shortcut_id']) {
+    const value = game?.[key];
+    if (value === true || (typeof value === 'string' && value.trim())) {
+      return 'Acceso directo de Steam';
+    }
+  }
+  return 'Juego local';
 }
 
 /** @param {unknown} value */
@@ -53,7 +61,7 @@ export function gameStateLine(game) {
   if (key === 'ready') return 'Listo · las consolas pueden abrirlo';
   if (key === 'unavailable') {
     return game?.reason
-      ? `No disponible · ${game.reason}`
+      ? `No disponible · texto de ocd (en inglés): ${game.reason}`
       : 'No disponible · las consolas no lo listan';
   }
   if (game?.detected === true) return 'Pendiente · detectado en el PC, falta confirmar y probar';
@@ -97,6 +105,7 @@ export function gameFingerprint(game) {
     detected: game.detected === true,
     launch_options: game.launch_options ?? null,
     args: Array.isArray(game.args) ? game.args : null,
+    no_conhost: typeof game.no_conhost === 'boolean' ? game.no_conhost : null,
   });
 }
 
@@ -521,7 +530,7 @@ export function gameFormError(error) {
     return {
       field: 'form',
       title: 'La configuración está en uso',
-      body: 'El servicio rechazó el cambio porque hay otra operación de configuración en marcha o una consola encendida tiene este juego montado. Espera o apaga esa consola y vuelve a intentarlo; no se guardó nada.',
+      body: 'El servicio rechazó el cambio porque hay otra operación de configuración en marcha, el juego está abierto o en prueba, o una consola encendida lo tiene montado. Espera, ciérralo o apaga esa consola y vuelve a intentarlo; no se guardó nada.',
       detail,
       code,
     };

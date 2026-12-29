@@ -684,3 +684,58 @@ fn profile_id_operations_use_profile_validation_and_truthful_messages() {
         parse_operation(&op).unwrap_or_else(|err| panic!("{op}: {err}"));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn confirm_game_edit_flag_is_validated_and_sent_only_when_true() {
+    let edited = parse_operation(&json!({
+        "op": "confirm_game",
+        "id": "my-game",
+        "name": "My Game",
+        "dir": "/home/example/Juegos/My Game",
+        "exe": "My.exe",
+        "args": [],
+        "proton": null,
+        "no_conhost": true,
+        "edit": true
+    }))
+    .expect("edit is an allowed boolean field");
+    let spec = edited.spec();
+    assert_eq!(spec.method, "POST");
+    assert_eq!(spec.path, "/config/games/confirm");
+    let body = spec.body.expect("confirm has a body");
+    assert_eq!(body["edit"], json!(true));
+    assert_eq!(body["no_conhost"], json!(true));
+
+    let plain = parse_operation(&json!({
+        "op": "confirm_game",
+        "id": "my-game",
+        "name": "My Game",
+        "dir": "/home/example/Juegos/My Game",
+        "exe": "My.exe"
+    }))
+    .expect("confirm without edit still works");
+    let body = plain.spec().body.expect("confirm has a body");
+    assert!(body.get("edit").is_none(), "edit is only sent for edits");
+
+    for bad in [
+        json!({
+            "op": "confirm_game",
+            "id": "my-game",
+            "name": "My Game",
+            "dir": "/home/example/Juegos/My Game",
+            "exe": "My.exe",
+            "edit": "yes"
+        }),
+        json!({
+            "op": "confirm_game",
+            "id": "my-game",
+            "name": "My Game",
+            "dir": "/home/example/Juegos/My Game",
+            "exe": "My.exe",
+            "edit": 1
+        }),
+    ] {
+        let err = parse_operation(&bad).expect_err("edit must be a boolean");
+        assert_eq!(err.code(), "invalid_operation", "{bad}");
+    }
+}

@@ -30,7 +30,7 @@ export function normalizePairingRequests(response) {
   let unreadable = 0;
   if (Array.isArray(shaped.requests)) {
     list = shaped.requests;
-  } else if (Object.hasOwn(shaped, 'requests') && shaped.requests !== undefined) {
+  } else {
     unreadable += 1;
   }
   const out = [];
@@ -61,7 +61,7 @@ export function normalizeDevices(response) {
   let unreadable = 0;
   if (Array.isArray(shaped.devices)) {
     list = shaped.devices;
-  } else if (Object.hasOwn(shaped, 'devices') && shaped.devices !== undefined) {
+  } else {
     unreadable += 1;
   }
   const out = [];
@@ -106,6 +106,10 @@ const PAIRING_ERRORS = {
   pairing_timeout: [
     'Moonlight no respondió a tiempo',
     'La solicitud tardó demasiado. El dispositivo puede haber quedado emparejado; revisa la lista de dispositivos antes de volver a intentarlo.',
+  ],
+  poll_timeout: [
+    'No se pudo consultar la solicitud',
+    'El servicio no respondió a la consulta de solicitudes. El panel sigue abierto y se volverá a intentar; no se envió ningún PIN.',
   ],
   timeout: [
     'El servicio no respondió a tiempo',

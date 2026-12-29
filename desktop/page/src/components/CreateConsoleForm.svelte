@@ -4,6 +4,7 @@
     onCancel = () => {},
     onRefresh = () => {},
     outcomePending = false,
+    canRefresh = true,
   } = $props();
 
   let name = $state('');
@@ -86,6 +87,11 @@
     {#if outcomePending}
       <div class="hint" role="status">Comprobando la lista de consolas…</div>
     {/if}
+    {#if error?.unknownOutcome && !canRefresh}
+      <div class="hint" data-create-offline>
+        Sin conexión con el servicio: la lista se actualizará cuando vuelva la conexión.
+      </div>
+    {/if}
 
     <div class="btn-row">
       <button
@@ -97,7 +103,7 @@
         {outcomePending ? 'Comprobando la lista…' : busy ? 'Creando consola…' : 'Crear consola'}
       </button>
       {#if error?.unknownOutcome}
-        <button type="button" class="btn" disabled={busy} onclick={() => onRefresh()}>
+        <button type="button" class="btn" disabled={busy || !canRefresh} onclick={() => onRefresh()}>
           Actualizar lista
         </button>
       {/if}

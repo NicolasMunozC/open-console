@@ -4,7 +4,7 @@
 
   let {
     mode = 'confirm',
-    initial = { id: '', name: '', dir: '', exe: '', proton: '', argsText: '' },
+    initial = { id: '', name: '', dir: '', exe: '', proton: '', argsText: '', noConhost: false },
     launchOptions = null,
     launchReason = null,
     argsUnknown = false,
@@ -22,6 +22,7 @@
   let exe = $state(String(seed.initial?.exe || ''));
   let proton = $state(String(seed.initial?.proton || ''));
   let argsText = $state(String(seed.initial?.argsText || ''));
+  let noConhost = $state(seed.initial?.noConhost === true);
   let idTouched = $state(seed.mode !== 'add');
 
   const prefix = `${seed.mode}-${seed.initial?.id || 'new'}`;
@@ -35,7 +36,7 @@
     seed.mode === 'confirm'
       ? 'Revisa los datos detectados. Al confirmarlos, el juego queda pendiente hasta que lo pruebes una vez en una consola; hasta entonces las consolas no lo ven.'
       : seed.mode === 'edit'
-        ? 'Cambia los datos del juego. Al guardar los cambios, el juego volverá a quedar pendiente y las consolas dejarán de verlo hasta que lo pruebes otra vez.'
+        ? 'Cambia los datos del juego. Si cambias algún dato, al guardar el juego volverá a quedar pendiente y las consolas dejarán de verlo hasta que lo pruebes otra vez. Si no cambias nada en un juego listo, seguirá listo.'
         : 'Al añadirlo a mano, el juego queda listo al momento para las consolas; no hace falta prueba.';
   const submitLabel =
     seed.mode === 'confirm'
@@ -54,7 +55,7 @@
   function handleSubmit(event) {
     event.preventDefault();
     if (busy || staleMessage) return;
-    onSubmit({ id, name, dir, exe, proton, argsText });
+    onSubmit({ id, name, dir, exe, proton, argsText, noConhost });
   }
 </script>
 
@@ -68,15 +69,15 @@
       </div>
       <code class="cmd game-launch-text">{launchOptions || '(sin opciones)'}</code>
       <div class="detail-line">
-        El servicio no pudo convertirlas en argumentos: {launchReason || 'El servicio no explicó el motivo.'}
+        El servicio no pudo convertirlas en argumentos (texto de ocd, en inglés): {launchReason || 'El servicio no explicó el motivo.'}
       </div>
     </div>
   {/if}
   {#if argsUnknown}
     <div class="notice warn card-notice" role="status">
       <div>
-        El servicio no devuelve los argumentos actuales de este juego. Si tenía argumentos, escríbelos
-        de nuevo; si dejas la lista vacía, el juego quedará sin argumentos.
+        El servicio no devuelve los argumentos actuales de este juego. Si tenía argumentos, se
+        conservarán los que ya tenga; escríbelos aquí solo si quieres cambiarlos.
       </div>
     </div>
   {/if}
@@ -245,6 +246,24 @@
           </span>
         </div>
       {/if}
+    </div>
+
+    <div class="field">
+      <label class="check-row" for={`${prefix}-no-conhost`}>
+        <input
+          type="checkbox"
+          id={`${prefix}-no-conhost`}
+          name="no_conhost"
+          checked={noConhost}
+          onchange={(event) => (noConhost = event.currentTarget.checked)}
+          disabled={busy}
+        />
+        <span>Desactivar conhost (conhost.exe=d)</span>
+      </label>
+      <div class="hint">
+        Solo para programas de consola que se cuelgan con el conhost de Wine; los juegos con ventana
+        lo dejan desactivado.
+      </div>
     </div>
 
     {#if error?.field === 'form'}

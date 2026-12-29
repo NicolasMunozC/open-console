@@ -38,7 +38,7 @@
    * @typedef {{ epoch: number, token: number, status: 'pending' | 'opening' | 'open' | 'needs', error: ErrorShape | null, setupComplete?: boolean }} FirewallEntry
    * @typedef {{ epoch: number, notice: { kind: 'ok' | 'err' | 'info', title: string, body: string, code?: string | null } }} NoticeEntry
    * @typedef {{ epoch: number, token: number, busyUuid: string | null, error: ErrorShape | null, errorTarget?: string | null }} UnpairEntry
-   * @typedef {{ index: number, epoch: number, token: number, requests: any[], unreadableRequests: number, selectedId: string | null, submitting: boolean, error: ErrorShape | null, startedRunning: boolean }} PairingEntry
+   * @typedef {{ index: number, epoch: number, token: number, requests: any[], unreadableRequests: number, selectedId: string | null, submitting: boolean, error: ErrorShape | null, startedRunning: boolean, pollTimeouts: number, pollError: boolean }} PairingEntry
    * @typedef {{ index: number, name: string, port: number, token: number }} CreatedPending
    * @typedef {{ token: number, before: Set<number>, connectionKey: string }} UnknownCreate
    */
@@ -88,6 +88,9 @@
 
   const discoveryGlobal = $derived(discoveryGlobalWarning(viewState));
   const errors = $derived(resourceErrors(viewState));
+  const canRefreshUnknownCreate = $derived(
+    viewState.connection === 'ready' || viewState.connection === 'rebuilding',
+  );
 
   const pollKey = $derived.by(() => {
     const entry = pairing;
@@ -308,6 +311,20 @@
     if (prunedNotices.changed) notices = prunedNotices.next;
     const prunedUnpairs = pruneByEpoch(unpairs, seen);
     if (prunedUnpairs.changed) unpairs = prunedUnpairs.next;
+    for (const key of [...attemptSeqs.keys()]) {
+      const [epochText, indexText] = key.split(':');
+      const index = Number(indexText);
+      if (!seen.has(index) || Number(epochText) !== epochOf(index)) {
+        attemptSeqs.delete(key);
+      }
+    }
+    for (const key of [...activeAttempts.keys()]) {
+      const [epochText, indexText] = key.split(':');
+      const index = Number(indexText);
+      if (!seen.has(index) || Number(epochText) !== epochOf(index)) {
+        activeAttempts.delete(key);
+      }
+    }
     for (const [index, rp] of [...runningPeriods.entries()]) {
       if (!seen.has(index) || rp.epoch !== epochOf(index)) runningPeriods.delete(index);
     }
@@ -749,7 +766,7 @@
   /**
    * @param {Promise<unknown>} promise
    * @param {number} ms
-   * @returns {Promise<boolean>} true when the promise settled before the bound
+   * @returns {Promise<boolean>} true only when the promise applied its answer before the bound
    */
   function waitBounded(promise, ms) {
     return new Promise((resolve) => {
@@ -762,8 +779,8 @@
       };
       const timer = setTimeout(() => finish(false), ms);
       Promise.resolve(promise).then(
-        () => finish(true),
-        () => finish(true),
+        (value) => finish(value === true),
+        () => finish(false),
       );
     });
   }
@@ -833,7 +850,8 @@
         refreshed = await waitBounded(consolesRefresh, POWER_SYNC_TIMEOUT_MS);
         if (!refreshed) {
           void consolesRefresh.then(
-            () => {
+            (applied) => {
+              if (applied !== true) return;
               if (!alive || !sameInstance(index, epoch)) return;
               if (feedbackFor(index).token !== token) return;
               updateFeedback(index, epoch, token, { confirmedRunning: null });
@@ -1028,12 +1046,20 @@
   }
 
   function refreshUnknownCreate() {
+    if (!canCheckUnknownCreate()) {
+      announce('Sin conexión con el servicio: la lista se actualizará cuando vuelva la conexión');
+      return;
+    }
     const pending = unknownCreate;
     if (!pending) {
       retryCreatedList();
       return;
     }
     void checkUnknownCreate(pending);
+  }
+
+  function canCheckUnknownCreate() {
+    return viewState.connection === 'ready' || viewState.connection === 'rebuilding';
   }
 
   $effect(() => {
@@ -1070,6 +1096,7 @@
     if (!pending) return;
     const item = (viewState.consoles || []).find((entry) => entry.index === pending.index);
     if (!item) return;
+    createOpen = false;
     setupCreatedConsole(pending);
     createdPending = null;
   });
@@ -1367,6 +1394,8 @@
       submitting: false,
       error: null,
       startedRunning: item.running === true,
+      pollTimeouts: 0,
+      pollError: false,
     };
     clearNotice(item.index);
   }
@@ -1466,17 +1495,30 @@
         closePairing(error.code === 'console_not_running' ? 'stopped' : 'gone');
         return;
       }
+      if (error.code === 'timeout') {
+        const timeouts = (pairing.pollTimeouts ?? 0) + 1;
+        if (timeouts >= 3) {
+          pairing = {
+            ...pairing,
+            pollTimeouts: timeouts,
+            pollError: true,
+            error: { code: 'poll_timeout', message: 'request timed out' },
+          };
+        } else {
+          pairing = { ...pairing, pollTimeouts: timeouts };
+        }
+        return;
+      }
       if (
         error.code === 'daemon_stopped' ||
         error.code === 'transport' ||
         error.code === 'malformed' ||
-        error.code === 'host_unavailable' ||
-        error.code === 'timeout'
+        error.code === 'host_unavailable'
       ) {
         closePairing('connection-lost');
         return;
       }
-      pairing = { ...pairing, error };
+      pairing = { ...pairing, error, pollError: true };
     } finally {
       if (pollInFlight === token) pollInFlight = 0;
       if (alive && pairing && pairing.token === token && canPollToken(token)) {
@@ -1490,14 +1532,21 @@
     const entry = pairing;
     if (!entry || entry.token !== token) return;
     if (entry.submitting) {
-      pairing = { ...entry, requests, unreadableRequests: unreadable };
+      pairing = {
+        ...entry,
+        requests,
+        unreadableRequests: unreadable,
+        error: entry.pollError ? null : entry.error,
+        pollTimeouts: 0,
+        pollError: false,
+      };
       return;
     }
     let selectedId =
       entry.selectedId && requests.some((request) => request.id === entry.selectedId)
         ? entry.selectedId
         : null;
-    let error = entry.error;
+    let error = entry.pollError ? null : entry.error;
     if (entry.selectedId && !selectedId) {
       error = {
         code: 'pairing_request_not_found',
@@ -1507,7 +1556,15 @@
     if (!selectedId && requests.length === 1) {
       selectedId = requests[0].id;
     }
-    pairing = { ...entry, requests, unreadableRequests: unreadable, selectedId, error };
+    pairing = {
+      ...entry,
+      requests,
+      unreadableRequests: unreadable,
+      selectedId,
+      error,
+      pollTimeouts: 0,
+      pollError: false,
+    };
   }
 
   $effect(() => {
@@ -1522,8 +1579,20 @@
   });
 
   $effect(() => {
-    const ready = viewState.connection === 'ready' && viewState.ready === true;
-    if (!ready && pairing) closePairing('connection-lost');
+    const connection = viewState.connection;
+    const ready = connection === 'ready' && viewState.ready === true;
+    if (ready) return;
+    const current = pairing;
+    if (!current) return;
+    const rebuilding = connection === 'rebuilding' || connection === 'ready';
+    if (rebuilding && !current.submitting) return;
+    closePairing('connection-lost');
+    endDeviceAttempt(current.index, current.epoch);
+    invalidateDevices(current.index, current.epoch);
+    if (store) {
+      store.invalidate('consoles');
+      store.invalidate('profiles');
+    }
   });
 
   $effect(() => {
@@ -1534,9 +1603,10 @@
       closePairing('gone');
       return;
     }
-    if (item.running && !entry.startedRunning) {
+    const running = runningOf(item, entry.index, entry.epoch);
+    if (running && !entry.startedRunning) {
       pairing = { ...entry, startedRunning: true };
-    } else if (entry.startedRunning && !item.running) {
+    } else if (entry.startedRunning && !running) {
       closePairing('stopped');
       return;
     }
@@ -1807,8 +1877,18 @@
         <div class="n-body">
           La consola existe en el servicio. Actualiza la lista para verla y abrir su firewall.
         </div>
+        {#if viewState.connection !== 'ready' || viewState.ready !== true}
+          <div class="detail-line" data-created-offline>
+            Sin conexión con el servicio: la lista se actualizará cuando vuelva la conexión.
+          </div>
+        {/if}
         <div class="btn-row firewall-actions">
-          <button type="button" class="btn small" onclick={() => retryCreatedList()}>
+          <button
+            type="button"
+            class="btn small"
+            disabled={viewState.connection !== 'ready' || viewState.ready !== true}
+            onclick={() => retryCreatedList()}
+          >
             Actualizar lista
           </button>
         </div>
@@ -1855,6 +1935,7 @@
       onCancel={() => (createOpen = false)}
       onRefresh={refreshUnknownCreate}
       outcomePending={createOutcomePending}
+      canRefresh={canRefreshUnknownCreate}
     />
   {/if}
 

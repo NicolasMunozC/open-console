@@ -149,6 +149,8 @@ const FAKE_GAMES = Object.freeze([
     exe: 'Example.exe',
     proton: 'Proton - Experimental',
     detected: false,
+    args: ['--windowed'],
+    no_conhost: true,
   },
   {
     source: 'local',
@@ -513,8 +515,23 @@ export function createFakeBridge(options = {}) {
   const testResultScenario = params.get('test_result') || '';
   const testDelay = Number(params.get('test_ms')) || 0;
   let connection = initialConnection(query);
-  let consoles = params.get('consoles') === 'empty' ? [] : clone(FAKE_CONSOLES);
-  let profiles = params.get('profiles') === 'empty' ? [] : clone(FAKE_PROFILES);
+  const freeConsole = params.get('consoles') === 'free';
+  let consoles =
+    params.get('consoles') === 'empty'
+      ? []
+      : freeConsole
+        ? clone(FAKE_CONSOLES).map((item) =>
+            item.index === 1 ? { ...item, session: { state: 'idle' } } : item,
+          )
+        : clone(FAKE_CONSOLES);
+  let profiles =
+    params.get('profiles') === 'empty'
+      ? []
+      : freeConsole
+        ? clone(FAKE_PROFILES).map((profile) =>
+            profile.id === 'bea' ? { id: 'bea', name: 'Bea', state: 'free' } : profile,
+          )
+        : clone(FAKE_PROFILES);
   let games = params.get('games') === 'empty' ? [] : clone(FAKE_GAMES);
   const testAttempts = new Map();
   const savesByProfile = new Map();
@@ -834,13 +851,22 @@ export function createFakeBridge(options = {}) {
       return Promise.resolve({ game: { id: added.id, name: added.name, state: 'ready' } });
     }
     if (op.op === 'confirm_game') {
+      if (op.edit !== undefined && typeof op.edit !== 'boolean') {
+        return Promise.reject({
+          code: 'invalid_operation',
+          message: "field 'edit' must be a boolean",
+        });
+      }
+      const edit = op.edit === true;
       const validation = validateFakeGame(op, { confirm: true });
       if (validation) return Promise.reject(validation);
       const from =
         typeof op.from === 'string' && op.from
           ? op.from
-          : games.find((game) => game.source === 'local' && game.id === op.id && game.detected)?.id ||
-            null;
+          : !edit
+            ? games.find((game) => game.source === 'local' && game.id === op.id && game.detected)?.id ||
+              null
+            : null;
       const linkedEntry = from
         ? games.find((game) => game.source === 'local' && game.id === from && game.detected)
         : null;
@@ -852,37 +878,101 @@ export function createFakeBridge(options = {}) {
         });
       }
       const existing = games.find((game) => game.source === 'local' && game.id === op.id && !game.detected);
-      if (existing && existing.state === 'ready') {
+      if (edit && !existing) {
+        return Promise.reject({
+          code: 'game_not_found',
+          message: `game 'local:${op.id}' does not exist`,
+          status: 404,
+        });
+      }
+      if (edit) {
+        if (testAttempts.has(op.id)) {
+          return Promise.reject({
+            code: 'test_in_progress',
+            message: `game '${op.id}' already has a test launch in progress; report its result first`,
+            status: 409,
+          });
+        }
+        const open = consoles.find(
+          (item) =>
+            item.running &&
+            item.session &&
+            item.session.game &&
+            item.session.game.source === 'local' &&
+            item.session.game.id === op.id,
+        );
+        if (open) {
+          return Promise.reject({
+            code: 'game_running',
+            message: `game local:${op.id} is open on console ${open.index}; close it before editing`,
+            status: 409,
+          });
+        }
+      }
+      if (!edit && existing && existing.state === 'ready') {
         return Promise.reject({
           code: 'invalid_config',
           message: `game '${op.id}' already exists`,
           status: 400,
         });
       }
-      const proton =
-        (typeof op.proton === 'string' && op.proton) ||
-        linkedEntry?.proton ||
-        existing?.proton ||
-        'Proton - Experimental';
-      const resolvedArgs = Array.isArray(op.args)
-        ? clone(op.args)
-        : Array.isArray(linkedEntry?.args)
-          ? clone(linkedEntry.args)
-          : Array.isArray(existing?.args)
-            ? clone(existing.args)
-            : [];
+      const existingArgs = Array.isArray(existing?.args) ? clone(existing.args) : [];
+      const existingProton = existing?.proton || 'Proton - Experimental';
+      const existingNoConhost = existing?.no_conhost === true;
+      let proton;
+      if (edit) {
+        if (op.proton === undefined) proton = existingProton;
+        else if (typeof op.proton === 'string' && op.proton) proton = op.proton;
+        else proton = 'Proton - Experimental';
+      } else {
+        proton =
+          (typeof op.proton === 'string' && op.proton) ||
+          linkedEntry?.proton ||
+          existing?.proton ||
+          'Proton - Experimental';
+      }
+      const resolvedArgs = edit
+        ? Array.isArray(op.args)
+          ? clone(op.args)
+          : existingArgs
+        : Array.isArray(op.args)
+          ? clone(op.args)
+          : Array.isArray(linkedEntry?.args)
+            ? clone(linkedEntry.args)
+            : existingArgs;
+      const resolvedNoConhost = edit
+        ? typeof op.no_conhost === 'boolean'
+          ? op.no_conhost
+          : existingNoConhost
+        : op.no_conhost === true;
+      const sameValues = (left, right) =>
+        left.length === right.length && left.every((value, index) => value === right[index]);
+      const unchanged =
+        Boolean(existing) &&
+        existing.name === op.name.trim() &&
+        existing.dir === op.dir &&
+        existing.exe === op.exe &&
+        sameValues(existingArgs, resolvedArgs) &&
+        existingProton === proton &&
+        existingNoConhost === resolvedNoConhost;
+      const state = edit
+        ? existing.state === 'ready' && unchanged
+          ? 'ready'
+          : 'pending'
+        : 'pending';
       const confirmed = {
         source: 'local',
         id: op.id,
         name: op.name.trim(),
         fully_installed: true,
-        state: 'pending',
+        state,
         reason: null,
         dir: op.dir,
         exe: op.exe,
         proton,
         detected: false,
         args: resolvedArgs,
+        no_conhost: resolvedNoConhost,
       };
       const next = games.filter((game) => {
         if (game.source !== 'local') return true;
@@ -904,7 +994,7 @@ export function createFakeBridge(options = {}) {
             )
             .map((game) => ({ id: game.id, name: game.name }));
       const response = {
-        game: { id: confirmed.id, name: confirmed.name, state: 'pending' },
+        game: { id: confirmed.id, name: confirmed.name, state: confirmed.state },
         linked_shortcut: linkedEntry ? linkedEntry.id : null,
       };
       if (hintShortcuts.length > 0) {

@@ -556,3 +556,127 @@ describe('fake admin bridge', () => {
     expect(connections).toHaveLength(before);
   });
 });
+
+describe('fake bridge edit and free-console happy path', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('edits a configured game: ready changes become pending, unchanged stays ready, and refusals show', async () => {
+    const bridge = make('?connection=ready', { autoConnect: false });
+    const ready = {
+      op: 'confirm_game',
+      id: 'example-local',
+      name: 'Example local game',
+      dir: '/home/ana/Juegos/Example local game',
+      exe: 'Example.exe',
+      args: ['--windowed'],
+      proton: 'Proton - Experimental',
+      no_conhost: true,
+      edit: true,
+    };
+    const unchanged = await bridge.request(ready);
+    expect(unchanged.game).toMatchObject({ id: 'example-local', state: 'ready' });
+
+    const changed = await bridge.request({ ...ready, name: 'Edited local game' });
+    expect(changed.game).toMatchObject({ id: 'example-local', state: 'pending' });
+    let games = (await bridge.request({ op: 'games' })).games;
+    const stored = games.find((game) => game.id === 'example-local');
+    expect(stored).toMatchObject({
+      state: 'pending',
+      args: ['--windowed'],
+      no_conhost: true,
+    });
+
+    // An identical edit of the now pending game is still pending.
+    const samePending = await bridge.request({ ...ready, name: 'Edited local game' });
+    expect(samePending.game).toMatchObject({ state: 'pending' });
+
+    // Field-absent edit keeps current values.
+    const kept = await bridge.request({
+      op: 'confirm_game',
+      id: 'example-local',
+      name: 'Edited again',
+      dir: '/home/ana/Juegos/Example local game',
+      exe: 'Example.exe',
+      edit: true,
+    });
+    games = (await bridge.request({ op: 'games' })).games;
+    expect(games.find((game) => game.id === 'example-local')).toMatchObject({
+      args: ['--windowed'],
+      proton: 'Proton - Experimental',
+      no_conhost: true,
+    });
+
+    await expect(
+      bridge.request({ ...ready, id: 'missing-local' }),
+    ).rejects.toMatchObject({ code: 'game_not_found' });
+    await expect(
+      bridge.request({ ...ready, edit: 'yes' }),
+    ).rejects.toMatchObject({ code: 'invalid_operation' });
+    await expect(
+      bridge.request({
+        ...ready,
+        dir: '/home/ana/Juegos/Other',
+      }),
+    ).resolves.toMatchObject({ game: { state: 'pending' } });
+    bridge.dispose();
+  });
+
+  it('refuses editing a game that is open on a console or has a test launch in progress', async () => {
+    const bridge = make('?connection=ready', { autoConnect: false });
+    await bridge.request({
+      op: 'confirm_game',
+      id: 'g-open',
+      name: 'G Open',
+      dir: '/home/ana/Juegos/G Open',
+      exe: 'G.exe',
+      args: [],
+    });
+    await bridge.request({ op: 'start_console', console: 2 });
+    await bridge.request({ op: 'test_game', console: 2, id: 'g-open', profile: 'alex' });
+    await expect(
+      bridge.request({
+        op: 'confirm_game',
+        id: 'g-open',
+        name: 'G Open edited',
+        dir: '/home/ana/Juegos/G Open',
+        exe: 'G.exe',
+        args: [],
+        edit: true,
+      }),
+    ).rejects.toMatchObject({ code: 'test_in_progress' });
+    bridge.dispose();
+  });
+
+  it('offers a free running console scenario for the whole test happy path', async () => {
+    const bridge = make('?connection=ready&consoles=free', { autoConnect: false });
+    const consoles = (await bridge.request({ op: 'consoles' })).consoles;
+    const free = consoles.find((console) => console.running === true);
+    expect(free).toBeTruthy();
+    expect(free.session?.game).toBeUndefined();
+
+    await bridge.request({
+      op: 'confirm_game',
+      id: 'happy-game',
+      name: 'Happy Game',
+      dir: '/home/ana/Juegos/Happy Game',
+      exe: 'Happy.exe',
+      args: [],
+    });
+    const started = await bridge.request({
+      op: 'test_game',
+      console: free.index,
+      id: 'happy-game',
+      profile: 'alex',
+    });
+    expect(started.test_launch).toMatchObject({ id: 'happy-game', profile: 'alex' });
+    const worked = await bridge.request({ op: 'test_game_result', id: 'happy-game', worked: true });
+    expect(worked.game).toMatchObject({ id: 'happy-game', state: 'ready' });
+    bridge.dispose();
+  });
+});

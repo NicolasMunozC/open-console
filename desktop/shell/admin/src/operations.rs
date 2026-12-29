@@ -120,6 +120,7 @@ pub enum AdminOperation {
         proton: Option<String>,
         no_conhost: bool,
         from: Option<String>,
+        edit: bool,
     },
     RemoveGame {
         id: String,
@@ -320,6 +321,7 @@ impl AdminOperation {
                 proton,
                 no_conhost,
                 from,
+                edit,
             } => {
                 let mut body = json!({
                     "id": id,
@@ -332,6 +334,9 @@ impl AdminOperation {
                 });
                 if let Some(from) = from {
                     body["from"] = json!(from);
+                }
+                if *edit {
+                    body["edit"] = json!(true);
                 }
                 RequestSpec {
                     method: "POST",
@@ -537,6 +542,7 @@ impl fmt::Debug for AdminOperation {
                 proton,
                 no_conhost,
                 from,
+                edit,
             } => f
                 .debug_struct("ConfirmGame")
                 .field("id", id)
@@ -547,6 +553,7 @@ impl fmt::Debug for AdminOperation {
                 .field("proton", proton)
                 .field("no_conhost", no_conhost)
                 .field("from", from)
+                .field("edit", edit)
                 .finish(),
             AdminOperation::RemoveGame { id } => {
                 f.debug_struct("RemoveGame").field("id", id).finish()
@@ -975,6 +982,7 @@ pub fn parse_operation(value: &Value) -> Result<AdminOperation, AdminError> {
                     "proton",
                     "no_conhost",
                     "from",
+                    "edit",
                 ],
             )?;
             Ok(AdminOperation::ConfirmGame {
@@ -986,6 +994,7 @@ pub fn parse_operation(value: &Value) -> Result<AdminOperation, AdminError> {
                 proton: opt_str(obj, "proton")?,
                 no_conhost: opt_bool(obj, "no_conhost")?,
                 from: opt_detected_id(obj, "from")?,
+                edit: opt_bool(obj, "edit")?,
             })
         }
         "remove_game" => {

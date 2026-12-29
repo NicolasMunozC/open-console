@@ -41,6 +41,7 @@
   let attempts = $state(/** @type {Record<string, any>} */ (idMap()));
   let linkHints = $state(/** @type {Record<string, any>} */ (idMap()));
   let linkNotices = $state(/** @type {Record<string, any>} */ (idMap()));
+  let serviceWarnings = $state(/** @type {Record<string, any>} */ (idMap()));
   let linkBusy = $state(/** @type {Record<string, boolean>} */ (idMap()));
   let removeFeedback = $state(/** @type {Record<string, any>} */ (idMap()));
   let removing = $state(/** @type {Record<string, boolean>} */ (idMap()));
@@ -193,6 +194,16 @@
     }
     if (noticesChanged) linkNotices = nextNotices;
 
+    let warningsChanged = false;
+    const nextWarnings = copyIdMap(serviceWarnings);
+    for (const id of Object.keys(nextWarnings)) {
+      if (!ids.has(id)) {
+        delete nextWarnings[id];
+        warningsChanged = true;
+      }
+    }
+    if (warningsChanged) serviceWarnings = nextWarnings;
+
     let feedbackChanged = false;
     const nextFeedback = copyIdMap(removeFeedback);
     for (const id of Object.keys(nextFeedback)) {
@@ -267,10 +278,12 @@
         exe: game.exe || '',
         proton: game.proton || '',
         argsText: Array.isArray(game.args) ? gameArgsText(game.args) : '',
+        noConhost: game.no_conhost === true,
       },
       launchOptions: showOptions ? game.launch_options : null,
       launchReason: showOptions ? game.reason || null : null,
       argsUnknown: false,
+      noConhostKnown: true,
       submitting: false,
       error: null,
     };
@@ -279,13 +292,8 @@
   /** @param {any} game */
   function openEdit(game) {
     if (!game || form?.submitting) return;
-    const known = knownPayloadFor(game);
     const hasArgs = Array.isArray(game.args);
-    const argsText = hasArgs
-      ? gameArgsText(game.args)
-      : known
-        ? gameArgsText(known.args)
-        : '';
+    const hasNoConhost = typeof game.no_conhost === 'boolean';
     form = {
       key: `edit:${game.id}:${++formSeq}`,
       mode: 'edit',
@@ -298,11 +306,13 @@
         dir: game.dir || '',
         exe: game.exe || '',
         proton: game.proton || '',
-        argsText,
+        argsText: hasArgs ? gameArgsText(game.args) : '',
+        noConhost: hasNoConhost ? game.no_conhost === true : false,
       },
       launchOptions: null,
       launchReason: null,
-      argsUnknown: !hasArgs && !known,
+      argsUnknown: !hasArgs,
+      noConhostKnown: hasNoConhost,
       submitting: false,
       error: null,
     };
@@ -316,10 +326,11 @@
       gameId: null,
       detectedId: null,
       fingerprint: null,
-      initial: { id: '', name: '', dir: '', exe: '', proton: '', argsText: '' },
+      initial: { id: '', name: '', dir: '', exe: '', proton: '', argsText: '', noConhost: false },
       launchOptions: null,
       launchReason: null,
       argsUnknown: false,
+      noConhostKnown: true,
       submitting: false,
       error: null,
     };
@@ -347,17 +358,26 @@
       exe: String(payload.exe || '').trim(),
       args: parseArgsText(String(payload.argsText || '')),
       proton: String(payload.proton || '').trim() || null,
+      no_conhost: payload.noConhost === true,
     };
-    const operation =
-      current.mode === 'add'
-        ? { op: 'add_game', ...base }
-        : {
-            op: 'confirm_game',
-            ...base,
-            ...(current.mode === 'confirm' && current.detectedId
-              ? { from: current.detectedId }
-              : {}),
-          };
+    let operation;
+    if (current.mode === 'add') {
+      operation = { op: 'add_game', ...base };
+    } else if (current.mode === 'edit') {
+      const editBase = { ...base };
+      if (current.argsUnknown) delete editBase.args;
+      if (current.noConhostKnown === false) delete editBase.no_conhost;
+      operation = { op: 'confirm_game', ...editBase, edit: true };
+    } else {
+      operation = {
+        op: 'confirm_game',
+        ...base,
+        ...(current.detectedId ? { from: current.detectedId } : {}),
+      };
+    }
+    const nextWarnings = copyIdMap(serviceWarnings);
+    delete nextWarnings[current.gameId];
+    serviceWarnings = nextWarnings;
     form = { ...current, submitting: true, error: null };
     announce(current.mode === 'add' ? `Añadiendo ${base.name}…` : `Guardando ${base.name}…`);
     let result;
@@ -383,6 +403,19 @@
       typeof responseGame?.id === 'string' && responseGame.id ? responseGame.id : base.id;
     const savedPayload = { ...base, id: resultId };
     knownPayloads.set(resultId, { payload: savedPayload });
+
+    const warning =
+      typeof result?.warning === 'string' && result.warning.trim() ? result.warning.trim() : '';
+    if (warning) {
+      serviceWarnings = copyIdMap({
+        ...serviceWarnings,
+        [resultId]: {
+          kind: 'info',
+          title: 'Aviso del servicio (texto de ocd, en inglés)',
+          body: warning,
+        },
+      });
+    }
 
     const linkHint =
       result && typeof result === 'object' && result.link_hint && typeof result.link_hint === 'object'
@@ -413,10 +446,20 @@
       typeof responseGame?.name === 'string' && responseGame.name
         ? responseGame.name
         : base.name || resultId;
+    const savedState =
+      typeof responseGame?.state === 'string' && responseGame.state ? responseGame.state : '';
     announce(
       current.mode === 'add'
         ? `Juego ${savedName} añadido a la lista`
-        : [`Juego ${savedName} guardado como pendiente`, hintMessage].filter(Boolean).join('. '),
+        : current.mode === 'edit' && savedState === 'ready'
+          ? [`Juego ${savedName} guardado y sigue listo`, hintMessage, warning].filter(Boolean).join('. ')
+          : [
+              `Juego ${savedName} guardado como pendiente`,
+              hintMessage,
+              warning,
+            ]
+              .filter(Boolean)
+              .join('. '),
     );
     form = null;
     if (store) await store.refreshFresh('games');
@@ -454,8 +497,20 @@
     };
     announce(`Vinculando con ${shortcut.name}…`);
     try {
-      await bridge.request(operation);
+      const result = await bridge.request(operation);
       if (!alive) return;
+      const warning =
+        typeof result?.warning === 'string' && result.warning.trim() ? result.warning.trim() : '';
+      if (warning) {
+        serviceWarnings = copyIdMap({
+          ...serviceWarnings,
+          [gameId]: {
+            kind: 'info',
+            title: 'Aviso del servicio (texto de ocd, en inglés)',
+            body: warning,
+          },
+        });
+      }
       const nextHints = copyIdMap(linkHints);
       delete nextHints[gameId];
       linkHints = nextHints;
@@ -902,6 +957,15 @@
                 </div>
               {/if}
 
+              {#if serviceWarnings[game.id]}
+                <div class="notice card-notice" role="status" data-service-warning>
+                  <div>
+                    <div class="n-title">{serviceWarnings[game.id].title}</div>
+                    <div class="n-body">{serviceWarnings[game.id].body}</div>
+                  </div>
+                </div>
+              {/if}
+
               {#if linkNotices[game.id]}
                 <div
                   class={`notice ${linkNotices[game.id].kind === 'err' ? 'err' : 'ok'} card-notice`}
@@ -930,7 +994,9 @@
                         consola; hasta entonces las consolas no lo ven.
                       </div>
                       {#if game.reason}
-                        <div class="detail-line">Aviso de detección: {game.reason}</div>
+                        <div class="detail-line">
+                          Aviso de detección (texto de ocd, en inglés): {game.reason}
+                        </div>
                       {/if}
                     </div>
                   </div>
@@ -941,7 +1007,7 @@
                       </div>
                       <code class="cmd game-launch-text">{game.launch_options || '(sin opciones)'}</code>
                       <div class="detail-line">
-                        El servicio no pudo convertirlas en argumentos: {game.reason || 'El servicio no explicó el motivo.'}
+                        El servicio no pudo convertirlas en argumentos (texto de ocd, en inglés): {game.reason || 'El servicio no explicó el motivo.'}
                       </div>
                     </div>
                   {/if}
@@ -949,8 +1015,10 @@
                   <div class="notice err card-notice" role="alert">
                     <div>
                       <div class="n-title">La prueba no salió bien</div>
+                      <div class="small muted">Motivo (texto de ocd, en inglés):</div>
+                      <div class="n-body">{game.reason}</div>
                       <div class="n-body">
-                        {game.reason} El juego sigue pendiente y las consolas todavía no lo ven.
+                        El juego sigue pendiente y las consolas todavía no lo ven.
                       </div>
                     </div>
                   </div>
@@ -969,10 +1037,13 @@
                 <div class="notice err card-notice" role="alert">
                   <div>
                     <div class="n-title">Este juego no está disponible</div>
-                    <div class="n-body">
-                      {game.reason || 'El servicio no explicó el motivo.'} Las consolas no lo listan
-                      mientras tanto.
-                    </div>
+                    {#if game.reason}
+                      <div class="small muted">Motivo (texto de ocd, en inglés):</div>
+                      <div class="detail-line">{game.reason}</div>
+                    {:else}
+                      <div class="n-body">El servicio no explicó el motivo.</div>
+                    {/if}
+                    <div class="n-body">Las consolas no lo listan mientras tanto.</div>
                   </div>
                 </div>
               {:else}

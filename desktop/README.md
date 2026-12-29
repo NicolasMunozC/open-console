@@ -135,12 +135,12 @@ Tauri commands (page -> host):
   extra config-file read and English output are not needed here.
 - `run_doctor()`: no arguments from the page. Resolves and validates the
   installed `~/.local/bin/ocd` (regular executable, owned by the user or root,
-  not writable by others) and runs it with the single fixed argument `doctor`
-  — no shell, no page input, stdin closed, bounded stdout/stderr and time,
-  timed-out child killed and reaped, one run at a time. Errors have codes
-  `doctor_binary_missing`, `doctor_binary_untrusted`, `doctor_unsupported`,
-  `doctor_timeout`, `doctor_busy` and `doctor_failed`. See the Doctor view
-  section below.
+  not writable by others or by its group) and runs it with the fixed arguments
+  `doctor --json` — no shell, no page input, stdin closed, bounded
+  stdout/stderr and time, timed-out child killed and reaped, one run at a time.
+  Errors have codes `doctor_binary_missing`, `doctor_binary_untrusted`,
+  `doctor_unsupported`, `doctor_timeout`, `doctor_timeout_output`, `doctor_busy`
+  and `doctor_failed`. See the Doctor view section below.
 
 Events (host -> page):
 
@@ -281,28 +281,48 @@ The consoles view implements S1, S2, S3 and S7 without a replace flow:
   empty state) asks only for the name and sends `add_console` (`POST
   /config/consoles`); the daemon chooses the first free index and port, and the
   card shows the created console's index, name and port. Double submits are
-  guarded.
+  guarded. An unreadable or lost create answer (`timeout`, transport loss or a
+  response without a usable console) is shown as an unknown outcome, never as
+  success or failure: the form says the console may or may not exist, blocks a
+  second create, and resolves it by refetching the console list; if the new
+  console appears later in the list, the form closes and its setup (firewall
+  step) runs. While there is no connection, «Actualizar lista» is disabled and
+  the notice says the list will update when the connection returns.
 - **Firewall**: right after creating a console the card explains before any
   system prompt appears why the password is asked ("Te pedirá la contraseña de
   tu usuario en la ventana del sistema; solo se abren los puertos de esta
   consola. La aplicación nunca pide ni guarda tu contraseña") and offers
-  `Abrir el firewall` / `Ahora no`. Opening calls the narrow
+  `Abrir el firewall` / `Ahora no`. Every card also always offers a quiet
+  action in its network section to open that console's firewall
+  (`Si Moonlight no la encuentra, abre el firewall de esta consola`) without
+  claiming the firewall's current state: it never says the firewall is open or
+  closed until the person opens it, and the notice about a newly created
+  console is only for first-time setup. Opening calls the narrow
   `open_console_firewall` Tauri command described above. If the person skips,
   cancels the pkexec prompt (126), has no authorization agent (127), misses the
   installed helper or the helper fails, the console stays created and the card
   stays in a closed state showing the exact remedy command
   `ocd console firewall <n> open`, the Spanish reason and the error code, with a
-  retry button. The page never renders a password field, never receives or logs
-  the system password, and the daemon gains no firewall endpoint or privileges.
+  retry button. On the 5-minute deadline the answer says the outcome is unknown
+  and that the privileged helper may still be running and change the firewall;
+  a retry while that attempt is still alive returns `firewall_pending` instead
+  of piling up processes. The page never renders a password field, never
+  receives or logs the system password, and the daemon gains no firewall
+  endpoint or privileges.
 - **Devices**: `GET /consoles/{n}/devices` is fetched for each running console
   (`devices` operation) and every paired device from the API is listed, with
   `Deshabilitado` when `enabled` is false; consoles that already have several
   devices list them all. A console is only known empty from the answer of a
   `devices` request for that console instance, in this running period and this
   connection, newer than any pairing or unpairing attempt. Anything else is
-  shown as unknown (stopped consoles, loading, or a failed refresh) with how to
-  find out (turn it on, retry) and never offers pairing or the PIN field;
-  devices are refetched on reconnect and after every pairing attempt (success
+  shown as unknown (stopped consoles, loading, a failed refresh, or a device
+  record the app cannot read) with how to find out (turn it on, retry) and
+  never offers pairing or the PIN field; a response without a `devices` array
+  is a failed read, not an empty list, and an unreadable device record makes
+  the console unknown (naming the `ocd console unpair <n> --all` command) rather
+  than claiming it is empty. Unreadable waiting pairing requests are counted and
+  named in the panel as unreadable instead of being treated as no requests.
+  Devices are refetched on reconnect and after every pairing attempt (success
   or error, including failures whose fields say a device may be paired).
   Consoles with a listed device never offer pairing (S7). Unpairing a device
   asks for confirmation naming the device and console in `ConfirmDialog`
@@ -465,7 +485,12 @@ and one line says they appear by themselves on the consoles.
   its reason, and ready. Only ready cards say the consoles can open them;
   pending and unavailable cards say the consoles do not list them yet. The
   generated/local entries carry `dir`, `exe`, `proton`, `reason`, `detected`
-  and (detected only) `launch_options`/`args` from the admin API.
+  and (detected only) `launch_options`/`args` from the admin API. The origin is
+  «Acceso directo de Steam» only when the API says so (`detected: true` or an
+  additive link field); otherwise configured local games show the neutral
+  `Juego local`, never claiming «Añadido a mano». Unavailable reasons and
+  detection notes come from ocd in English and are labelled as text from ocd
+  (en inglés), like the doctor view.
 - **Rescan**: `Buscar juegos` sends the allow-listed `rescan_games`
   (`POST /games/rescan`), guards double clicks, shows the Spanish error for
   `library_unavailable`/`daemon_not_ready`/connection failures and refreshes
@@ -487,15 +512,22 @@ and one line says they appear by themselves on the consoles.
   `ready` game at once as documented in `docs/API.md`; the form says so before
   submitting. The id is derived from the name until edited.
 - **Edit confirmed**: `Editar datos` / `Editar datos y volver a probar` uses
-  `confirm_game` without `from`; the form warns before saving that the game
-  will go back to pending and consoles will stop seeing it until it is tested
-  again. The API does not return configured games' arguments in `GET /games`:
-  the form shows a truthful notice that arguments are not returned and must
-  be typed again (empty means no arguments) instead of silently dropping them.
-  Note: `docs/API.md` currently refuses confirm over an existing `ready` game
-  with `invalid_config` (`game '<id>' already exists`); that daemon answer is
-  shown beside the form with its real code and message (API gap reported to
-  the parent).
+  `confirm_game` with `edit: true` (sent for edits only, never for confirm or
+  add) and without `from`; configured games from `GET /games` carry `args` and
+  `no_conhost`, so the form is prefilled with them (plus name, folder,
+  executable and Proton) and the person can edit arguments one per line and
+  the `Desactivar conhost (conhost.exe=d)` option. Before saving, the form warns
+  that changing a ready game makes it pending until it is tested again and that
+  consoles stop seeing it; an edit that changes nothing keeps a ready game ready
+  and the card says it is still ready. The answer's real `state` drives the
+  result and announcement. With an older daemon that does not return `args` or
+  `no_conhost`, the form keeps a truthful notice that current arguments are not
+  returned and omits those fields from the edit request (the new daemon keeps
+  current values for absent `args`/`no_conhost`/`proton`; explicit values
+  replace them). A confirm answer's additive `warning` (for example launch
+  options that could not be carried) is shown as text from ocd in English. The
+  daemon refuses edits while the game is open or being tested or for a changed
+  folder or mounted game; its real code and message stay beside the form.
 - **Field errors**: `invalid_config`/`invalid_operation`/`invalid_game_id`
   messages from the daemon are mapped to the folder, executable, name, id,
   arguments or Proton field, showing the daemon's real message as
@@ -561,9 +593,15 @@ and folder but with different ROM arguments. New allow-listed operations
 `game_ended` events and update consoles for test launches. Query options:
 `?games=empty`, `?test=ok|fail|unknown` (test launch; `fail` rejects with
 `game_not_available`, `unknown` with `transport`), `?test_ms=<n>` (delay to
-see the starting state) and `?test_result=refused|unknown` (test-result
-answer). `add_profile` without `home` gets a default fake home and an empty
-home is rejected.
+see the starting state), `?test_result=refused|unknown` (test-result answer)
+and `?consoles=free` (console 1 running with no open game, the whole test happy
+path reachable from a fresh page). `confirm_game` with `edit: true` prefills
+configured games' `args`/`no_conhost`, keeps a ready game ready when nothing
+changes, turns any change into pending, keeps current values for absent
+arguments/conhost/Proton, and refuses edits while the game is open or has a test
+in progress (`test_in_progress`/`game_running`) or when the game does not exist
+(`game_not_found`). `add_profile` without `home` gets a default fake home and an
+empty home is rejected.
 
 ## Doctor view (T8)
 
@@ -582,38 +620,40 @@ executes any command shown in the result.
   path the installed user unit runs (`ExecStart=%h/.local/bin/ocd serve` in
   `packaging/systemd/ocd.service`). Before spawning it validates that the path
   is a regular file, has an execute bit, is owned by the current user or root,
-  and is not writable by other users; symlinks are followed and the target must
-  satisfy the same rule. Missing or untrusted binaries return a clear Spanish
-  answer (`doctor_binary_missing`, `doctor_binary_untrusted`).
-- **Invocation**: fixed argument `doctor`, no shell, no arguments from the
-  page, stdin closed, deterministic `PATH` matching the unit, stdout capped at
-  128 KiB and stderr at 16 KiB (the readers keep draining so a huge output
+  and is not writable by other users or by its group; symlinks are followed and
+  the target must satisfy the same rule. A group-writable binary is refused
+  telling to install it with mode 755. Missing or untrusted binaries return a
+  clear Spanish answer (`doctor_binary_missing`, `doctor_binary_untrusted`).
+- **Invocation**: fixed arguments `doctor --json`, no shell, no arguments from
+  the page, stdin closed, deterministic `PATH` matching the unit, stdout capped
+  at 128 KiB and stderr at 16 KiB (the readers keep draining so a huge output
   cannot deadlock). The whole run has a 60 s deadline; on timeout the child is
-  killed (SIGKILL, so a child ignoring SIGTERM stops) and reaped, and a child
-  that leaves the pipe open also ends in `doctor_timeout` instead of hanging
-  the app. Only one run is allowed at a time (`doctor_busy`), and the page also
-  disables the button while running. An older `ocd` without `doctor` (exit 2
-  with the unknown-command/usage text) returns `doctor_unsupported` with a
-  clear "update ocd" answer.
-- **Result**: exit `0` or `1` with at least one parseable tab-separated line is
-  a normal result. The page parses `<status>\t<id>\t<found>[\t<fix>]`,
-  maps the 20 stable check ids to Spanish titles and shows unknown ids with
-  their raw name. Problems (`fail`) come first, then warnings (`warn`), skipped
-  (`skip`) and `ok`; each card shows the found text and the fix/check command
-  exactly as `ocd` printed them (English, clearly labelled as coming from ocd).
-  Unknown statuses, wrong field counts and lines without tabs are shown
-  verbatim under `Líneas sin reconocer`, never dropped and never turned into
-  `ok`. The summary says all well or how many problems/warnings/skips there
-  are and never claims all is well when unrecognised lines exist.
+  killed (SIGKILL, so a child ignoring SIGTERM stops) and reaped (`doctor_timeout`).
+  If the process finished but its output pipe was not closed within the output
+  deadline it ends in `doctor_timeout_output`, saying the output may be
+  incomplete instead of hanging the app. Only one run is allowed at a time
+  (`doctor_busy`), and the page also disables the button while running. An
+  older `ocd` without `doctor --json` (exit 2 with the unknown-command/usage/
+  unknown-option text) returns `doctor_unsupported` with a clear "update ocd"
+  answer.
+- **Result**: exit `0` or `1` with a valid version 1 JSON document
+  (`{"version":1,"checks":[{"id","status","found","fix","commands"}]}`) is a
+  normal result. The whole document is validated first; malformed fields reject
+  it and no partial checks or commands are used. The page maps the 20 stable
+  check ids to Spanish titles and shows unknown ids with their raw name.
+  Problems (`fail`) come first, then warnings (`warn`), skipped (`skip`) and
+  `ok`; each card shows the found text and the fix/check command exactly as
+  `ocd` printed them (English, clearly labelled as coming from ocd). A result
+  that contradicts its exit code is called out instead of shown as all well.
 - **Commands and time**: every fix/check text is shown as selectable text with
   a `Copiar comando` button (clipboard API with a textarea selection fallback);
   the app only copies the text and never runs it. The result says
   `Última revisión: HH:MM:SS` and offers `Volver a revisar`. The running state
   only says `Revisando el PC…` with no fake progress bar or percentage.
 - **Other failures**: a signal, any exit other than 0/1, a timeout/error from
-  the host, or exit 0/1 with no parseable line is shown as a failure with its
-  truthful cause and bounded stderr/stdout text; nothing is presented as a
-  completed diagnosis.
+  the host (including `doctor_timeout_output`), truncated output, invalid or
+  empty JSON is shown as a failure with its truthful cause and bounded
+  stderr/stdout text; nothing is presented as a completed diagnosis.
 - **Fake bridge**: `?doctor=ok|problems|warnings|skipped|unknown|malformed|huge|exit2|signal|no-output|missing|not-executable|old|timeout|busy|slow`
   (and `?doctor_ms=<n>`) lets the page be reviewed in the browser without
   touching the installed `ocd`. `?connection=stopped&doctor=problems` shows the
@@ -650,10 +690,14 @@ Unix socket (`open-console-desktop.sock`, mode 0600) in the same
 `$XDG_RUNTIME_DIR/open-console/` directory `ocd` uses. It creates the directory
 with mode 0700 only when missing, never changes an existing directory's
 permissions and never touches `ocd`'s files. A second start sends the fixed
-`show` request and exits 0; the primary shows, unminimizes and focuses the
-window. A stale socket left by a crash is recovered by the next start, garbage
-or unknown requests are ignored, and a missing/relative `XDG_RUNTIME_DIR` logs
-the reason and starts normally without the socket. Tests use temporary runtime
+`show` request and exits 0 when the running instance acknowledges it; the
+primary shows, unminimizes and focuses the window. If another process holds the
+lock but does not answer the show request, the second start exits 1 after
+logging why (it does not start a second window and does not disturb the lock
+holder; a stale lock is recovered by the next start). A stale socket left by a
+crash is recovered by the next start, garbage or unknown requests are ignored,
+and a missing/relative `XDG_RUNTIME_DIR` logs the reason and starts normally
+without the socket. Tests use temporary runtime
 bases only, never the host's `XDG_RUNTIME_DIR/open-console`.
 
 If the app starts before `ocd` is ready, the page shows the stopped/rebuilding
@@ -700,6 +744,7 @@ cargo test --manifest-path desktop/shell/Cargo.toml --workspace --locked
 # Development in a normal browser with the fake bridge (no daemon/socket used)
 # Query options: ?connection=connecting|ready|rebuilding|stopped
 #                ?consoles=empty (no configured consoles)
+#                ?consoles=free  (console 1 running with no open game: test happy path)
 #                ?profiles=empty  (no configured profiles)
 #                ?saves=empty     (profiles list no saves)
 #                ?import=slow     (8 s import, shows busy/elapsed)
@@ -738,7 +783,8 @@ socket, and the page tests use the fake/manual bridges.
   commands are allow-listed admin operations plus the narrow firewall command
   that accepts only a validated console number and `run_doctor`, which takes no
   page input at all and runs only the validated `~/.local/bin/ocd` with the
-  fixed `doctor` argument (no shell, bounded output/time, one run at a time).
+  fixed `doctor --json` arguments (no shell, bounded output/time, one run at a
+  time).
 - The window disables devtools and drag-and-drop, denies permission requests,
   blocks navigation outside the local page, new windows and downloads.
 - The page never gets a free path, method, program or socket name from the
