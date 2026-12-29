@@ -486,8 +486,8 @@ impl DaemonState {
             if wait.timed_out() {
                 return attempts
                     .cancellations
-                    .get(&attempt_id)
-                    .map(|cancellation| cancellation.message.clone())
+                    .remove(&attempt_id)
+                    .map(|cancellation| cancellation.message)
                     .unwrap_or_else(|| {
                         "the test launch ended before it could be recorded".to_string()
                     });
@@ -1763,28 +1763,34 @@ pub fn run_serve() -> Result<(), OcdError> {
             } = &change
             {
                 if source == "local" {
-                    let remove = {
+                    let remove_attempt = {
                         let attempts = state
                             .test_attempts
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        match attempts.get(id).map(|attempt| attempt.phase) {
-                            Some(TestAttemptPhase::Starting) => true,
-                            Some(TestAttemptPhase::Launched) => {
+                        let current = attempts.get(id).map(|attempt| (attempt.phase, attempt.id));
+                        let remove = match current {
+                            Some((TestAttemptPhase::Starting, _)) => true,
+                            Some((TestAttemptPhase::Launched, _)) | None => {
                                 *reason == GameEndReason::Failed || !*reached_running
                             }
-                            None => *reason == GameEndReason::Failed || !*reached_running,
-                        }
+                        };
+                        remove.then(|| current.map(|(_, attempt_id)| attempt_id))
                     };
-                    if remove {
-                        if let Some((_removed, had_marker)) =
-                            remove_test_attempt_entry(&state, id, None)
+                    if let Some(expected) = remove_attempt {
+                        if let Some((removed, had_marker)) =
+                            remove_test_attempt_entry(&state, id, expected)
                         {
                             if had_marker {
+                                let attempt_id = removed.map(|attempt| attempt.id).or(expected);
                                 let state_for_clear = state.clone();
                                 let id_for_clear = id.clone();
                                 let clear = move || {
-                                    if clear_test_marker(&state_for_clear, &id_for_clear) {
+                                    if clear_test_marker_for_attempt(
+                                        &state_for_clear,
+                                        &id_for_clear,
+                                        attempt_id,
+                                    ) {
                                         state_for_clear
                                             .publish_games_changed("local", &id_for_clear);
                                     }
@@ -1920,27 +1926,21 @@ where
     )
 }
 
-/// Remove the in-memory test attempt (matching `attempt_id` when given).
-/// Returns `None` when the attempt does not match, otherwise whether an
-/// attempt was removed and whether the config snapshot still has a launched
-/// marker for the game.
+/// Remove the in-memory attempt matching `attempt_id` exactly.
 fn remove_test_attempt_entry(
     daemon: &DaemonState,
     id: &str,
     attempt_id: Option<u64>,
-) -> Option<(bool, bool)> {
+) -> Option<(Option<TestAttempt>, bool)> {
     let mut attempts = daemon
         .test_attempts
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let matches = match attempts.get(id) {
-        Some(attempt) => attempt_id.is_none() || attempt_id == Some(attempt.id),
-        None => attempt_id.is_none(),
+    let removed = if attempts.get(id).map(|attempt| attempt.id) == attempt_id {
+        attempts.remove(id, attempt_id)
+    } else {
+        None
     };
-    if !matches {
-        return None;
-    }
-    let removed = attempts.remove(id, attempt_id).is_some();
     let had_marker = daemon
         .orchestrator
         .config_snapshot()
@@ -1986,9 +1986,20 @@ fn config_lock_is_free(config_path: &Path) -> bool {
     }
 }
 
-/// Clear a persisted launched marker under the config lock. Returns whether
-/// the marker was cleared.
-pub(crate) fn clear_test_marker(daemon: &DaemonState, id: &str) -> bool {
+/// Clear `id`'s marker only when no newer `Launched` attempt owns it. The
+/// attempts lock is held across the check and config write (allowed order), so
+/// a newer attempt cannot start or promote in between; `Starting` has no marker.
+fn clear_test_marker_if_bound(
+    daemon: &DaemonState,
+    attempts: &TestAttemptRegistry,
+    id: &str,
+    attempt_id: Option<u64>,
+) -> bool {
+    if let Some(current) = attempts.get(id) {
+        if attempt_id != Some(current.id) && current.phase == TestAttemptPhase::Launched {
+            return false;
+        }
+    }
     matches!(
         mutate_test_bookkeeping::<_, OcdError>(daemon, id, |config| {
             Ok(crate::local_game::clear_local_game_test_launch_in_config(
@@ -1997,6 +2008,14 @@ pub(crate) fn clear_test_marker(daemon: &DaemonState, id: &str) -> bool {
         }),
         Ok((true, _))
     )
+}
+
+fn clear_test_marker_for_attempt(daemon: &DaemonState, id: &str, attempt_id: Option<u64>) -> bool {
+    let attempts = daemon
+        .test_attempts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    clear_test_marker_if_bound(daemon, &attempts, id, attempt_id)
 }
 
 /// Remove an in-memory test attempt (matching `attempt_id` when given) and
@@ -2010,8 +2029,11 @@ pub(crate) fn drop_test_attempt(
     let Some((removed, had_marker)) = remove_test_attempt_entry(daemon, id, attempt_id) else {
         return (false, false);
     };
-    let marker_cleared = had_marker && clear_test_marker(daemon, id);
-    (removed, marker_cleared)
+    let removed_present = removed.is_some();
+    let removed_id = removed.map(|attempt| attempt.id);
+    let marker_cleared =
+        had_marker && clear_test_marker_for_attempt(daemon, id, removed_id.or(attempt_id));
+    (removed_present, marker_cleared)
 }
 
 /// After a restart, persisted test markers are treated as `launched` (the
@@ -2048,14 +2070,7 @@ fn reconcile_test_attempts_on_start(state: &Arc<DaemonState>) {
             attempts.insert_launched(&id, definition);
         }
         for id in &cleared {
-            if matches!(
-                mutate_test_bookkeeping::<_, OcdError>(state, id, |config| {
-                    Ok(crate::local_game::clear_local_game_test_launch_in_config(
-                        config, id,
-                    ))
-                }),
-                Ok((true, _))
-            ) {
+            if clear_test_marker_if_bound(state, &attempts, id, None) {
                 state.publish_games_changed("local", id);
             }
         }
@@ -2413,5 +2428,39 @@ mod event_parser_tests {
             None
         );
         assert_eq!(parse_event_console("not json", "open-console-"), None);
+    }
+}
+
+#[cfg(test)]
+mod attempt_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_without_the_attempt_id_does_not_remove_a_newer_attempt() {
+        let config = crate::config::Config {
+            profiles: Vec::new(),
+            consoles: Vec::new(),
+            games: Vec::new(),
+            invalid_games: Vec::new(),
+            library: Default::default(),
+            discovery: Default::default(),
+        };
+        let runtime = PodmanRuntime::with_system_probe(RuntimeConfig::default());
+        let orchestrator = Arc::new(Orchestrator::new(config, runtime));
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let state = DaemonState::new(
+            orchestrator,
+            PathBuf::new(),
+            PathBuf::new(),
+            Duration::from_secs(1),
+            rx,
+        );
+        state
+            .test_attempts
+            .lock()
+            .unwrap()
+            .insert_launched("g", "def".to_string());
+        assert_eq!(drop_test_attempt(&state, "g", None), (false, false));
+        assert!(state.test_attempts.lock().unwrap().get("g").is_some());
     }
 }

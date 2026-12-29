@@ -612,6 +612,10 @@ fn slot_unavailable_reason(reason: &str) -> String {
         "the game executable is outside the game folder".to_string()
     } else if lower.contains("overlaps") {
         "the game folder overlaps a forbidden path".to_string()
+    } else if lower.contains("no proton tool found") {
+        "no Proton tool is installed".to_string()
+    } else if lower.contains("steam library path is unavailable") {
+        "the Steam library is unavailable".to_string()
     } else if let Some(start) = reason.find('\'') {
         if lower.contains("proton tool") {
             if let Some(end) = reason[start + 1..].find('\'') {
@@ -620,10 +624,6 @@ fn slot_unavailable_reason(reason: &str) -> String {
             }
         }
         "the game is not ready to launch".to_string()
-    } else if lower.contains("no proton tool found") {
-        "no Proton tool is installed".to_string()
-    } else if lower.contains("steam library path is unavailable") {
-        "the Steam library is unavailable".to_string()
     } else {
         "the game is not ready to launch".to_string()
     }
@@ -1048,22 +1048,26 @@ async fn slot_game_state(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Val
         .apply_game_report(console, report)
         .map_err(ApiError::from)?;
     if !changed && report_ended && report_source == "local" {
-        let starting = {
+        let starting_attempt = {
             let attempts = ctx
                 .daemon
                 .test_attempts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            matches!(
-                attempts.get(&report_id).map(|attempt| attempt.phase),
-                Some(TestAttemptPhase::Starting)
-            )
-        };
-        if starting {
-            let (_, marker_cleared) = drop_test_attempt(&ctx.daemon, &report_id, None);
-            if marker_cleared {
-                ctx.daemon.publish_games_changed("local", &report_id);
+            match attempts.get(&report_id) {
+                Some(attempt) if attempt.phase == TestAttemptPhase::Starting => Some(attempt.id),
+                _ => None,
             }
+        };
+        if let Some(attempt_id) = starting_attempt {
+            let daemon = ctx.daemon.clone();
+            let id = report_id.clone();
+            tokio::task::spawn_blocking(move || {
+                let (_, marker_cleared) = drop_test_attempt(&daemon, &id, Some(attempt_id));
+                if marker_cleared {
+                    daemon.publish_games_changed("local", &id);
+                }
+            });
         }
     }
     Ok(Json(json!({"ok": true, "changed": changed})))
@@ -2623,4 +2627,29 @@ async fn ws_session(socket: WebSocket, daemon: Arc<DaemonState>, subscription: E
         }
     }
     daemon.remove_subscriber(id);
+}
+
+#[cfg(test)]
+mod unavailable_reason_tests {
+    use super::slot_unavailable_reason;
+
+    #[test]
+    fn specific_proton_and_library_reasons_win_over_the_quoted_fallback() {
+        for (reason, expected) in [
+            (
+                "no Proton tool found in the Steam library 'x' or compatibilitytools.d",
+                "no Proton tool is installed",
+            ),
+            (
+                "Steam library path is unavailable: '/x'",
+                "the Steam library is unavailable",
+            ),
+            (
+                "Proton tool 'GE' not found in the Steam library or compatibilitytools.d",
+                "the configured Proton tool 'GE' is not available",
+            ),
+        ] {
+            assert_eq!(slot_unavailable_reason(reason), expected);
+        }
+    }
 }
