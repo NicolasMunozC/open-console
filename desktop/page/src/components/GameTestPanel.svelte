@@ -12,6 +12,7 @@
     consoles = [],
     profiles = [],
     attempt = null,
+    connected = true,
     onStart = () => {},
     onResult = () => {},
   } = $props();
@@ -43,7 +44,8 @@
   const submitting = $derived(phase === 'submitting');
   const displayOpened = $derived(phase === 'opened' || phase === 'submitting');
   const canStart = $derived(
-    !active &&
+    connected &&
+      !active &&
       selectedConsoleChoice?.valid === true &&
       selectedProfileChoice?.valid === true,
   );
@@ -111,7 +113,7 @@
     if (submitting) return;
     onResult({
       worked,
-      reason: worked ? '' : failureReason,
+      reason: worked ? '' : failureReason.slice(0, 512),
     });
   }
 </script>
@@ -159,6 +161,7 @@
           <label for={`test-reason-${game?.id || 'game'}`}>Motivo si no funcionó (opcional)</label>
           <input
             class="input input-small"
+            maxlength="512"
             id={`test-reason-${game?.id || 'game'}`}
             value={failureReason}
             oninput={(event) => (failureReason = event.currentTarget.value)}
@@ -274,6 +277,9 @@
           {retryLabel}
         </button>
       </div>
+      {#if !connected}
+        <div class="hint" data-test-disconnected>No se puede probar: no hay conexión con el servicio.</div>
+      {/if}
     </div>
   {/if}
 </div>

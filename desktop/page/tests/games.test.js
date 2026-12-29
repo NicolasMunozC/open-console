@@ -1,5 +1,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { mount, unmount, flushSync, tick } from 'svelte';
 import { makeManualBridge, mountApp, ops, settle, text } from './helpers.js';
+import GamesView from '../src/views/GamesView.svelte';
 
 let cleanup = [];
 
@@ -930,15 +932,17 @@ describe('one-time test launch', () => {
     await settle(16);
     const panel = gameCard(h.target, 'pending-game').querySelector('[data-test-panel]');
     const reasonInput = field(panel, 'Motivo si no funcionó (opcional)').control;
-    await setValue(h, reasonInput, 'pantalla negra');
+    const longReason = 'x'.repeat(600);
+    expect(reasonInput.getAttribute('maxlength')).toBe('512');
+    await setValue(h, reasonInput, longReason);
     await click(h, button(panel, 'No'));
     await settle(16);
     await h.sync(() => {});
     await settle(16);
     const result = bridge.requests.filter((r) => r.op === 'test_game_result').at(-1);
-    expect(result).toMatchObject({ id: 'pending-game', worked: false, reason: 'pantalla negra' });
+    expect(result).toMatchObject({ id: 'pending-game', worked: false, reason: longReason.slice(0, 512) });
     const updated = gameCard(h.target, 'pending-game');
-    expect(text(updated)).toContain('pantalla negra');
+    expect(text(updated)).toContain(longReason.slice(0, 100));
     expect(text(updated)).toContain('sigue pendiente');
     expect(gamesSection(h.target).querySelector('[data-group="ready"]')).toBeFalsy();
     expect(button(updated, 'Probar de nuevo')).toBeTruthy();
@@ -1480,11 +1484,11 @@ describe('editing configured games with arguments and conhost (T7 adjustments)',
       id: 'configured',
       name: 'Edited Configured',
       edit: true,
-      no_conhost: true,
     });
     expect(op.args).toBeUndefined();
     expect(op.proton).toBeUndefined();
     expect(op.from).toBeUndefined();
+    expect(op.no_conhost).toBeUndefined();
     expect(text(gameCard(h.target, 'configured'))).toContain('Pendiente de probar');
 
     const pendingOpened = await openGameCard(h, 'configured-pending', 'Editar datos');
@@ -1502,7 +1506,6 @@ describe('editing configured games with arguments and conhost (T7 adjustments)',
       op: 'confirm_game',
       id: 'configured-pending',
       edit: true,
-      no_conhost: false,
     });
     expect(calls[1].args).toBeUndefined();
     expect(calls[1].proton).toBeUndefined();
@@ -1651,6 +1654,111 @@ describe('editing configured games with arguments and conhost (T7 adjustments)',
     expect(unavailable).toContain('Motivo');
     expect(unavailable).toContain('texto de ocd, en inglés');
     expect(unavailable).toContain("game folder does not exist");
+  });
+});
+
+describe('games review fixes', () => {
+  async function finish(h) {
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+  }
+
+  it('sends a touched no_conhost for a game that had no boolean value', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES); bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [localGame({ id: 'unknown-conhost', name: 'No Flag', state: 'pending' })],
+    });
+    bridge.setHandler('confirm_game', (op) =>
+      Promise.resolve({ game: { id: op.id, name: op.name, state: 'pending' } }),
+    );
+    const h = await bootReady(bridge);
+    await openGames(h);
+    const opened = await openGameCard(h, 'unknown-conhost', 'Editar datos');
+    await click(h, opened.action);
+    const form = gameCard(h.target, 'unknown-conhost').querySelector('[data-game-form]');
+    const conhost = form.querySelector('input[name="no_conhost"]');
+    expect([conhost.disabled, conhost.checked]).toEqual([false, false]);
+    await h.sync(() => conhost.click());
+    await click(h, button(form, 'Guardar y volver a probar'));
+    await finish(h);
+    const op = bridge.requests.find((r) => r.op === 'confirm_game');
+    expect(op).toMatchObject({ op: 'confirm_game', id: 'unknown-conhost', edit: true, no_conhost: true });
+  });
+
+  it('drops a stored test result when the game data changes', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES); bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', { games: [localGame({ id: 'pending-game', name: 'Pending Game' })] });
+    bridge.setHandler('test_game', () =>
+      Promise.reject({ code: 'game_running', message: 'busy', status: 409 }),
+    );
+    const h = await bootReady(bridge);
+    await openGames(h);
+    await click(h, gameCard(h.target, 'pending-game').querySelector('.ghead'));
+    await click(h, button(gameCard(h.target, 'pending-game'), 'Probar una vez'));
+    await finish(h);
+    expect(text(gameCard(h.target, 'pending-game'))).toContain('Hay un juego abierto');
+    bridge.setResponse('games', { games: [localGame({ id: 'pending-game', name: 'Renamed Game' })] });
+    await h.sync(() => bridge.emitEvent({ type: 'games_changed', seq: 71, source: 'local' }));
+    await finish(h);
+    const view = text(gameCard(h.target, 'pending-game'));
+    expect(view).toContain('Renamed Game');
+    expect(view).not.toContain('Hay un juego abierto');
+  });
+
+  it('disables the test start with the reason while disconnected', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES); bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', { games: [localGame({ id: 'pending-game', name: 'Pending Game' })] });
+    const h = await bootReady(bridge);
+    await openGames(h);
+    await click(h, gameCard(h.target, 'pending-game').querySelector('.ghead'));
+    expect(button(gameCard(h.target, 'pending-game'), 'Probar una vez').disabled).toBe(false);
+    await h.sync(() => bridge.emitConnection('stopped'));
+    await finish(h);
+    const panel = gameCard(h.target, 'pending-game');
+    expect(button(panel, 'Probar una vez').disabled).toBe(true);
+    expect(text(panel)).toContain('conexión');
+  });
+
+  it('keeps a successful write when the follow-up refresh rejects', async () => {
+    const bridge = makeManualBridge();
+    const seen = [], onUnhandled = (err) => seen.push(err);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      bridge.setHandler('confirm_game', () => Promise.resolve({ game: { id: 'g1', name: 'G', state: 'pending' } }));
+      const target = document.createElement('div');
+      document.body.appendChild(target);
+      const store = {
+        refresh: () => Promise.resolve(false),
+        refreshFresh: () => Promise.reject(new Error('refresh failed')),
+      };
+      const app = mount(GamesView, {
+        target,
+        props: {
+          viewState: {
+            connection: 'ready', ready: true, resyncSeq: 0, errors: {}, consoles: [], profiles: [],
+            games: [localGame({ id: 'g1', name: 'G', state: 'pending' })],
+          },
+          bridge,
+          store,
+          announce: () => {},
+        },
+      });
+      cleanup.push(async () => { await unmount(app); target.remove(); });
+      await tick();
+      const h = { sync: async (fn) => { flushSync(fn); await tick(); } };
+      await h.sync(() => target.querySelector('.ghead').click());
+      await h.sync(() => button(target, 'Editar datos').click());
+      await h.sync(() => button(target, 'Guardar y volver a probar').click());
+      await finish(h);
+      expect(seen).toEqual([]);
+      expect(target.querySelector('[data-game-form]')).toBeNull();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });
 
@@ -1820,7 +1928,6 @@ describe('whole-app verification fixes for games', () => {
       name: 'G renamed',
       edit: true,
       proton: '',
-      no_conhost: true,
     });
     expect(op.args).toBeUndefined();
   });

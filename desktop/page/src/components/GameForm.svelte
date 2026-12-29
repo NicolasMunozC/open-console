@@ -31,6 +31,7 @@
     })),
   );
   let noConhost = $state(seed.initial?.noConhost === true);
+  let noConhostTouched = $state(false);
   let idTouched = $state(seed.mode !== 'add');
   let formEl = $state(/** @type {HTMLFormElement | null} */ (null));
 
@@ -97,6 +98,7 @@
       args: argRows.map((row) => row.value),
       argsTouched,
       noConhost,
+      noConhostTouched,
     });
   }
 </script>
@@ -323,7 +325,10 @@
           id={`${prefix}-no-conhost`}
           name="no_conhost"
           checked={noConhost}
-          onchange={(event) => (noConhost = event.currentTarget.checked)}
+          onchange={(event) => {
+            noConhost = event.currentTarget.checked;
+            noConhostTouched = true;
+          }}
           disabled={busy}
         />
         <span>Desactivar conhost (conhost.exe=d)</span>

@@ -175,8 +175,13 @@
         changed = true;
         continue;
       }
-      if (!attempt || !['starting', 'opened', 'submitting'].includes(attempt.phase)) continue;
       const game = findLocalGame(id);
+      if (!game || !attempt || attempt.fingerprint !== gameFingerprint(game)) {
+        delete nextAttempts[id];
+        changed = true;
+        continue;
+      }
+      if (!['starting', 'opened', 'submitting'].includes(attempt.phase)) continue;
       const live =
         ready &&
         attempt.connectionSession === session &&
@@ -318,7 +323,7 @@
       await bridge.request({ op: 'rescan_games' });
       if (!alive) return;
       rescanError = null;
-      if (store) await store.refreshFresh('games');
+      await refreshGamesFresh();
       if (!alive) return;
       announce('Búsqueda de juegos terminada');
     } catch (err) {
@@ -332,6 +337,15 @@
 
   function retryGames() {
     if (store) void store.refresh('games');
+  }
+
+  async function refreshGamesFresh() {
+    if (!store) return;
+    try {
+      await store.refreshFresh('games');
+    } catch {
+      // The store shows its own refresh error; the write already succeeded.
+    }
   }
 
   /** @param {string} id */
@@ -493,7 +507,7 @@
       const editBase = { ...base };
       if (argsTouched) editBase.args = argsValue;
       if (payload.protonTouched === true) editBase.proton = protonValue;
-      if (current.noConhostKnown !== false) editBase.no_conhost = payload.noConhost === true;
+      if (payload.noConhostTouched === true) editBase.no_conhost = payload.noConhost === true;
       operation = { op: 'confirm_game', ...editBase, edit: true };
     } else {
       operation = {
@@ -587,7 +601,7 @@
     const opener = formOpener;
     form = null;
     formOpener = null;
-    if (store) await store.refreshFresh('games');
+    await refreshGamesFresh();
     await restoreFormFocus(opener, resultId);
   }
 
@@ -677,7 +691,7 @@
           ? `Juego vinculado con ${shortcut.name} y sigue listo`
           : `Juego vinculado con ${shortcut.name}`,
       );
-      if (store) await store.refreshFresh('games');
+      await refreshGamesFresh();
     } catch (err) {
       if (!alive) return;
       const error = normalizeError(err);
@@ -769,7 +783,7 @@
       });
       announce(`${content.title}: ${content.code}`);
       if (content.unknown && store) void store.refresh('games');
-      else if (error.code === 'game_not_found' && store) await store.refreshFresh('games');
+      else if (error.code === 'game_not_found') await refreshGamesFresh();
       return;
     }
     if (!alive) return;
@@ -777,7 +791,7 @@
     delete nextRemoving[facts.gameId];
     removing = nextRemoving;
     announce(`Juego ${label} quitado de la lista`);
-    if (store) await store.refreshFresh('games');
+    await refreshGamesFresh();
   }
 
   /** @param {any} game */
@@ -971,7 +985,7 @@
       });
       announce(`La prueba de ${name} no salió bien`);
     }
-    if (store) await store.refreshFresh('games');
+    await refreshGamesFresh();
   }
 
   function argsSummary(game) {
@@ -1289,6 +1303,7 @@
                   consoles={viewState.consoles}
                   profiles={viewState.profiles}
                   attempt={liveAttempts[game.id]}
+                  connected={viewState.connection === 'ready' && viewState.ready === true}
                   onStart={(consoleIndex, profileId) => startTest(game, consoleIndex, profileId)}
                   onResult={(outcome) => submitResult(game, outcome)}
                 />

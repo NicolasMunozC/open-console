@@ -526,6 +526,13 @@ fn launch_and_recheck_wait_at_least_as_long_as_the_daemon_bounds() {
             .timeout,
         TimeoutClass::Long
     );
+    assert_eq!(
+        parse_operation(&json!({"op":"rescan_games"}))
+            .unwrap()
+            .spec()
+            .timeout,
+        TimeoutClass::Long
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -81,8 +81,6 @@ export function gameFingerprint(game) {
     source: game.source || null,
     id: game.id || null,
     name: game.name || null,
-    state: game.state || null,
-    reason: game.reason || null,
     dir: game.dir || null,
     exe: game.exe || null,
     proton: game.proton || null,

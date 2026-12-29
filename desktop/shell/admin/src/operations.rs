@@ -258,7 +258,7 @@ impl AdminOperation {
                 timeout: TimeoutClass::Long,
             },
             AdminOperation::Games => simple("GET", "/games", TimeoutClass::Normal),
-            AdminOperation::RescanGames => simple("POST", "/games/rescan", TimeoutClass::Normal),
+            AdminOperation::RescanGames => simple("POST", "/games/rescan", TimeoutClass::Long),
             AdminOperation::GameDetail { source, id } => RequestSpec {
                 method: "GET",
                 path: format!("/games/{source}/{id}"),
