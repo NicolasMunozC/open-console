@@ -5,6 +5,7 @@ mod common;
 
 use common::{stderr, stdout, FakePodman, TestEnv};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -12,6 +13,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Output, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const PASSWORD: &str = "sunshine-pw-t10-secret-do-not-leak";
@@ -32,6 +34,25 @@ fn wait_until<F: FnMut() -> bool>(what: &str, mut condition: F) {
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("timed out waiting for {what}");
+}
+
+/// Reserves a unique loopback port for a fake Sunshine in this test process
+/// and never hands it out again, so a killed fixture's port cannot be reused
+/// by a sibling fixture's fake while an impostor is starting on it.
+fn reserve_fake_port() -> u16 {
+    static RESERVED: std::sync::OnceLock<Mutex<BTreeSet<u16>>> = std::sync::OnceLock::new();
+    let reserved = RESERVED.get_or_init(|| Mutex::new(BTreeSet::new()));
+    loop {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut used = reserved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if used.insert(port) {
+            return port;
+        }
+    }
 }
 
 struct Response {
@@ -366,14 +387,16 @@ impl Fixture {
         let control = world.temp.path().join("sunshine-control");
         fs::create_dir_all(&control).unwrap();
         fs::write(control.join("pending.json"), "[]").unwrap();
+        let port = reserve_fake_port();
         let sunshine =
-            spawn_fake_sunshine(&world, &control, &state_path, &password_path, &certs, 0);
+            spawn_fake_sunshine(&world, &control, &state_path, &password_path, &certs, port);
         wait_until("fake sunshine port", || control.join("port").exists());
-        let port: u16 = fs::read_to_string(control.join("port"))
+        let reported: u16 = fs::read_to_string(control.join("port"))
             .unwrap()
             .trim()
             .parse()
             .unwrap();
+        assert_eq!(reported, port);
         assert!(port > 20 && port < 65514, "unexpected fake port {port}");
         let base = port - 1;
 
@@ -515,33 +538,32 @@ impl Fixture {
         let control = self.world.temp.path().join("sunshine-control-2");
         fs::create_dir_all(&control).unwrap();
         fs::write(control.join("pending.json"), "[]").unwrap();
-        let (child, port) = loop {
-            let _ = fs::remove_file(control.join("port"));
-            let child = spawn_fake_sunshine(
-                &self.world,
-                &control,
-                &state_path,
-                &password_path,
-                &self.certs,
-                0,
-            );
-            wait_until("fake sunshine 2 port", || control.join("port").exists());
-            let port: u16 = fs::read_to_string(control.join("port"))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
-            let overlaps = port <= 20
-                || port >= 65514
-                || (port.saturating_add(26) >= self.port && port.saturating_sub(26) <= self.port);
-            if overlaps {
-                let mut child = child;
-                let _ = child.kill();
-                let _ = child.wait();
-                continue;
+        let port = loop {
+            let candidate = reserve_fake_port();
+            let overlaps = candidate <= 20
+                || candidate >= 65514
+                || (candidate.saturating_add(26) >= self.port
+                    && candidate.saturating_sub(26) <= self.port);
+            if !overlaps {
+                break candidate;
             }
-            break (child, port);
         };
+        let _ = fs::remove_file(control.join("port"));
+        let child = spawn_fake_sunshine(
+            &self.world,
+            &control,
+            &state_path,
+            &password_path,
+            &self.certs,
+            port,
+        );
+        wait_until("fake sunshine 2 port", || control.join("port").exists());
+        let reported: u16 = fs::read_to_string(control.join("port"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(reported, port);
         let base = port - 1;
         let config = fs::read_to_string(self.world.config_path()).unwrap();
         let insert = format!("[[consoles]]\nindex = 2\nname = \"Sala\"\nport = {base}\n");
@@ -2021,7 +2043,7 @@ fn pairing_slot_is_released_after_console_stop_during_pairing() {
         "name": "deck",
         "address": "192.168.1.50",
         "expected_pin": "1234",
-        "delay_ms": 600,
+        "delay_ms": 3000,
         "new_uuid": NEW_UUID,
         "client_cert_file": fixture.certs.client_a_cert,
     })]);
@@ -3177,7 +3199,7 @@ fn console_stopped_during_removal_reports_new_paired_and_unverified_old() {
 fn operation_deadline_during_removal_reports_unverified_old_devices() {
     let fixture = Fixture::new(&[
         ("OCD_PAIRING_TIMEOUT_MS", "5000"),
-        ("OCD_PAIRING_OPERATION_TIMEOUT_MS", "350"),
+        ("OCD_PAIRING_OPERATION_TIMEOUT_MS", "3000"),
     ]);
     fixture.start_console();
     fixture.set_state_devices(vec![
@@ -3190,7 +3212,7 @@ fn operation_deadline_during_removal_reports_unverified_old_devices() {
         "1234",
         &fixture.certs.client_a_cert,
     )]);
-    fs::write(fixture.control.join("unpair_delay_ms"), "800").unwrap();
+    fs::write(fixture.control.join("unpair_delay_ms"), "4000").unwrap();
 
     let started = Instant::now();
     let response = fixture.admin(
@@ -3199,7 +3221,7 @@ fn operation_deadline_during_removal_reports_unverified_old_devices() {
         Some(r#"{"pin":"1234","replace":true}"#),
     );
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(5),
         "deadline removal took {:?}",
         started.elapsed()
     );
@@ -3249,16 +3271,210 @@ fn devices_without_uuid_fail_closed_before_pairing() {
     let response = fixture.admin("GET", "/consoles/1/devices", None);
     assert_eq!(response.status, 502, "{}", response.body);
     assert_eq!(response.error_code(), "sunshine_bad_response");
+    assert!(
+        response
+            .error_message()
+            .contains("ocd console unpair 1 --all"),
+        "{}",
+        response.body
+    );
 
     let out = fixture.world.ocd(&["console", "pair", "1", "1234"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     assert!(
-        stderr(&out).contains("Sunshine returned an unexpected response"),
+        stderr(&out).contains("ocd console unpair 1 --all"),
         "{}",
         stderr(&out)
     );
     assert!(fixture.pinned_requests().is_empty());
+}
+
+#[test]
+fn malformed_device_record_keeps_single_unpair_working_and_names_recovery() {
+    let fixture = Fixture::new(&[]);
+    fixture.start_console();
+    fixture.set_state_devices(vec![
+        json!({"name":"phone","cert":"old-cert","uuid":OLD_UUID,"enabled":"true"}),
+        json!({"name":"ghost","cert":"old-cert","enabled":"true"}),
+    ]);
+
+    // Listing names the unreadable record and the way out instead of hiding it.
+    let response = fixture.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert_eq!(response.error_code(), "sunshine_bad_response");
+    let message = response.error_message();
+    assert!(message.contains("readable uuid"), "{message}");
+    assert!(message.contains("ocd console unpair 1 --all"), "{message}");
+    let out = fixture.world.ocd(&["console", "devices", "1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(
+        stderr(&out).contains("ocd console unpair 1 --all"),
+        "{}",
+        stderr(&out)
+    );
+
+    // A single valid device can still be unpaired while the bad record remains.
+    let response = fixture.admin("DELETE", &format!("/consoles/1/devices/{OLD_UUID}"), None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let state = fixture.state_devices();
+    assert_eq!(state.len(), 1, "state: {state:?}");
+    assert!(state[0].get("uuid").is_none(), "state: {state:?}");
+
+    // Pairing fails closed and names the unreadable record and the recovery.
+    fixture.pending(vec![pending_entry(
+        REQUEST_ONE,
+        "tablet",
+        "192.168.1.50",
+        "1234",
+        &fixture.certs.client_a_cert,
+    )]);
+    let response = fixture.admin(
+        "POST",
+        "/consoles/1/pairing/pin",
+        Some(r#"{"pin":"1234","replace":true}"#),
+    );
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert_eq!(response.error_code(), "sunshine_bad_response");
+    let message = response.error_message();
+    assert!(message.contains("ocd can't read"), "{message}");
+    assert!(message.contains("ocd console unpair 1 --all"), "{message}");
+    assert!(fixture.pinned_requests().is_empty());
+
+    // Unpair all clears the unreadable record, then pairing works again.
+    let response = fixture.admin("DELETE", "/consoles/1/devices", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(fixture.state_devices().is_empty());
+    let response = fixture.admin("GET", "/consoles/1/devices", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["devices"], json!([]));
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["paired"]["uuid"], NEW_UUID);
+}
+
+#[test]
+fn removal_http_error_does_not_stop_removing_other_old_devices() {
+    let fixture = Fixture::new(&[]);
+    fixture.start_console();
+    fixture.set_state_devices(vec![
+        json!({"name":"phone","cert":"old-cert-1","uuid":OLD_UUID,"enabled":"true"}),
+        json!({"name":"tablet","cert":"old-cert-2","uuid":TABLET_UUID,"enabled":"true"}),
+    ]);
+    fixture.pending(vec![pending_entry(
+        REQUEST_ONE,
+        "new-deck",
+        "192.168.1.50",
+        "1234",
+        &fixture.certs.client_a_cert,
+    )]);
+    fixture.set_control("unpair_http_error_once");
+
+    let response = fixture.admin(
+        "POST",
+        "/consoles/1/pairing/pin",
+        Some(r#"{"pin":"1234","replace":true}"#),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["confirmed"], true);
+    assert_eq!(body["paired"]["uuid"], NEW_UUID);
+    assert_eq!(
+        body["replaced"],
+        json!([{"name":"tablet","uuid":TABLET_UUID}])
+    );
+    assert_eq!(body["remaining"], json!([{"name":"phone","uuid":OLD_UUID}]));
+    assert_eq!(body["unverified"], json!([]));
+    let unpairs: Vec<Value> = fixture
+        .requests()
+        .into_iter()
+        .filter(|entry| entry["path"] == "/api/clients/unpair")
+        .collect();
+    assert_eq!(unpairs.len(), 2, "unpair requests: {unpairs:?}");
+    assert_eq!(unpairs[0]["body"], json!({"uuid": OLD_UUID}));
+    assert_eq!(unpairs[1]["body"], json!({"uuid": TABLET_UUID}));
+    let state = fixture.state_devices();
+    assert_eq!(state.len(), 2, "state: {state:?}");
+    let uuids: Vec<&str> = state
+        .iter()
+        .filter_map(|device| device["uuid"].as_str())
+        .collect();
+    assert!(uuids.contains(&OLD_UUID), "{uuids:?}");
+    assert!(uuids.contains(&NEW_UUID), "{uuids:?}");
+    assert!(!uuids.contains(&TABLET_UUID), "{uuids:?}");
+}
+
+#[test]
+fn operation_deadline_during_confirmation_list_read_reports_pairing_timeout() {
+    let fixture = Fixture::new(&[
+        ("OCD_PAIRING_TIMEOUT_MS", "5000"),
+        ("OCD_PAIRING_OPERATION_TIMEOUT_MS", "2500"),
+    ]);
+    fixture.start_console();
+    fixture.set_state_devices(vec![
+        json!({"name":"phone","cert":"old-cert","uuid":OLD_UUID,"enabled":"true"}),
+    ]);
+    fixture.pending(vec![pending_entry(
+        REQUEST_ONE,
+        "tablet",
+        "192.168.1.50",
+        "1234",
+        &fixture.certs.client_a_cert,
+    )]);
+    fixture.set_control("list_hang_after_pin");
+    let started = Instant::now();
+    let response = fixture.admin(
+        "POST",
+        "/consoles/1/pairing/pin",
+        Some(r#"{"pin":"1234","replace":true}"#),
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "confirmation deadline took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(response.status, 504, "{}", response.body);
+    assert_eq!(response.error_code(), "pairing_timeout");
+    let body = response.json();
+    assert_eq!(body["confirmed"], false);
+    assert!(body["paired"].is_null());
+    assert_eq!(body["replaced"], json!([]));
+    assert_eq!(body["remaining"], json!([{"name":"phone","uuid":OLD_UUID}]));
+    assert_eq!(body["unverified"], json!([]));
+    let message = response.error_message();
+    assert!(message.contains("was accepted"), "{message}");
+    assert!(message.contains("deadline"), "{message}");
+    assert!(message.contains("may have been recorded"), "{message}");
+    assert!(message.contains("ocd console devices 1"), "{message}");
+    assert!(!message.contains("not answering"), "{message}");
+}
+
+#[test]
+fn operation_deadline_between_confirmation_polls_reports_pairing_timeout() {
+    let fixture = Fixture::new(&[
+        ("OCD_PAIRING_OPERATION_TIMEOUT_MS", "1500"),
+        ("OCD_PAIRING_CONFIRM_TIMEOUT_MS", "5000"),
+    ]);
+    fixture.start_console();
+    fixture.pending(vec![json!({
+        "id": REQUEST_ONE,
+        "name": "deck",
+        "address": "192.168.1.50",
+        "expected_pin": "1234",
+        "answer_without_device": true,
+        "new_uuid": NEW_UUID,
+    })]);
+    let started = Instant::now();
+    let response = fixture.admin("POST", "/consoles/1/pairing/pin", Some(r#"{"pin":"1234"}"#));
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "confirmation deadline took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(response.status, 504, "{}", response.body);
+    assert_eq!(response.error_code(), "pairing_timeout");
+    assert!(response.error_message().contains("deadline"));
 }
 
 #[test]

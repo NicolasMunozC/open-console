@@ -162,6 +162,9 @@ impl From<PairingError> for ApiError {
             PairingError::ConsoleHasDevice { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "console_has_device", message)
             }
+            PairingError::MalformedDeviceList { .. } => {
+                ApiError::new(StatusCode::BAD_GATEWAY, "sunshine_bad_response", message)
+            }
             PairingError::Busy { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "pairing_busy", message)
             }

@@ -549,7 +549,10 @@ password, the PIN or certificates.
    only when Sunshine records the new device. A wrong or expired PIN says so
    (ask Moonlight for a new PIN). Before the PIN is posted, an unreadable or
    malformed device list fails closed with the Sunshine error and never posts
-   the PIN blindly. Once the PIN has been sent, every answer says exactly what
+   the PIN blindly; if Sunshine has a device record without a readable uuid,
+   pair and `ocd console devices` say so and `ocd console unpair 1 --all`
+   clears it (a single other device with a valid uuid can still be unpaired
+   meanwhile). Once the PIN has been sent, every answer says exactly what
    is known: whether the new device is confirmed paired, which old devices
    were removed, which remain and which are unverified, and points to
    `ocd console devices 1` when something is unverified. A pairing timeout
@@ -557,7 +560,12 @@ password, the PIN or certificates.
    devices 1`); the old devices stay paired. With `--replace`, after the new
    device is confirmed the command removes the previous device(s) and prints
    `replaced N old device(s): '<name>' (<uuid>), ...`; if the PIN fails, the
-   old device stays paired and working. If an old device is known to remain
+   old device stays paired and working. A Sunshine HTTP error on one removal
+   does not stop the command from trying the remaining old devices within the
+   operation deadline; only a connection error that means Sunshine is gone
+   stops it. If the operation deadline expires while confirming the new
+   device, the answer is `pairing_timeout` and says the device may have been
+   recorded. If an old device is known to remain
    (final device list still shows it), the command exits `1` with the exact
    `ocd console unpair 1 <uuid>` command(s) to retry. If old removals are
    unverified (for example the device list becomes unreadable, the console
@@ -593,8 +601,9 @@ and every old one known removed; `1` when anything remains or is unverified);
 `2` for a malformed command line or an invalid argument, including a PIN that
 is not 4 digits; and `1` with a clear `ocd: ...` message on a failure (console
 not running, Sunshine not answering, wrong/expired PIN from Sunshine, a
-timeout, a missing/different Sunshine certificate, or pairing on a console
-that already has a device without `--replace`).
+timeout, a missing/different Sunshine certificate, pairing on a console
+that already has a device without `--replace`, or a device list with a
+record missing a readable uuid, which `ocd console unpair 1 --all` clears).
 
 **Fallback: the Sunshine web page.** Use this only if the CLI cannot be used.
 Read the console's generated web UI password (username `slot`; random 48-hex

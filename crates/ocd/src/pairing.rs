@@ -65,6 +65,11 @@ pub struct PairedDevice {
     pub enabled: bool,
 }
 
+struct DeviceListing {
+    devices: Vec<PairedDevice>,
+    unreadable: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingFailure {
     pub error: PairingError,
@@ -159,6 +164,9 @@ pub enum PairingError {
     ConsoleHasDevice {
         console: u32,
         devices: Vec<PairedDevice>,
+    },
+    MalformedDeviceList {
+        console: u32,
     },
     Busy {
         console: u32,
@@ -326,6 +334,10 @@ impl fmt::Display for PairingError {
                     )
                 }
             }
+            Self::MalformedDeviceList { console } => write!(
+                f,
+                "console {console} has a device record ocd can't read (missing a readable uuid); clear all devices with ocd console unpair {console} --all"
+            ),
             Self::Busy { console } => write!(
                 f,
                 "console {console} already has a pairing or unpairing in progress"
@@ -460,6 +472,10 @@ impl Deadline {
         } else {
             Some(self.at - now)
         }
+    }
+
+    fn expired_or_imminent(&self) -> bool {
+        Instant::now() + Duration::from_millis(50) >= self.at
     }
 
     fn limit(&self, other: Instant) -> Instant {
@@ -1214,7 +1230,7 @@ impl<'a> SunshineClient<'a> {
         Ok(requests)
     }
 
-    fn devices(&self) -> Result<Vec<PairedDevice>, PairingError> {
+    fn device_listing(&self) -> Result<DeviceListing, PairingError> {
         let bad_response = || PairingError::SunshineBadResponse {
             console: self.console,
         };
@@ -1225,17 +1241,22 @@ impl<'a> SunshineClient<'a> {
             .and_then(Value::as_array)
             .ok_or_else(bad_response)?;
         let mut devices = Vec::new();
+        let mut unreadable = false;
         for entry in certs {
-            let object = entry.as_object().ok_or_else(bad_response)?;
-            let uuid = object
-                .get("uuid")
-                .and_then(Value::as_str)
-                .ok_or_else(bad_response)?;
+            let Some(object) = entry.as_object() else {
+                unreadable = true;
+                continue;
+            };
+            let Some(uuid) = object.get("uuid").and_then(Value::as_str) else {
+                unreadable = true;
+                continue;
+            };
             if uuid.is_empty()
                 || uuid.len() > MAX_CLIENT_NAME_BYTES
                 || uuid.chars().any(char::is_control)
             {
-                return Err(bad_response());
+                unreadable = true;
+                continue;
             }
             let name = object
                 .get("name")
@@ -1249,7 +1270,10 @@ impl<'a> SunshineClient<'a> {
                 enabled,
             });
         }
-        Ok(devices)
+        Ok(DeviceListing {
+            devices,
+            unreadable,
+        })
     }
 
     fn unpair(&self, uuid: &str) -> Result<(), PairingError> {
@@ -1390,7 +1414,11 @@ pub fn list_devices(
 ) -> Result<Vec<PairedDevice>, PairingError> {
     let deadline = Deadline::new(operation_timeout());
     let client = SunshineClient::new(data_dir, console, port, check, deadline);
-    client.devices()
+    let listing = client.device_listing()?;
+    if listing.unreadable {
+        return Err(PairingError::MalformedDeviceList { console });
+    }
+    Ok(listing.devices)
 }
 
 pub fn unpair_device(
@@ -1402,7 +1430,7 @@ pub fn unpair_device(
 ) -> Result<(), PairingError> {
     let deadline = Deadline::new(operation_timeout());
     let client = SunshineClient::new(data_dir, console, port, check, deadline);
-    let before = client.devices()?;
+    let before = client.device_listing()?.devices;
     if !before.iter().any(|entry| entry.uuid == device) {
         return Err(PairingError::DeviceNotFound {
             console,
@@ -1438,7 +1466,11 @@ pub fn pair_device(
     let deadline = Deadline::new(operation_timeout());
     let client = SunshineClient::new(data_dir, console, port, check, deadline);
     client.ensure_live()?;
-    let before = client.devices()?;
+    let before_listing = client.device_listing()?;
+    if before_listing.unreadable {
+        return Err(PairingError::MalformedDeviceList { console });
+    }
+    let before = before_listing.devices;
     if !replace && !before.is_empty() {
         return Err(PairingError::ConsoleHasDevice {
             console,
@@ -1532,12 +1564,24 @@ pub fn pair_device(
                 failure: Some(PairingFailure { error, message }),
             });
         }
-        let after = match client.devices() {
-            Ok(after) => after,
+        let after = match client.device_listing() {
+            Ok(listing) => listing.devices,
             Err(error) => {
-                let message = format!(
-                    "the PIN for console {console} was accepted, but the device list could not be read to confirm the new device '{display_name}' ({error}); it may have been recorded late; {before_clause}; check paired devices with ocd console devices {console}"
-                );
+                let deadline_expired = deadline.expired_or_imminent();
+                let error = if deadline_expired {
+                    PairingError::PairingTimeout { console }
+                } else {
+                    error
+                };
+                let message = if deadline_expired {
+                    format!(
+                        "the PIN for console {console} was accepted, but the operation deadline expired before the new device '{display_name}' could be confirmed; it may have been recorded late; {before_clause}; check paired devices with ocd console devices {console}"
+                    )
+                } else {
+                    format!(
+                        "the PIN for console {console} was accepted, but the device list could not be read to confirm the new device '{display_name}' ({error}); it may have been recorded late; {before_clause}; check paired devices with ocd console devices {console}"
+                    )
+                };
                 return Ok(PairOutcome {
                     device: None,
                     confirmed: false,
@@ -1557,10 +1601,22 @@ pub fn pair_device(
             break device.clone();
         }
         if !sleep_until_poll(confirm_deadline) {
-            let error = PairingError::PairingNotConfirmed { console };
-            let message = format!(
-                "the PIN for console {console} was accepted, but it did not record a new paired device before the confirmation wait ended; pairing was not confirmed; the new device '{display_name}' may still appear late; {before_clause}; check paired devices with ocd console devices {console}"
-            );
+            let deadline_expired = deadline.expired_or_imminent();
+            let (error, message) = if deadline_expired {
+                (
+                    PairingError::PairingTimeout { console },
+                    format!(
+                        "the PIN for console {console} was accepted, but the operation deadline expired before the new device '{display_name}' could be confirmed; it may have been recorded late; {before_clause}; check paired devices with ocd console devices {console}"
+                    ),
+                )
+            } else {
+                (
+                    PairingError::PairingNotConfirmed { console },
+                    format!(
+                        "the PIN for console {console} was accepted, but it did not record a new paired device before the confirmation wait ended; pairing was not confirmed; the new device '{display_name}' may still appear late; {before_clause}; check paired devices with ocd console devices {console}"
+                    ),
+                )
+            };
             return Ok(PairOutcome {
                 device: None,
                 confirmed: false,
@@ -1702,14 +1758,29 @@ pub fn pair_device(
             }
             Err(error) => {
                 statuses[index].1 = RemovalProvisional::Unverified;
-                interrupt = Some(if deadline.remaining().is_none() {
-                    RemovalInterrupt::Deadline
-                } else if matches!(error, PairingError::ConsoleNotRunning { .. }) {
-                    RemovalInterrupt::Stopped
-                } else {
-                    RemovalInterrupt::Error
-                });
-                break;
+                if deadline.expired_or_imminent() {
+                    interrupt = Some(RemovalInterrupt::Deadline);
+                    break;
+                }
+                let fatal = matches!(
+                    error,
+                    PairingError::ConsoleNotRunning { .. }
+                        | PairingError::SunshineUnavailable { .. }
+                        | PairingError::CertificateUnavailable { .. }
+                        | PairingError::CredentialsUnavailable { .. }
+                        | PairingError::CertificateMismatch { .. }
+                );
+                if fatal {
+                    interrupt = Some(if matches!(error, PairingError::ConsoleNotRunning { .. }) {
+                        RemovalInterrupt::Stopped
+                    } else {
+                        RemovalInterrupt::Error
+                    });
+                    break;
+                }
+                // An HTTP error on one removal does not stop trying the
+                // remaining old devices within the same deadline.
+                index += 1;
             }
         }
     }
@@ -1737,7 +1808,7 @@ pub fn pair_device(
     };
 
     if !statuses.is_empty() {
-        if deadline.remaining().is_none() {
+        if deadline.expired_or_imminent() {
             classify_provisional(&statuses, &mut remaining, &mut unverified);
             let message = if unverified.is_empty() {
                 format!(
@@ -1771,7 +1842,7 @@ pub fn pair_device(
                 message,
             });
         } else {
-            match client.devices() {
+            match client.device_listing().map(|listing| listing.devices) {
                 Ok(after_cleanup) => {
                     for (old, _) in &statuses {
                         let still_present =
@@ -1801,7 +1872,7 @@ pub fn pair_device(
                 }
                 Err(error) => {
                     classify_provisional(&statuses, &mut remaining, &mut unverified);
-                    if deadline.remaining().is_none() {
+                    if deadline.expired_or_imminent() {
                         let message = if unverified.is_empty() {
                             format!(
                                 "the new device '{display_name}' was paired to console {console}, but the operation deadline expired while removing old devices; removed: {}; still paired: {}; unverified: {}; check paired devices with ocd console devices {console}",

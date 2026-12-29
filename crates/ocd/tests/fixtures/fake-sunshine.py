@@ -171,6 +171,11 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 self.send_json(500, {"status": False})
                 return
+            if os.path.exists(control_path("list_hang_after_pin")) and os.path.exists(
+                control_path("pin.started")
+            ):
+                time.sleep(30)
+                return
             if os.path.exists(control_path("conflicting_content_length")):
                 body = b'{"named_certs":[],"status":true}'
                 raw = (
@@ -423,6 +428,13 @@ class Handler(BaseHTTPRequestHandler):
             delay_ms = 0
         if delay_ms > 0:
             time.sleep(delay_ms / 1000.0)
+        if os.path.exists(control_path("unpair_http_error_once")):
+            try:
+                os.remove(control_path("unpair_http_error_once"))
+            except OSError:
+                pass
+            self.send_json(500, {"status": False})
+            return
         with LOCK:
             if os.path.exists(control_path("unpair_fail")):
                 self.send_json(200, {"status": False})
