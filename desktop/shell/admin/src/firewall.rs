@@ -8,13 +8,28 @@
 
 use crate::operations::MAX_CONSOLE_INDEX;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fmt;
+use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const CONSOLE_FIREWALL_PKEXEC_PATH: &str = "/usr/bin/pkexec";
 pub const CONSOLE_FIREWALL_HELPER_PATH: &str = "/usr/lib/open-console/oc-firewall";
-const MAX_DETAIL_CHARS: usize = 400;
+/// The system password prompt can take minutes, so the deadline is generous.
+pub const CONSOLE_FIREWALL_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_READ_BYTES: usize = 64 * 1024;
+const MAX_DETAIL_CHARS: usize = 4000;
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn setsid() -> i32;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FirewallError {
@@ -47,6 +62,34 @@ impl FirewallError {
     pub fn failed(message: impl Into<String>) -> Self {
         Self::new("firewall_failed", message)
     }
+
+    pub fn not_started(message: impl Into<String>) -> Self {
+        Self::new("firewall_not_started", message)
+    }
+
+    pub fn pending(console: u32, pid: u32) -> Self {
+        let detail = if pid > 0 {
+            format!("pid {pid}")
+        } else {
+            "still starting".to_string()
+        };
+        Self::new(
+            "firewall_pending",
+            format!(
+                "previous firewall attempt for console {console} is still running ({detail}); wait for it to end before retrying (outcome unknown)"
+            ),
+        )
+    }
+
+    fn timed_out(timeout: Duration, stop: &str) -> Self {
+        Self::new(
+            "firewall_timeout",
+            format!(
+                "pkexec/helper did not finish within {} seconds; {stop}; outcome unknown",
+                timeout.as_secs()
+            ),
+        )
+    }
 }
 
 impl fmt::Display for FirewallError {
@@ -76,7 +119,7 @@ fn collapse_detail(stdout: &[u8], stderr: &[u8]) -> String {
             }
         }
     }
-    let joined = parts.join("; ");
+    let joined = parts.join("\n");
     if joined.chars().count() <= MAX_DETAIL_CHARS {
         joined
     } else {
@@ -87,82 +130,59 @@ fn collapse_detail(stdout: &[u8], stderr: &[u8]) -> String {
 }
 
 fn exit_error(code: Option<i32>, detail: String) -> FirewallError {
+    let with_detail = |prefix: String| {
+        if detail.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}: {detail}")
+        }
+    };
     match code {
         Some(126) => FirewallError::cancelled(),
-        Some(127) => FirewallError::new(
-            "firewall_not_authorized",
-            "not authorized or no authentication agent (pkexec exit 127)",
+        Some(127) => {
+            if detail
+                .to_ascii_lowercase()
+                .contains("no authentication agent found")
+            {
+                FirewallError::new(
+                    "firewall_no_agent",
+                    "no authentication agent found (pkexec exit 127)",
+                )
+            } else {
+                FirewallError::new(
+                    "firewall_not_authorized",
+                    "authorization was not granted (pkexec exit 127)",
+                )
+            }
+        }
+        Some(1) => FirewallError::new(
+            "firewall_failed",
+            with_detail("helper failed (helper exit 1)".to_string()),
         ),
-        Some(1) => {
-            let detail = if detail.is_empty() {
-                detail
-            } else {
-                format!(": {detail}")
-            };
-            FirewallError::new(
-                "firewall_failed",
-                format!("helper failed (helper exit 1){detail}"),
-            )
-        }
-        Some(2) => {
-            let detail = if detail.is_empty() {
-                detail
-            } else {
-                format!(": {detail}")
-            };
-            FirewallError::new(
-                "firewall_failed",
-                format!("helper rejected the request (helper exit 2){detail}"),
-            )
-        }
-        Some(3) => {
-            let detail = if detail.is_empty() {
-                detail
-            } else {
-                format!(": {detail}")
-            };
-            FirewallError::new(
-                "firewall_unknown_firewall",
-                format!("unmanaged firewall (helper exit 3){detail}"),
-            )
-        }
-        Some(4) => {
-            let detail = if detail.is_empty() {
-                detail
-            } else {
-                format!(": {detail}")
-            };
-            FirewallError::new(
-                "firewall_partial",
-                format!("partial firewall change (helper exit 4){detail}"),
-            )
-        }
-        Some(5) => {
-            let detail = if detail.is_empty() {
-                detail
-            } else {
-                format!(": {detail}")
-            };
-            FirewallError::new(
-                "firewall_conflict",
-                format!("conflict with a user firewall rule (helper exit 5){detail}"),
-            )
-        }
+        Some(2) => FirewallError::new(
+            "firewall_failed",
+            with_detail("helper rejected the request (helper exit 2)".to_string()),
+        ),
+        Some(3) => FirewallError::new(
+            "firewall_unknown_firewall",
+            with_detail("unmanaged firewall (helper exit 3)".to_string()),
+        ),
+        Some(4) => FirewallError::new(
+            "firewall_partial",
+            with_detail("partial firewall change (helper exit 4)".to_string()),
+        ),
+        Some(5) => FirewallError::new(
+            "firewall_conflict",
+            with_detail("conflict with a user firewall rule (helper exit 5)".to_string()),
+        ),
         Some(6) => FirewallError::new(
             "firewall_root_required",
             "root is required for the firewall helper (helper exit 6)",
         ),
-        Some(other) => {
-            let detail = if detail.is_empty() {
-                detail
-            } else {
-                format!(": {detail}")
-            };
-            FirewallError::new(
-                "firewall_failed",
-                format!("helper failed (exit {other}){detail}"),
-            )
-        }
+        Some(other) => FirewallError::new(
+            "firewall_failed",
+            with_detail(format!("helper failed (exit {other})")),
+        ),
         None => FirewallError::new(
             "firewall_failed",
             "helper terminated by signal (pkexec terminated by signal)",
@@ -182,14 +202,171 @@ fn validate_console(console: u32) -> Result<(), FirewallError> {
     validate_console_number(console)
 }
 
+fn live_children() -> &'static Mutex<HashMap<u32, u32>> {
+    static LIVE: OnceLock<Mutex<HashMap<u32, u32>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn reserve_console(console: u32) -> Result<(), FirewallError> {
+    let mut map = live_children()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(&pid) = map.get(&console) {
+        return Err(FirewallError::pending(console, pid));
+    }
+    map.insert(console, 0);
+    Ok(())
+}
+
+fn set_console_pid(console: u32, pid: u32) {
+    let mut map = live_children()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if map.contains_key(&console) {
+        map.insert(console, pid);
+    }
+}
+
+fn release_console(console: u32, pid: Option<u32>) {
+    let mut map = live_children()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let matches = match pid {
+        Some(pid) => map.get(&console) == Some(&pid),
+        None => true,
+    };
+    if matches {
+        map.remove(&console);
+    }
+}
+
+fn read_bounded<R: Read>(mut reader: Option<R>) -> Vec<u8> {
+    let mut captured = Vec::new();
+    if let Some(reader) = reader.as_mut() {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if captured.len() < MAX_READ_BYTES {
+                        let take = n.min(MAX_READ_BYTES - captured.len());
+                        captured.extend_from_slice(&buf[..take]);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    captured
+}
+
+fn spawn_reader<R: Read + Send + 'static>(reader: Option<R>) -> Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let captured = read_bounded(reader);
+        let _ = tx.send(captured);
+    });
+    rx
+}
+
+fn collect_bounded(rx: Receiver<Vec<u8>>) -> Vec<u8> {
+    rx.recv_timeout(Duration::from_millis(500))
+        .unwrap_or_default()
+}
+
+fn kill_process_group(pid: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
+        }
+        // SAFETY: plain libc kill(2) with a negated pid and SIGKILL (9).
+        let result = unsafe { kill(-(pid as i32), 9) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "process kill unavailable",
+        ))
+    }
+}
+
+fn detach_reaper(console: u32, mut child: Child) {
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        release_console(console, Some(pid));
+    });
+}
+
+fn stop_and_detach(
+    console: u32,
+    child: Child,
+    kill_action: &dyn Fn(u32) -> io::Result<()>,
+) -> String {
+    let pid = child.id();
+    let stopped = match kill_action(pid) {
+        Ok(()) => "stop signal sent and the process will be reaped when it exits".to_string(),
+        Err(err) => {
+            format!("could not stop the process ({err}) and it will be reaped when it exits")
+        }
+    };
+    detach_reaper(console, child);
+    stopped
+}
+
+fn wait_for_child(child: &mut Child, timeout: Duration) -> Result<Option<ExitStatus>, io::Error> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(status) => return Ok(Some(status)),
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(None);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(POLL_INTERVAL));
+            }
+        }
+    }
+}
+
 /// Test seam: runs the same fixed invocation as [`open_console_firewall`] with
-/// explicit program paths so tests can use a fake helper without touching the
-/// system `pkexec` or the real `oc-firewall`.
+/// explicit program paths and a bounded deadline so tests can use a fake
+/// helper without touching the system `pkexec` or the real `oc-firewall`.
 #[doc(hidden)]
 pub fn open_console_firewall_with(
     console: u32,
     pkexec: &Path,
     helper: &Path,
+) -> Result<(), FirewallError> {
+    open_console_firewall_with_timeout(console, pkexec, helper, CONSOLE_FIREWALL_TIMEOUT)
+}
+
+fn open_console_firewall_with_timeout(
+    console: u32,
+    pkexec: &Path,
+    helper: &Path,
+    timeout: Duration,
+) -> Result<(), FirewallError> {
+    open_console_firewall_with_kill(console, pkexec, helper, timeout, &kill_process_group)
+}
+
+fn open_console_firewall_with_kill(
+    console: u32,
+    pkexec: &Path,
+    helper: &Path,
+    timeout: Duration,
+    kill_action: &dyn Fn(u32) -> io::Result<()>,
 ) -> Result<(), FirewallError> {
     validate_console(console)?;
     if !helper_installed_at(helper) {
@@ -198,24 +375,74 @@ pub fn open_console_firewall_with(
             "firewall helper is not installed (/usr/lib/open-console/oc-firewall)",
         ));
     }
+    reserve_console(console)?;
     let mut command = Command::new(pkexec);
-    command.arg(helper).arg("open").arg(console.to_string());
-    // Same as the CLI's automatic call: keep stdin for pkexec's authentication
-    // agent, capture the helper's output to report a bounded reason.
+    // No terminal prompt: only the graphical polkit agent may ask for the
+    // password, with stdin closed and a separate session/process group.
     command
-        .stdin(Stdio::inherit())
+        .env("LC_ALL", "C")
+        .arg("--disable-internal-agent")
+        .arg(helper)
+        .arg("open")
+        .arg(console.to_string())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    match command.output() {
-        Ok(output) if output.status.success() => Ok(()),
-        Ok(output) => {
-            let detail = collapse_detail(&output.stdout, &output.stderr);
-            Err(exit_error(output.status.code(), detail))
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid(2) is async-signal-safe and only touches the child
+        // between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if setsid() == -1 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
         }
-        Err(err) => Err(FirewallError::new(
-            "firewall_failed",
-            format!("cannot run pkexec: {err}"),
-        )),
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            release_console(console, None);
+            return Err(FirewallError::not_started(format!(
+                "cannot start pkexec: {err}"
+            )));
+        }
+    };
+    let pid = child.id();
+    set_console_pid(console, pid);
+    let stdout = spawn_reader(child.stdout.take());
+    let stderr = spawn_reader(child.stderr.take());
+    let status = match wait_for_child(&mut child, timeout) {
+        Ok(Some(status)) => {
+            release_console(console, Some(pid));
+            status
+        }
+        Ok(None) => {
+            drop(stdout);
+            drop(stderr);
+            let stop = stop_and_detach(console, child, kill_action);
+            return Err(FirewallError::timed_out(timeout, &stop));
+        }
+        Err(err) => {
+            drop(stdout);
+            drop(stderr);
+            let stop = stop_and_detach(console, child, kill_action);
+            return Err(FirewallError::failed(format!(
+                "cannot wait for pkexec: {err}; {stop}"
+            )));
+        }
+    };
+    let out_bytes = collect_bounded(stdout);
+    let err_bytes = collect_bounded(stderr);
+    if status.success() {
+        Ok(())
+    } else {
+        let detail = collapse_detail(&out_bytes, &err_bytes);
+        Err(exit_error(status.code(), detail))
     }
 }
 
@@ -227,4 +454,205 @@ pub fn open_console_firewall(console: u32) -> Result<(), FirewallError> {
         Path::new(CONSOLE_FIREWALL_PKEXEC_PATH),
         Path::new(CONSOLE_FIREWALL_HELPER_PATH),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("oc-firewall-unit-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create scratch");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        let mut perms = fs::metadata(&path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).expect("chmod");
+        path
+    }
+
+    fn script_busy(err: &FirewallError) -> bool {
+        err.code == "firewall_not_started"
+            && (err.message.contains("Text file busy") || err.message.contains("os error 26"))
+    }
+
+    fn open_with_retry(
+        console: u32,
+        pkexec: &Path,
+        helper: &Path,
+        timeout: Duration,
+        kill_action: &dyn Fn(u32) -> io::Result<()>,
+        retry_pending: bool,
+    ) -> Result<(), FirewallError> {
+        for attempt in 0..40 {
+            match open_console_firewall_with_kill(console, pkexec, helper, timeout, kill_action) {
+                Err(err) if script_busy(&err) && attempt < 39 => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) if retry_pending && err.code == "firewall_pending" && attempt < 39 => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => return other,
+            }
+        }
+        unreachable!("retry loop returns on last attempt")
+    }
+
+    fn open_timeout_for_test(
+        console: u32,
+        pkexec: &Path,
+        helper: &Path,
+        timeout: Duration,
+    ) -> Result<(), FirewallError> {
+        for attempt in 0..40 {
+            match open_console_firewall_with_timeout(console, pkexec, helper, timeout) {
+                Err(err) if script_busy(&err) && attempt < 39 => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) if err.code == "firewall_pending" && attempt < 39 => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => return other,
+            }
+        }
+        unreachable!("retry loop returns on last attempt")
+    }
+
+    #[test]
+    fn timeout_kills_and_reaps_and_reports_an_unknown_outcome() {
+        let scratch = Scratch::new("timeout");
+        let helper = script(scratch.path(), "helper", "exit 0");
+        let pkexec = script(scratch.path(), "pkexec", "sleep 30 & wait");
+        let started = Instant::now();
+        let err = open_timeout_for_test(7, &pkexec, &helper, Duration::from_millis(150))
+            .expect_err("must time out");
+        assert_eq!(err.code, "firewall_timeout");
+        assert!(err.message.contains("unknown"));
+        assert!(!err.message.contains("killed"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn refused_kill_returns_at_once_reaps_in_background_and_blocks_piling_up() {
+        let scratch = Scratch::new("refused-kill");
+        let helper = script(scratch.path(), "helper", "exit 0");
+        let log = scratch.path().join("args.log");
+        let log_display = log.display();
+        let slow = script(
+            scratch.path(),
+            "pkexec-slow",
+            &format!("printf '%s\\n' \"$@\" >> \"{log_display}\"\nsleep 0.8"),
+        );
+        let refuse = |_pid: u32| Err(io::Error::from_raw_os_error(1));
+        let started = Instant::now();
+        let err = open_with_retry(
+            4,
+            &slow,
+            &helper,
+            Duration::from_millis(100),
+            &refuse,
+            false,
+        )
+        .expect_err("must time out");
+        assert_eq!(err.code, "firewall_timeout");
+        assert!(err.message.contains("unknown"));
+        assert!(!err.message.contains("killed"));
+        assert!(err.message.contains("could not stop"));
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        let before = fs::read_to_string(&log).unwrap_or_default();
+        let pending = open_with_retry(
+            4,
+            &slow,
+            &helper,
+            Duration::from_millis(100),
+            &refuse,
+            false,
+        )
+        .expect_err("same console must not start another while one is alive");
+        assert_eq!(pending.code, "firewall_pending");
+        assert!(pending.message.contains("still running"));
+        assert_eq!(fs::read_to_string(&log).unwrap_or_default(), before);
+
+        let quick = script(scratch.path(), "pkexec-quick", "exit 0");
+        let allow = |_pid: u32| Ok(());
+        let mut retried = false;
+        for _ in 0..40 {
+            match open_console_firewall_with_kill(
+                4,
+                &quick,
+                &helper,
+                Duration::from_millis(500),
+                &allow,
+            ) {
+                Ok(()) => {
+                    retried = true;
+                    break;
+                }
+                Err(err) if err.code == "firewall_pending" => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) if script_busy(&err) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("unexpected retry error: {err:?}"),
+            }
+        }
+        assert!(
+            retried,
+            "retry must be possible once the previous child ends"
+        );
+    }
+
+    #[test]
+    fn successful_kill_is_not_claimed_as_killed_before_reaping() {
+        let scratch = Scratch::new("kill-requested");
+        let helper = script(scratch.path(), "helper", "exit 0");
+        let slow = script(scratch.path(), "pkexec-slow", "sleep 0.8");
+        let allow = |_pid: u32| Ok(());
+        let err = open_with_retry(5, &slow, &helper, Duration::from_millis(100), &allow, false)
+            .expect_err("must time out");
+        assert_eq!(err.code, "firewall_timeout");
+        assert!(err.message.contains("unknown"));
+        assert!(!err.message.contains("killed"));
+        assert!(err.message.contains("reaped"));
+    }
+
+    #[test]
+    fn huge_output_is_read_only_up_to_the_capture_bound() {
+        let scratch = Scratch::new("huge");
+        let helper = script(scratch.path(), "helper", "exit 0");
+        let pkexec = script(
+            scratch.path(),
+            "pkexec",
+            "i=0; while [ $i -lt 2000 ]; do printf 'output-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxx\\n' $i >&2; i=$((i+1)); done; exit 1",
+        );
+        let err = open_timeout_for_test(1, &pkexec, &helper, Duration::from_secs(10))
+            .expect_err("must fail");
+        assert_eq!(err.code, "firewall_failed");
+        assert!(err.message.chars().count() <= MAX_DETAIL_CHARS + 64);
+    }
 }

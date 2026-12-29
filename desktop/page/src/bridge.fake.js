@@ -720,9 +720,11 @@ export function createFakeBridge(options = {}) {
       return Promise.resolve({
         console: index,
         paired: clone(paired),
+        confirmed: true,
         previously_paired: false,
         replaced: [],
         remaining: [],
+        unverified: [],
       });
     }
     if (op.op === 'unpair_device') {

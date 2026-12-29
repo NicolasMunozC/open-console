@@ -19,7 +19,7 @@
   import { normalizeError } from '../lib/errors.js';
   import { shouldRestoreFocus } from '../lib/focus.js';
   import { PAIRING_POLL_MS, normalizeDevices, normalizePairingRequests, pairingErrorMessage, unpairErrorMessage } from '../lib/pairing.js';
-  import { createConsoleError, parseCreatedConsole, parsePaired } from '../lib/consoleAdmin.js';
+  import { createConsoleError, parseCreatedConsole, parsePairingOutcome } from '../lib/consoleAdmin.js';
 
   let {
     viewState,
@@ -32,10 +32,10 @@
   } = $props();
 
   /**
-   * @typedef {{ code: string, message: string, status?: number }} ErrorShape
+   * @typedef {{ code: string, message: string, status?: number, outcome?: any }} ErrorShape
    * @typedef {{ epoch: number, token: number, busy: 'start' | 'stop' | null, lastAction: 'start' | 'stop' | null, error: ErrorShape | null, warnings: string[], syncing: boolean, confirmedRunning: boolean | null }} Feedback
-   * @typedef {{ epoch: number, loading: boolean, loaded: boolean, devices: any[], error: ErrorShape | null, dirty: boolean }} DevicesEntry
-   * @typedef {{ epoch: number, token: number, status: 'pending' | 'opening' | 'open' | 'needs', error: ErrorShape | null }} FirewallEntry
+   * @typedef {{ epoch: number, connectionSession: number, runningPeriod: number, attemptSeq: number, status: 'loading' | 'known' | 'unknown', devices: any[], error: ErrorShape | null }} DevicesEntry
+   * @typedef {{ epoch: number, token: number, status: 'pending' | 'opening' | 'open' | 'needs', error: ErrorShape | null, setupComplete?: boolean }} FirewallEntry
    * @typedef {{ epoch: number, notice: { kind: 'ok' | 'err' | 'info', title: string, body: string, code?: string | null } }} NoticeEntry
    * @typedef {{ epoch: number, token: number, busyUuid: string | null, error: ErrorShape | null }} UnpairEntry
    * @typedef {{ index: number, epoch: number, token: number, requests: any[], selectedId: string | null, submitting: boolean, error: ErrorShape | null, startedRunning: boolean }} PairingEntry
@@ -52,7 +52,9 @@
   let createdPending = $state(/** @type {CreatedPending | null} */ (null));
   let pageVisible = $state(true);
   let instanceTick = $state(0);
+  let linkSession = $state(0);
   let alive = false;
+  let linkKey = null;
 
   /** @type {Map<number, number>} */
   const epochs = new Map();
@@ -60,8 +62,14 @@
   const identities = new Map();
   /** @type {Map<number, number>} */
   const deviceTokens = new Map();
-  /** @type {Map<number, boolean>} */
-  const knownRunning = new Map();
+  /** @type {Map<number, { epoch: number, period: number }>} */
+  const runningPeriods = new Map();
+  /** @type {Map<string, number>} */
+  const attemptSeqs = new Map();
+  /** @type {Map<string, number>} */
+  const activeAttempts = new Map();
+  let periodSeq = 0;
+  let attemptSeqCounter = 0;
   let actionSeq = 0;
   let deviceSeq = 0;
   let firewallSeq = 0;
@@ -109,13 +117,14 @@
         badge: consoleBadge(item, entry),
         transition: isTransitional(item),
         red: discoveryFor(viewState, rawItem.index),
-        devices: entryFor(devices, rawItem.index, epoch),
+        devices: visibleDeviceEntry(rawItem.index, epoch),
         firewall: entryFor(firewalls, rawItem.index, epoch),
         notice: entryFor(notices, rawItem.index, epoch)?.notice ?? null,
         pairingOpen,
         pairingState: pairingOpen ? pairing : null,
         hostName,
         starting: entry.busy === 'start',
+        pairingLocked: Boolean(pairing && pairing.submitting),
         unpairEntry: unpairFor(rawItem.index),
       };
     });
@@ -128,12 +137,98 @@
       pageVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
     };
     document.addEventListener('visibilitychange', onVisibility);
+    let lastStoreConnection = null;
+    const offStore =
+      store && typeof store.subscribe === 'function'
+        ? store.subscribe((next) => {
+            if (!alive || !next) return;
+            if (lastStoreConnection !== null && next.connection !== lastStoreConnection) {
+              advanceLinkSession();
+            }
+            lastStoreConnection = next.connection;
+            const consoles = next.consoles || [];
+            trackConsoleInstances(consoles);
+            observeRunningConsoles(consoles);
+          })
+        : null;
     return () => {
       alive = false;
       document.removeEventListener('visibilitychange', onVisibility);
       clearPollTimer();
+      if (typeof offStore === 'function') offStore();
     };
   });
+
+  function advanceLinkSession() {
+    linkSession += 1;
+    devices = {};
+  }
+
+  /** @param {any[]} list */
+  function trackConsoleInstances(list) {
+    const seen = new Set();
+    let changed = false;
+    for (const item of list) {
+      const index = item.index;
+      seen.add(index);
+      const identity = `${item.name ?? ''}\u0000${item.port ?? ''}`;
+      if (!identities.has(index)) {
+        if (!epochs.has(index)) epochs.set(index, 0);
+        identities.set(index, identity);
+      } else if (identities.get(index) !== identity) {
+        identities.set(index, identity);
+        epochs.set(index, (epochs.get(index) || 0) + 1);
+        runningPeriods.delete(index);
+        changed = true;
+      }
+    }
+    for (const index of [...identities.keys()]) {
+      if (!seen.has(index)) {
+        identities.delete(index);
+        epochs.set(index, (epochs.get(index) || 0) + 1);
+        runningPeriods.delete(index);
+        changed = true;
+      }
+    }
+    if (changed) instanceTick += 1;
+  }
+
+  /** @param {any} rawItem @param {number} index @param {number} epoch */
+  function runningOf(rawItem, index, epoch) {
+    if (!rawItem) return false;
+    const entry = feedback[index];
+    if (entry && entry.epoch === epoch && entry.confirmedRunning !== null) {
+      return entry.confirmedRunning === true;
+    }
+    return rawItem.running === true;
+  }
+
+  /** @param {any[]} list */
+  function observeRunningConsoles(list) {
+    const seen = new Set();
+    for (const raw of list) {
+      const index = raw.index;
+      seen.add(index);
+      const epoch = epochOf(index);
+      const running = runningOf(raw, index, epoch);
+      const rp = runningPeriods.get(index);
+      if (!running) {
+        if (rp) {
+          runningPeriods.delete(index);
+          invalidateDevices(index, epoch);
+        }
+      } else if (!rp || rp.epoch !== epoch) {
+        ensureRunningPeriod(index, epoch);
+        invalidateDevices(index, epoch);
+      }
+    }
+    for (const [index, rp] of [...runningPeriods.entries()]) {
+      if (!seen.has(index) || rp.epoch !== epochOf(index)) {
+        runningPeriods.delete(index);
+        invalidateDevices(index, epochOf(index));
+      }
+    }
+  }
 
   /** @param {number} index */
   function epochOf(index) {
@@ -186,29 +281,8 @@
 
   $effect(() => {
     const list = viewState.consoles || [];
-    const seen = new Set();
-    let changed = false;
-    for (const item of list) {
-      const index = item.index;
-      seen.add(index);
-      const identity = `${item.name ?? ''}\u0000${item.port ?? ''}`;
-      if (!identities.has(index)) {
-        if (!epochs.has(index)) epochs.set(index, 0);
-        identities.set(index, identity);
-      } else if (identities.get(index) !== identity) {
-        identities.set(index, identity);
-        epochs.set(index, (epochs.get(index) || 0) + 1);
-        changed = true;
-      }
-    }
-    for (const index of [...identities.keys()]) {
-      if (!seen.has(index)) {
-        identities.delete(index);
-        epochs.set(index, (epochs.get(index) || 0) + 1);
-        changed = true;
-      }
-    }
-    if (changed) instanceTick += 1;
+    trackConsoleInstances(list);
+    const seen = new Set(list.map((item) => item.index));
 
     let feedbackChanged = false;
     const nextFeedback = { ...feedback };
@@ -229,6 +303,17 @@
     if (prunedNotices.changed) notices = prunedNotices.next;
     const prunedUnpairs = pruneByEpoch(unpairs, seen);
     if (prunedUnpairs.changed) unpairs = prunedUnpairs.next;
+    for (const [index, rp] of [...runningPeriods.entries()]) {
+      if (!seen.has(index) || rp.epoch !== epochOf(index)) runningPeriods.delete(index);
+    }
+  });
+
+  $effect(() => {
+    const ready = viewState.connection === 'ready' && viewState.ready === true;
+    const key = `${viewState.connection}:${viewState.ready ? '1' : '0'}`;
+    if (linkKey !== null && linkKey !== key) advanceLinkSession();
+    linkKey = key;
+    void ready;
   });
 
   /** @param {number} index @returns {Feedback} */
@@ -307,22 +392,111 @@
     notices = next;
   }
 
-  /** @param {number} index */
-  function markDevicesDirty(index) {
-    const epoch = epochOf(index);
-    if (!sameInstance(index, epoch)) return;
+  /** @param {number} index @param {number} epoch */
+  function effectiveRunningFor(index, epoch) {
+    const item = (viewState.consoles || []).find((entry) => entry.index === index);
+    return runningOf(item, index, epoch);
+  }
+
+  /** @param {number} index @param {number} epoch */
+  function ensureRunningPeriod(index, epoch) {
+    const current = runningPeriods.get(index);
+    if (current && current.epoch === epoch) return current.period;
+    const period = ++periodSeq;
+    runningPeriods.set(index, { epoch, period });
+    return period;
+  }
+
+  /** @param {number} index @param {number} epoch */
+  function attemptSeqFor(index, epoch) {
+    return attemptSeqs.get(`${epoch}:${index}`) || 0;
+  }
+
+  /** @param {number} index @param {number} epoch */
+  function attemptActive(index, epoch) {
+    return (activeAttempts.get(`${epoch}:${index}`) || 0) > 0;
+  }
+
+  /** @param {number} index @param {number} epoch */
+  function invalidateDevices(index, epoch) {
+    void epoch;
+    if (devices[index]) {
+      const next = { ...devices };
+      delete next[index];
+      devices = next;
+    }
+    deviceTokens.set(index, ++deviceSeq);
+  }
+
+  /** @param {any} entry @param {number} index @param {number} epoch */
+  function devicesContextValid(entry, index, epoch) {
+    if (!entry || entry.epoch !== epoch) return false;
+    if (entry.connectionSession !== linkSession) return false;
+    const rp = runningPeriods.get(index);
+    if (!rp || rp.epoch !== epoch || entry.runningPeriod !== rp.period) return false;
+    if (entry.attemptSeq !== attemptSeqFor(index, epoch)) return false;
+    return true;
+  }
+
+  /** @param {number} index @param {number} epoch */
+  function visibleDeviceEntry(index, epoch) {
+    const entry = entryFor(devices, index, epoch);
+    if (!entry) return null;
+    if (entry.epoch !== epoch) return null;
+    if (entry.connectionSession !== linkSession) return null;
+    const rp = runningPeriods.get(index);
+    if (!rp || rp.epoch !== epoch || entry.runningPeriod !== rp.period) return null;
+    if (!effectiveRunningFor(index, epoch)) return null;
+    if (entry.attemptSeq === attemptSeqFor(index, epoch)) return entry;
+    // While an unpair attempt is running, keep a non-empty known list visible
+    // with its actions disabled; an empty list is never shown as fact.
+    if (
+      attemptActive(index, epoch) &&
+      entry.status === 'known' &&
+      entry.devices.length > 0
+    ) {
+      return entry;
+    }
+    return null;
+  }
+
+  /**
+   * @param {number} index
+   * @param {number} epoch
+   * @param {{ keepList?: boolean }} [options]
+   */
+  function beginDeviceAttempt(index, epoch, options = {}) {
+    const key = `${epoch}:${index}`;
+    const previousSeq = attemptSeqFor(index, epoch);
+    attemptSeqCounter += 1;
+    attemptSeqs.set(key, attemptSeqCounter);
+    activeAttempts.set(key, (activeAttempts.get(key) || 0) + 1);
     const existing = entryFor(devices, index, epoch);
-    devices = {
-      ...devices,
-      [index]: {
-        epoch,
-        loading: false,
-        loaded: existing?.loaded ?? false,
-        devices: existing?.devices ?? [],
-        error: null,
-        dirty: true,
-      },
-    };
+    const keepList =
+      options.keepList === true &&
+      existing &&
+      existing.status === 'known' &&
+      existing.devices.length > 0 &&
+      existing.connectionSession === linkSession &&
+      existing.attemptSeq === previousSeq;
+    if (keepList) {
+      deviceTokens.set(index, ++deviceSeq);
+    } else {
+      invalidateDevices(index, epoch);
+    }
+    return attemptSeqCounter;
+  }
+
+  /** @param {number} index @param {number} epoch */
+  function endDeviceAttempt(index, epoch) {
+    const key = `${epoch}:${index}`;
+    const active = Math.max(0, (activeAttempts.get(key) || 0) - 1);
+    if (active === 0) activeAttempts.delete(key);
+    else activeAttempts.set(key, active);
+    if (!alive || !sameInstance(index, epoch)) return;
+    if (!effectiveRunningFor(index, epoch)) return;
+    if (viewState.connection !== 'ready' || viewState.ready !== true) return;
+    void loadDevices(index, { force: true });
   }
 
   /**
@@ -333,75 +507,80 @@
   async function loadDevices(index, options = {}) {
     if (!alive) return;
     const epoch = epochOf(index);
-    const item = (viewState.consoles || []).find((entry) => entry.index === index);
-    if (!item || !item.running) return;
+    if (!sameInstance(index, epoch)) return;
     if (viewState.connection !== 'ready' || viewState.ready !== true) return;
+    if (!effectiveRunningFor(index, epoch)) return;
+    if (attemptActive(index, epoch)) return;
+    const period = ensureRunningPeriod(index, epoch);
+    const attemptSeq = attemptSeqFor(index, epoch);
+    const session = linkSession;
     const existing = entryFor(devices, index, epoch);
     if (
       !options.force &&
       existing &&
-      (existing.loading || existing.error || (existing.loaded && !existing.dirty))
+      devicesContextValid(existing, index, epoch) &&
+      (existing.status === 'loading' ||
+        existing.status === 'known' ||
+        (existing.status === 'unknown' && existing.error))
     ) {
       return;
     }
     const token = ++deviceSeq;
     deviceTokens.set(index, token);
-    const base = existing || {
-      epoch,
-      loading: false,
-      loaded: false,
-      devices: [],
-      error: null,
-      dirty: false,
-    };
     devices = {
       ...devices,
       [index]: {
-        ...base,
         epoch,
-        loading: true,
-        error: options.force ? null : base.error,
-        dirty: false,
+        connectionSession: session,
+        runningPeriod: period,
+        attemptSeq,
+        status: 'loading',
+        devices: [],
+        error: null,
       },
     };
     try {
       const result = await bridge.request({ op: 'devices', console: index });
       if (!alive || epochOf(index) !== epoch || deviceTokens.get(index) !== token) return;
+      const context = {
+        epoch,
+        connectionSession: session,
+        runningPeriod: period,
+        attemptSeq,
+      };
+      if (!devicesContextValid(context, index, epoch)) return;
+      if (!effectiveRunningFor(index, epoch)) return;
       devices = {
         ...devices,
         [index]: {
           epoch,
-          loading: false,
-          loaded: true,
+          connectionSession: session,
+          runningPeriod: period,
+          attemptSeq,
+          status: 'known',
           devices: normalizeDevices(result),
           error: null,
-          dirty: false,
         },
       };
     } catch (err) {
       if (!alive || epochOf(index) !== epoch || deviceTokens.get(index) !== token) return;
+      const context = {
+        epoch,
+        connectionSession: session,
+        runningPeriod: period,
+        attemptSeq,
+      };
+      if (!devicesContextValid(context, index, epoch)) return;
       const error = normalizeError(err);
-      if (error.code === 'console_not_running') {
-        devices = {
-          ...devices,
-          [index]: {
-            epoch,
-            loading: false,
-            loaded: false,
-            devices: [],
-            error: null,
-            dirty: false,
-          },
-        };
-        return;
-      }
       devices = {
         ...devices,
         [index]: {
-          ...base,
           epoch,
-          loading: false,
-          dirty: false,
+          connectionSession: session,
+          runningPeriod: period,
+          attemptSeq,
+          status: 'unknown',
+          devices: [],
           error,
         },
       };
@@ -410,29 +589,23 @@
 
   $effect(() => {
     const ready = viewState.connection === 'ready' && viewState.ready === true;
-    if (!ready) return;
-    const revision = instanceTick;
-    void revision;
-    for (const item of viewState.consoles || []) {
-      const index = item.index;
-      const wasRunning = knownRunning.get(index) === true;
-      if (!item.running) {
-        knownRunning.set(index, false);
-        continue;
-      }
-      knownRunning.set(index, true);
+    void linkSession;
+    void instanceTick;
+    void feedback;
+    const list = viewState.consoles || [];
+    trackConsoleInstances(list);
+    observeRunningConsoles(list);
+    for (const raw of list) {
+      const index = raw.index;
       const epoch = epochOf(index);
-      const existing = entryFor(devices, index, epoch);
-      if (!wasRunning && existing && existing.loaded && !existing.loading) {
-        markDevicesDirty(index);
-        continue;
-      }
-      if (
-        !existing ||
-        existing.dirty ||
-        (!existing.loaded && !existing.loading && !existing.error)
-      ) {
-        void loadDevices(index);
+      if (!effectiveRunningFor(index, epoch)) continue;
+      if (attemptActive(index, epoch)) continue;
+      if (!ready) continue;
+      const entry = entryFor(devices, index, epoch);
+      if (!entry || !devicesContextValid(entry, index, epoch)) {
+        void loadDevices(index, { force: true });
+      } else if (entry.status === 'unknown' && !entry.error) {
+        void loadDevices(index, { force: true });
       }
     }
   });
@@ -588,7 +761,7 @@
         syncing: running !== null,
         confirmedRunning: running,
       });
-      if (action === 'start') markDevicesDirty(index);
+      if (action === 'start') invalidateDevices(index, epoch);
       announce(action === 'start' ? `${current.name} encendida` : `${current.name} apagada`);
       if (store && (viewState.connection === 'ready' || viewState.connection === 'rebuilding')) {
         void store.refreshFresh('status');
@@ -707,9 +880,19 @@
       return { ok: true };
     } catch (err) {
       if (!alive) return { ok: true };
-      return { ok: false, error: createConsoleError(normalizeError(err)) };
+      const error = createConsoleError(normalizeError(err));
+      if (error.unknownOutcome) refreshConsolesAfterUnknownCreate();
+      return { ok: false, error };
     } finally {
       createInFlight = false;
+    }
+  }
+
+  function refreshConsolesAfterUnknownCreate() {
+    if (!store) return;
+    store.invalidate('consoles');
+    if (viewState.connection === 'ready' || viewState.connection === 'rebuilding') {
+      void store.refreshFresh('consoles');
     }
   }
 
@@ -719,19 +902,10 @@
     const epoch = epochOf(index);
     firewalls = {
       ...firewalls,
-      [index]: { epoch, status: 'pending', error: null, token: 0 },
+      [index]: { epoch, status: 'pending', error: null, token: 0, setupComplete: false },
     };
-    devices = {
-      ...devices,
-      [index]: {
-        epoch,
-        loading: false,
-        loaded: true,
-        devices: [],
-        error: null,
-        dirty: false,
-      },
-    };
+    runningPeriods.delete(index);
+    invalidateDevices(index, epoch);
     clearNotice(index);
   }
 
@@ -766,9 +940,10 @@
     if (!entry || entry.status === 'opening' || entry.status === 'open') return;
     const token = ++firewallSeq;
     const item = (viewState.consoles || []).find((current) => current.index === index);
+    const setupComplete = entry.setupComplete === true;
     firewalls = {
       ...firewalls,
-      [index]: { epoch, status: 'opening', error: null, token },
+      [index]: { epoch, status: 'opening', error: null, token, setupComplete },
     };
     announce(
       `Abriendo el firewall de ${item?.name || `consola ${index}`}. Te pedirá la contraseña de tu usuario.`,
@@ -780,7 +955,7 @@
       if (!current || current.token !== token) return;
       firewalls = {
         ...firewalls,
-        [index]: { epoch, status: 'open', error: null, token },
+        [index]: { epoch, status: 'open', error: null, token, setupComplete: current.setupComplete === true },
       };
       announce(`Firewall abierto para ${item?.name || `consola ${index}`}`);
     } catch (err) {
@@ -790,11 +965,33 @@
       const error = normalizeError(err);
       firewalls = {
         ...firewalls,
-        [index]: { epoch, status: 'needs', error, token },
+        [index]: { epoch, status: 'needs', error, token, setupComplete: current.setupComplete === true },
       };
       announce(`No se pudo abrir el firewall de ${item?.name || `consola ${index}`}`);
     }
   }
+
+  /** @param {number} index @param {number} epoch */
+  function markSetupComplete(index, epoch) {
+    if (!alive || !sameInstance(index, epoch)) return;
+    const current = entryFor(firewalls, index, epoch);
+    if (!current || current.setupComplete === true) return;
+    firewalls = { ...firewalls, [index]: { ...current, setupComplete: true } };
+  }
+
+  $effect(() => {
+    void instanceTick;
+    void linkSession;
+    void devices;
+    for (const raw of viewState.consoles || []) {
+      const index = raw.index;
+      const epoch = epochOf(index);
+      const entry = visibleDeviceEntry(index, epoch);
+      if (entry && entry.status === 'known' && entry.devices.length > 0) {
+        markSetupComplete(index, epoch);
+      }
+    }
+  });
 
   /** @param {number} index */
   function skipFirewallNow(index) {
@@ -803,19 +1000,79 @@
     if (!entry || entry.status !== 'pending') return;
     firewalls = {
       ...firewalls,
-      [index]: { epoch, status: 'needs', error: null, token: entry.token },
+      [index]: {
+        epoch,
+        status: 'needs',
+        error: null,
+        token: entry.token,
+        setupComplete: entry.setupComplete === true,
+      },
     };
   }
 
   // ---- Devices / unpair ----
+
+  /** @param {any[]} list */
+  function deviceSignature(list) {
+    return (Array.isArray(list) ? list : [])
+      .map(
+        (device) =>
+          `${device.uuid ?? ''}\u0000${device.name ?? ''}\u0000${device.enabled === false ? '0' : '1'}`,
+      )
+      .join('\u0001');
+  }
+
+  /** @param {number} index @param {number} epoch */
+  function unpairFacts(index, epoch) {
+    const item = (viewState.consoles || []).find((entry) => entry.index === index);
+    const entry = visibleDeviceEntry(index, epoch);
+    const rp = runningPeriods.get(index);
+    return {
+      index,
+      epoch,
+      connectionSession: linkSession,
+      ready: viewState.connection === 'ready' && viewState.ready === true,
+      exists: Boolean(item),
+      consoleName: item?.name ?? '',
+      port: item?.port ?? null,
+      running: Boolean(item && item.running === true),
+      runningPeriod: rp && rp.epoch === epoch ? rp.period : null,
+      devices: entry && entry.status === 'known' ? deviceSignature(entry.devices) : null,
+      busy: Boolean(unpairFor(index).busyUuid),
+    };
+  }
+
+  /**
+   * @param {any} expected
+   * @param {any} state
+   */
+  function unpairFactsValid(expected, state) {
+    if (!expected) return false;
+    if (!(state && state.connection === 'ready' && state.ready === true)) return false;
+    if (!expected.ready || !expected.exists || !expected.running) return false;
+    if (linkSession !== expected.connectionSession) return false;
+    if (epochOf(expected.index) !== expected.epoch) return false;
+    const item = (state.consoles || []).find((entry) => entry.index === expected.index);
+    if (!item || item.running !== true) return false;
+    if ((item.name ?? '') !== expected.consoleName || item.port !== expected.port) return false;
+    const rp = runningPeriods.get(expected.index);
+    if (!rp || rp.epoch !== expected.epoch || rp.period !== expected.runningPeriod) return false;
+    if (Boolean(unpairFor(expected.index).busyUuid) !== expected.busy) return false;
+    const entry = visibleDeviceEntry(expected.index, expected.epoch);
+    if (!entry || entry.status !== 'known') return false;
+    if (deviceSignature(entry.devices) !== expected.devices) return false;
+    return true;
+  }
 
   /** @param {number} index @param {HTMLButtonElement | null} trigger */
   function requestUnpair(index, device, trigger) {
     if (dialogOpen) return;
     const epoch = epochOf(index);
     const item = (viewState.consoles || []).find((entry) => entry.index === index);
-    if (!item || !device || !device.uuid) return;
+    if (!item || !item.running || !device || !device.uuid) return;
     if (unpairFor(index).busyUuid) return;
+    const facts = unpairFacts(index, epoch);
+    if (!facts.ready || !facts.running || facts.busy || !facts.devices) return;
     const triggerEl = trigger && trigger.isConnected ? trigger : null;
     const deviceName = device.name || 'Dispositivo';
     const uuid = device.uuid;
@@ -828,14 +1085,8 @@
       title: () => `¿Desemparejar ${deviceName} de ${consoleName}?`,
       body: () =>
         `${deviceName} dejará de poder conectarse a ${consoleName}. Para volver a usarlo tendrás que emparejarlo otra vez con un PIN. Tus perfiles, partidas y juegos no se tocan.`,
-      valid: (state) => {
-        if (!(state.consoles || []).some((entry) => entry.index === index)) return false;
-        if (epochOf(index) !== epoch) return false;
-        if (unpairFor(index).busyUuid) return false;
-        const current = entryFor(devices, index, epoch);
-        return Boolean(current && current.devices.some((entry) => entry.uuid === uuid));
-      },
-      onConfirm: () => acceptUnpair(index, epoch, uuid, deviceName, consoleName),
+      valid: (state) => unpairFactsValid(facts, state),
+      onConfirm: () => acceptUnpair(index, epoch, uuid, deviceName, consoleName, facts),
       onCancel: () => void restoreDialogFocus(triggerEl),
     });
   }
@@ -845,8 +1096,10 @@
     if (dialogOpen) return;
     const epoch = epochOf(index);
     const item = (viewState.consoles || []).find((entry) => entry.index === index);
-    if (!item || !Array.isArray(devicesList) || devicesList.length === 0) return;
+    if (!item || !item.running || !Array.isArray(devicesList) || devicesList.length === 0) return;
     if (unpairFor(index).busyUuid) return;
+    const facts = unpairFacts(index, epoch);
+    if (!facts.ready || !facts.running || facts.busy || !facts.devices) return;
     const triggerEl = trigger && trigger.isConnected ? trigger : null;
     const names = devicesList.map((device) => device.name || 'Dispositivo');
     const consoleName = item.name;
@@ -858,26 +1111,19 @@
       title: () => `¿Desemparejar todos los dispositivos de ${consoleName}?`,
       body: () =>
         `${names.join(', ')} dejarán de poder conectarse a ${consoleName}. Para volver a usarlos tendrás que emparejarlos otra vez con un PIN. Tus perfiles, partidas y juegos no se tocan.`,
-      valid: (state) => {
-        if (!(state.consoles || []).some((entry) => entry.index === index)) return false;
-        if (epochOf(index) !== epoch) return false;
-        if (unpairFor(index).busyUuid) return false;
-        const current = entryFor(devices, index, epoch);
-        return Boolean(current && current.devices.length > 0);
-      },
-      onConfirm: () => acceptUnpairAll(index, epoch, names.join(', '), consoleName),
+      valid: (state) => unpairFactsValid(facts, state),
+      onConfirm: () => acceptUnpairAll(index, epoch, names.join(', '), consoleName, facts),
       onCancel: () => void restoreDialogFocus(triggerEl),
     });
   }
 
   /** @param {number} index @param {number} epoch @param {string} uuid @param {string} deviceName @param {string} consoleName */
-  function acceptUnpair(index, epoch, uuid, deviceName, consoleName) {
-    if (!sameInstance(index, epoch)) return;
-    const item = (viewState.consoles || []).find((entry) => entry.index === index);
-    if (!item || !item.running) return;
-    if (unpairFor(index).busyUuid) return;
-    const current = entryFor(devices, index, epoch);
-    if (!current || !current.devices.some((entry) => entry.uuid === uuid)) return;
+  function acceptUnpair(index, epoch, uuid, deviceName, consoleName, facts) {
+    if (!unpairFactsValid(facts, viewState)) return;
+    const current = visibleDeviceEntry(index, epoch);
+    if (!current || current.status !== 'known' || !current.devices.some((entry) => entry.uuid === uuid)) {
+      return;
+    }
     void executeUnpair(index, epoch, uuid, deviceName, consoleName);
   }
 
@@ -886,13 +1132,13 @@
     const token = ++unpairSeq;
     setUnpair(index, epoch, { token, busyUuid: uuid, error: null });
     announce(`Desemparejando ${deviceName} de ${consoleName}…`);
+    beginDeviceAttempt(index, epoch, { keepList: true });
     try {
       await bridge.request({ op: 'unpair_device', console: index, uuid });
       if (!alive || !sameInstance(index, epoch)) return;
       if (unpairFor(index).token !== token) return;
       setUnpair(index, epoch, { busyUuid: null, error: null, token });
       announce(`${deviceName} se desemparejó de ${consoleName}`);
-      await loadDevices(index, { force: true });
     } catch (err) {
       if (!alive || !sameInstance(index, epoch)) return;
       if (unpairFor(index).token !== token) return;
@@ -900,18 +1146,16 @@
       setUnpair(index, epoch, { busyUuid: null, error, token });
       const content = unpairErrorMessage(error);
       announce(`${content.title}: ${content.body}`);
-      if (error.code === 'device_not_found') void loadDevices(index, { force: true });
+    } finally {
+      endDeviceAttempt(index, epoch);
     }
   }
 
   /** @param {number} index @param {number} epoch @param {string} names @param {string} consoleName */
-  function acceptUnpairAll(index, epoch, names, consoleName) {
-    if (!sameInstance(index, epoch)) return;
-    const item = (viewState.consoles || []).find((entry) => entry.index === index);
-    if (!item || !item.running) return;
-    if (unpairFor(index).busyUuid) return;
-    const current = entryFor(devices, index, epoch);
-    if (!current || current.devices.length === 0) return;
+  function acceptUnpairAll(index, epoch, names, consoleName, facts) {
+    if (!unpairFactsValid(facts, viewState)) return;
+    const current = visibleDeviceEntry(index, epoch);
+    if (!current || current.status !== 'known' || current.devices.length === 0) return;
     void executeUnpairAll(index, epoch, names, consoleName);
   }
 
@@ -920,13 +1164,13 @@
     const token = ++unpairSeq;
     setUnpair(index, epoch, { token, busyUuid: '*', error: null });
     announce(`Desemparejando todos los dispositivos de ${consoleName}…`);
+    beginDeviceAttempt(index, epoch, { keepList: true });
     try {
       await bridge.request({ op: 'unpair_all', console: index });
       if (!alive || !sameInstance(index, epoch)) return;
       if (unpairFor(index).token !== token) return;
       setUnpair(index, epoch, { busyUuid: null, error: null, token });
       announce(`${names} se desemparejaron de ${consoleName}`);
-      await loadDevices(index, { force: true });
     } catch (err) {
       if (!alive || !sameInstance(index, epoch)) return;
       if (unpairFor(index).token !== token) return;
@@ -934,7 +1178,8 @@
       setUnpair(index, epoch, { busyUuid: null, error, token });
       const content = unpairErrorMessage(error);
       announce(`${content.title}: ${content.body}`);
-      if (error.code === 'device_not_found') void loadDevices(index, { force: true });
+    } finally {
+      endDeviceAttempt(index, epoch);
     }
   }
 
@@ -950,7 +1195,10 @@
   /** @param {any} item */
   function openPairing(item) {
     if (dialogOpen) return;
+    if (pairing && pairing.submitting) return;
     const epoch = epochOf(item.index);
+    const entry = visibleDeviceEntry(item.index, epoch);
+    if (!entry || entry.status !== 'known' || entry.devices.length > 0) return;
     const token = ++pairingSeq;
     clearPollTimer();
     pairing = {
@@ -983,7 +1231,7 @@
       setNotice(current.index, current.epoch, {
         kind: 'err',
         title: 'Se perdió la conexión con el servicio',
-        body: 'El emparejamiento se detuvo. Cuando vuelva el servicio, vuelve a intentarlo.',
+        body: 'No se sabe si el emparejamiento terminó. Cuando vuelva el servicio, revisa la lista de dispositivos antes de volver a intentarlo.',
         code: null,
       });
     }
@@ -1086,12 +1334,7 @@
       };
     }
     if (!selectedId && requests.length === 1) {
-      const next = requests[0].id;
-      if (!entry.selectedId && error?.code === 'pairing_request_not_found') error = null;
-      selectedId = next;
-    }
-    if (selectedId !== entry.selectedId && error?.code === 'pairing_request_not_found') {
-      error = null;
+      selectedId = requests[0].id;
     }
     pairing = { ...entry, requests, selectedId, error };
   }
@@ -1124,8 +1367,50 @@
       pairing = { ...entry, startedRunning: true };
     } else if (entry.startedRunning && !item.running) {
       closePairing('stopped');
+      return;
+    }
+    const dev = visibleDeviceEntry(entry.index, entry.epoch);
+    if (!entry.submitting && dev && dev.status === 'known' && dev.devices.length > 0) {
+      const failed = entry.error;
+      clearPollTimer();
+      pairing = null;
+      if (failed) {
+        const content = pairingErrorMessage(failed, failed.outcome ?? null);
+        setNotice(entry.index, entry.epoch, {
+          kind: 'err',
+          title: content.title,
+          body: content.body,
+          code: content.code,
+        });
+        announce(`${content.title}: ${content.body}`);
+      }
     }
   });
+
+  /** @param {any} outcome @param {string} fallbackName @param {string} consoleName @returns {{ kind: 'ok' | 'info' | 'err', title: string, body: string, code: string | null }} */
+  function pairedSuccessContent(outcome, fallbackName, consoleName) {
+    const name = outcome.paired?.name || fallbackName || 'El dispositivo';
+    const remainingNames = (outcome.remaining || [])
+      .map((device) => device.name || device.uuid || 'Dispositivo')
+      .join(', ');
+    const unverifiedNames = (outcome.unverified || [])
+      .map((device) => device.name || device.uuid || 'Dispositivo')
+      .join(', ');
+    let body = 'Ya puede conectarse. La consola está lista para usarse.';
+    /** @type {'ok' | 'info' | 'err'} */
+    let kind = 'ok';
+    if (remainingNames && unverifiedNames) {
+      kind = 'info';
+      body = `Ya puede conectarse. Quedan dispositivos anteriores emparejados: ${remainingNames}; y no se pudo confirmar si se quitaron: ${unverifiedNames}. Revisa la lista de dispositivos.`;
+    } else if (remainingNames) {
+      kind = 'info';
+      body = `Ya puede conectarse. Quedan dispositivos anteriores emparejados en esta consola: ${remainingNames}; desempárealos si quieres que no se conecten.`;
+    } else if (unverifiedNames) {
+      kind = 'info';
+      body = `Ya puede conectarse. No se pudo confirmar si se quitaron estos dispositivos anteriores: ${unverifiedNames}. Revisa la lista de dispositivos de la consola.`;
+    }
+    return { kind, title: `${name} se emparejó con ${consoleName}`, body, code: null };
+  }
 
   /** @param {string} pin */
   async function submitPin(pin) {
@@ -1136,6 +1421,8 @@
     if (!sameInstance(index, epoch)) return;
     const item = (viewState.consoles || []).find((entry) => entry.index === index);
     if (!item || !item.running) return;
+    const dev = visibleDeviceEntry(index, epoch);
+    if (!dev || dev.status !== 'known' || dev.devices.length > 0) return;
     const selected = current.requests.find((request) => request.id === current.selectedId);
     if (!selected) return;
     pairing = { ...current, submitting: true, error: null };
@@ -1148,62 +1435,108 @@
       request: selected.id,
     };
     if (selected.name) operation.name = selected.name;
-    let result;
+    beginDeviceAttempt(index, epoch);
     try {
-      result = await bridge.request(operation);
-    } catch (err) {
+      let result;
+      let rawError = null;
+      try {
+        result = await bridge.request(operation);
+      } catch (err) {
+        rawError = err;
+      }
       if (!alive) return;
-      if (!pairing || pairing.token !== token || pairing.epoch !== epoch) return;
       if (!sameInstance(index, epoch)) return;
-      const error = normalizeError(err);
-      if (error.code === 'console_not_running' || error.code === 'console_not_found') {
-        closePairing(error.code === 'console_not_running' ? 'stopped' : 'gone');
+      const handlingPair = Boolean(pairing && pairing.token === token && pairing.epoch === epoch);
+      if (rawError !== null) {
+        const error = normalizeError(rawError);
+        const outcome = parsePairingOutcome(rawError);
+        const content = pairingErrorMessage(error, outcome);
+        const outcomePaired = outcome.confirmed === true && outcome.paired;
+        if (outcomePaired) markSetupComplete(index, epoch);
+        const terminal = error.code === 'console_not_running' || error.code === 'console_not_found';
+        if (error.code === 'console_has_device') {
+          clearPollTimer();
+          pairing = null;
+          setNotice(index, epoch, {
+            kind: 'err',
+            title: content.title,
+            body: content.body,
+            code: error.code,
+          });
+          announce(`${content.title}: ${content.body}`);
+        } else if (terminal) {
+          clearPollTimer();
+          if (handlingPair) pairing = null;
+          setNotice(index, epoch, {
+            kind: 'err',
+            title: content.title,
+            body: content.body,
+            code: error.code,
+          });
+          announce(`${content.title}: ${content.body}`);
+        } else if (outcomePaired) {
+          clearPollTimer();
+          if (handlingPair) pairing = null;
+          setNotice(index, epoch, {
+            kind: 'err',
+            title: content.title,
+            body: content.body,
+            code: error.code,
+          });
+          announce(`${content.title}: ${content.body}`);
+        } else {
+          const storedError = outcome.hasOutcome ? { ...error, outcome } : error;
+          if (handlingPair) {
+            pairing = { ...pairing, submitting: false, error: storedError };
+          } else {
+            setNotice(index, epoch, {
+              kind: 'err',
+              title: content.title,
+              body: content.body,
+              code: error.code,
+            });
+          }
+          announce(`${content.title}: ${content.body}`);
+          if (
+            error.code === 'pairing_request_not_found' ||
+            error.code === 'no_pairing_request' ||
+            error.code === 'multiple_pairing_requests'
+          ) {
+            if (canPollToken(token)) void runPoll(token);
+          }
+        }
         return;
       }
-      if (error.code === 'console_has_device') {
-        clearPollTimer();
-        pairing = null;
-        setNotice(index, epoch, {
-          kind: 'err',
-          title: 'La consola ya tiene un dispositivo emparejado',
-          body: 'Alguien emparejó un dispositivo mientras tanto. Para usar otro, desempareja el actual o crea una consola nueva.',
-          code: error.code,
-        });
-        announce('La consola ya tiene un dispositivo emparejado');
-        void loadDevices(index, { force: true });
+      const outcome = parsePairingOutcome(result);
+      if (outcome.confirmed === true && outcome.paired) markSetupComplete(index, epoch);
+      if (outcome.confirmed === false || !outcome.paired) {
+        const error = {
+          code: 'pairing_not_confirmed',
+          message: 'pairing was not confirmed',
+          outcome,
+        };
+        const content = pairingErrorMessage(error, outcome);
+        if (handlingPair) {
+          pairing = { ...pairing, submitting: false, error };
+        } else {
+          setNotice(index, epoch, {
+            kind: 'err',
+            title: content.title,
+            body: content.body,
+            code: error.code,
+          });
+        }
+        announce(`${content.title}: ${content.body}`);
         return;
       }
-      pairing = { ...pairing, submitting: false, error };
-      const content = pairingErrorMessage(error);
-      announce(`${content.title}: ${content.body}`);
-      if (
-        error.code === 'pairing_request_not_found' ||
-        error.code === 'no_pairing_request' ||
-        error.code === 'multiple_pairing_requests'
-      ) {
-        if (canPollToken(token)) void runPoll(token);
-      }
-      return;
+      const content = pairedSuccessContent(outcome, selected.name, item.name);
+      clearPollTimer();
+      if (handlingPair) pairing = null;
+      setNotice(index, epoch, content);
+      announce(`${content.title}. ${content.body}`);
+    } finally {
+      endDeviceAttempt(index, epoch);
     }
-    if (!alive) return;
-    if (!pairing || pairing.token !== token || pairing.epoch !== epoch) return;
-    if (!sameInstance(index, epoch)) return;
-    const paired = parsePaired(result);
-    const pairedName = paired?.name || selected.name;
-    clearPollTimer();
-    pairing = null;
-    const remaining = paired?.remaining?.length || 0;
-    setNotice(index, epoch, {
-      kind: 'ok',
-      title: `${pairedName} se emparejó con ${item.name}`,
-      body:
-        remaining > 0
-          ? 'Ya puede conectarse. Quedan dispositivos anteriores emparejados en esta consola; desempárealos si quieres que no se conecten.'
-          : 'Ya puede conectarse. La consola está lista para usarse.',
-      code: null,
-    });
-    announce(`${pairedName} se emparejó con ${item.name}. La consola está lista.`);
-    void loadDevices(index, { force: true });
   }
 
   /** @param {HTMLButtonElement | null} button */
@@ -1342,6 +1675,7 @@
           devices={row.devices}
           pairingOpen={row.pairingOpen}
           pairingState={row.pairingState}
+          pairingLocked={row.pairingLocked}
           firewall={row.firewall}
           notice={row.notice}
           hostName={row.hostName}
@@ -1352,7 +1686,7 @@
           onFirewallSkip={() => skipFirewallNow(row.item.index)}
           onOpenPair={() => openPairing(row.item)}
           onUnpair={(device, button) => requestUnpair(row.item.index, device, button)}
-          onUnpairAll={(button) => requestUnpairAll(row.item.index, row.devices?.devices || [], button)}
+          onUnpairAll={(button) => requestUnpairAll(row.item.index, row.devices?.status === 'known' ? row.devices.devices : [], button)}
           onRetryDevices={() => retryDevices(row.item.index)}
           onSelectRequest={selectPairingRequest}
           onSubmitPin={submitPin}

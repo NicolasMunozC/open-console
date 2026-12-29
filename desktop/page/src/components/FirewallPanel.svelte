@@ -11,16 +11,26 @@
 
   const content = $derived(entry?.error ? firewallErrorMessage(entry.error) : null);
   const remedy = $derived(firewallRemedy(item.index));
+  const listedDevices = $derived(
+    devices?.status === 'known' && Array.isArray(devices?.devices) && devices.devices.length > 0,
+  );
+  const setupComplete = $derived(entry?.setupComplete === true || listedDevices);
   const missing = $derived.by(() => {
-    if (entry?.status !== 'open') return [];
+    if (entry?.status !== 'open' || setupComplete) return [];
     const list = Array.isArray(devices?.devices) ? devices.devices : [];
-    const devicesKnown = devices?.loaded === true;
+    const devicesKnown = devices?.status === 'known';
     const missingList = [];
     if (item.running !== true) missingList.push('encender la consola');
-    if (devicesKnown && list.length === 0) missingList.push('emparejar el dispositivo');
+    else if (devicesKnown && list.length === 0) missingList.push('emparejar el dispositivo');
     return missingList;
   });
-  const hideOpenNotice = $derived(entry?.status === 'open' && missing.length === 0);
+  const checkingDevices = $derived(
+    entry?.status === 'open' &&
+      !setupComplete &&
+      item.running === true &&
+      devices?.status !== 'known',
+  );
+  const hideOpenNotice = $derived(entry?.status === 'open' && setupComplete);
 </script>
 
 {#if entry && !hideOpenNotice}
@@ -74,6 +84,8 @@
               Ya solo falta encender la consola.
             {:else if missing[0] === 'emparejar el dispositivo'}
               Ya solo falta emparejar el dispositivo.
+            {:else if checkingDevices}
+              Falta comprobar si la consola ya tiene un dispositivo emparejado.
             {/if}
           </div>
         </div>
@@ -93,6 +105,10 @@
           </div>
           <div class="fix-label">Comando para abrir el firewall:</div>
           <code class="cmd">{remedy}</code>
+          {#if content?.detail}
+            <div class="fix-label">Detalle del ayudante del firewall:</div>
+            <pre class="cmd firewall-detail">{content.detail}</pre>
+          {/if}
           {#if content}
             <div class="detail-line">Código: {content.code}</div>
           {/if}
