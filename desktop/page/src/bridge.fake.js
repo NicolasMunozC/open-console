@@ -169,15 +169,23 @@ const FAKE_DOCTOR_OK_IDS = [
   ['daemon', 'daemon is running'],
 ];
 
-function fakeDoctorOkStdout() {
-  return FAKE_DOCTOR_OK_IDS.map(([id, found]) => `ok\t${id}\t${found}`).join('\n') + '\n';
+function fakeDoctorCheck(id, status, found, fix = null, commands = []) {
+  return { id, status, found, fix, commands };
+}
+
+function fakeDoctorOkChecks() {
+  return FAKE_DOCTOR_OK_IDS.map(([id, found]) => fakeDoctorCheck(id, 'ok', found));
+}
+
+function fakeDoctorJson(checks) {
+  return `${JSON.stringify({ version: 1, checks })}\n`;
 }
 
 function fakeDoctorRun(overrides = {}) {
   return {
     exit_code: 0,
     signal: null,
-    stdout: fakeDoctorOkStdout(),
+    stdout: fakeDoctorJson(fakeDoctorOkChecks()),
     stderr: '',
     stdout_truncated: false,
     stderr_truncated: false,
@@ -186,50 +194,88 @@ function fakeDoctorRun(overrides = {}) {
 }
 
 const FAKE_DOCTOR_MIXED = [
-  'ok\tconfig\tvalid',
-  'fail\tcdi\tthe CDI spec is stale\tsudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml',
-  'skip\tfirewall_ports\tconsole 1 firewall status not checked\tocd console firewall 1 status',
-  'warn\tdaemon\tdaemon is not running\tstart it with: systemctl --user start ocd.service',
-  'ok\tdisk_space\tshared filesystem with 20.0 GiB free',
-].join('\n') + '\n';
+  fakeDoctorCheck('config', 'ok', 'valid'),
+  fakeDoctorCheck(
+    'cdi',
+    'fail',
+    'the CDI spec is stale',
+    'sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml',
+    ['sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml'],
+  ),
+  fakeDoctorCheck(
+    'firewall_ports',
+    'skip',
+    'console 1 firewall status not checked',
+    'ocd console firewall 1 status',
+    ['ocd console firewall 1 status'],
+  ),
+  fakeDoctorCheck(
+    'daemon',
+    'warn',
+    'daemon is not running',
+    'start it with: systemctl --user start ocd.service',
+    ['systemctl --user start ocd.service'],
+  ),
+  fakeDoctorCheck('disk_space', 'ok', 'shared filesystem with 20.0 GiB free'),
+];
 
 function fakeDoctorScenario(scenario) {
   switch (scenario) {
     case 'problems':
       return fakeDoctorRun({
         exit_code: 1,
-        stdout: FAKE_DOCTOR_MIXED,
+        stdout: fakeDoctorJson(FAKE_DOCTOR_MIXED),
         stderr: 'ocd: doctor found 1 failing check\n',
       });
     case 'warnings':
       return fakeDoctorRun({
-        stdout:
-          'ok\tconfig\tvalid\nwarn\tstale_cdi\tstale CDI spec overridden by a valid one\tsudo rm /etc/cdi/nvidia-old.yaml\nok\tdisk_space\tshared filesystem with 20.0 GiB free\n',
+        stdout: fakeDoctorJson([
+          fakeDoctorCheck('config', 'ok', 'valid'),
+          fakeDoctorCheck(
+            'stale_cdi',
+            'warn',
+            'stale CDI spec overridden by a valid one',
+            'remove the stale file with: sudo rm /etc/cdi/nvidia-old.yaml',
+            ['sudo rm /etc/cdi/nvidia-old.yaml'],
+          ),
+          fakeDoctorCheck('disk_space', 'ok', 'shared filesystem with 20.0 GiB free'),
+        ]),
       });
     case 'skipped':
       return fakeDoctorRun({
-        stdout:
-          'ok\tconfig\tvalid\nskip\tfirewall_ports\tconsole 1 firewall status not checked\tocd console firewall 1 status\n',
+        stdout: fakeDoctorJson([
+          fakeDoctorCheck('config', 'ok', 'valid'),
+          fakeDoctorCheck(
+            'firewall_ports',
+            'skip',
+            'console 1 firewall status not checked',
+            'ocd console firewall 1 status',
+            ['ocd console firewall 1 status'],
+          ),
+        ]),
       });
     case 'unknown':
       return fakeDoctorRun({
-        stdout: [
-          'ok\tconfig\tvalid',
-          'warn\tfuture_check\tnew warning\tfix future',
-          'mystery\todd_check\todd found\todd fix',
-          'not a tab line at all',
-          'ok\tbroken_shape',
-        ].join('\n') + '\n',
+        stdout: fakeDoctorJson([
+          fakeDoctorCheck('config', 'ok', 'valid'),
+          fakeDoctorCheck('future_check', 'warn', 'new warning', 'fix future'),
+        ]),
       });
     case 'malformed':
-      return fakeDoctorRun({ stdout: 'not a tab line at all\n' });
+      return fakeDoctorRun({ stdout: '{not valid json\n' });
     case 'huge': {
-      const lines = [];
+      const checks = [];
       for (let i = 0; i < 300; i += 1) {
-        lines.push(`ok\tconfig\tline ${i} ${'x'.repeat(120)}`);
+        checks.push(fakeDoctorCheck('config', 'ok', `line ${i} ${'x'.repeat(120)}`));
       }
-      return fakeDoctorRun({ stdout: lines.join('\n') + '\n', stdout_truncated: true });
+      return fakeDoctorRun({ stdout: fakeDoctorJson(checks), stdout_truncated: true });
     }
+    case 'contradiction':
+      return fakeDoctorRun({
+        exit_code: 1,
+        stdout: fakeDoctorJson([fakeDoctorCheck('config', 'ok', 'valid')]),
+        stderr: 'ocd: doctor found 1 failing check\n',
+      });
     case 'exit2':
       return fakeDoctorRun({ exit_code: 2, stdout: '', stderr: 'ocd: something broke\n' });
     case 'signal':
@@ -253,7 +299,7 @@ const FAKE_DOCTOR_ERRORS = {
   old: {
     code: 'doctor_unsupported',
     message:
-      'the installed ocd is an older version without the doctor command; update ocd (~/.local/bin/ocd)',
+      'the installed ocd is too old for `ocd doctor --json`; run `ocd doctor` in a terminal and update ocd (~/.local/bin/ocd)',
   },
   timeout: {
     code: 'doctor_timeout',

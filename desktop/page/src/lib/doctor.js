@@ -1,11 +1,13 @@
 /**
  * Pure parsing, classification and Spanish copy for the doctor view.
  *
- * The page never runs checks itself: every check, status, found text and
- * fix/check command comes from `ocd doctor`. Unknown check ids, statuses or
- * malformed lines are kept verbatim and never turned into `ok`.
+ * The page never runs checks itself: every check id, status, found text,
+ * fix/check prose and exact runnable command comes from `ocd doctor --json`
+ * (versioned JSON). The app never guesses commands from prose and never turns
+ * malformed or truncated output into a partial result.
  */
 
+export const DOCTOR_VERSION = 1;
 export const DOCTOR_STATUSES = Object.freeze(['ok', 'warn', 'fail', 'skip']);
 
 export const DOCTOR_TITLES = Object.freeze({
@@ -47,61 +49,82 @@ export function doctorStatusLabel(status) {
 }
 
 /**
+ * Parses and validates the versioned JSON document printed by `ocd doctor --json`.
+ * Any malformed field rejects the whole document: the page never shows partial
+ * checks or partial commands from invalid output.
+ *
  * @param {string} stdout
  */
-export function parseDoctorOutput(stdout) {
+export function parseDoctorJson(stdout) {
+  const invalid = (reason) => ({
+    valid: false,
+    reason,
+    checks: [],
+    unknown: [],
+    parseableCount: 0,
+    counts: { fail: 0, warn: 0, skip: 0, ok: 0 },
+  });
   const text = typeof stdout === 'string' ? stdout : '';
-  const lines = text
-    .split('\n')
-    .map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line))
-    .filter((line) => line.length > 0);
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return invalid('not_json');
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    return invalid('not_object');
+  }
+  if (doc.version !== DOCTOR_VERSION) {
+    return invalid('wrong_version');
+  }
+  if (!Array.isArray(doc.checks)) {
+    return invalid('missing_checks');
+  }
   /** @type {any[]} */
-  const entries = [];
+  const checks = [];
   const counts = { fail: 0, warn: 0, skip: 0, ok: 0 };
-  let parseableCount = 0;
-  for (const raw of lines) {
-    const fields = raw.split('\t');
-    const status = fields[0];
-    const known = DOCTOR_STATUSES.includes(status);
-    if (!known) {
-      if (fields.length >= 3) {
-        const name = fields[1];
-        entries.push({
-          kind: 'unknown-status',
-          raw,
-          status,
-          name,
-          title: doctorCheckTitle(name),
-          found: fields[2],
-          fix: fields.length > 3 ? fields.slice(3).join('\t') : null,
-        });
-        parseableCount += 1;
-      } else {
-        entries.push({ kind: 'malformed', raw });
-      }
-      continue;
+  for (const raw of doc.checks) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return invalid('invalid_check');
     }
-    const expected = status === 'ok' ? 3 : 4;
-    if (fields.length !== expected) {
-      entries.push({ kind: 'malformed', raw });
-      continue;
+    const { id, status, found, fix, commands } = /** @type {Record<string, unknown>} */ (raw);
+    if (typeof id !== 'string' || !id) {
+      return invalid('invalid_id');
     }
-    const name = fields[1];
-    entries.push({
+    if (typeof status !== 'string' || !DOCTOR_STATUSES.includes(status)) {
+      return invalid('invalid_status');
+    }
+    if (typeof found !== 'string') {
+      return invalid('invalid_found');
+    }
+    if (!(fix === null || typeof fix === 'string')) {
+      return invalid('invalid_fix');
+    }
+    if (!Array.isArray(commands) || !commands.every((item) => typeof item === 'string')) {
+      return invalid('invalid_commands');
+    }
+    if (status === 'ok' && commands.length > 0) {
+      return invalid('ok_with_commands');
+    }
+    const entry = {
       kind: 'check',
       status,
-      raw,
-      name,
-      title: doctorCheckTitle(name),
-      found: fields[2],
-      fix: status === 'ok' ? null : fields[3],
-    });
-    counts[status] += 1;
-    parseableCount += 1;
+      name: id,
+      title: doctorCheckTitle(id),
+      found,
+      fix: typeof fix === 'string' && fix.length > 0 ? fix : null,
+      commands: commands.slice(),
+    };
+    checks.push(entry);
+    counts[/** @type {'ok' | 'warn' | 'fail' | 'skip'} */ (status)] += 1;
   }
-  const checks = entries.filter((entry) => entry.kind === 'check');
-  const unknown = entries.filter((entry) => entry.kind !== 'check');
-  return { entries, checks, unknown, parseableCount, counts };
+  return {
+    valid: true,
+    checks,
+    unknown: [],
+    parseableCount: checks.length,
+    counts,
+  };
 }
 
 /**
@@ -113,52 +136,58 @@ export function parseDoctorOutput(stdout) {
  */
 
 /**
- * @param {ReturnType<typeof parseDoctorOutput>} parsed
+ * @param {ReturnType<typeof parseDoctorJson>} parsed
+ * @param {number} exitCode
  * @returns {DoctorResultModel}
  */
-export function doctorSummary(parsed) {
+export function doctorSummary(parsed, exitCode) {
   const { counts } = parsed;
-  const unknownCount = parsed.unknown.length;
   const ordered = [
     ...parsed.checks.filter((entry) => entry.status === 'fail'),
     ...parsed.checks.filter((entry) => entry.status === 'warn'),
     ...parsed.checks.filter((entry) => entry.status === 'skip'),
     ...parsed.checks.filter((entry) => entry.status === 'ok'),
   ];
+  const countWord = (value, one, many) => `${value} ${value === 1 ? one : many}`;
   /** @type {'ok' | 'warn' | 'err'} */
   let tone = 'ok';
   let title = '';
   let body = '';
-  if (counts.fail > 0) {
+  const mismatch = (exitCode === 1 && counts.fail === 0) || (exitCode === 0 && counts.fail > 0);
+  if (mismatch) {
     tone = 'err';
-    title = `${counts.fail} ${counts.fail === 1 ? 'problema' : 'problemas'}`;
+    title = 'El resultado no coincide con el código de salida';
+    if (exitCode === 1) {
+      body = `ocd terminó con código 1 (la revisión encontró fallos) pero ninguna comprobación es un fallo (${countWord(counts.ok, 'correcta', 'correctas')}${counts.warn > 0 ? `, ${countWord(counts.warn, 'aviso', 'avisos')}` : ''}${counts.skip > 0 ? `, ${counts.skip} sin hacer` : ''}). No des por buena la revisión; vuelve a revisarla o revisa el PC.`;
+    } else {
+      body = `ocd terminó con código 0 (sin fallos) pero hay ${countWord(counts.fail, 'fallo', 'fallos')} en las comprobaciones. No des por buena la revisión; arréglalo con el comando de abajo y vuelve a revisar.`;
+    }
+  } else if (counts.fail > 0) {
+    tone = 'err';
+    title = countWord(counts.fail, 'problema', 'problemas');
     const parts = [];
-    if (counts.warn > 0) parts.push(`${counts.warn} ${counts.warn === 1 ? 'aviso' : 'avisos'}`);
+    if (counts.warn > 0) parts.push(countWord(counts.warn, 'aviso', 'avisos'));
     if (counts.skip > 0) parts.push(`${counts.skip} sin hacer`);
-    if (counts.ok > 0) parts.push(`${counts.ok} ${counts.ok === 1 ? 'correcta' : 'correctas'}`);
-    body = `${parts.length ? `${parts.join(', ')}. ` : ''}Esto impide usar las consolas. Arréglalo con el comando de abajo y vuelve a revisar.`;
+    if (counts.ok > 0) parts.push(countWord(counts.ok, 'correcta', 'correctas'));
+    body = `${parts.length ? `${parts.join(', ')}. ` : ''}Revisa los fallos y arréglalos con el comando de abajo; vuelve a revisar cuando termines.`;
   } else if (counts.warn > 0) {
     tone = 'warn';
-    title = `Sin problemas: ${counts.warn} ${counts.warn === 1 ? 'aviso' : 'avisos'}`;
-    body = 'Puedes usar las consolas. Conviene arreglar los avisos cuando tengas un momento; no impiden jugar.';
+    title = `Sin problemas: ${countWord(counts.warn, 'aviso', 'avisos')}`;
+    body = 'No hay fallos en las comprobaciones. Los avisos señalan cosas que conviene revisar o arreglar; mira cada tarjeta para ver qué significa.';
   } else if (counts.skip > 0) {
     tone = 'warn';
-    title = `Sin problemas: ${counts.skip} ${counts.skip === 1 ? 'comprobación sin hacer' : 'comprobaciones sin hacer'}`;
+    title = `Sin problemas: ${countWord(counts.skip, 'comprobación sin hacer', 'comprobaciones sin hacer')}`;
     body = 'Algunas comprobaciones no se pudieron hacer; no hay problemas conocidos en las demás.';
-  } else if (unknownCount > 0) {
-    tone = 'warn';
-    title = `Sin problemas conocidos: ${unknownCount} ${unknownCount === 1 ? 'línea sin reconocer' : 'líneas sin reconocer'}`;
-    body = 'Hay líneas que esta versión de la app no reconoce; se muestran tal cual abajo y no se cuentan como correctas.';
   } else if (counts.ok > 0) {
     tone = 'ok';
-    title = `Todo listo: ${counts.ok} ${counts.ok === 1 ? 'comprobación correcta' : 'comprobaciones correctas'}`;
-    body = 'No hay nada que impida usar las consolas. Puedes encenderlas y emparejar dispositivos cuando quieras.';
+    title = `Todo listo: ${countWord(counts.ok, 'comprobación correcta', 'comprobaciones correctas')}`;
+    body = 'No hay fallos ni avisos en las comprobaciones.';
   } else {
     tone = 'warn';
     title = 'La revisión no devolvió comprobaciones';
     body = 'No hay comprobaciones que mostrar.';
   }
-  return { tone, title, body, ordered, counts: { ...counts }, unknown: parsed.unknown, unknownCount };
+  return { tone, title, body, ordered, counts: { ...counts }, unknown: parsed.unknown, unknownCount: 0 };
 }
 
 /** @param {Date} date */
@@ -187,8 +216,8 @@ const DOCTOR_ERRORS = {
     'El archivo ~/.local/bin/ocd debe ser un archivo ejecutable normal, propiedad de tu usuario o de root y que no puedan escribir otros usuarios. Corrígelo y vuelve a revisar.',
   ],
   doctor_unsupported: [
-    'El ocd instalado no tiene el comando doctor',
-    'Es una versión anterior de ocd. Actualiza el binario de ~/.local/bin/ocd y vuelve a revisar.',
+    'El ocd instalado es demasiado antiguo para este botón',
+    'Esta versión de ocd no admite `ocd doctor --json`. Para revisar el PC ahora, ejecuta `ocd doctor` en una terminal. Actualiza el binario ~/.local/bin/ocd para ver aquí los comandos.',
   ],
   doctor_timeout: [
     'La revisión tardó demasiado y se detuvo',
@@ -241,7 +270,6 @@ export function interpretDoctorRun(run) {
     : null;
   const stdoutTruncated = shaped.stdout_truncated === true;
   const stderrTruncated = shaped.stderr_truncated === true;
-  const parsed = parseDoctorOutput(stdout);
   /**
    * @param {string} title
    * @param {string} body
@@ -287,23 +315,12 @@ export function interpretDoctorRun(run) {
   const looksOld =
     exitCode === 2 &&
     ((lowerStderr.includes('unknown command') && lowerStderr.includes('doctor')) ||
-      (lowerStderr.includes('usage: ocd') && !lowerStderr.includes('doctor')));
+      (lowerStderr.includes('usage: ocd') && !lowerStderr.includes('doctor')) ||
+      lowerStderr.includes('doctor takes no arguments') ||
+      lowerStderr.includes("unknown option '--json'"));
   if (looksOld) {
     const mapped = doctorErrorMessage({ code: 'doctor_unsupported', message: stderr.trim() });
     return failure(mapped.title, mapped.body, mapped.code, mapped.detail);
-  }
-  if ((exitCode === 0 || exitCode === 1) && parsed.parseableCount > 0) {
-    return {
-      kind: 'result',
-      exitCode,
-      signal,
-      parsed,
-      summary: doctorSummary(parsed),
-      stdoutTruncated,
-      stderrTruncated,
-      stderr: clipDoctorText(stderr).text,
-      stdout: clipDoctorText(stdout).text,
-    };
   }
   if (exitCode !== 0 && exitCode !== 1) {
     return failure(
@@ -313,10 +330,40 @@ export function interpretDoctorRun(run) {
       '',
     );
   }
-  return failure(
-    'El doctor no devolvió comprobaciones legibles',
-    'La salida no tiene líneas de comprobación del doctor (separadas por tabuladores).',
-    null,
-    '',
-  );
+  if (stdoutTruncated) {
+    return failure(
+      'La salida del doctor llegó recortada',
+      'No se puede leer el resultado completo del doctor; se muestra la salida recortada abajo y no se usan sus comandos.',
+      null,
+      '',
+    );
+  }
+  const parsed = parseDoctorJson(stdout);
+  if (!parsed.valid) {
+    return failure(
+      'El doctor no devolvió un resultado válido',
+      'La salida de ocd no es el documento JSON del doctor (versión 1); se muestra tal cual abajo y no se usan comandos.',
+      null,
+      '',
+    );
+  }
+  if (parsed.checks.length === 0) {
+    return failure(
+      'El doctor no devolvió comprobaciones',
+      'El documento del doctor no trae ninguna comprobación; no se muestra como resultado.',
+      null,
+      '',
+    );
+  }
+  return {
+    kind: 'result',
+    exitCode,
+    signal,
+    parsed,
+    summary: doctorSummary(parsed, exitCode),
+    stdoutTruncated,
+    stderrTruncated,
+    stderr: clipDoctorText(stderr).text,
+    stdout: clipDoctorText(stdout).text,
+  };
 }

@@ -27,7 +27,8 @@ commands:\n\
 \x20 --version   print the version\n\
 \x20 serve       run the daemon\n\
 \x20 status      show daemon status\n\
-\x20 doctor      check this PC is ready for Open Console\n\
+\x20 doctor [--json]\n\
+\x20             check this PC is ready for Open Console\n\
 \x20 profile add <id> --name <name> --home <dir>\n\
 \x20             register an existing directory as a profile\n\
 \x20 profile list\n\
@@ -112,12 +113,11 @@ fn run(args: &[String]) -> Result<(), OcdError> {
             }
             cli_status()
         }
-        Some("doctor") => {
-            if args.len() != 1 {
-                return Err(OcdError::usage("doctor takes no arguments"));
-            }
-            crate::doctor::run_doctor()
-        }
+        Some("doctor") => match args.len() {
+            1 => crate::doctor::run_doctor(false),
+            2 if args[1] == "--json" => crate::doctor::run_doctor(true),
+            _ => Err(OcdError::usage("doctor takes no arguments")),
+        },
         Some("games") => {
             if args.len() != 1 {
                 return Err(OcdError::usage("games takes no arguments"));

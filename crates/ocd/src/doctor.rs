@@ -16,6 +16,7 @@ use crate::runtime::{
 };
 use crate::saves;
 use crate::test_overrides;
+use serde::Serialize;
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs;
@@ -36,16 +37,15 @@ const SHIPPED_UDEV_RULE: &str =
 const UDEV_INSTALL: &str = "sudo install -m 644 images/console/host/72-open-console-console-input.rules /etc/udev/rules.d/ && sudo udevadm control --reload";
 const POLICY_INSTALL: &str = "sudo install -Dm644 packaging/polkit/io.github.nicolasmunozc.open-console.firewall.policy /usr/share/polkit-1/actions/io.github.nicolasmunozc.open-console.firewall.policy";
 const CDI_GENERATE: &str = "sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml";
-const CONFIG_FIX: &str = "fix the config first and run: ocd doctor";
-const NVIDIA_FIX: &str =
-    "install the NVIDIA driver and load it (for example: sudo modprobe nvidia)";
-const LIB32_INSTALL: &str = "install them with: sudo pacman -S lib32-nvidia-utils";
 const UHID_RULE_INSTALL: &str = "sudo install -m 644 images/console/host/71-open-console-uhid.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=misc --sysname-match=uhid";
-const UHID_ALREADY_INSTALLED_FIX: &str = "the uhid rule is installed; access exists only during an active local session: log in locally on the PC or reboot, then run: ocd doctor";
+const UHID_ALREADY_INSTALLED_PREFIX: &str = "the uhid rule is installed; access exists only during an active local session: log in locally on the PC or reboot, then run: ";
+const DOCTOR_RERUN: &str = "ocd doctor";
+const CONFIG_FIX_PREFIX: &str = "fix the config first and run: ";
 const SHIPPED_UHID_RULE: &str =
     include_str!("../../../images/console/host/71-open-console-uhid.rules");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 enum Status {
     Ok,
     Warn,
@@ -85,7 +85,7 @@ fn format_check_line(check: &Check) -> String {
     let found = sanitize_field(&check.found);
     match (&check.fix, check.status) {
         (Some(fix), Status::Warn | Status::Fail | Status::Skip) => {
-            format!("{status}\t{name}\t{found}\t{}", sanitize_field(fix))
+            format!("{status}\t{name}\t{found}\t{}", sanitize_field(&fix.text))
         }
         _ => format!("{status}\t{name}\t{found}"),
     }
@@ -103,11 +103,171 @@ fn print_checks(checks: &[Check]) {
     let _ = out.flush();
 }
 
+#[derive(Debug, Serialize)]
+struct JsonCheck {
+    id: &'static str,
+    status: Status,
+    found: String,
+    fix: Option<String>,
+    commands: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonDoctor {
+    version: u32,
+    checks: Vec<JsonCheck>,
+}
+
+fn json_document(checks: &[Check]) -> JsonDoctor {
+    JsonDoctor {
+        version: 1,
+        checks: checks
+            .iter()
+            .map(|check| {
+                let (fix, commands) = match (&check.fix, check.status) {
+                    (Some(fix), Status::Warn | Status::Fail | Status::Skip) => {
+                        (Some(sanitize_field(&fix.text)), fix.commands.clone())
+                    }
+                    _ => (None, Vec::new()),
+                };
+                JsonCheck {
+                    id: check.name,
+                    status: check.status,
+                    found: sanitize_field(&check.found),
+                    fix,
+                    commands,
+                }
+            })
+            .collect(),
+    }
+}
+
+fn print_json_checks(checks: &[Check]) {
+    use std::io::Write;
+    let Ok(text) = serde_json::to_string(&json_document(checks)) else {
+        return;
+    };
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let _ = writeln!(out, "{text}");
+    let _ = out.flush();
+}
+
+#[derive(Debug)]
+struct Fix {
+    text: String,
+    commands: Vec<String>,
+}
+
+impl Fix {
+    fn prose(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            commands: Vec::new(),
+        }
+    }
+
+    fn command(command: impl Into<String>) -> Self {
+        let command = command.into();
+        Self {
+            text: command.clone(),
+            commands: vec![command],
+        }
+    }
+
+    fn run(prefix: impl AsRef<str>, command: impl Into<String>) -> Self {
+        let command = command.into();
+        Self {
+            text: format!("{}{command}", prefix.as_ref()),
+            commands: vec![command],
+        }
+    }
+
+    fn wrapped(
+        prefix: impl AsRef<str>,
+        command: impl Into<String>,
+        suffix: impl AsRef<str>,
+    ) -> Self {
+        let command = command.into();
+        Self {
+            text: format!("{}{command}{}", prefix.as_ref(), suffix.as_ref()),
+            commands: vec![command],
+        }
+    }
+
+    fn two_commands(
+        prefix: impl AsRef<str>,
+        first: impl Into<String>,
+        middle: impl AsRef<str>,
+        second: impl Into<String>,
+    ) -> Self {
+        let first = first.into();
+        let second = second.into();
+        Self {
+            text: format!("{}{first}{}{second}", prefix.as_ref(), middle.as_ref()),
+            commands: vec![first, second],
+        }
+    }
+
+    fn join(parts: Vec<Self>) -> Option<Self> {
+        if parts.is_empty() {
+            return None;
+        }
+        let mut text = Vec::new();
+        let mut commands = Vec::new();
+        for part in parts {
+            text.push(part.text);
+            commands.extend(part.commands);
+        }
+        Some(Self {
+            text: text.join("; "),
+            commands,
+        })
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '/' | '.' | '_' | '-' | ':' | '=' | '@' | ',' | '+' | '%')
+        })
+    {
+        return value.to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn remove_file_fix(prefix: &str, path: &Path) -> Fix {
+    let shown = path.display().to_string();
+    let command = format!("sudo rm {}", shell_quote(&shown));
+    Fix {
+        text: format!("{prefix}sudo rm {shown}"),
+        commands: vec![command],
+    }
+}
+
+fn config_fix() -> Fix {
+    Fix::run(CONFIG_FIX_PREFIX, DOCTOR_RERUN)
+}
+
+fn nvidia_fix() -> Fix {
+    Fix::wrapped(
+        "install the NVIDIA driver and load it (for example: ",
+        "sudo modprobe nvidia",
+        ")",
+    )
+}
+
+fn lib32_install_fix() -> Fix {
+    Fix::run("install them with: ", "sudo pacman -S lib32-nvidia-utils")
+}
+
 struct Check {
     status: Status,
     name: &'static str,
     found: String,
-    fix: Option<String>,
+    fix: Option<Fix>,
 }
 
 impl Check {
@@ -120,35 +280,35 @@ impl Check {
         }
     }
 
-    fn warn(name: &'static str, found: impl Into<String>, fix: impl Into<String>) -> Self {
+    fn warn(name: &'static str, found: impl Into<String>, fix: Fix) -> Self {
         Self {
             status: Status::Warn,
             name,
             found: found.into(),
-            fix: Some(fix.into()),
+            fix: Some(fix),
         }
     }
 
-    fn fail(name: &'static str, found: impl Into<String>, fix: impl Into<String>) -> Self {
+    fn fail(name: &'static str, found: impl Into<String>, fix: Fix) -> Self {
         Self {
             status: Status::Fail,
             name,
             found: found.into(),
-            fix: Some(fix.into()),
+            fix: Some(fix),
         }
     }
 
-    fn skip(name: &'static str, found: impl Into<String>, fix: impl Into<String>) -> Self {
+    fn skip(name: &'static str, found: impl Into<String>, fix: Fix) -> Self {
         Self {
             status: Status::Skip,
             name,
             found: found.into(),
-            fix: Some(fix.into()),
+            fix: Some(fix),
         }
     }
 }
 
-pub fn run_doctor() -> Result<(), OcdError> {
+pub fn run_doctor(json: bool) -> Result<(), OcdError> {
     let config_path_result = config_path_from_env();
     let config_path = config_path_result.as_ref().ok().cloned();
     let config_result = match &config_path_result {
@@ -206,7 +366,11 @@ pub fn run_doctor() -> Result<(), OcdError> {
         .iter()
         .filter(|check| check.status == Status::Fail)
         .count();
-    print_checks(&checks);
+    if json {
+        print_json_checks(&checks);
+    } else {
+        print_checks(&checks);
+    }
     if fails > 0 {
         let word = if fails == 1 { "check" } else { "checks" };
         return Err(OcdError::failure(format!(
@@ -224,16 +388,16 @@ fn check_config(
         Err(err) => Check::fail(
             "config",
             err.to_string(),
-            "set XDG_CONFIG_HOME or HOME to a valid directory",
+            Fix::prose("set XDG_CONFIG_HOME or HOME to a valid directory"),
         ),
         Ok(path) => match load_result {
             Some(Ok(_)) => Check::ok("config", format!("valid ({})", path.display())),
             Some(Err(err)) => Check::fail(
                 "config",
                 err.to_string(),
-                format!("fix '{}' (see docs/CONFIG.md)", path.display()),
+                Fix::prose(format!("fix '{}' (see docs/CONFIG.md)", path.display())),
             ),
-            None => Check::fail("config", "could not read the config file", CONFIG_FIX),
+            None => Check::fail("config", "could not read the config file", config_fix()),
         },
     }
 }
@@ -246,7 +410,7 @@ fn config_display(config_path: Option<&Path>) -> String {
 
 fn check_profiles(config: Option<&Config>, config_path: Option<&Path>) -> Check {
     let Some(config) = config else {
-        return Check::skip("profiles", "config is not valid", CONFIG_FIX);
+        return Check::skip("profiles", "config is not valid", config_fix());
     };
     if config.profiles.is_empty() {
         return Check::ok("profiles", "no profiles configured");
@@ -267,10 +431,10 @@ fn check_profiles(config: Option<&Config>, config_path: Option<&Path>) -> Check 
         return Check::fail(
             "profiles",
             missing.join("; "),
-            format!(
+            Fix::prose(format!(
                 "create the missing profile home or fix it in '{}'",
                 config_display(config_path)
-            ),
+            )),
         );
     }
     let count = config.profiles.len();
@@ -284,7 +448,7 @@ fn check_profiles(config: Option<&Config>, config_path: Option<&Path>) -> Check 
 
 fn check_library(config: Option<&Config>, config_path: Option<&Path>) -> Check {
     let Some(config) = config else {
-        return Check::skip("library", "config is not valid", CONFIG_FIX);
+        return Check::skip("library", "config is not valid", config_fix());
     };
     let path = match config.steamapps_path() {
         Ok(path) => path,
@@ -292,10 +456,10 @@ fn check_library(config: Option<&Config>, config_path: Option<&Path>) -> Check {
             return Check::fail(
                 "library",
                 err.to_string(),
-                format!(
+                Fix::prose(format!(
                     "set [library] steamapps in '{}' (see docs/CONFIG.md)",
                     config_display(config_path)
-                ),
+                )),
             )
         }
     };
@@ -315,19 +479,24 @@ fn check_library(config: Option<&Config>, config_path: Option<&Path>) -> Check {
     Check::fail(
         "library",
         found,
-        format!(
+        Fix::prose(format!(
             "create '{}' or set [library] steamapps in '{}'",
             path.display(),
             config_display(config_path)
-        ),
+        )),
     )
 }
 
 fn check_image(runtime: &PodmanRuntime) -> Check {
-    let build_fix = format!(
+    let image = runtime.config().image.clone();
+    let build_command = format!(
         "podman build -t {} -f images/console/Containerfile .",
-        runtime.config().image
+        shell_quote(&image)
     );
+    let build_fix = Fix {
+        text: format!("podman build -t {image} -f images/console/Containerfile ."),
+        commands: vec![build_command],
+    };
     match runtime.check_image_contract() {
         Ok(()) => Check::ok(
             "image",
@@ -354,20 +523,37 @@ fn check_image(runtime: &PodmanRuntime) -> Check {
             Check::fail(
                 "image",
                 found,
-                "check that podman works (for example: podman info) and try: ocd doctor",
+                Fix::two_commands(
+                    "check that podman works (for example: ",
+                    "podman info",
+                    ") and try: ",
+                    DOCTOR_RERUN,
+                ),
             )
         }
         Err(RuntimeError::Spawn { .. }) => Check::fail(
             "image",
             format!("cannot run podman '{}'", runtime.config().podman.display()),
-            "install podman or fix the podman binary, then try: ocd doctor",
+            Fix::run(
+                "install podman or fix the podman binary, then try: ",
+                DOCTOR_RERUN,
+            ),
         ),
         Err(RuntimeError::Timeout { .. }) => Check::fail(
             "image",
             "podman timed out while checking the container image",
-            "check whether podman is responsive (for example: podman info) and try: ocd doctor",
+            Fix::two_commands(
+                "check whether podman is responsive (for example: ",
+                "podman info",
+                ") and try: ",
+                DOCTOR_RERUN,
+            ),
         ),
-        Err(err) => Check::fail("image", err.to_string(), "check podman and try: ocd doctor"),
+        Err(err) => Check::fail(
+            "image",
+            err.to_string(),
+            Fix::run("check podman and try: ", DOCTOR_RERUN),
+        ),
     }
 }
 
@@ -389,7 +575,7 @@ fn check_nvidia_driver() -> (Option<String>, Check) {
                         "NVIDIA driver is not loaded (cannot read '{}')",
                         path.display()
                     ),
-                    NVIDIA_FIX,
+                    nvidia_fix(),
                 ),
             )
         }
@@ -404,7 +590,7 @@ fn check_nvidia_driver() -> (Option<String>, Check) {
             Check::fail(
                 "nvidia_driver",
                 format!("cannot find the driver version in '{}'", path.display()),
-                NVIDIA_FIX,
+                nvidia_fix(),
             ),
         ),
     }
@@ -769,14 +955,14 @@ fn check_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
         return Check::skip(
             "cdi",
             "NVIDIA driver version is unknown",
-            "fix the nvidia_driver check first",
+            Fix::prose("fix the nvidia_driver check first"),
         );
     };
     let Some(request) = analysis.request else {
         return Check::skip(
             "cdi",
             "no GPU CDI device configured",
-            "configure the GPU device or run on the PC with the NVIDIA GPU",
+            Fix::prose("configure the GPU device or run on the PC with the NVIDIA GPU"),
         );
     };
     if !analysis.conflicts.is_empty() {
@@ -815,9 +1001,9 @@ fn check_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
                     quoted[1]
                 )
             };
-            fixes.push(fix);
+            fixes.push(Fix::prose(fix));
         }
-        return Check::fail("cdi", found.join("; "), fixes.join("; "));
+        return Check::fail("cdi", found.join("; "), Fix::join(fixes).unwrap());
     }
     let Some(selected) = analysis.selected else {
         if !analysis.errors.is_empty() {
@@ -830,10 +1016,9 @@ fn check_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
             let fix = analysis
                 .errors
                 .iter()
-                .map(|error| format!("fix or remove '{}'", error.path.display()))
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Check::fail("cdi", found, fix);
+                .map(|error| Fix::prose(format!("fix or remove '{}'", error.path.display())))
+                .collect::<Vec<_>>();
+            return Check::fail("cdi", found, Fix::join(fix).unwrap());
         }
         return Check::fail(
             "cdi",
@@ -844,7 +1029,7 @@ fn check_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
                 cdi_etc_dir().display(),
                 cdi_run_dir().display()
             ),
-            format!("generate one with: {CDI_GENERATE}"),
+            Fix::run("generate one with: ", CDI_GENERATE),
         );
     };
     if !spec_matches(selected, driver) {
@@ -860,10 +1045,15 @@ fn check_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
                 version_list(&selected.versions)
             )
         };
-        let fix = format!(
-            "regenerate it with: sudo nvidia-ctk cdi generate --output={}",
-            selected.path.display()
+        let shown = selected.path.display().to_string();
+        let command = format!(
+            "sudo nvidia-ctk cdi generate --output={}",
+            shell_quote(&shown)
         );
+        let fix = Fix {
+            text: format!("regenerate it with: sudo nvidia-ctk cdi generate --output={shown}"),
+            commands: vec![command],
+        };
         return Check::fail("cdi", found, fix);
     }
     Check::ok(
@@ -880,49 +1070,52 @@ fn check_stale_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
         return Check::skip(
             "stale_cdi",
             "NVIDIA driver version is unknown",
-            "fix the nvidia_driver check first",
+            Fix::prose("fix the nvidia_driver check first"),
         );
     };
     let Some(request) = analysis.request else {
         return Check::skip(
             "stale_cdi",
             "no GPU CDI device configured",
-            "configure the GPU device or run on the PC with the NVIDIA GPU",
+            Fix::prose("configure the GPU device or run on the PC with the NVIDIA GPU"),
         );
     };
     if !analysis.conflicts.is_empty() {
         return Check::skip(
             "stale_cdi",
             "the effective CDI spec has a problem; see the cdi check",
-            "fix the cdi check first",
+            Fix::prose("fix the cdi check first"),
         );
     }
     if analysis.specs.is_empty() && analysis.errors.is_empty() {
         return Check::skip(
             "stale_cdi",
             "no CDI specs found",
-            "generate an NVIDIA CDI spec first (see the cdi check)",
+            Fix::prose("generate an NVIDIA CDI spec first (see the cdi check)"),
         );
     }
     let Some(selected) = analysis.selected else {
         return Check::skip(
             "stale_cdi",
             "the effective CDI spec has a problem; see the cdi check",
-            "fix the cdi check first",
+            Fix::prose("fix the cdi check first"),
         );
     };
     if !spec_matches(selected, driver) {
         return Check::skip(
             "stale_cdi",
             "the effective CDI spec is stale; see the cdi check",
-            "fix the cdi check first",
+            Fix::prose("fix the cdi check first"),
         );
     }
     let mut warnings = Vec::new();
     let mut fixes = Vec::new();
     for error in analysis.errors {
         warnings.push(error.message.clone());
-        fixes.push(format!("fix or remove '{}'", error.path.display()));
+        fixes.push(Fix::prose(format!(
+            "fix or remove '{}'",
+            error.path.display()
+        )));
     }
     for (old, new) in &analysis.superseded {
         if !spec_matches(old, driver) {
@@ -936,19 +1129,16 @@ fn check_stale_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
                 old.path.display(),
                 new.path.display()
             ));
-            fixes.push(format!(
-                "remove the stale file with: sudo rm {}",
-                old.path.display()
-            ));
+            fixes.push(remove_file_fix("remove the stale file with: ", &old.path));
         } else {
             warnings.push(format!(
                 "CDI spec '{}' duplicates the valid spec '{}' and is overridden so Podman uses that one for now",
                 old.path.display(),
                 new.path.display()
             ));
-            fixes.push(format!(
-                "remove the duplicate file with: sudo rm {}",
-                old.path.display()
+            fixes.push(remove_file_fix(
+                "remove the duplicate file with: ",
+                &old.path,
             ));
         }
     }
@@ -967,13 +1157,10 @@ fn check_stale_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
             request.kind,
             request.device
         ));
-        fixes.push(format!(
-            "remove the stale file with: sudo rm {}",
-            spec.path.display()
-        ));
+        fixes.push(remove_file_fix("remove the stale file with: ", &spec.path));
     }
     if !warnings.is_empty() {
-        return Check::warn("stale_cdi", warnings.join("; "), fixes.join("; "));
+        return Check::warn("stale_cdi", warnings.join("; "), Fix::join(fixes).unwrap());
     }
     Check::ok("stale_cdi", "no stale or conflicting CDI specs")
 }
@@ -992,14 +1179,19 @@ fn check_lib32(runtime: &PodmanRuntime, driver: Option<&str>) -> Check {
             return Check::fail(
                 "lib32",
                 "32-bit NVIDIA libraries are not installed",
-                LIB32_INSTALL,
+                lib32_install_fix(),
             )
         }
         Err(Lib32CheckError::Failed(err)) => {
             return Check::fail(
                 "lib32",
                 format!("cannot check 32-bit NVIDIA libraries: {err}"),
-                "check that pacman works (for example: pacman -Q lib32-nvidia-utils) and try: ocd doctor",
+                Fix::two_commands(
+                    "check that pacman works (for example: ",
+                    "pacman -Q lib32-nvidia-utils",
+                    ") and try: ",
+                    DOCTOR_RERUN,
+                ),
             )
         }
     };
@@ -1007,7 +1199,7 @@ fn check_lib32(runtime: &PodmanRuntime, driver: Option<&str>) -> Check {
         return Check::fail(
             "lib32",
             "32-bit NVIDIA libraries are not installed",
-            LIB32_INSTALL,
+            lib32_install_fix(),
         );
     }
     for path in &binds {
@@ -1018,7 +1210,7 @@ fn check_lib32(runtime: &PodmanRuntime, driver: Option<&str>) -> Check {
                     "32-bit NVIDIA library file is missing: '{}'",
                     path.display()
                 ),
-                LIB32_INSTALL,
+                lib32_install_fix(),
             );
         }
     }
@@ -1035,14 +1227,16 @@ fn check_lib32(runtime: &PodmanRuntime, driver: Option<&str>) -> Check {
             return Check::skip(
                 "lib32",
                 "32-bit NVIDIA libraries are present but the loaded driver version is unknown",
-                "fix the nvidia_driver check first",
+                Fix::prose("fix the nvidia_driver check first"),
             );
         };
         return Check::warn(
             "lib32",
             "32-bit NVIDIA libraries are present but their driver version could not be determined",
-            format!(
-                "make sure the 32-bit libraries match driver {driver} (on Arch: sudo pacman -Syu lib32-nvidia-utils)"
+            Fix::wrapped(
+                format!("make sure the 32-bit libraries match driver {driver} (on Arch: "),
+                "sudo pacman -Syu lib32-nvidia-utils",
+                ")",
             ),
         );
     }
@@ -1053,7 +1247,7 @@ fn check_lib32(runtime: &PodmanRuntime, driver: Option<&str>) -> Check {
                 "32-bit NVIDIA libraries are {} but the loaded driver version is unknown",
                 version_list(&versions)
             ),
-            "fix the nvidia_driver check first",
+            Fix::prose("fix the nvidia_driver check first"),
         );
     };
     if versions
@@ -1071,7 +1265,10 @@ fn check_lib32(runtime: &PodmanRuntime, driver: Option<&str>) -> Check {
                 "32-bit NVIDIA libraries are {} but loaded driver is {driver}",
                 version_list(&versions)
             ),
-            "update them to match the driver with: sudo pacman -Syu lib32-nvidia-utils",
+            Fix::run(
+                "update them to match the driver with: ",
+                "sudo pacman -Syu lib32-nvidia-utils",
+            ),
         )
     }
 }
@@ -1082,7 +1279,7 @@ fn check_gamepad_groups(runtime: &PodmanRuntime) -> Check {
             return Check::fail(
                 "gamepad_groups",
                 err.to_string(),
-                "run the one-time host setup commands in images/console/host/README.md",
+                Fix::prose("run the one-time host setup commands in images/console/host/README.md"),
             );
         }
     }
@@ -1097,7 +1294,7 @@ fn check_gamepad_subgid(runtime: &PodmanRuntime, groups_ok: bool) -> Check {
         return Check::skip(
             "gamepad_subgid",
             "host groups are missing",
-            "fix the gamepad_groups check first",
+            Fix::prose("fix the gamepad_groups check first"),
         );
     }
     let user = match runtime.resolve_user() {
@@ -1108,9 +1305,9 @@ fn check_gamepad_subgid(runtime: &PodmanRuntime, groups_ok: bool) -> Check {
             return Check::fail(
                 "gamepad_subgid",
                 err.to_string(),
-                format!(
+                Fix::prose(format!(
                     "add the subgid range for user '{user}' to '{subgid}' (see images/console/host/README.md)"
-                ),
+                )),
             );
         }
     };
@@ -1121,9 +1318,9 @@ fn check_gamepad_subgid(runtime: &PodmanRuntime, groups_ok: bool) -> Check {
             return Check::fail(
                 "gamepad_subgid",
                 err.to_string(),
-                format!(
+                Fix::prose(format!(
                     "add the subgid range for user '{user}' to '{subgid}' (see images/console/host/README.md)"
-                ),
+                )),
             );
         }
     }
@@ -1157,9 +1354,13 @@ fn check_uhid(runtime: &PodmanRuntime) -> Check {
         return Check::fail(
             "uhid",
             found,
-            format!(
-                "load the uhid module and allow access to '{}' (for example: sudo modprobe uhid)",
-                path.display()
+            Fix::wrapped(
+                format!(
+                    "load the uhid module and allow access to '{}' (for example: ",
+                    path.display()
+                ),
+                "sudo modprobe uhid",
+                ")",
             ),
         );
     }
@@ -1172,9 +1373,9 @@ fn check_uhid(runtime: &PodmanRuntime) -> Check {
         let rule_installed =
             fs::read_to_string(uhid_rule_path()).is_ok_and(|text| text == SHIPPED_UHID_RULE);
         let fix = if rule_installed {
-            UHID_ALREADY_INSTALLED_FIX
+            Fix::run(UHID_ALREADY_INSTALLED_PREFIX, DOCTOR_RERUN)
         } else {
-            UHID_RULE_INSTALL
+            Fix::command(UHID_RULE_INSTALL)
         };
         Check::fail(
             "uhid",
@@ -1198,7 +1399,7 @@ fn check_udev_rule() -> Check {
         Err(_) => Check::fail(
             "udev_rule",
             format!("udev rule is not installed at '{}'", path.display()),
-            UDEV_INSTALL,
+            Fix::command(UDEV_INSTALL),
         ),
         Ok(text) if text != SHIPPED_UDEV_RULE => Check::fail(
             "udev_rule",
@@ -1206,7 +1407,7 @@ fn check_udev_rule() -> Check {
                 "udev rule '{}' differs from the shipped rule",
                 path.display()
             ),
-            UDEV_INSTALL,
+            Fix::command(UDEV_INSTALL),
         ),
         Ok(_) => Check::ok(
             "udev_rule",
@@ -1226,7 +1427,7 @@ fn check_firewall_helper(installed: bool) -> Check {
         Check::fail(
             "firewall_helper",
             format!("firewall helper is not installed ({})", path.display()),
-            format!("install it with: {}", firewall::INSTALL_INSTRUCTIONS),
+            Fix::run("install it with: ", firewall::INSTALL_INSTRUCTIONS),
         )
     }
 }
@@ -1244,7 +1445,7 @@ fn check_firewall_policy() -> Check {
         Check::fail(
             "firewall_policy",
             format!("polkit policy is not installed ({})", path.display()),
-            POLICY_INSTALL,
+            Fix::command(POLICY_INSTALL),
         )
     }
 }
@@ -1259,7 +1460,7 @@ fn parse_firewall_state(stdout: &str) -> Option<String> {
 
 fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Check {
     let Some(config) = config else {
-        return Check::skip("firewall_ports", "config is not valid", CONFIG_FIX);
+        return Check::skip("firewall_ports", "config is not valid", config_fix());
     };
     if config.consoles.is_empty() {
         return Check::ok("firewall_ports", "no consoles configured");
@@ -1268,7 +1469,7 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
         return Check::skip(
             "firewall_ports",
             "firewall helper is not installed",
-            "install the firewall helper first (see the firewall_helper check)",
+            Fix::prose("install the firewall helper first (see the firewall_helper check)"),
         );
     }
     let timeout = doctor_timeout();
@@ -1291,7 +1492,7 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
                     "console {index} firewall status timed out after {}ms",
                     timeout.as_millis()
                 ));
-                fail_fixes.push(status_fix);
+                fail_fixes.push(Fix::command(status_fix));
             } else {
                 lines.push(format!(
                     "console {index} firewall status not checked after timeout"
@@ -1309,12 +1510,12 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
                     "console {index} firewall status timed out after {}ms",
                     timeout.as_millis()
                 ));
-                fail_fixes.push(status_fix);
+                fail_fixes.push(Fix::command(status_fix));
             }
             Err(err) => {
                 any_fail = true;
                 lines.push(format!("console {index} firewall status failed: {err}"));
-                fail_fixes.push(status_fix);
+                fail_fixes.push(Fix::command(status_fix));
             }
             Ok(result) => match result.code {
                 Some(0) => match parse_firewall_state(&result.stdout).as_deref() {
@@ -1322,30 +1523,30 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
                     Some("closed") => {
                         any_fail = true;
                         lines.push(format!("console {index} firewall is closed"));
-                        fail_fixes.push(format!("ocd console firewall {index} open"));
+                        fail_fixes.push(Fix::command(format!("ocd console firewall {index} open")));
                     }
                     Some("partial") => {
                         any_fail = true;
                         lines.push(format!("console {index} firewall is partial"));
-                        fail_fixes.push(format!("ocd console firewall {index} open"));
+                        fail_fixes.push(Fix::command(format!("ocd console firewall {index} open")));
                     }
                     Some(other) => {
                         any_fail = true;
                         lines.push(format!("console {index} firewall is {other}"));
-                        fail_fixes.push(status_fix);
+                        fail_fixes.push(Fix::command(status_fix));
                     }
                     None => {
                         any_fail = true;
                         lines.push(format!(
                             "console {index} firewall status did not report a state"
                         ));
-                        fail_fixes.push(status_fix);
+                        fail_fixes.push(Fix::command(status_fix));
                     }
                 },
                 Some(6) => {
                     any_skip = true;
                     lines.push(format!("console {index} firewall status needs root"));
-                    skip_fixes.push(status_fix);
+                    skip_fixes.push(Fix::command(status_fix));
                 }
                 code => {
                     any_fail = true;
@@ -1365,15 +1566,23 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
                         )
                     };
                     lines.push(line);
-                    fail_fixes.push(status_fix);
+                    fail_fixes.push(Fix::command(status_fix));
                 }
             },
         }
     }
     if any_fail {
-        Check::fail("firewall_ports", lines.join("; "), fail_fixes.join("; "))
+        Check::fail(
+            "firewall_ports",
+            lines.join("; "),
+            Fix::join(fail_fixes).unwrap(),
+        )
     } else if any_skip {
-        Check::skip("firewall_ports", lines.join("; "), skip_fixes.join("; "))
+        Check::skip(
+            "firewall_ports",
+            lines.join("; "),
+            Fix::join(skip_fixes).unwrap(),
+        )
     } else {
         Check::ok("firewall_ports", lines.join("; "))
     }
@@ -1381,7 +1590,7 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
 
 fn check_discovery(config: Option<&Config>) -> Check {
     let Some(config) = config else {
-        return Check::skip("discovery", "config is not valid", CONFIG_FIX);
+        return Check::skip("discovery", "config is not valid", config_fix());
     };
     if !config.discovery.enabled {
         return Check::ok("discovery", "disabled in config");
@@ -1403,17 +1612,23 @@ fn check_discovery(config: Option<&Config>) -> Check {
         (false, Ok(())) => Check::fail(
             "discovery",
             "no LAN network interface found",
-            "connect the PC to the LAN (an up physical Ethernet or Wi-Fi interface with an IPv4 address)",
+            Fix::prose("connect the PC to the LAN (an up physical Ethernet or Wi-Fi interface with an IPv4 address)"),
         ),
         (true, Err(err)) => Check::fail(
             "discovery",
             err,
-            "install and start Avahi with: sudo systemctl enable --now avahi-daemon",
+            Fix::run(
+                "install and start Avahi with: ",
+                "sudo systemctl enable --now avahi-daemon",
+            ),
         ),
         (false, Err(err)) => Check::fail(
             "discovery",
             format!("no LAN network interface found; {err}"),
-            "connect the PC to the LAN and start Avahi with: sudo systemctl enable --now avahi-daemon",
+            Fix::run(
+                "connect the PC to the LAN and start Avahi with: ",
+                "sudo systemctl enable --now avahi-daemon",
+            ),
         ),
     }
 }
@@ -1423,22 +1638,24 @@ fn check_nvenc(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
         return Check::skip(
             "nvenc",
             "NVIDIA driver version is unknown",
-            "fix the nvidia_driver check first",
+            Fix::prose("fix the nvidia_driver check first"),
         );
     };
     let Some(spec) = analysis.selected.filter(|spec| spec_matches(spec, driver)) else {
         return Check::skip(
             "nvenc",
             "no valid NVIDIA CDI spec is available",
-            "fix the cdi check first",
+            Fix::prose("fix the cdi check first"),
         );
     };
     if spec.encode_paths.is_empty() {
         return Check::fail(
             "nvenc",
             "NVENC library libnvidia-encode.so is not listed in the NVIDIA CDI spec",
-            format!(
-                "make sure the NVIDIA CDI spec includes libnvidia-encode.so (regenerate it with: {CDI_GENERATE})"
+            Fix::wrapped(
+                "make sure the NVIDIA CDI spec includes libnvidia-encode.so (regenerate it with: ",
+                CDI_GENERATE,
+                ")",
             ),
         );
     }
@@ -1447,8 +1664,9 @@ fn check_nvenc(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
             return Check::fail(
                 "nvenc",
                 format!("NVENC library '{}' is missing", path.display()),
-                format!(
-                    "install the NVIDIA driver libraries and regenerate the CDI spec with: {CDI_GENERATE}"
+                Fix::run(
+                    "install the NVIDIA driver libraries and regenerate the CDI spec with: ",
+                    CDI_GENERATE,
                 ),
             );
         }
@@ -1483,13 +1701,13 @@ fn format_gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / GIB as f64)
 }
 
-fn disk_fix() -> &'static str {
-    "free up disk space on the data/library filesystem (at least 10 GiB recommended, 2 GiB required)"
+fn disk_fix() -> Fix {
+    Fix::prose("free up disk space on the data/library filesystem (at least 10 GiB recommended, 2 GiB required)")
 }
 
 fn check_disk_space(config: Option<&Config>) -> Check {
     let Some(config) = config else {
-        return Check::skip("disk_space", "config is not valid", CONFIG_FIX);
+        return Check::skip("disk_space", "config is not valid", config_fix());
     };
     let data_path = match data_dir_from_env() {
         Ok(path) => path,
@@ -1497,7 +1715,7 @@ fn check_disk_space(config: Option<&Config>) -> Check {
             return Check::fail(
                 "disk_space",
                 err.to_string(),
-                "set XDG_DATA_HOME or HOME to a valid directory",
+                Fix::prose("set XDG_DATA_HOME or HOME to a valid directory"),
             )
         }
     };
@@ -1507,7 +1725,7 @@ fn check_disk_space(config: Option<&Config>) -> Check {
             return Check::fail(
                 "disk_space",
                 err.to_string(),
-                "set [library] steamapps in the config (see docs/CONFIG.md)",
+                Fix::prose("set [library] steamapps in the config (see docs/CONFIG.md)"),
             )
         }
     };
@@ -1519,7 +1737,7 @@ fn check_disk_space(config: Option<&Config>) -> Check {
             return Check::fail(
                 "disk_space",
                 format!("cannot inspect '{}': {err}", data_path.display()),
-                "check the data directory path (see docs/CONFIG.md)",
+                Fix::prose("check the data directory path (see docs/CONFIG.md)"),
             )
         }
     };
@@ -1529,7 +1747,7 @@ fn check_disk_space(config: Option<&Config>) -> Check {
             return Check::fail(
                 "disk_space",
                 format!("cannot inspect '{}': {err}", library_path.display()),
-                "check the library path in the config (see docs/CONFIG.md)",
+                Fix::prose("check the library path in the config (see docs/CONFIG.md)"),
             )
         }
     };
@@ -1611,7 +1829,7 @@ fn check_service() -> Check {
         return Check::fail(
             "service",
             format!("user service is not installed ({shown})"),
-            "install -Dm644 packaging/systemd/ocd.service ~/.config/systemd/user/ocd.service && systemctl --user daemon-reload && systemctl --user enable --now ocd.service",
+            Fix::command("install -Dm644 packaging/systemd/ocd.service ~/.config/systemd/user/ocd.service && systemctl --user daemon-reload && systemctl --user enable --now ocd.service"),
         );
     };
     let args = vec![
@@ -1623,7 +1841,7 @@ fn check_service() -> Check {
         Err(err) => Check::warn(
             "service",
             format!("cannot check the user service: {err}"),
-            "check it with: systemctl --user is-active ocd.service",
+            Fix::run("check it with: ", "systemctl --user is-active ocd.service"),
         ),
         Ok(result) => {
             let state = result.stdout.trim().to_string();
@@ -1641,7 +1859,7 @@ fn check_service() -> Check {
                 Check::fail(
                     "service",
                     format!("user service is installed but not running ({state})"),
-                    "systemctl --user enable --now ocd.service",
+                    Fix::command("systemctl --user enable --now ocd.service"),
                 )
             } else {
                 let detail = if !result.stderr.trim().is_empty() {
@@ -1658,7 +1876,7 @@ fn check_service() -> Check {
                 Check::warn(
                     "service",
                     format!("cannot check the user service: {detail}"),
-                    "check it with: systemctl --user is-active ocd.service",
+                    Fix::run("check it with: ", "systemctl --user is-active ocd.service"),
                 )
             }
         }
@@ -1754,7 +1972,7 @@ fn check_daemon() -> Check {
             return Check::warn(
                 "daemon",
                 format!("cannot check daemon: {err}"),
-                "set XDG_RUNTIME_DIR to a directory owned by you with mode 0700",
+                Fix::prose("set XDG_RUNTIME_DIR to a directory owned by you with mode 0700"),
             )
         }
     };
@@ -1763,12 +1981,12 @@ fn check_daemon() -> Check {
         DaemonProbe::NotRunning => Check::warn(
             "daemon",
             "daemon is not running",
-            "start it with: systemctl --user start ocd.service",
+            Fix::run("start it with: ", "systemctl --user start ocd.service"),
         ),
         DaemonProbe::Failed(reason) => Check::warn(
             "daemon",
             format!("cannot check daemon: {reason}"),
-            "check the daemon with: ocd status",
+            Fix::run("check the daemon with: ", "ocd status"),
         ),
     }
 }

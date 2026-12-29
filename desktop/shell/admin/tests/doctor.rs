@@ -61,7 +61,7 @@ fn runs_the_binary_with_the_fixed_doctor_argument_only() {
     assert!(!run.stderr_truncated);
     let logged = fs::read_to_string(&log).expect("args log");
     let lines: Vec<&str> = logged.lines().collect();
-    assert_eq!(lines, vec!["1", "doctor"]);
+    assert_eq!(lines, vec!["2", "doctor", "--json"]);
 }
 
 #[test]
@@ -146,6 +146,27 @@ fn an_older_ocd_without_doctor_gets_a_clear_answer() {
     let err = run_doctor_with(&bin, Duration::from_secs(2)).expect_err("old ocd");
     assert_eq!(err.code, "doctor_unsupported");
     assert!(err.message.contains("doctor"), "{}", err.message);
+    assert!(
+        err.message.contains("older") || err.message.contains("update"),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn an_older_ocd_without_json_is_told_it_is_too_old_for_the_button() {
+    let _guard = serial();
+    let temp = TempDir::new();
+    let bin = script(
+        temp.path(),
+        "ocd",
+        0o755,
+        "echo 'ocd: doctor takes no arguments' >&2\necho 'usage: ocd <command>' >&2\necho '  doctor      check this PC is ready for Open Console' >&2\nexit 2",
+    );
+    let err = run_doctor_with(&bin, Duration::from_secs(2)).expect_err("old ocd without --json");
+    assert_eq!(err.code, "doctor_unsupported");
+    assert!(err.message.contains("--json"), "{}", err.message);
+    assert!(err.message.contains("ocd doctor"), "{}", err.message);
     assert!(
         err.message.contains("older") || err.message.contains("update"),
         "{}",

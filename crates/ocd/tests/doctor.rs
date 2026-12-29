@@ -171,8 +171,13 @@ impl Fixture {
         }
     }
 
-    fn command(&self, unset: &[&str], extra: &[(&str, &str)]) -> std::process::Command {
-        let mut cmd = self.env.ocd_command(&["doctor"]);
+    fn command_args(
+        &self,
+        args: &[&str],
+        unset: &[&str],
+        extra: &[(&str, &str)],
+    ) -> std::process::Command {
+        let mut cmd = self.env.ocd_command(args);
         for (key, value) in &self.overrides {
             if !unset.iter().any(|name| name == key) {
                 cmd.env(key, value);
@@ -184,8 +189,18 @@ impl Fixture {
         cmd
     }
 
+    fn command(&self, unset: &[&str], extra: &[(&str, &str)]) -> std::process::Command {
+        self.command_args(&["doctor"], unset, extra)
+    }
+
     fn run_with(&self, unset: &[&str], extra: &[(&str, &str)]) -> Output {
         self.command(unset, extra).output().expect("run ocd doctor")
+    }
+
+    fn run_json_with(&self, unset: &[&str], extra: &[(&str, &str)]) -> Output {
+        self.command_args(&["doctor", "--json"], unset, extra)
+            .output()
+            .expect("run ocd doctor --json")
     }
 
     fn run(&self, extra: &[(&str, &str)]) -> Output {
@@ -380,6 +395,47 @@ fn assert_doctor_with(
         );
     }
     out
+}
+
+fn json_commands(
+    fixture: &Fixture,
+    unset: &[&str],
+    extra: &[(&str, &str)],
+    id: &str,
+) -> Vec<String> {
+    let out = fixture.run_json_with(unset, extra);
+    let value: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap_or_else(|err| {
+        panic!(
+            "invalid doctor --json for {id}: {err}\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        )
+    });
+    value["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|check| check["id"] == id)
+        .unwrap_or_else(|| panic!("missing check {id}"))["commands"]
+        .as_array()
+        .expect("commands array")
+        .iter()
+        .map(|item| item.as_str().expect("command string").to_string())
+        .collect()
+}
+
+fn assert_commands(
+    fixture: &Fixture,
+    unset: &[&str],
+    extra: &[(&str, &str)],
+    id: &str,
+    expected: &[&str],
+) {
+    assert_eq!(
+        json_commands(fixture, unset, extra, id),
+        expected,
+        "commands for {id}"
+    );
 }
 
 #[test]
@@ -1854,5 +1910,515 @@ fn doctor_reports_a_lib32_file_missing_when_pacman_lists_it() {
         &[("PATH", path_text)],
         1,
         &expected,
+    );
+}
+
+#[test]
+fn doctor_json_lists_exact_commands_for_every_check_with_a_fix() {
+    // Healthy host: no check carries commands.
+    let fixture = Fixture::new();
+    let out = fixture.run_json_with(&[], &[]);
+    let value: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("json");
+    for check in value["checks"].as_array().expect("checks") {
+        if check["id"] == "daemon" {
+            assert_eq!(check["status"], "warn");
+            assert_eq!(
+                check["commands"],
+                serde_json::json!(["systemctl --user start ocd.service"])
+            );
+        } else if check["status"] == "ok" {
+            assert_eq!(check["commands"], serde_json::json!([]));
+        }
+    }
+
+    // config + checks skipped by an invalid config.
+    let fixture = Fixture::new();
+    fixture.write_config("[library]\nsteamapps = \"relative/path\"\n");
+    assert_commands(&fixture, &[], &[], "config", &[]);
+    for id in [
+        "profiles",
+        "library",
+        "firewall_ports",
+        "discovery",
+        "disk_space",
+    ] {
+        assert_commands(&fixture, &[], &[], id, &["ocd doctor"]);
+    }
+
+    // profiles (missing home) and library (missing directory): prose only.
+    let fixture = Fixture::new();
+    fs::remove_dir_all(&fixture.profile_home).expect("remove profile home");
+    assert_commands(&fixture, &[], &[], "profiles", &[]);
+    let fixture = Fixture::new();
+    fs::remove_dir_all(&fixture.library).expect("remove library");
+    assert_commands(&fixture, &[], &[], "library", &[]);
+
+    // image: rebuild, podman info example, missing podman, timeout.
+    let fixture = Fixture::new();
+    fixture.fake_podman.set("image.rc", "1");
+    assert_commands(
+        &fixture,
+        &[],
+        &[],
+        "image",
+        &["podman build -t localhost/open-console:dev -f images/console/Containerfile ."],
+    );
+    let fixture = Fixture::new();
+    fixture.fake_podman.set("image.rc", "125");
+    fixture.fake_podman.set("image.stderr", "storage broken\n");
+    assert_commands(&fixture, &[], &[], "image", &["podman info", "ocd doctor"]);
+    let fixture = Fixture::new();
+    let missing = fixture.env.temp.path().join("missing-podman");
+    let missing_text = missing.display().to_string();
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_PODMAN", missing_text.as_str())],
+        "image",
+        &["ocd doctor"],
+    );
+    let fixture = Fixture::new();
+    fixture.fake_podman.set("image.sleep", "10");
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_TEST_DOCTOR_TIMEOUT_MS", "150")],
+        "image",
+        &["podman info", "ocd doctor"],
+    );
+
+    // nvidia_driver and dependent skips.
+    let fixture = Fixture::new();
+    let missing = fixture.env.temp.path().join("no-nvidia-version");
+    let missing_text = missing.display().to_string();
+    let extra = [("OCD_TEST_NVIDIA_VERSION_FILE", missing_text.as_str())];
+    assert_commands(
+        &fixture,
+        &[],
+        &extra,
+        "nvidia_driver",
+        &["sudo modprobe nvidia"],
+    );
+    for id in ["cdi", "stale_cdi", "lib32", "nvenc"] {
+        assert_commands(&fixture, &[], &extra, id, &[]);
+    }
+
+    // cdi: stale effective spec, missing spec, broken spec, and conflicting alternatives.
+    let fixture = Fixture::new();
+    let old_cuda = fixture.env.temp.path().join("libcuda.so.620.70.06");
+    let old_encode = fixture
+        .env
+        .temp
+        .path()
+        .join("libnvidia-encode.so.620.70.06");
+    fs::write(
+        &fixture.cdi_run_spec,
+        cdi_spec(&old_cuda, Some(&old_encode)),
+    )
+    .expect("write old cdi spec");
+    assert_commands(
+        &fixture,
+        &[],
+        &[],
+        "cdi",
+        &[&format!(
+            "sudo nvidia-ctk cdi generate --output={}",
+            fixture.cdi_run_spec.display()
+        )],
+    );
+    let fixture = Fixture::new();
+    let empty_etc = fixture.env.temp.path().join("empty-cdi-etc");
+    let empty_run = fixture.env.temp.path().join("empty-cdi-run");
+    fs::create_dir_all(&empty_etc).expect("create empty etc");
+    fs::create_dir_all(&empty_run).expect("create empty run");
+    let etc_text = empty_etc.display().to_string();
+    let run_text = empty_run.display().to_string();
+    let extra = [
+        ("OCD_TEST_CDI_ETC_DIR", etc_text.as_str()),
+        ("OCD_TEST_CDI_RUN_DIR", run_text.as_str()),
+    ];
+    assert_commands(&fixture, &[], &extra, "cdi", &[GENERATE_CDI]);
+    let fixture = Fixture::new();
+    let broken = fixture.cdi_etc.join("broken.json");
+    fs::write(&broken, "{").expect("write broken cdi");
+    let empty_run = fixture.env.temp.path().join("empty-cdi-run-2");
+    fs::create_dir_all(&empty_run).expect("create empty run");
+    let empty_run_text = empty_run.display().to_string();
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_TEST_CDI_RUN_DIR", empty_run_text.as_str())],
+        "cdi",
+        &[],
+    );
+    let fixture = Fixture::new();
+    let second = fixture.cdi_run.join("nvidia2.yaml");
+    let cuda = fixture.env.temp.path().join("libcuda.so.620.85.02");
+    fs::write(&second, cdi_spec(&cuda, Some(&fixture.encode_lib))).expect("write second cdi");
+    assert_commands(&fixture, &[], &[], "cdi", &[]);
+
+    // stale_cdi: stale file, duplicate file, other-device stale file, invalid spec.
+    let fixture = Fixture::new();
+    let stale = fixture.cdi_etc.join("nvidia.yaml");
+    let old_cuda = fixture.env.temp.path().join("libcuda.so.620.70.06");
+    let old_encode = fixture
+        .env
+        .temp
+        .path()
+        .join("libnvidia-encode.so.620.70.06");
+    fs::write(&stale, cdi_spec(&old_cuda, Some(&old_encode))).expect("write stale spec");
+    assert_commands(
+        &fixture,
+        &[],
+        &[],
+        "stale_cdi",
+        &[&format!("sudo rm {}", stale.display())],
+    );
+    let fixture = Fixture::new();
+    let duplicate = fixture.cdi_etc.join("nvidia-duplicate.yaml");
+    let cuda = fixture.env.temp.path().join("libcuda.so.620.85.02");
+    fs::write(&duplicate, cdi_spec(&cuda, Some(&fixture.encode_lib))).expect("write duplicate");
+    assert_commands(
+        &fixture,
+        &[],
+        &[],
+        "stale_cdi",
+        &[&format!("sudo rm {}", duplicate.display())],
+    );
+    let fixture = Fixture::new();
+    let other = fixture.cdi_etc.join("nvidia-old.yaml");
+    let old_spec = cdi_spec(&old_cuda, Some(&old_encode)).replace("  - name: all\n", "");
+    let old_spec = old_spec.replace("  - name: \"0\"", "  - name: GPU-old");
+    fs::write(&other, old_spec).expect("write other-device spec");
+    assert_commands(
+        &fixture,
+        &[],
+        &[],
+        "stale_cdi",
+        &[&format!("sudo rm {}", other.display())],
+    );
+    let fixture = Fixture::new();
+    fs::write(fixture.cdi_etc.join("broken.json"), "{").expect("write broken cdi");
+    assert_commands(&fixture, &[], &[], "stale_cdi", &[]);
+
+    // lib32: missing package, version mismatch, unknown version warning.
+    let fixture = Fixture::new();
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_LIB32_BINDS", "")],
+        "lib32",
+        &["sudo pacman -S lib32-nvidia-utils"],
+    );
+    let fixture = Fixture::new();
+    let old_dir = fixture.env.temp.path().join("lib32-old");
+    fs::create_dir_all(&old_dir).expect("create old lib32 dir");
+    let old = old_dir.join("libnvidia-glcore.so.620.70.06");
+    fs::write(&old, "").expect("write old lib32");
+    let old_text = old.display().to_string();
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_LIB32_BINDS", old_text.as_str())],
+        "lib32",
+        &["sudo pacman -Syu lib32-nvidia-utils"],
+    );
+    let fixture = Fixture::new();
+    let no_version = fixture.env.temp.path().join("libnvidia-glcore.so");
+    fs::write(&no_version, "").expect("write unversioned lib32");
+    let no_version_text = no_version.display().to_string();
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_LIB32_BINDS", no_version_text.as_str())],
+        "lib32",
+        &["sudo pacman -Syu lib32-nvidia-utils"],
+    );
+
+    // gamepad groups and subgid: prose only.
+    let fixture = Fixture::new();
+    let mut groups = String::new();
+    for n in [1u32, 2, 4, 5, 6, 7, 8] {
+        groups.push_str(&format!("oc-console-{n}:x:{}:\n", 102009 + n));
+    }
+    fs::write(&fixture.group_file, groups).expect("write partial groups");
+    assert_commands(&fixture, &[], &[], "gamepad_groups", &[]);
+    assert_commands(&fixture, &[], &[], "gamepad_subgid", &[]);
+    let fixture = Fixture::new();
+    fs::write(&fixture.subgid_file, "other:100000:65536\n").expect("write bad subgid");
+    assert_commands(&fixture, &[], &[], "gamepad_subgid", &[]);
+
+    // uhid: modprobe example, install rule, already-installed rerun.
+    let fixture = Fixture::new();
+    let missing = fixture.env.temp.path().join("missing-uhid");
+    let missing_text = missing.display().to_string();
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_UHID", missing_text.as_str())],
+        "uhid",
+        &["sudo modprobe uhid"],
+    );
+    let fixture = Fixture::new();
+    fs::set_permissions(&fixture.uhid, fs::Permissions::from_mode(0o000)).expect("chmod uhid");
+    if fs::read_to_string(&fixture.uhid).is_err() {
+        assert_commands(&fixture, &[], &[], "uhid", &[INSTALL_UHID]);
+        let fixture = Fixture::new();
+        fs::write(&fixture.uhid_rule, SHIPPED_UHID_RULE).expect("write installed uhid rule");
+        fs::set_permissions(&fixture.uhid, fs::Permissions::from_mode(0o000)).expect("chmod uhid");
+        assert_commands(&fixture, &[], &[], "uhid", &["ocd doctor"]);
+    }
+
+    // udev_rule.
+    let fixture = Fixture::new();
+    let missing = fixture.env.temp.path().join("missing.rules");
+    let missing_text = missing.display().to_string();
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_TEST_UDEV_RULE_PATH", missing_text.as_str())],
+        "udev_rule",
+        &[INSTALL_UDEV],
+    );
+
+    // firewall_helper and firewall_policy.
+    let fixture = Fixture::new();
+    let missing = fixture.env.temp.path().join("missing-helper");
+    let missing_text = missing.display().to_string();
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_FIREWALL_HELPER", missing_text.as_str())],
+        "firewall_helper",
+        &[INSTALL_FIREWALL],
+    );
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_FIREWALL_HELPER", missing_text.as_str())],
+        "firewall_ports",
+        &[],
+    );
+    let fixture = Fixture::new();
+    let missing = fixture.env.temp.path().join("missing-policy");
+    let missing_text = missing.display().to_string();
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_TEST_POLKIT_POLICY_PATH", missing_text.as_str())],
+        "firewall_policy",
+        &[INSTALL_POLICY],
+    );
+
+    // firewall_ports: open command, status check, two consoles.
+    let fixture = Fixture::new();
+    fixture
+        .env
+        .fake_firewall_helper
+        .set_stdout("console\t1\nbackend\tufw\nstate\tclosed\n");
+    assert_commands(
+        &fixture,
+        &[],
+        &[],
+        "firewall_ports",
+        &["ocd console firewall 1 open"],
+    );
+    let fixture = Fixture::new();
+    fixture
+        .env
+        .fake_firewall_helper
+        .set_stderr("oc-firewall: status requires root\n");
+    fixture.env.fake_firewall_helper.set_exit(6);
+    assert_commands(
+        &fixture,
+        &[],
+        &[],
+        "firewall_ports",
+        &["ocd console firewall 1 status"],
+    );
+    let fixture = Fixture::new();
+    fixture.write_config(&two_console_config(&fixture.profile_home, &fixture.library));
+    fixture
+        .env
+        .fake_firewall_helper
+        .set_stdout("console\t1\nbackend\tufw\nstate\tclosed\n");
+    assert_commands(
+        &fixture,
+        &[],
+        &[],
+        "firewall_ports",
+        &["ocd console firewall 1 open", "ocd console firewall 2 open"],
+    );
+
+    // discovery: no LAN (prose) and Avahi start command.
+    let fixture = Fixture::new();
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_TEST_LAN_INTERFACES", "none")],
+        "discovery",
+        &[],
+    );
+    let fixture = Fixture::new();
+    let dead = fixture.env.dead_bus_address();
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_TEST_AVAHI_BUS_ADDRESS", dead.as_str())],
+        "discovery",
+        &["sudo systemctl enable --now avahi-daemon"],
+    );
+
+    // nvenc: missing library listing and missing file.
+    let fixture = Fixture::new();
+    let cuda = fixture.env.temp.path().join("libcuda.so.620.85.02");
+    fs::write(&fixture.cdi_run_spec, cdi_spec(&cuda, None)).expect("write spec without nvenc");
+    assert_commands(&fixture, &[], &[], "nvenc", &[GENERATE_CDI]);
+    let fixture = Fixture::new();
+    fs::remove_file(&fixture.encode_lib).expect("remove encode lib");
+    assert_commands(&fixture, &[], &[], "nvenc", &[GENERATE_CDI]);
+
+    // disk_space: prose only.
+    let fixture = Fixture::new();
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_TEST_IMPORT_AVAILABLE_BYTES", "1073741824")],
+        "disk_space",
+        &[],
+    );
+
+    // service: install command, enable command, is-active check.
+    let fixture = Fixture::new();
+    let missing = fixture.env.temp.path().join("missing.service");
+    let missing_text = missing.display().to_string();
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_TEST_SYSTEMD_UNIT_PATH", missing_text.as_str())],
+        "service",
+        &["install -Dm644 packaging/systemd/ocd.service ~/.config/systemd/user/ocd.service && systemctl --user daemon-reload && systemctl --user enable --now ocd.service"],
+    );
+    let fixture = Fixture::new();
+    fs::write(fixture.systemctl_control.join("stdout"), "inactive\n").expect("inactive stdout");
+    fs::write(fixture.systemctl_control.join("exit"), "3\n").expect("exit 3");
+    assert_commands(
+        &fixture,
+        &[],
+        &[],
+        "service",
+        &["systemctl --user enable --now ocd.service"],
+    );
+    let fixture = Fixture::new();
+    fs::write(fixture.systemctl_control.join("stdout"), "").expect("empty stdout");
+    fs::write(
+        fixture.systemctl_control.join("stderr"),
+        "Failed to connect to bus\n",
+    )
+    .expect("bus stderr");
+    fs::write(fixture.systemctl_control.join("exit"), "1\n").expect("exit 1");
+    assert_commands(
+        &fixture,
+        &[],
+        &[],
+        "service",
+        &["systemctl --user is-active ocd.service"],
+    );
+
+    // daemon: wedged probe check command.
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.env.runtime_dir()).expect("create runtime dir");
+    let listener = UnixListener::bind(fixture.env.admin_socket()).expect("bind daemon socket");
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept doctor probe");
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
+        let _ = done_rx.recv();
+    });
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_TEST_DOCTOR_TIMEOUT_MS", "150")],
+        "daemon",
+        &["ocd status"],
+    );
+    let _ = done_tx.send(());
+    handle.join().expect("join daemon server");
+}
+
+fn assert_json_matches_human(fixture: &Fixture, unset: &[&str], extra: &[(&str, &str)]) {
+    let human = fixture.run_with(unset, extra);
+    let json_out = fixture.run_json_with(unset, extra);
+    assert_eq!(
+        json_out.status.code(),
+        human.status.code(),
+        "json exit code differs"
+    );
+    assert_eq!(stderr(&json_out), stderr(&human), "json stderr differs");
+    let value: serde_json::Value = serde_json::from_str(&stdout(&json_out))
+        .unwrap_or_else(|err| panic!("doctor --json invalid JSON: {err}\n{}", stdout(&json_out)));
+    assert_eq!(value["version"], 1);
+    let checks = value["checks"].as_array().expect("checks array");
+    let human_text = stdout(&human);
+    let lines: Vec<&str> = human_text.lines().collect();
+    assert_eq!(checks.len(), lines.len(), "json check count differs");
+    for (check, line) in checks.iter().zip(lines.iter()) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(check["status"], fields[0]);
+        assert_eq!(check["id"], fields[1]);
+        assert_eq!(check["found"], fields[2]);
+        if fields.len() == 4 {
+            assert_eq!(check["fix"], fields[3]);
+        } else {
+            assert!(check["fix"].is_null(), "ok check fix must be null: {check}");
+        }
+        let commands = check["commands"].as_array().expect("commands array");
+        assert!(commands.iter().all(|item| item.is_string()));
+        if fields[0] == "ok" {
+            assert!(
+                commands.is_empty(),
+                "ok check must have no commands: {check}"
+            );
+        }
+    }
+}
+
+#[test]
+fn doctor_json_matches_human_lines_exit_code_and_stderr() {
+    let fixture = Fixture::new();
+    assert_json_matches_human(&fixture, &[], &[]);
+
+    let fixture = Fixture::new();
+    fixture.write_config("[library]\nsteamapps = \"relative/path\"\n");
+    assert_json_matches_human(&fixture, &[], &[]);
+
+    let fixture = Fixture::new();
+    assert_json_matches_human(&fixture, &[], &[("OCD_LIB32_BINDS", "")]);
+}
+
+#[test]
+fn doctor_json_quotes_paths_with_spaces_and_quotes_for_bash_and_fish() {
+    let fixture = Fixture::new();
+    let dir = fixture.env.temp.path().join("cdi etc");
+    fs::create_dir_all(&dir).expect("create dir with space");
+    let stale = dir.join("nvi'sold.yaml");
+    let old_cuda = fixture.env.temp.path().join("libcuda.so.620.70.06");
+    let old_encode = fixture
+        .env
+        .temp
+        .path()
+        .join("libnvidia-encode.so.620.70.06");
+    fs::write(&stale, cdi_spec(&old_cuda, Some(&old_encode))).expect("write stale spec");
+    let dir_text = dir.display().to_string();
+    assert_commands(
+        &fixture,
+        &[],
+        &[("OCD_TEST_CDI_ETC_DIR", dir_text.as_str())],
+        "stale_cdi",
+        &[&format!(
+            "sudo rm '{}'",
+            stale.display().to_string().replace('\'', "'\\''")
+        )],
     );
 }

@@ -55,8 +55,9 @@
     {/if}
 
     <p class="doctor-note">
-      Los textos de «Encontrado» y «Arreglo» vienen tal cual de ocd, en inglés. La app no ejecuta
-      esos comandos: los que empiezan por sudo los ejecutas tú en el PC.
+      Los textos de «Encontrado» y «Arreglo» vienen tal cual de ocd, en inglés. Los botones copian
+      el comando exacto que entrega ocd; si una comprobación no trae comando, solo se muestra el
+      texto. La app no ejecuta esos comandos: los que empiezan por sudo los ejecutas tú en el PC.
     </p>
     <p class="doctor-note" data-doctor-ran>Última revisión: {result.ranAt}</p>
   </div>
