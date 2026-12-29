@@ -29,6 +29,61 @@ pub(crate) fn bounded_echo(value: &str, max_chars: usize) -> String {
     out
 }
 
+/// Quote one shell word so both bash and fish produce the exact original
+/// bytes. Inside single quotes fish treats backslash as an escape, so both
+/// `'` and `\` close the quotes, emit an escaped character outside them and
+/// reopen the single quotes.
+pub(crate) fn shell_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        match ch {
+            '\'' => out.push_str("'\\''"),
+            '\\' => out.push_str("'\\\\'"),
+            other => out.push(other),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Quote only when the value is not safe to paste unquoted in bash and fish.
+pub(crate) fn shell_quote_if_needed(value: &str) -> String {
+    let safe = !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_@%+=:,./-".contains(ch));
+    if safe {
+        value.to_string()
+    } else {
+        shell_quote(value)
+    }
+}
+
+/// Escape control characters for one terminal line; returns whether anything
+/// was escaped (so callers can say a copied value is not exact).
+pub(crate) fn escape_terminal_controls(value: &str) -> (String, bool) {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(value.len());
+    let mut changed = false;
+    for ch in value.chars() {
+        if !ch.is_control() {
+            out.push(ch);
+            continue;
+        }
+        changed = true;
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => {
+                let _ = write!(out, "\\u{{{:x}}}", other as u32);
+            }
+        }
+    }
+    (out, changed)
+}
+
 fn find_ci_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
@@ -194,8 +249,70 @@ pub fn plain_text(input: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::plain_text;
+    use super::{escape_terminal_controls, plain_text, shell_quote, shell_quote_if_needed};
+    use std::process::Command;
     use std::time::{Duration, Instant};
+
+    fn shell_printf(shell: &str, quoted: &str) -> Option<Vec<u8>> {
+        match Command::new(shell)
+            .args(["-c", &format!("printf %s {quoted}")])
+            .output()
+        {
+            Ok(output) => {
+                assert!(
+                    output.status.success(),
+                    "{shell} failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Some(output.stdout)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => panic!("cannot run {shell}: {err}"),
+        }
+    }
+
+    #[test]
+    fn shell_quote_gives_the_exact_bytes_in_bash_and_fish() {
+        let tricky = [
+            "",
+            "plain",
+            "a b",
+            "a'b",
+            "a\\b",
+            "a\\\\b",
+            "C:\\games\\",
+            "\\\\server\\share",
+            "foo'\\bar\\",
+            "line\nbreak",
+            "tab\tx",
+            "$HOME `echo x` \"quoted\" !",
+        ];
+        for value in tricky {
+            let quoted = shell_quote(value);
+            let compatible = shell_quote_if_needed(value);
+            for shell in ["bash", "fish"] {
+                if let Some(out) = shell_printf(shell, &quoted) {
+                    assert_eq!(
+                        out,
+                        value.as_bytes(),
+                        "{shell} quote mismatch for {value:?}: {quoted}"
+                    );
+                } else {
+                    assert_eq!(shell, "fish", "bash must be installed");
+                }
+                if let Some(out) = shell_printf(shell, &compatible) {
+                    assert_eq!(
+                        out,
+                        value.as_bytes(),
+                        "{shell} compatible quote mismatch for {value:?}: {compatible}"
+                    );
+                }
+            }
+            let (escaped, changed) = escape_terminal_controls(value);
+            assert_eq!(changed, value.chars().any(char::is_control));
+            assert!(!escaped.chars().any(char::is_control), "{escaped:?}");
+        }
+    }
 
     #[test]
     fn plain_text_handles_worst_case_256kb_linearly() {

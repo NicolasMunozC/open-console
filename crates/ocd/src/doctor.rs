@@ -226,21 +226,9 @@ impl Fix {
     }
 }
 
-fn shell_quote(value: &str) -> String {
-    if !value.is_empty()
-        && value.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '/' | '.' | '_' | '-' | ':' | '=' | '@' | ',' | '+' | '%')
-        })
-    {
-        return value.to_string();
-    }
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
 fn remove_file_fix(prefix: &str, path: &Path) -> Fix {
     let shown = path.display().to_string();
-    let command = format!("sudo rm {}", shell_quote(&shown));
+    let command = format!("sudo rm {}", crate::text::shell_quote_if_needed(&shown));
     Fix {
         text: format!("{prefix}sudo rm {shown}"),
         commands: vec![command],
@@ -496,7 +484,7 @@ fn check_image(runtime: &PodmanRuntime) -> Check {
     let image = runtime.config().image.clone();
     let build_command = format!(
         "podman build -t {} -f images/console/Containerfile .",
-        shell_quote(&image)
+        crate::text::shell_quote_if_needed(&image)
     );
     let build_fix = Fix {
         text: format!("podman build -t {image} -f images/console/Containerfile ."),
@@ -1053,7 +1041,7 @@ fn check_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
         let shown = selected.path.display().to_string();
         let command = format!(
             "sudo nvidia-ctk cdi generate --output={}",
-            shell_quote(&shown)
+            crate::text::shell_quote_if_needed(&shown)
         );
         let fix = Fix {
             text: format!("regenerate it with: sudo nvidia-ctk cdi generate --output={shown}"),

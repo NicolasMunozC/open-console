@@ -1658,15 +1658,21 @@ async fn config_confirm_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json
         edit,
     };
     let value = run_config_task(&ctx.daemon, move |daemon| {
+        let attempts_guard = if edit {
+            Some(
+                daemon
+                    .test_attempts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            )
+        } else {
+            None
+        };
         if edit {
-            let testing = daemon
-                .test_attempts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(&id_task)
-                .is_some();
-            if testing {
-                return Err(test_in_progress(&id_task));
+            if let Some(guard) = &attempts_guard {
+                if guard.get(&id_task).is_some() {
+                    return Err(test_in_progress(&id_task));
+                }
             }
             if daemon.orchestrator.tracks_game("local", &id_task) {
                 return Err(ApiError::new(
@@ -1679,6 +1685,20 @@ async fn config_confirm_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json
         let path = daemon.config_path.clone();
         let orchestrator = daemon.orchestrator.clone();
         with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
+            if edit {
+                if let Some(guard) = &attempts_guard {
+                    if guard.get(&id_task).is_some() {
+                        return Err(test_in_progress(&id_task));
+                    }
+                }
+                if daemon.orchestrator.tracks_game("local", &id_task) {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "game_running",
+                        format!("game '{id_task}' is already running; close it first"),
+                    ));
+                }
+            }
             let mut config = load_config(&path).map_err(ApiError::from)?;
             let outcome = confirm_local_game_in_config(&mut config, &input)
                 .map_err(config_validation_error)?;
