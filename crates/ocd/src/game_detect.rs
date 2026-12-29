@@ -7,6 +7,7 @@ use crate::local_game::{
     steam_root_from_steamapps,
 };
 use crate::providers::GameSummary;
+use crate::text::{shell_quote, shell_quote_if_needed};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -625,16 +626,54 @@ pub fn resolve_confirm_link(
     args: &[String],
     from: Option<&str>,
 ) -> Result<LinkResolution, String> {
-    let entries = detected_entries(config);
-    let target = |entry: &DetectedShortcut| DetectedTarget {
-        args: entry.args.clone(),
-        args_error: entry.args_error.clone(),
-    };
     let existing_link = config
         .games
         .iter()
         .find(|game| game.id == id)
         .and_then(|game| game.detected_shortcut.clone());
+    resolve_link_with(config, id, existing_link, dir, exe, args, from, true)
+}
+
+/// Link resolution for an edit: only an explicit `from` or the link already
+/// stored (including one read from a raw invalid entry) applies. Editing never
+/// links by detected id or exact identity by itself.
+pub fn resolve_edit_link(
+    config: &Config,
+    id: &str,
+    existing_link: Option<&str>,
+    dir: &Path,
+    exe: &str,
+    args: &[String],
+    from: Option<&str>,
+) -> Result<LinkResolution, String> {
+    resolve_link_with(
+        config,
+        id,
+        existing_link.map(str::to_string),
+        dir,
+        exe,
+        args,
+        from,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_link_with(
+    config: &Config,
+    id: &str,
+    existing_link: Option<String>,
+    dir: &Path,
+    exe: &str,
+    args: &[String],
+    from: Option<&str>,
+    allow_convenience: bool,
+) -> Result<LinkResolution, String> {
+    let entries = detected_entries(config);
+    let target = |entry: &DetectedShortcut| DetectedTarget {
+        args: entry.args.clone(),
+        args_error: entry.args_error.clone(),
+    };
     if let Some(from) = from {
         let from = from.trim();
         let found = entries.iter().find(|entry| entry.id == from).or_else(|| {
@@ -677,8 +716,36 @@ pub fn resolve_confirm_link(
             detected_target: None,
         });
     }
-    if let Some(entry) = entries.iter().find(|entry| entry.id == id) {
-        if link_owner_excluding(config, &entry.identity_key, id).is_none() {
+    if allow_convenience {
+        if let Some(entry) = entries.iter().find(|entry| entry.id == id) {
+            if link_owner_excluding(config, &entry.identity_key, id).is_none() {
+                return Ok(LinkResolution {
+                    linked: Some(LinkedShortcut {
+                        detected_id: Some(entry.id.clone()),
+                        identity_key: entry.identity_key.clone(),
+                        proton: entry.proton.clone(),
+                    }),
+                    hints: Vec::new(),
+                    detected_target: Some(target(entry)),
+                });
+            }
+        }
+        let input_dir = fs::canonicalize(dir).unwrap_or_else(|_| resolved_home(dir));
+        let input_exe_identity = executable_identity(&input_dir.join(exe));
+        let mut exact: BTreeMap<&str, &DetectedShortcut> = BTreeMap::new();
+        for entry in &entries {
+            if link_owner_excluding(config, &entry.identity_key, id).is_some() {
+                continue;
+            }
+            if entry.canonical_dir == input_dir
+                && entry.exe_identity == input_exe_identity
+                && entry.args.as_deref() == Some(args)
+            {
+                exact.insert(entry.identity_key.as_str(), entry);
+            }
+        }
+        if exact.len() == 1 {
+            let entry = exact.values().next().expect("one exact shortcut");
             return Ok(LinkResolution {
                 linked: Some(LinkedShortcut {
                     detected_id: Some(entry.id.clone()),
@@ -686,36 +753,11 @@ pub fn resolve_confirm_link(
                     proton: entry.proton.clone(),
                 }),
                 hints: Vec::new(),
-                detected_target: Some(target(entry)),
+                detected_target: None,
             });
         }
     }
     let input_dir = fs::canonicalize(dir).unwrap_or_else(|_| resolved_home(dir));
-    let input_exe_identity = executable_identity(&input_dir.join(exe));
-    let mut exact: BTreeMap<&str, &DetectedShortcut> = BTreeMap::new();
-    for entry in &entries {
-        if link_owner_excluding(config, &entry.identity_key, id).is_some() {
-            continue;
-        }
-        if entry.canonical_dir == input_dir
-            && entry.exe_identity == input_exe_identity
-            && entry.args.as_deref() == Some(args)
-        {
-            exact.insert(entry.identity_key.as_str(), entry);
-        }
-    }
-    if exact.len() == 1 {
-        let entry = exact.values().next().expect("one exact shortcut");
-        return Ok(LinkResolution {
-            linked: Some(LinkedShortcut {
-                detected_id: Some(entry.id.clone()),
-                identity_key: entry.identity_key.clone(),
-                proton: entry.proton.clone(),
-            }),
-            hints: Vec::new(),
-            detected_target: None,
-        });
-    }
     let hints = entries
         .iter()
         .filter(|entry| !entry.hidden && entry.canonical_dir == input_dir)
@@ -731,27 +773,11 @@ pub fn resolve_confirm_link(
     })
 }
 
-/// Quote a value for bash and fish with single quotes.
-pub fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-/// Quote only when the value is not safe to paste unquoted in bash and fish.
-pub fn shell_quote_if_needed(value: &str) -> String {
-    let safe = !value.is_empty()
-        && value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || "_@%+=:,./-".contains(ch));
-    if safe {
-        value.to_string()
-    } else {
-        shell_quote(value)
-    }
-}
-
 /// Hint for a confirmation that did not link: names detected shortcuts in the
 /// same folder and gives complete confirm commands that work with --from.
-pub fn link_hint_message(game: &LocalGame, hints: &[LinkHint]) -> Option<String> {
+/// A first confirmation includes the person's args/proton/workaround so they
+/// are not lost; an edit uses --edit so omitted fields keep the stored values.
+pub fn link_hint_message(game: &LocalGame, hints: &[LinkHint], edit: bool) -> Option<String> {
     if hints.is_empty() {
         return None;
     }
@@ -765,20 +791,45 @@ pub fn link_hint_message(game: &LocalGame, hints: &[LinkHint]) -> Option<String>
     } else {
         "detected shortcuts"
     };
-    let prefix = format!(
-        "ocd game confirm {} --name {} --dir {} --exe {}{}",
+    let mut prefix = format!(
+        "ocd game confirm {} --name {} --dir {} --exe {}",
         shell_quote_if_needed(&game.id),
         shell_quote_if_needed(&game.name),
         shell_quote_if_needed(&game.dir.display().to_string()),
         shell_quote_if_needed(&game.exe),
-        if game.no_conhost { " --no-conhost" } else { "" }
     );
+    let control_args = game
+        .args
+        .iter()
+        .any(|arg| arg.chars().any(char::is_control));
+    if edit {
+        prefix.push_str(" --edit");
+    } else {
+        if let Some(proton) = &game.proton {
+            prefix.push_str(" --proton ");
+            prefix.push_str(&shell_quote_if_needed(proton));
+        }
+        if !control_args {
+            for arg in &game.args {
+                prefix.push_str(" --arg ");
+                prefix.push_str(&shell_quote(arg));
+            }
+        }
+        if game.no_conhost {
+            prefix.push_str(" --no-conhost");
+        }
+    }
     let commands = hints
         .iter()
         .map(|hint| format!("{prefix} --from {}", shell_quote_if_needed(&hint.id)))
         .collect::<Vec<_>>()
         .join(" or ");
+    let note = if !edit && control_args {
+        " (arguments containing control characters are not included here; add them by hand)"
+    } else {
+        ""
+    };
     Some(format!(
-        "{label} {list} in the same folder; link one with: {commands}"
+        "{label} {list} in the same folder; link one with: {commands}{note}"
     ))
 }

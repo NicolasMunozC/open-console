@@ -37,13 +37,15 @@ commands:\n\
 \x20 profile saves <profile>\n\
 \x20             list profile lib-upper save data and PC import availability\n\
 \x20 game add <id> --name <name> --dir <dir> --exe <relative path>\n\
-\x20             [--proton <tool>] [--arg <a>]... [--no-args] [--no-conhost]\n\
-\x20             add a non-Steam game from a folder on the PC (ready now)\n\
+\x20             [--proton <tool>] [--arg <a>]... [--no-args] [--no-conhost|--conhost]\n\
+\x20             add a non-Steam game from a folder on the PC (ready now);\n\
+\x20             --proton \"\" explicitly selects the PC default\n\
 \x20 game confirm <id> --name <name> --dir <dir> --exe <relative path>\n\
-\x20             [--proton <tool>] [--arg <a>]... [--no-args] [--no-conhost]\n\
+\x20             [--proton <tool>] [--arg <a>]... [--no-args] [--no-conhost|--conhost]\n\
 \x20             [--from <detected-id>] [--edit]\n\
 \x20             confirm a detected game as pending until a test works;\n\
-\x20             with --edit update a configured game (ready/pending/unavailable)\n\
+\x20             with --edit update a configured game (--conhost turns\n\
+\x20             off --no-conhost); --proton \"\" explicitly selects the PC default\n\
 \x20 game list\n\
 \x20 game rescan\n\
 \x20             rescan Steam non-Steam shortcuts (read-only); detected\n\
@@ -465,17 +467,30 @@ fn print_local_row(row: LocalGameRow<'_>) {
     println!("{line}");
     if let Some(options) = row.launch_options {
         if !options.is_empty() {
-            println!("  launch_options: {options}");
+            let (shown, escaped) = crate::text::escape_terminal_controls(options);
+            if escaped {
+                println!(
+                    "  launch_options: {shown}  (control characters escaped; this text is not the exact value)"
+                );
+            } else {
+                println!("  launch_options: {shown}");
+            }
         }
     }
     if let Some(args) = row.args {
         if !args.is_empty() {
-            let rendered = args
-                .iter()
-                .map(|arg| format!("--arg {}", crate::game_detect::shell_quote(arg)))
-                .collect::<Vec<_>>()
-                .join(" ");
-            println!("  args: {rendered}");
+            if args.iter().any(|arg| arg.chars().any(char::is_control)) {
+                println!(
+                    "  args: arguments contain control characters; values are not offered for copying, fill them in by hand"
+                );
+            } else {
+                let rendered = args
+                    .iter()
+                    .map(|arg| format!("--arg {}", crate::text::shell_quote(arg)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                println!("  args: {rendered}");
+            }
         }
     }
 }
@@ -545,6 +560,7 @@ fn parse_local_game_input(args: &[String]) -> Result<LocalGameInput, OcdError> {
     let mut game_args: Option<Vec<String>> = None;
     let mut no_args = false;
     let mut no_conhost = false;
+    let mut conhost = false;
     let mut no_conhost_value: Option<bool> = None;
     let mut from: Option<String> = None;
     let mut edit = false;
@@ -625,8 +641,26 @@ fn parse_local_game_input(args: &[String]) -> Result<LocalGameInput, OcdError> {
                 if no_conhost {
                     return Err(OcdError::usage("option '--no-conhost' given twice"));
                 }
+                if conhost {
+                    return Err(OcdError::usage(
+                        "option '--no-conhost' cannot be combined with '--conhost'",
+                    ));
+                }
                 no_conhost = true;
                 no_conhost_value = Some(true);
+                i += 1;
+            }
+            "--conhost" => {
+                if conhost {
+                    return Err(OcdError::usage("option '--conhost' given twice"));
+                }
+                if no_conhost {
+                    return Err(OcdError::usage(
+                        "option '--conhost' cannot be combined with '--no-conhost'",
+                    ));
+                }
+                conhost = true;
+                no_conhost_value = Some(false);
                 i += 1;
             }
             "--edit" => {
@@ -723,6 +757,8 @@ fn game_confirm(args: &[String]) -> Result<(), OcdError> {
     if let Some(value) = admin_call_if_running("POST", "/config/games/confirm", Some(&body))? {
         if value.get("unchanged").and_then(Value::as_bool) == Some(true) {
             println!("game '{id}' is unchanged");
+        } else if value.pointer("/game/state").and_then(Value::as_str) == Some("ready") {
+            println!("updated game '{id}' (ready)");
         } else {
             println!("confirmed game '{id}' (pending test)");
         }
@@ -738,6 +774,8 @@ fn game_confirm(args: &[String]) -> Result<(), OcdError> {
     let outcome = confirm_local_game(&path, input)?;
     if outcome.unchanged {
         println!("game '{}' is unchanged", outcome.game.id);
+    } else if outcome.game.state.as_str() == "ready" {
+        println!("updated game '{}' (ready)", outcome.game.id);
     } else {
         println!("confirmed game '{}' (pending test)", outcome.game.id);
     }

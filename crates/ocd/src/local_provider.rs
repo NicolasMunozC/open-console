@@ -23,7 +23,10 @@ pub fn local_game_summaries(config: &Config) -> Vec<GameSummary> {
                 reason: status.reason,
                 dir: Some(game.dir.clone()),
                 exe: Some(game.exe.clone()),
-                proton: game.proton.clone(),
+                proton: game
+                    .proton
+                    .clone()
+                    .or_else(|| crate::local_game::resolve_default_proton(config)),
                 detected: false,
                 launch_options: None,
                 args: Some(game.args.clone()),
