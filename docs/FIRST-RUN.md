@@ -520,8 +520,12 @@ password, the PIN or certificates.
    Each line is `id`, the client's name and address. If it says nothing is
    waiting, Moonlight must show the PIN first (or the request expired: ask
    Moonlight again). If Moonlight closes on tap (known Android quirk),
-   force-stop Moonlight and try again; the CLI heals an old record for the same
-   device automatically when you pair again.
+   force-stop Moonlight and try again. A console is for one device: if it
+   already has a paired device, pairing refuses with `console_has_device` and
+   names the device(s); it never unpairs automatically. Use `--replace` to pair
+   the new device and remove the old one(s), including a previously paired
+   device (the daemon cannot prove before the PIN that the request belongs to
+   the same client).
 3. Submit the PIN shown by Moonlight:
 
    ```sh
@@ -530,25 +534,36 @@ password, the PIN or certificates.
 
    Replace `1234` with the 4 digits from Moonlight. Options: `--name "<device
    name>"` names the device in Sunshine (default: the name Moonlight sent);
-   `--request <id>` picks one request when more than one is waiting. With two
-   or more waiting and no `--request`, the command refuses and lists them;
-   never guess. No waiting request says to ask Moonlight for a PIN first. Only
-   one pairing or unpairing runs at a time per console: a second command says
-   `console 1 already has a pairing or unpairing in progress` and exits `1` at
-   once (wait for the first, or use another console).
+   `--request <id>` picks one request when more than one is waiting;
+   `--replace` pairs the new device and then removes the device(s) already
+   paired to the console (only use it when you mean to replace the current
+   device). With two or more waiting and no `--request`, the command refuses
+   and lists them; never guess. No waiting request says to ask Moonlight for a
+   PIN first. On a console that already has a paired device, pairing without
+   `--replace` is refused with exit `1` and a message naming the device(s) and
+   the replace option. Only one pairing or unpairing runs at a time per
+   console: a second command says `console 1 already has a pairing or
+   unpairing in progress` and exits `1` at once (wait for the first, or use
+   another console).
 4. Expected: `paired device '<name>' with console 1`. Success is confirmed
    only when Sunshine records the new device. A wrong or expired PIN says so
    (ask Moonlight for a new PIN); a pairing that takes longer than about 30 s
-   says it timed out. If the device had been paired before, the command says
-   `the device had been paired before; removed 1 old record` and removes only
-   that earlier record with the same certificate through Sunshine's API; other
-   devices are untouched. (`Sunshine 2026.914.233613` otherwise refuses a
-   certificate stored in two records, which appears on the phone as `pairing
-   failed, the client is not authorized. Certificate verification failed.` and
-   in the Sunshine log as `Client certificate identity is not enabled`;
-   upstream issue #5696, fixed by PR #5737 after this version.) Sunshine
-   normally answers the PIN within its `ping_timeout` (10 s by default); the
-   command waits up to about 30 s and reports a timeout only if Sunshine stops
+   says it timed out. If the device list cannot be read, pairing fails closed
+   with the Sunshine error and never posts the PIN blindly. With `--replace`,
+   after the new device is confirmed the command removes the previous
+   device(s) and prints `replaced N old device(s): '<name>' (<uuid>), ...`; if
+   the PIN fails, the old device stays paired and working. If an old device
+   cannot be removed afterwards, the command exits `1`, says truthfully that
+   the new device is paired and lists the old ones that remain with the exact
+   `ocd console unpair 1 <uuid>` command(s) to retry. (`Sunshine
+   2026.914.233613` otherwise refuses a certificate stored in two records,
+   which appears on the phone as `pairing failed, the client is not
+   authorized. Certificate verification failed.` and in the Sunshine log as
+   `Client certificate identity is not enabled`; upstream issue #5696, fixed
+   by PR #5737 after this version. Replacing a device removes its earlier
+   same-certificate record through Sunshine's API too.) Sunshine normally
+   answers the PIN within its `ping_timeout` (10 s by default); the command
+   waits up to about 30 s and reports a timeout only if Sunshine stops
    answering.
 5. Moonlight now lists the host (`Open Console 1`) with the app
    `Open Console`.
@@ -562,11 +577,13 @@ ocd console unpair 1 --all             # forget every device of this console
 ```
 
 Unpairing affects only this console's Sunshine devices; profiles, games and
-saves are untouched. `ocd console pair`/`devices`/`unpair` exit `0` on success;
-`2` for a malformed command line or an invalid argument, including a PIN that
-is not 4 digits; and `1` with a clear `ocd: ...` message on a failure (console
-not running, Sunshine not answering, wrong/expired PIN from Sunshine, a
-timeout, or a missing/different Sunshine certificate).
+saves are untouched. `ocd console pair`/`devices`/`unpair` exit `0` on success
+(and `1` when `--replace` paired the new device but could not remove every old
+one); `2` for a malformed command line or an invalid argument, including a PIN
+that is not 4 digits; and `1` with a clear `ocd: ...` message on a failure
+(console not running, Sunshine not answering, wrong/expired PIN from Sunshine,
+a timeout, a missing/different Sunshine certificate, or pairing on a console
+that already has a device without `--replace`).
 
 **Fallback: the Sunshine web page.** Use this only if the CLI cannot be used.
 Read the console's generated web UI password (username `slot`; random 48-hex
@@ -589,8 +606,10 @@ in as `slot` with that password. Pair from the PIN page
 page says paired but the phone shows the certificate error above (duplicate
 record), run `ocd console unpair 1 --all` (or open
 **`https://127.0.0.1:28990/troubleshooting`** and click **Unpair All**,
-«Desemparejar todo»), then pair once more; `ocd console pair 1 <pin>` handles
-this automatically.
+«Desemparejar todo»), then pair once more; `ocd console pair 1 <pin> --replace`
+handles this automatically when the new device is replacing the old one. The
+web page can still pair a second device behind `ocd`'s back: don't use it for a
+second device on the same console.
 
 Connect to the app. Expected: the Open Console launcher in the stream, full
 screen on the profile picker (the session launcher is T6d; profiles come from
@@ -809,10 +828,10 @@ Opening a game from the launcher (T6e phone checklist, real pad and real Steam):
 1. **Moonlight finds the console by itself (L62).** With console 1 running,
    open Moonlight *without* deleting any saved PC entry: **Open Console 1**
    (or the console's name) must appear on the LAN by itself; open its
-   `Open Console` app. If the entry was deleted or pairing is repeated, the
-   `ocd console pair` command from step e removes the older duplicate record
-   automatically; if you used the web page fallback, run
-   `ocd console unpair 1 --all` first. If it does not
+   `Open Console` app. If the entry was deleted or pairing is repeated, use
+   `ocd console pair 1 <pin> --replace` from step e, which removes the older
+   device/duplicate record after confirming the new one; if you used the web
+   page fallback, run `ocd console unpair 1 --all` first. If it does not
    appear, report it and fall back to adding `<PC LAN IP>:28989`.
 2. **Profile picker.** The stream shows the launcher full screen on
    «¿Quién juega?» with the profiles (round avatars, PC local time). A profile
@@ -944,8 +963,8 @@ Send back, in your own words (results, not files):
    old 49289 rule was found and removed (no screenshots with your IP).
 5. Step e: `ocd console start 1` result; did Moonlight list the console by
    itself without deleting the old PC entry (L62)? did `ocd console pair`
-   pair (and say it replaced an old record)? stream video worked (and its
-   quality/latency impression)?
+   pair (and, with `--replace`, list the old device it replaced)? stream video
+   worked (and its quality/latency impression)?
 6. Step f (T6e checklist): which profile(s) and game(s); the two opening times
    (each after picking the same profile and launching the same game at once,
    without touching the pad and then touching it as soon as «Abriendo …»

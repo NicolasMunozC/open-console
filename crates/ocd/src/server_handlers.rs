@@ -1693,6 +1693,27 @@ async fn admin_pairing_requests(
     })))
 }
 
+#[derive(Default)]
+enum PairingReplaceField {
+    #[default]
+    Missing,
+    Bool(bool),
+    Invalid,
+}
+
+impl<'de> serde::Deserialize<'de> for PairingReplaceField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = <Value as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(match value {
+            Value::Bool(value) => Self::Bool(value),
+            _ => Self::Invalid,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct PairingPinRequest {
     pin: String,
@@ -1700,6 +1721,8 @@ struct PairingPinRequest {
     name: Option<String>,
     #[serde(default, alias = "pairing_id")]
     request: Option<String>,
+    #[serde(default)]
+    replace: PairingReplaceField,
 }
 
 async fn admin_pairing_pin(
@@ -1734,6 +1757,17 @@ async fn admin_pairing_pin(
             ));
         }
     }
+    let replace = match request.replace {
+        PairingReplaceField::Missing => false,
+        PairingReplaceField::Bool(value) => value,
+        PairingReplaceField::Invalid => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_replace",
+                "replace must be true or false",
+            ));
+        }
+    };
     let target = pairing_target(&ctx, &n)?;
     let console = target.console;
     let port = target.port;
@@ -1752,6 +1786,7 @@ async fn admin_pairing_pin(
             &pin,
             name.as_deref(),
             request_id.as_deref(),
+            replace,
             &check,
         )
     })
@@ -1759,8 +1794,12 @@ async fn admin_pairing_pin(
     Ok(Json(json!({
         "console": console,
         "paired": paired_device_json(&outcome.device),
-        "previously_paired": !outcome.replaced.is_empty(),
+        "previously_paired": outcome.previously_paired,
         "replaced": outcome.replaced.iter().map(|device| json!({
+            "name": device.name,
+            "uuid": device.uuid,
+        })).collect::<Vec<_>>(),
+        "remaining": outcome.remaining.iter().map(|device| json!({
             "name": device.name,
             "uuid": device.uuid,
         })).collect::<Vec<_>>(),
