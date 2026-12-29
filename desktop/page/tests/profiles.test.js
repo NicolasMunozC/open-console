@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { makeManualBridge, mountApp, ops, settle, text } from './helpers.js';
-import { importErrorMessage } from '../src/lib/profiles.js';
+import { importErrorMessage, savesListErrorMessage } from '../src/lib/profiles.js';
 
 let cleanup = [];
 
@@ -1492,5 +1492,76 @@ describe('T5 final error text corrections', () => {
   it('does not claim nothing was copied on insufficient_space', () => {
     const content = importErrorMessage({ code: 'insufficient_space', message: 'x' });
     expect(content.body).not.toContain('No se copió nada');
+  });
+});
+
+describe('T5 state maps keyed by external ids', () => {
+  it('loads and shows saves for a profile whose id is constructor', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', { profiles: [{ id: 'constructor', name: 'Constructor', state: 'free' }] });
+    setSaves(
+      bridge,
+      [{ name: 'Hollow Knight', source: 'steam', id: '367520', size: 0, in_profile: false, pc_has_data: true }],
+      'constructor',
+    );
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    const pane = text(profilesSection(h.target));
+    expect(pane).toContain('Hollow Knight');
+    expect(pane).toContain('En el PC: hay partidas');
+  });
+
+  it('keys local game paths and errors for a local game whose id is constructor', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', { profiles: [{ id: 'alex', name: 'Alex', state: 'free' }] });
+    setSaves(
+      bridge,
+      [{ name: 'Juego Raro', source: 'local', id: 'constructor', size: 0, in_profile: false, pc_has_data: false }],
+      'alex',
+    );
+    const pending = deferred();
+    bridge.setHandler('import_saves', () => pending.promise);
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    const row = saveRow(h.target, 'Juego Raro');
+    const input = row.querySelector('input');
+    expect(input.value).toBe('');
+    expect(input.getAttribute('aria-invalid')).toBeNull();
+    expect(row.querySelector('[role="alert"]')).toBeNull();
+    await click(h, button(row, 'Importar desde carpeta'));
+    await settle(16);
+    await h.sync(() => {});
+    expect(row.querySelector('[role="alert"]')?.textContent).toContain('Escribe la carpeta');
+    await h.sync(() => {
+      input.value = '/pc/prefix/raro';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await settle(16);
+    await h.sync(() => {});
+    expect(row.querySelector('[role="alert"]')).toBeNull();
+    expect(input.getAttribute('aria-invalid')).toBeNull();
+    await click(h, button(row, 'Importar desde carpeta'));
+    await settle(16);
+    expect(bridge.requests.find((r) => r.op === 'import_saves')).toMatchObject({
+      profile: 'alex',
+      source: 'local',
+      id: 'constructor',
+      from: '/pc/prefix/raro',
+    });
+    pending.resolve({ profile: 'alex', imported: { source: 'local', id: 'constructor', bytes: 10, files: 1, symlinks: 0, skipped: [], replaced: false, backup: null } });
+    await settle(16);
+    await h.sync(() => {});
+  });
+
+  it('treats an unknown error code named constructor as unknown', () => {
+    const content = importErrorMessage({ code: 'constructor', message: 'el servicio dijo algo raro' });
+    expect(content.generic).toBe(true);
+    expect(content.title).toBe('No se pudieron importar las partidas');
+    expect(content.body).toBe('El servicio no pudo completar la importación.');
+    expect(content.detail).toBe('el servicio dijo algo raro');
+    expect(content.code).toBe('constructor');
+    const list = savesListErrorMessage({ code: 'constructor', message: 'el servicio dijo algo raro' });
+    expect(list.title).toBe('No se pudieron cargar las partidas');
+    expect(list.body).toBe('El servicio no pudo cargar la lista de partidas.');
   });
 });
