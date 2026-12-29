@@ -3,6 +3,7 @@ import { mount, unmount, flushSync, tick } from 'svelte';
 import { makeManualBridge, mountApp, settle, text } from './helpers.js';
 import FirewallPanel from '../src/components/FirewallPanel.svelte';
 import { doctorErrorMessage } from '../src/lib/doctor.js';
+import { copyText } from '../src/lib/clipboard.js';
 
 let cleanup = [];
 
@@ -428,6 +429,12 @@ describe('doctor timeout copy (T8, S10)', () => {
     expect(copy.detail).toContain('outcome unknown');
   });
 
+  it('says output may be incomplete when ocd exited but its pipes stayed open', () => {
+    const copy = doctorErrorMessage({ code: 'doctor_timeout_output', message: 'the doctor process finished, but its output was not closed within 60000 ms; the output may be incomplete' });
+    const all = `${copy.title} ${copy.body}`;
+    expect(all).toMatch(/incompleta/); expect(all).not.toMatch(/puede seguir en marcha/);
+  });
+
   it('does not say a review is running when the earlier process is still alive', () => {
     const copy = doctorErrorMessage({
       code: 'doctor_busy',
@@ -450,4 +457,12 @@ describe('doctor timeout copy (T8, S10)', () => {
     expect(`${copy.title} ${copy.body}`).toMatch(/iniciar, leer o esperar/);
     expect(copy.detail).toContain('could not stop');
   });
+});
+
+it('removes the hidden textarea when execCommand throws', async () => {
+  Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+  document.execCommand = () => { throw new Error('blocked'); };
+  await expect(copyText('echo hi')).resolves.toBe(false);
+  expect(document.body.querySelector('textarea')).toBeNull();
+  delete document.execCommand;
 });

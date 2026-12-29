@@ -142,15 +142,15 @@ fn json_document(checks: &[Check]) -> JsonDoctor {
     }
 }
 
-fn print_json_checks(checks: &[Check]) {
+fn print_json_checks(checks: &[Check]) -> Result<(), OcdError> {
     use std::io::Write;
-    let Ok(text) = serde_json::to_string(&json_document(checks)) else {
-        return;
-    };
+    let text = serde_json::to_string(&json_document(checks))
+        .map_err(|err| OcdError::failure(format!("cannot print doctor JSON: {err}")))?;
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let _ = writeln!(out, "{text}");
     let _ = out.flush();
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -308,6 +308,11 @@ impl Check {
     }
 }
 
+/// Runs every doctor check and prints to stdout. Called by the `doctor`
+/// subcommand in `crates/ocd/src/cli.rs:116-119`: `false` prints tab-separated
+/// lines (`ocd doctor`), `true` prints versioned JSON (`ocd doctor --json`);
+/// both are covered by `doctor_json_matches_human_lines_exit_code_and_stderr`
+/// (`crates/ocd/tests/doctor.rs`). A JSON failure prints nothing and exits 1.
 pub fn run_doctor(json: bool) -> Result<(), OcdError> {
     let config_path_result = config_path_from_env();
     let config_path = config_path_result.as_ref().ok().cloned();
@@ -367,7 +372,7 @@ pub fn run_doctor(json: bool) -> Result<(), OcdError> {
         .filter(|check| check.status == Status::Fail)
         .count();
     if json {
-        print_json_checks(&checks);
+        print_json_checks(&checks)?;
     } else {
         print_checks(&checks);
     }

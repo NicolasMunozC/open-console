@@ -30,10 +30,12 @@ export async function copyText(value) {
     area.style.position = 'fixed';
     area.style.opacity = '0';
     document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand('copy');
-    area.remove();
-    return Boolean(ok);
+    try {
+      area.select();
+      return Boolean(document.execCommand('copy'));
+    } finally {
+      area.remove();
+    }
   } catch {
     return false;
   }

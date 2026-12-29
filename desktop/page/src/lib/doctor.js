@@ -213,7 +213,7 @@ const DOCTOR_ERRORS = {
   ],
   doctor_binary_untrusted: [
     'El ocd instalado no se puede ejecutar con seguridad',
-    'El archivo ~/.local/bin/ocd debe ser un archivo ejecutable normal, propiedad de tu usuario o de root y que no puedan escribir otros usuarios. Corrígelo y vuelve a revisar.',
+    'El archivo ~/.local/bin/ocd debe ser un archivo ejecutable normal, propiedad de tu usuario o de root y que no puedan escribir su grupo ni otros usuarios. Corrígelo y vuelve a revisar.',
   ],
   doctor_unsupported: [
     'El ocd instalado es demasiado antiguo para este botón',
@@ -222,6 +222,10 @@ const DOCTOR_ERRORS = {
   doctor_timeout: [
     'La revisión tardó demasiado',
     'El doctor no terminó a tiempo. La app dejó de esperar para no dejar la revisión colgada: el resultado es desconocido y el proceso puede seguir en marcha. Vuelve a intentarlo o revisa el PC.',
+  ],
+  doctor_timeout_output: [
+    'La revisión terminó con la salida incompleta',
+    'ocd terminó, pero su salida no se cerró a tiempo: el resultado puede estar incompleto. Vuelve a revisar el PC si quieres asegurarte.',
   ],
   doctor_busy: [
     'El proceso de la revisión anterior sigue vivo',

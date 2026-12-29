@@ -131,6 +131,12 @@ fn missing_non_executable_directory_and_untrusted_binaries_are_refused() {
 
     let err = run_doctor_with(&writable, Duration::from_secs(1)).expect_err("refused before run");
     assert_eq!(err.code, "doctor_binary_untrusted");
+    let group = script(temp.path(), "group-writable-ocd", 0o775, "exit 0");
+    let err = validate_doctor_binary(&group).expect_err("group writable");
+    assert_eq!(err.code, "doctor_binary_untrusted");
+    assert!(err.message.contains("group"), "{}", err.message);
+    let normal = script(temp.path(), "normal-ocd", 0o755, "exit 0");
+    validate_doctor_binary(&normal).expect("755 passes");
 }
 
 #[test]
@@ -241,7 +247,19 @@ fn timeout_kills_and_reaps_a_child_that_ignores_sigterm() {
 }
 
 #[test]
-fn timeout_does_not_hang_when_a_background_child_keeps_the_pipe_open() {
+fn a_reaped_child_with_a_lingering_descendant_keeps_complete_output() {
+    let _guard = serial();
+    let temp = TempDir::new();
+    let body = "printf '{\"version\":1,\"checks\":[]}'\nsleep 1 &\nexit 0";
+    let bin = script(temp.path(), "ocd", 0o755, body);
+    let started = Instant::now();
+    let run = run_doctor_with(&bin, Duration::from_millis(200)).expect("complete output used");
+    assert_eq!(run.stdout, "{\"version\":1,\"checks\":[]}");
+    assert!(started.elapsed() < Duration::from_millis(900));
+}
+
+#[test]
+fn a_reaped_child_with_a_lingering_descendant_says_output_may_be_incomplete() {
     let _guard = serial();
     let temp = TempDir::new();
     let bin = script(
@@ -252,7 +270,9 @@ fn timeout_does_not_hang_when_a_background_child_keeps_the_pipe_open() {
     );
     let started = Instant::now();
     let err = run_doctor_with(&bin, Duration::from_millis(200)).expect_err("pipe kept open");
-    assert_eq!(err.code, "doctor_timeout");
+    assert_eq!(err.code, "doctor_timeout_output");
+    assert!(err.message.contains("may be incomplete"), "{}", err.message);
+    assert!(!err.message.contains("still be running"), "{}", err.message);
     assert!(started.elapsed() < Duration::from_millis(900));
 }
 

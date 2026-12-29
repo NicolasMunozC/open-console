@@ -3,7 +3,7 @@
 //! The Tauri command takes no arguments from the page. It resolves the same
 //! binary the installed systemd user unit runs (`~/.local/bin/ocd`), validates
 //! that it is a regular executable file owned by the current user or root and
-//! not writable by others, and runs it with the fixed arguments `doctor --json`.
+//! not writable by its group or others, and runs it with the fixed arguments `doctor --json`.
 //! No shell is involved, stdin is closed, output is bounded, the whole run has
 //! a deadline and a timed-out child is killed and reaped. Only one run is
 //! allowed at a time. The command itself is read-only: it never asks for a
@@ -17,8 +17,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -88,9 +87,9 @@ impl DoctorError {
 
     fn timeout_reading(timeout: Duration) -> Self {
         Self::new(
-            "doctor_timeout",
+            "doctor_timeout_output",
             format!(
-                "doctor timed out after {} ms waiting for its output; outcome unknown",
+                "the doctor process finished, but its output was not closed within {} ms; the output may be incomplete",
                 timeout.as_millis()
             ),
         )
@@ -316,41 +315,56 @@ pub fn validate_doctor_binary(path: &Path) -> Result<(), DoctorError> {
             path.display()
         )));
     }
+    // Refuse group-writable files: a private group is hard to prove; install -m755 yields 0755.
+    if mode & 0o020 != 0 {
+        return Err(DoctorError::untrusted(format!(
+            "installed ocd at {} is writable by its group; install it with mode 755",
+            path.display()
+        )));
+    }
     Ok(())
+}
+
+struct Capture {
+    bytes: Vec<u8>,
+    truncated: bool,
 }
 
 fn reader_thread<R: Read + Send + 'static>(
     mut reader: R,
     limit: usize,
-) -> Receiver<(Vec<u8>, bool)> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
+) -> (thread::JoinHandle<()>, Arc<Mutex<Capture>>) {
+    let capture = Arc::new(Mutex::new(Capture {
+        bytes: Vec::new(),
+        truncated: false,
+    }));
+    let shared = Arc::clone(&capture);
+    let handle = thread::spawn(move || {
         let mut buffer = [0u8; 8192];
-        let mut truncated = false;
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => {
-                    if bytes.len() >= limit {
-                        truncated = true;
-                        continue;
-                    }
-                    let room = limit - bytes.len();
+                    let mut state = shared.lock().unwrap_or_else(|err| err.into_inner());
+                    let room = limit.saturating_sub(state.bytes.len());
                     if read > room {
-                        bytes.extend_from_slice(&buffer[..room]);
-                        truncated = true;
+                        state.bytes.extend_from_slice(&buffer[..room]);
+                        state.truncated = true;
                     } else {
-                        bytes.extend_from_slice(&buffer[..read]);
+                        state.bytes.extend_from_slice(&buffer[..read]);
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
-        let _ = tx.send((bytes, truncated));
     });
-    rx
+    (handle, capture)
+}
+
+fn snapshot(capture: &Arc<Mutex<Capture>>) -> (Vec<u8>, bool) {
+    let state = capture.lock().unwrap_or_else(|err| err.into_inner());
+    (state.bytes.clone(), state.truncated)
 }
 
 fn is_unsupported_ocd(exit_code: Option<i32>, stderr: &str) -> bool {
@@ -417,8 +431,8 @@ fn run_checked_with(
             )));
         }
     };
-    let stdout_rx = reader_thread(stdout, DOCTOR_MAX_OUTPUT_BYTES);
-    let stderr_rx = reader_thread(stderr, DOCTOR_MAX_STDERR_BYTES);
+    let (stdout_handle, stdout_capture) = reader_thread(stdout, DOCTOR_MAX_OUTPUT_BYTES);
+    let (stderr_handle, stderr_capture) = reader_thread(stderr, DOCTOR_MAX_STDERR_BYTES);
 
     let status = match wait_for_child(&mut child, deadline) {
         Ok(Some(status)) => status,
@@ -434,39 +448,31 @@ fn run_checked_with(
         }
     };
 
-    let mut stdout_bytes: Option<(Vec<u8>, bool)> = None;
-    let mut stderr_bytes: Option<(Vec<u8>, bool)> = None;
+    let mut read_timed_out = false;
     loop {
-        if stdout_bytes.is_none() {
-            match stdout_rx.try_recv() {
-                Ok(value) => stdout_bytes = Some(value),
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => stdout_bytes = Some((Vec::new(), false)),
-            }
-        }
-        if stderr_bytes.is_none() {
-            match stderr_rx.try_recv() {
-                Ok(value) => stderr_bytes = Some(value),
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => stderr_bytes = Some((Vec::new(), false)),
-            }
-        }
-        if stdout_bytes.is_some() && stderr_bytes.is_some() {
+        if stdout_handle.is_finished() && stderr_handle.is_finished() {
             break;
         }
         if Instant::now() >= deadline {
-            return Err(DoctorError::timeout_reading(timeout));
+            read_timed_out = true;
+            break;
         }
         thread::sleep(Duration::from_millis(2));
     }
 
-    let (stdout, stdout_truncated) = stdout_bytes.unwrap_or_default();
-    let (stderr, stderr_truncated) = stderr_bytes.unwrap_or_default();
+    let (stdout, stdout_truncated) = snapshot(&stdout_capture);
+    let (stderr, stderr_truncated) = snapshot(&stderr_capture);
     let stdout = String::from_utf8_lossy(&stdout).into_owned();
     let stderr = String::from_utf8_lossy(&stderr).into_owned();
     let exit_code = status.code();
     if is_unsupported_ocd(exit_code, &stderr) {
         return Err(DoctorError::unsupported());
+    }
+    let complete = !stdout_truncated
+        && serde_json::from_str::<serde_json::Value>(&stdout)
+            .is_ok_and(|value| value["version"] == 1 && value["checks"].is_array());
+    if read_timed_out && !complete {
+        return Err(DoctorError::timeout_reading(timeout));
     }
     Ok(DoctorRun {
         exit_code,
