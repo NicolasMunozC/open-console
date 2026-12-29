@@ -1,0 +1,130 @@
+<script>
+  import {
+    actionErrorTitle,
+    affectedProfiles,
+    discoveryConsoleText,
+    discoveryIsWarning,
+    gameDetail,
+    powerHint,
+    powerLabel,
+    profileInitial,
+    sessionStateLabel,
+    sessionSummary,
+  } from '../lib/consoleText.js';
+
+  let {
+    item,
+    entry,
+    session,
+    profile,
+    game,
+    badge,
+    transition,
+    red,
+    profiles = [],
+    onPower = () => {},
+  } = $props();
+
+  /** @param {MouseEvent} event */
+  function handlePower(event) {
+    const target = event.currentTarget;
+    onPower(item, target instanceof HTMLButtonElement ? target : null);
+  }
+</script>
+
+<article
+  class={`ccard${item.running ? ' active' : ''}`}
+  data-console-index={item.index}
+  aria-labelledby={`console-title-${item.index}`}
+>
+  <div class="ccard-head">
+    <div>
+      <div class="kicker">Consola {item.index} · puerto {item.port}</div>
+      <h2 id={`console-title-${item.index}`}>{item.name}</h2>
+    </div>
+    <span class="state {badge.tone}">
+      <span class="dot" aria-hidden="true"></span>{badge.label}
+    </span>
+  </div>
+
+  <div class="power-row">
+    <button
+      type="button"
+      class={`btn large${item.running ? '' : ' primary'}`}
+      data-power-index={item.index}
+      disabled={entry.busy !== null || transition}
+      aria-busy={entry.busy ? 'true' : undefined}
+      aria-label={item.running ? `Apagar consola ${item.name}` : `Encender consola ${item.name}`}
+      onclick={handlePower}
+    >
+      {powerLabel(item, entry)}
+    </button>
+    <span class="small muted">{powerHint(item, entry)}</span>
+  </div>
+
+  {#if entry.error}
+    <div class="notice err card-notice" role="alert">
+      <div>
+        <div class="n-title">{actionErrorTitle(item, entry)}</div>
+        <div class="n-body">{entry.error.message}</div>
+        <div class="detail-line">Código: {entry.error.code}</div>
+      </div>
+    </div>
+  {/if}
+
+  {#if entry.warnings.length > 0}
+    <div class="notice card-notice" role="status">
+      <div>
+        <div class="n-title">Avisos al encender</div>
+        <div class="n-body">
+          <ul class="warn-list">
+            {#each entry.warnings as warning}
+              <li>{warning}</li>
+            {/each}
+          </ul>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  <section class="c-sec">
+    <h3>Quién juega</h3>
+    <div class="who">
+      {#if profile}
+        <span class="avatar" aria-hidden="true">{profileInitial(profile.name)}</span>
+      {/if}
+      <p class="lede">{sessionSummary(item, profiles)}</p>
+    </div>
+    {#if session || profile || game}
+      <dl class="facts">
+        {#if session}
+          <dt>Sesión</dt>
+          <dd>{sessionStateLabel(session.state)}</dd>
+        {/if}
+        {#if profile}
+          <dt>Perfil</dt>
+          <dd>{profile.name}</dd>
+        {/if}
+        {#if game}
+          <dt>Juego</dt>
+          <dd>{game.name} · {gameDetail(game)}</dd>
+        {/if}
+      </dl>
+    {/if}
+    {#if game && game.attention}
+      <p class="small muted">El juego requiere atención en la pantalla del dispositivo.</p>
+    {/if}
+    {#if session && Array.isArray(session.profiles) && session.profiles.length > 0}
+      <p class="small muted">Perfiles afectados: {affectedProfiles(session.profiles, profiles)}</p>
+    {/if}
+  </section>
+
+  {#if red}
+    <section class="c-sec">
+      <h3>Red</h3>
+      <p class={discoveryIsWarning(red) ? 'small warning-text' : 'small'}>
+        {discoveryConsoleText(red)}
+      </p>
+    </section>
+  {/if}
+</article>

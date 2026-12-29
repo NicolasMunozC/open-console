@@ -77,6 +77,28 @@ describe('fake admin bridge', () => {
     bridge.dispose();
   });
 
+  it('mutates consoles on start/stop and supports the empty scenario', async () => {
+    const bridge = make('?connection=ready', { autoConnect: false });
+    const started = await bridge.request({ op: 'start_console', console: 2 });
+    expect(started.running).toBe(true);
+    const consoles = await bridge.request({ op: 'consoles' });
+    expect(consoles.consoles.find((item) => item.index === 2).running).toBe(true);
+    await expect(bridge.request({ op: 'start_console', console: 2 })).rejects.toMatchObject({
+      code: 'console_already_running',
+    });
+    const stopped = await bridge.request({ op: 'stop_console', console: 1 });
+    expect(stopped.running).toBe(false);
+    await expect(bridge.request({ op: 'stop_console', console: 9 })).rejects.toMatchObject({
+      code: 'console_not_found',
+    });
+    bridge.dispose();
+
+    const empty = make('?connection=ready&consoles=empty', { autoConnect: false });
+    const list = await empty.request({ op: 'consoles' });
+    expect(list.consoles).toEqual([]);
+    empty.dispose();
+  });
+
   it('stops timers and callbacks on dispose', () => {
     const bridge = make();
     const connections = [];

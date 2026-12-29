@@ -2,21 +2,26 @@
   import { onMount } from 'svelte';
   import * as defaultBridge from './bridge.js';
   import { createAdminStore } from './store.js';
+  import ConsolesView from './views/ConsolesView.svelte';
+  import ConfirmDialog from './components/ConfirmDialog.svelte';
+  import { inertWhen } from './lib/inert.js';
+  import './styles.css';
 
   let { bridge = defaultBridge } = $props();
 
-  const LABELS = {
-    connecting: 'Connecting',
-    ready: 'Connected',
-    rebuilding: 'Rebuilding',
-    stopped: 'Daemon stopped',
-  };
+  /**
+   * @typedef {{ kicker?: string, confirmLabel?: string, cancelLabel?: string, danger?: boolean, title: (state: any) => string, body: (state: any) => string, valid: (state: any) => boolean, onConfirm?: () => void, onCancel?: () => void }} ConfirmRequest
+   */
+
+  const SECTIONS = [{ id: 'consoles', label: 'Consolas', component: ConsolesView }];
 
   /** @type {import('./store.js').StoreState} */
   const INITIAL_STATE = {
     connection: 'connecting',
     ready: false,
     rebuild_error: null,
+    version: null,
+    discovery: null,
     profiles: [],
     consoles: [],
     games: [],
@@ -25,24 +30,187 @@
     error: null,
   };
 
-  let state = $state(INITIAL_STATE);
+  let viewState = $state(INITIAL_STATE);
+  let adminStore = $state.raw(/** @type {ReturnType<typeof createAdminStore> | null} */ (null));
+  let activeSectionId = $state(SECTIONS[0].id);
+  let dialogRequest = $state.raw(/** @type {ConfirmRequest | null} */ (null));
+  let announcement = $state('');
+  let alive = false;
+
+  const activeSection = $derived(
+    SECTIONS.find((section) => section.id === activeSectionId) ?? SECTIONS[0],
+  );
+  const ActiveSection = $derived(activeSection.component);
+  const activeDialog = $derived.by(() => {
+    if (!dialogRequest) return null;
+    return dialogRequest.valid(viewState) ? dialogRequest : null;
+  });
+
+  const viewMode = $derived.by(() => {
+    if (viewState.connection === 'stopped') return 'stopped';
+    if (viewState.connection === 'ready') return viewState.ready ? 'ready' : 'rebuilding';
+    if (viewState.connection === 'rebuilding') return 'rebuilding';
+    return 'connecting';
+  });
+
+  const daemonLabel = $derived.by(() => {
+    if (viewMode === 'ready') return 'Servicio en marcha';
+    if (viewMode === 'stopped') return 'Servicio parado';
+    if (viewMode === 'rebuilding') return 'Preparando el servicio…';
+    return 'Reconectando con el servicio…';
+  });
+
+  const daemonTone = $derived(viewMode === 'ready' ? 'on' : viewMode === 'stopped' ? 'err' : 'busy');
+
+  $effect(() => {
+    if (dialogRequest && activeDialog === null) dialogRequest = null;
+  });
 
   onMount(() => {
+    alive = true;
     const store = createAdminStore({ bridge });
+    adminStore = store;
     const off = store.subscribe((next) => {
-      state = next;
+      viewState = next;
     });
     return () => {
+      alive = false;
       off();
       store.dispose();
+      adminStore = null;
     };
   });
+
+  /** @param {ConfirmRequest} request */
+  function openConfirm(request) {
+    dialogRequest = request;
+  }
+
+  function cancelDialog() {
+    const current = dialogRequest;
+    dialogRequest = null;
+    current?.onCancel?.();
+  }
+
+  function confirmDialog() {
+    const current = dialogRequest;
+    if (!current) return;
+    if (!current.valid(viewState)) {
+      dialogRequest = null;
+      return;
+    }
+    dialogRequest = null;
+    current.onConfirm?.();
+  }
+
+  /** @param {string} message */
+  function announce(message) {
+    if (alive) announcement = message;
+  }
 </script>
 
-<main data-connection={state.connection}>
-  <h1>Open Console</h1>
-  <p role="status" data-connection-label>{LABELS[state.connection] ?? state.connection}</p>
-  {#if state.connection === 'rebuilding' && state.rebuild_error}
-    <p data-rebuild-error>{state.rebuild_error}</p>
+<div class="window" data-connection={viewState.connection}>
+  <header class="topbar" {@attach inertWhen(activeDialog !== null)}>
+    <div class="brand">
+      <span class="mark" aria-hidden="true">OC</span>
+      <div>
+        <div class="brand-name">Open Console</div>
+        <div class="brand-sub">Administración</div>
+      </div>
+    </div>
+    <nav class="tabs" aria-label="Secciones">
+      {#each SECTIONS as section (section.id)}
+        {#if SECTIONS.length > 1}
+          <button
+            type="button"
+            class="tab"
+            aria-current={activeSectionId === section.id ? 'page' : undefined}
+            onclick={() => (activeSectionId = section.id)}
+          >
+            {section.label}
+          </button>
+        {:else}
+          <span class="tab" aria-current="page">{section.label}</span>
+        {/if}
+      {/each}
+    </nav>
+    <div class="daemon" role="status" aria-live="polite">
+      <span class="state {daemonTone}"><span class="dot" aria-hidden="true"></span>{daemonLabel}</span>
+      {#if viewMode === 'ready' && viewState.version}
+        <span class="ver">ocd {viewState.version}</span>
+      {/if}
+    </div>
+  </header>
+
+  <main
+    class="content"
+    data-connection={viewState.connection}
+    {@attach inertWhen(activeDialog !== null)}
+  >
+    {#if viewMode === 'ready'}
+      {#if adminStore}
+        <ActiveSection
+          {viewState}
+          {bridge}
+          store={adminStore}
+          {openConfirm}
+          {announce}
+          dialogOpen={activeDialog !== null}
+        />
+      {/if}
+    {:else if viewMode === 'stopped'}
+      <div class="down">
+        <div class="down-card">
+          <div class="kicker danger">Servicio</div>
+          <h1>El servicio está parado</h1>
+          <p>
+            La app necesita el servicio de Open Console (ocd) para ver y encender consolas. Se
+            conectará sola cuando el servicio vuelva a estar en marcha.
+          </p>
+        </div>
+      </div>
+    {:else if viewMode === 'rebuilding'}
+      <div class="down">
+        <div class="down-card">
+          <div class="kicker">Servicio</div>
+          <h1>El servicio se está preparando</h1>
+          <p>El servicio está reconstruyendo su estado. La app se conectará sola cuando esté listo.</p>
+          {#if viewState.rebuild_error}
+            <div class="notice err card-notice" role="alert">
+              <div>
+                <div class="n-title">Aviso del servicio</div>
+                <div class="n-body">{viewState.rebuild_error}</div>
+              </div>
+            </div>
+          {/if}
+        </div>
+      </div>
+    {:else}
+      <div class="down">
+        <div class="down-card">
+          <div class="kicker">Servicio</div>
+          <h1>Conectando con el servicio…</h1>
+          <p>
+            Esperando a que el servicio de Open Console esté disponible. Si el servicio estaba en
+            marcha o se reinició, la app se reconectará sola.
+          </p>
+        </div>
+      </div>
+    {/if}
+  </main>
+
+  <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</p>
+
+  {#if activeDialog}
+    <ConfirmDialog
+      kicker={activeDialog.kicker ?? ''}
+      title={activeDialog.title(viewState)}
+      body={activeDialog.body(viewState)}
+      confirmLabel={activeDialog.confirmLabel ?? 'Sí, apagar'}
+      cancelLabel={activeDialog.cancelLabel ?? 'Cancelar'}
+      danger={activeDialog.danger ?? true}
+      onCancel={cancelDialog}
+      onConfirm={confirmDialog}
+    />
   {/if}
-</main>
+</div>

@@ -1,12 +1,11 @@
-# Desktop app (T2 scaffold)
+# Desktop app
 
 The desktop admin app: a Tauri 2 shell (`desktop/shell`) around a Svelte 5
 page (`desktop/page`). It talks to `ocd` only over the admin Unix socket
 `$XDG_RUNTIME_DIR/open-console/ocd.sock` and the WebSocket `/events`; it never
-opens TCP and never connects to a console slot socket. This task builds the
-scaffold: admin client, bridge, connection state, event invalidation and tests.
-The look and views are designed separately, so the page is a plain unstyled
-shell that only shows the connection state.
+opens TCP and never connects to a console slot socket. The current page has the
+consoles view (T3) inside the scaffold from T2: admin client, bridge,
+connection state, event invalidation and tests.
 
 ## Layout
 
@@ -17,8 +16,12 @@ desktop/
     src/bridge.tauri.js real Tauri 2 events/commands adapter
     src/bridge.fake.js  in-memory fake bridge for browser development and tests
     src/store.js        JSDoc-typed store: connection state + event invalidation
-    src/App.svelte      plain unstyled connection-state shell
-    tests/              Vitest (jsdom) store, bridge, app and build checks
+    src/App.svelte      frame: header, daemon state, section list + confirm dialog host
+    src/views/          section views (ConsolesView for T3)
+    src/components/     reusable ConsoleCard and ConfirmDialog components
+    src/lib/            plain .js text/state/focus/inert helpers
+    src/styles.css      shared admin UI tokens and common component styles
+    tests/              Vitest (jsdom) store, bridge, app, view and build checks
   shell/                Tauri 2 host, own Cargo workspace and Cargo.lock
     admin/              oc-admin library crate (HTTP/1.1 JSON + WebSocket client)
     src/main.rs         Tauri commands/events and locked-down window
@@ -99,25 +102,93 @@ Events (host -> page):
 
 The page bridge (`src/bridge.js`) resolves to `bridge.fake.js` in development
 and tests and `bridge.tauri.js` in production builds, as `launcher/page` does.
-The fake bridge uses in-memory sample data, supports `?connection=connecting|
-ready|rebuilding|stopped` (default: connecting then ready after 250 ms) and
-lets tests inject connection changes, events and request failures.
+The fake bridge uses in-memory sample data (two consoles, one running with a
+session/game and one stopped), mutates consoles on `start_console` /
+`stop_console`, supports `?connection=connecting|ready|rebuilding|stopped`
+(default: connecting then ready after 250 ms) and `?consoles=empty`, and lets
+tests inject connection changes, events and request failures.
 
 `src/store.js` is typed by JSDoc: it tracks the connection state, applies
-snapshot/state events, updates `ready`/`rebuild_error`, keeps `stale` flags per
-resource and refetches after a reconnect (`resync` invalidates everything;
-`library_warning` refetches games; `game`/`game_ended` refetch consoles;
-`game_details` marks that detail stale). A per-resource generation number makes
-an invalidation that lands during an in-flight fetch queue exactly one more
-fetch, and discards an older HTTP answer so a newer event snapshot always wins.
+snapshot/state events, updates `ready`/`rebuild_error` and the `status`
+`version`/`discovery` fields, keeps `stale` flags per resource and refetches
+after a reconnect (`resync` invalidates everything; `library_warning` refetches
+games; `game`/`game_ended` refetch consoles; `game_details` marks that detail
+stale). A per-resource generation number makes an invalidation that lands
+during an in-flight fetch queue exactly one more fetch, accepts that in-flight
+answer while keeping the resource stale (so continuous events cannot starve
+it), and discards an older HTTP answer so a newer event snapshot always wins.
 Request failures keep the daemon's `code` and `message` per resource in
 `state.errors[resource]` (with `state.error` as the latest active error), cleared
-only by that resource's success, and leave previous data intact. A replayed
-snapshot while the connection is `stopped` or `connecting` is ignored and cannot
-mark the daemon ready or old data fresh; `main.rs` also clears its replay buffer
-whenever the connection is not `ready`. The Tauri bridge cancels and unlistens a
-pending `start()` when the last subscriber leaves, so later subscriptions never
-duplicate listeners.
+by that resource's success or by fresh snapshot data for that resource, and
+leave previous data intact. While the connection is ready, a failed refresh is
+retried with capped exponential backoff (250 ms doubling to 30 s, one timer per
+resource, no overlap); retries stop when the connection is not ready or the
+store is disposed. A replayed snapshot while the connection is `stopped` or
+`connecting` is ignored and cannot mark the daemon ready or old data fresh;
+`main.rs` also clears its replay buffer whenever the connection is not `ready`.
+The Tauri bridge cancels and unlistens a pending `start()` when the last
+subscriber leaves, so later subscriptions never duplicate listeners. If
+eventing is healthy but `admin_ready` fails, the bridge keeps its listeners and
+retries `admin_ready` with capped exponential backoff (250 ms doubling to 30 s,
+stopped when the last subscriber leaves); a failure to listen at all is treated
+as Tauri absent and is not retried.
+
+## Consoles view (T3)
+
+The page shows the configured consoles as large cards following the owner's
+choice `design/desktop-app/02-consolas-primero.html` and the tokens/components
+in `design/system.md`, in Spanish, using only what the admin API returns.
+
+- All configured consoles from `GET /consoles`, ordered by index, with name,
+  index, port, `running`, session state, profile (resolved through `GET
+  /profiles`; the id is shown if it is not known), game (name, state, stage,
+  progress, attention) and library/start warnings from the start response.
+- Daemon state: `ready` shows the console list and `ocd <version>`; `connecting`,
+  `rebuilding` (with `rebuild_error`) and `stopped` show dedicated status cards
+  and no stale power controls; the feed reconnects and refetches automatically.
+- Warnings from `GET /status`: `rebuild_error`, global/per-console discovery
+  reasons and disabled/partial discovery, plus load errors for `status`,
+  `profiles` and `consoles` from `state.errors` as alerts.
+- Start and stop per console via the allow-listed `start_console` /
+  `stop_console` operations. Each console has its own busy state and disables
+  its button while working (double clicks send one request), while other
+  consoles and the page stay interactive. Start warnings and failures are shown
+  on that console's card, including a distinct timeout message for
+  `code: "timeout"` and the daemon `code`/`message`; no secrets are displayed or
+  logged.
+- Stopping a console with a session or game open first asks for confirmation
+  naming the profile (resolved name/id) and game when present, explaining that
+  the game will be closed; cancel (button or Escape) sends nothing and accept
+  sends one stop. A console with no session stops directly. The reusable
+  `ConfirmDialog` updates its title/body live from the shared state, closes if
+  the confirmed console disappears, stops or no longer has an open session, and
+  revalidates before acting so a stale confirmation never sends a stop.
+- While a dialog is open the header/navigation and main app area are `inert`
+  (the dialog is rendered outside them); async action completions never move
+  focus out of the dialog. When an action completes, focus returns to its power
+  button only if focus was on that control and was lost (for example because it
+  was disabled), never stealing focus from another control.
+- A state/`game`/`game_ended`/`resync` event updates or refetches the list; if a
+  console disappears while its action is in flight, its card and local feedback
+  are dropped without ghost errors when it returns. The store and bridge are
+  created once in `App.svelte` and passed to the active section so later views
+  can reuse them.
+- Empty state when there are no configured consoles, with no create button or
+  dead tabs/buttons. `App.svelte` carries a small data-driven section list
+  rendered as the same single `Consolas` tab while there is one section; adding
+  sections later gets navigation buttons. Creating consoles, pairing, profiles,
+  games and doctor are T4-T8.
+- Keyboard and mouse accessible: visible `:focus-visible` rings, labelled
+  buttons and dialogs (`role="dialog"`, `aria-modal`, focus on cancel, Tab trap
+  and focus containment), live regions for daemon state and action
+  announcements, `role="alert"` for errors, and `prefers-reduced-motion`
+  disables transitions. The layout collapses to one column and wraps the top
+  bar in narrow windows.
+
+Device names are not invented: `GET /consoles` does not include the paired
+Moonlight device, so the card has no device line. `POST /consoles/{n}/start`
+warnings are only available in that response and are shown until the next
+action.
 
 ## Build, run and test
 
@@ -143,6 +214,10 @@ cargo clippy --manifest-path desktop/shell/Cargo.toml --workspace --all-targets 
 cargo test --manifest-path desktop/shell/Cargo.toml --workspace --locked
 
 # Development in a normal browser with the fake bridge (no daemon/socket used)
+# Query options: ?connection=connecting|ready|rebuilding|stopped
+#                ?consoles=empty (no configured consoles)
+# For example: http://localhost:5173/?connection=stopped
+#              http://localhost:5173/?consoles=empty
 cd desktop/page && npm run dev
 
 # Build the page and run the Tauri shell (needs a graphical session; not run

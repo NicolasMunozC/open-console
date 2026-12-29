@@ -39,6 +39,23 @@ const FAKE_CONSOLES = Object.freeze([
     index: 1,
     name: 'TV comedor',
     port: 28989,
+    running: true,
+    session: {
+      state: 'active',
+      profile: 'bea',
+      access: 'play',
+      game: {
+        source: 'steam',
+        id: '332310',
+        name: 'LEGO Worlds',
+        state: 'running',
+      },
+    },
+  },
+  {
+    index: 2,
+    name: 'Habitación',
+    port: 29089,
     running: false,
     session: { state: 'idle' },
   },
@@ -89,6 +106,8 @@ export function createFakeBridge(options = {}) {
   const autoConnect = options.autoConnect ?? true;
 
   let connection = initialConnection(query);
+  let consoles =
+    new URLSearchParams(query || '').get('consoles') === 'empty' ? [] : clone(FAKE_CONSOLES);
   const connectionCallbacks = new Set();
   const eventCallbacks = new Set();
   const requests = [];
@@ -103,7 +122,7 @@ export function createFakeBridge(options = {}) {
         ready: true,
         rebuild_error: null,
         profiles: clone(FAKE_PROFILES),
-        consoles: clone(FAKE_CONSOLES),
+        consoles: clone(consoles),
       },
     };
   }
@@ -137,11 +156,26 @@ export function createFakeBridge(options = {}) {
           ready: connection === 'ready',
           rebuild_error: connection === 'rebuilding' ? 'podman is not answering' : null,
           version: '0.1.0',
+          discovery: {
+            enabled: true,
+            state: consoles.some((item) => item.running) ? 'announced' : 'idle',
+            reason: null,
+            consoles: consoles
+              .filter((item) => item.running)
+              .map((item) => ({
+                console: item.index,
+                name: item.name,
+                port: item.port,
+                state: 'announced',
+                announced_name: item.name,
+                reason: null,
+              })),
+          },
         };
       case 'profiles':
         return { profiles: clone(FAKE_PROFILES) };
       case 'consoles':
-        return { consoles: clone(FAKE_CONSOLES) };
+        return { consoles: clone(consoles) };
       case 'games':
         return { games: clone(FAKE_GAMES) };
       case 'game_detail': {
@@ -174,6 +208,39 @@ export function createFakeBridge(options = {}) {
       });
     }
     requests.push(clone(op));
+    if (op.op === 'start_console' || op.op === 'stop_console') {
+      const index = Number(op.console);
+      const item = consoles.find((entry) => entry.index === index);
+      if (!item) {
+        return Promise.reject({
+          code: 'console_not_found',
+          message: `console ${index} not found`,
+          status: 404,
+        });
+      }
+      if (op.op === 'start_console') {
+        if (item.running) {
+          return Promise.reject({
+            code: 'console_already_running',
+            message: `console ${index} is already running`,
+            status: 409,
+          });
+        }
+        item.running = true;
+        item.session = { state: 'idle' };
+        return Promise.resolve({ console: index, running: true, warnings: [] });
+      }
+      if (!item.running) {
+        return Promise.reject({
+          code: 'console_not_running',
+          message: `console ${index} is not running`,
+          status: 409,
+        });
+      }
+      item.running = false;
+      item.session = { state: 'idle' };
+      return Promise.resolve({ console: index, running: false });
+    }
     return Promise.resolve(responseFor(op));
   }
 
