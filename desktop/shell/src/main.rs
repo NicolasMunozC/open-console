@@ -7,15 +7,18 @@
 //! `admin:event`) through a locked-down window with a strict CSP and minimal
 //! capabilities.
 
+mod single_instance;
+
 use oc_admin::{
     parse_operation, AdminClient, AdminError, AdminEvent, AdminFeed, ConnectionState, FeedEvent,
     FirewallError,
 };
 use serde_json::Value;
+use single_instance::SingletonOutcome;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 use tauri::webview::{NewWindowResponse, PermissionResponse};
-use tauri::{AppHandle, Emitter, State, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindowBuilder};
 
 const APP_ID: &str = "open-console-desktop";
 
@@ -24,6 +27,18 @@ static START: OnceLock<Instant> = OnceLock::new();
 fn log(message: &str) {
     let ms = START.get().map(|s| s.elapsed().as_millis()).unwrap_or(0);
     eprintln!("[desktop pid={} +{}ms] {}", std::process::id(), ms, message);
+}
+
+fn show_main_window(app: &AppHandle) {
+    match app.get_webview_window("main") {
+        Some(window) => {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            log("window: shown by another start");
+        }
+        None => log("window: show requested but the main window is not ready"),
+    }
 }
 
 struct Shared {
@@ -198,6 +213,27 @@ fn spawn_feed(client: AdminClient, app: AppHandle, shared: Arc<Shared>) {
 
 fn main() {
     START.set(Instant::now()).ok();
+    let (show_tx, show_rx) = std::sync::mpsc::channel::<()>();
+    let _instance = match single_instance::acquire_from_env(move || {
+        let _ = show_tx.send(());
+    }) {
+        SingletonOutcome::Primary(guard) => Some(guard),
+        SingletonOutcome::Secondary { show_sent, error } => {
+            if show_sent {
+                log("instance: show sent to the running instance");
+            } else {
+                log(&format!(
+                    "instance: another instance holds the lock but show failed: {}",
+                    error.unwrap_or_else(|| "unknown error".to_string())
+                ));
+            }
+            return;
+        }
+        SingletonOutcome::Disabled { reason } => {
+            log(&format!("instance: {reason}"));
+            None
+        }
+    };
     let resolved = AdminClient::from_env();
     let initial_connection = if resolved.is_ok() {
         ConnectionState::Connecting
@@ -260,6 +296,21 @@ fn main() {
                 })
                 .build()?;
             log(&format!("window: created app_id={APP_ID}"));
+
+            let show_app = app.handle().clone();
+            if let Err(err) = std::thread::Builder::new()
+                .name("single-instance-show".to_string())
+                .spawn(move || {
+                    while show_rx.recv().is_ok() {
+                        let handle = show_app.clone();
+                        let callback_handle = handle.clone();
+                        let _ =
+                            handle.run_on_main_thread(move || show_main_window(&callback_handle));
+                    }
+                })
+            {
+                log(&format!("instance: cannot start show listener: {err}"));
+            }
 
             if let Some(client) = shared_for_setup.client.clone() {
                 spawn_feed(client, app.handle().clone(), shared_for_setup.clone());

@@ -31,9 +31,14 @@ desktop/
   shell/                Tauri 2 host, own Cargo workspace and Cargo.lock
     admin/              oc-admin library crate (HTTP/1.1 JSON + WebSocket client)
     src/main.rs         Tauri commands/events and locked-down window
+    src/single_instance.rs  advisory lock + private show-request socket (no Tauri)
+    icons/              app icon used by the menu entry (and the placeholder icon.png)
     capabilities/       minimal permissions (listen/unlisten only)
-    tauri.conf.json     strict CSP, no remote content
+    tauri.conf.json     strict CSP, no remote content, GTK app id matching the menu entry
   README.md
+packaging/
+  systemd/open-console-desktop.service  user unit: starts with the graphical session
+  applications/io.github.nicolasmunozc.open-console.desktop  menu entry
 ```
 
 `desktop/shell` is its own Cargo workspace (like `launcher/shell`) so the root
@@ -462,6 +467,56 @@ The firewall notice on a newly created console now also follows what is left:
 it says both missing steps while the console is off and unpaired, only
 `emparejar el dispositivo` once it is on, only `encender la consola` if it is
 off but already paired, and disappears when the console is on and paired.
+
+## Starts with the PC (T9, S5)
+
+The release build is installed as `~/.local/bin/open-console-desktop` and
+started by `packaging/systemd/open-console-desktop.service`, tied to
+`graphical-session.target` (`After=`, `PartOf=`, `WantedBy=`). It `Wants=` and
+is ordered `After=` `ocd.service`, so the daemon (the network service) comes up
+with the app (S5); stopping or closing the app never stops `ocd` or a console.
+`Restart=on-failure` with a start limit means closing the window exits cleanly
+and is not reopened, while a crash is retried up to the limit. The unit has no
+sandbox/hardening directives on purpose: in a systemd user manager `Protect*`,
+`Private*`, `RestrictNamespaces` and similar options put the service in a user
+namespace mapping only the user's uid (setuid `pkexec` cannot become root),
+and `RestrictRealtime`, `LockPersonality`/`NoNewPrivileges` imply
+`NoNewPrivs=1` (so `pkexec` refuses to run); «Abrir el firewall» needs `pkexec`.
+The menu entry is
+`packaging/applications/io.github.nicolasmunozc.open-console.desktop`; its id,
+`StartupWMClass` and the icon (`desktop/shell/icons/io.github.nicolasmunozc.open-console.svg`)
+match the GTK app id the shell sets (`io.github.nicolasmunozc.open-console`,
+`enableGTKAppId: true` in `tauri.conf.json`).
+
+One instance: `src/single_instance.rs` takes an advisory lock
+(`$XDG_RUNTIME_DIR/open-console/open-console-desktop.lock`) and binds a private
+Unix socket (`open-console-desktop.sock`, mode 0600) in the same
+`$XDG_RUNTIME_DIR/open-console/` directory `ocd` uses. It creates the directory
+with mode 0700 only when missing, never changes an existing directory's
+permissions and never touches `ocd`'s files. A second start sends the fixed
+`show` request and exits 0; the primary shows, unminimizes and focuses the
+window. A stale socket left by a crash is recovered by the next start, garbage
+or unknown requests are ignored, and a missing/relative `XDG_RUNTIME_DIR` logs
+the reason and starts normally without the socket. Tests use temporary runtime
+bases only, never the host's `XDG_RUNTIME_DIR/open-console`.
+
+If the app starts before `ocd` is ready, the page shows the stopped/rebuilding
+state (with the doctor button) and the admin feed reconnects by itself; the
+`stopped_daemon_reports_stopped_and_recovers_when_socket_appears` test covers
+the stopped -> connected transition when the daemon socket appears later.
+
+Release build (page first; the release binary embeds `desktop/page/dist` and
+there is no `devUrl`, so it never looks for a dev server):
+
+```sh
+cd desktop/page
+npm run build
+cd ../..
+cargo build --release --manifest-path desktop/shell/Cargo.toml --locked
+```
+
+Installation, enable, update, rollback/uninstall and the reboot/relogin checks
+are in `docs/FIRST-RUN.md` step g.
 
 ## Build, run and test
 

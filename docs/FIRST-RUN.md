@@ -948,7 +948,173 @@ the container `open-console-1` is removed. `ocd status` shows console 1
 `stopped`; release and console stop keep working in every game state and
 clear the game.
 
-## g. What to report back
+## g. Desktop app: build, install and start with the PC (T9, S5)
+
+The desktop app is installed as `~/.local/bin/open-console-desktop` (a release
+build with the page embedded), enabled with the systemd user unit
+`packaging/systemd/open-console-desktop.service` (tied to
+`graphical-session.target`) and started from the menu entry
+`packaging/applications/io.github.nicolasmunozc.open-console.desktop` with the
+icon from `desktop/shell/icons/`. The app unit `Wants=` and `After=`
+`ocd.service`, so starting the app brings the network service up; stopping or
+closing the app never stops `ocd` or a console. Closing the window exits the
+app cleanly (the unit does not restart it); only a crash restarts it, with a
+start limit. The unit deliberately has no sandbox/hardening directives: in a
+systemd user manager `Protect*`, `Private*`, `RestrictNamespaces` and similar
+options put the service in a user namespace that maps only the user's uid
+(setuid `pkexec` cannot become root there), while `RestrictRealtime`,
+`LockPersonality` and `NoNewPrivileges` imply `NoNewPrivs=1` (so `pkexec`
+refuses to run). «Abrir el firewall» runs `pkexec`, so those options must stay
+out.
+
+Build the page first (the release binary embeds `desktop/page/dist`; there is
+no `devUrl`, so the app never looks for a Vite dev server), then build the
+release shell:
+
+```sh
+cd desktop/page
+npm ci
+npm run build
+cd ../..
+cargo build --release --manifest-path desktop/shell/Cargo.toml --locked
+```
+
+Install the binary, the unit, the menu entry and the icon (the `ocd` service
+from step b must already be installed):
+
+```sh
+install -Dm755 desktop/shell/target/release/open-console-desktop ~/.local/bin/open-console-desktop
+install -Dm644 packaging/systemd/open-console-desktop.service ~/.config/systemd/user/open-console-desktop.service
+install -Dm644 packaging/applications/io.github.nicolasmunozc.open-console.desktop ~/.local/share/applications/io.github.nicolasmunozc.open-console.desktop
+install -Dm644 desktop/shell/icons/io.github.nicolasmunozc.open-console.svg ~/.local/share/icons/hicolor/scalable/apps/io.github.nicolasmunozc.open-console.svg
+systemctl --user daemon-reload
+systemd-analyze --user verify ~/.config/systemd/user/open-console-desktop.service
+systemctl --user enable --now open-console-desktop.service
+```
+
+Check the first start:
+
+```sh
+systemctl --user is-active open-console-desktop.service
+systemctl --user is-active ocd.service
+~/.local/bin/ocd status
+pgrep -a open-console-desktop
+```
+
+Expected: both units `active`, `ocd status` says `ready	yes`, one app process
+and the Open Console window open. Starting the app again (from the menu or with
+`~/.local/bin/open-console-desktop`) must return immediately and focus the
+existing window, not open a second one. If `ocd` is not ready yet when the app
+starts, the window shows «El servicio está parado» (with the doctor button) and
+connects by itself as soon as `ocd` answers; no manual restart is needed.
+
+Closing the window must leave `ocd` and any running console alive; check:
+
+```sh
+systemctl --user is-active open-console-desktop.service
+systemctl --user is-active ocd.service
+```
+
+After closing the window the app unit is `inactive` (clean exit) while
+`ocd.service` is still `active`. `systemctl --user stop open-console-desktop.service`
+also leaves `ocd.service` active.
+
+Check that the installed unit has none of the pkexec-breaking options (the
+first command must print nothing) and, if you want to see the mechanism, show
+the uid-only user namespace that a `Protect*` option creates:
+
+```sh
+grep -E '^(Protect|Private|Restrict|Lock|SystemCall|MemoryDeny|NoNewPrivileges|DynamicUser|Read.*Paths|Inaccessible|Bind|Temporary|Capability|RootDirectory|RootImage|Mount)' ~/.config/systemd/user/open-console-desktop.service
+systemd-run --user --wait --pipe --collect -p ProtectSystem=full /bin/sh -c 'cat /proc/self/uid_map'
+```
+
+On desktops that do not activate `graphical-session.target` the unit is never
+pulled in. For Hyprland on Wayland, add this line to the Hyprland config so the
+session starts the target:
+
+```text
+exec-once = systemctl --user start graphical-session.target
+```
+
+Alternatively, in a terminal start the unit from `default.target` instead:
+
+```sh
+systemctl --user add-wants default.target open-console-desktop.service
+systemctl --user start open-console-desktop.service
+```
+
+### Update, rollback and uninstall
+
+When updating more than the app, update `ocd` and the console image first,
+following "Updating an existing install" in step b: stop each running console
+(`ocd console stop <n>`), rebuild the image and `ocd`, install the new binary,
+restart `ocd.service` and start the consoles again. Running consoles keep the
+old image until they are stopped and started. Then update the app here; the
+app restart never stops `ocd` or a console.
+
+`install` replaces `~/.local/bin/open-console-desktop` even while the app is
+running (the running process keeps the old file until it exits), so the app
+must be restarted after installing the new binary to run the new build. From
+the repository root:
+
+```sh
+cp ~/.local/bin/open-console-desktop ~/.local/bin/open-console-desktop.prev
+cd desktop/page
+npm run build
+cd ../..
+cargo build --release --manifest-path desktop/shell/Cargo.toml --locked
+install -Dm755 desktop/shell/target/release/open-console-desktop ~/.local/bin/open-console-desktop
+install -Dm644 packaging/systemd/open-console-desktop.service ~/.config/systemd/user/open-console-desktop.service
+install -Dm644 packaging/applications/io.github.nicolasmunozc.open-console.desktop ~/.local/share/applications/io.github.nicolasmunozc.open-console.desktop
+install -Dm644 desktop/shell/icons/io.github.nicolasmunozc.open-console.svg ~/.local/share/icons/hicolor/scalable/apps/io.github.nicolasmunozc.open-console.svg
+systemctl --user daemon-reload
+systemctl --user restart open-console-desktop.service
+```
+
+Roll back to the previous binary:
+
+```sh
+systemctl --user stop open-console-desktop.service
+install -Dm755 ~/.local/bin/open-console-desktop.prev ~/.local/bin/open-console-desktop
+systemctl --user start open-console-desktop.service
+```
+
+Uninstall the app only (the `ocd` service and running consoles stay):
+
+```sh
+systemctl --user disable --now open-console-desktop.service
+rm ~/.config/systemd/user/open-console-desktop.service
+rm ~/.local/share/applications/io.github.nicolasmunozc.open-console.desktop
+rm ~/.local/share/icons/hicolor/scalable/apps/io.github.nicolasmunozc.open-console.svg
+rm ~/.local/bin/open-console-desktop
+rm -f ~/.local/bin/open-console-desktop.prev
+systemctl --user daemon-reload
+```
+
+### Check after a reboot or relogin
+
+After a real reboot or logging out and back in on the Hyprland session:
+
+```sh
+systemctl --user is-active graphical-session.target
+systemctl --user is-active open-console-desktop.service
+systemctl --user is-active ocd.service
+~/.local/bin/ocd status
+pgrep -a open-console-desktop
+```
+
+Expected: the graphical session target is `active`, the app unit and
+`ocd.service` are `active`, `ocd status` says `ready	yes`, and the Open Console
+window is already open without starting anything by hand. The second launch
+check above must still focus the existing window. If the unit is inactive or
+failed, inspect:
+
+```sh
+systemctl --user status open-console-desktop.service --no-pager
+journalctl --user -u open-console-desktop.service -n 50 --no-pager
+```
+
+## h. What to report back
 
 Send back, in your own words (results, not files):
 
@@ -982,7 +1148,11 @@ Send back, in your own words (results, not files):
    cancel-opening result? sound on the client and PC desktop audio untouched?
    desktop unaffected? daemon restart kept the stream? profile switch worked?
    stop removed the container?
-7. Anything that looked wrong, with the exact command and the exact message.
+7. Step g (desktop app): after relogin, is the app open, are the app unit and
+   `ocd.service` active and does `ocd status` say ready? Does a second launch
+   focus the existing window? Does closing the window or stopping the app
+   leave `ocd` and running consoles alive?
+8. Anything that looked wrong, with the exact command and the exact message.
 
 Never send: the Sunshine web password, the pairing PIN, your LAN IP or device
 names, SteamIDs or account names, or your `config.toml`.

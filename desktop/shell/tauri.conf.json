@@ -1,11 +1,11 @@
 {
   "productName": "open-console-desktop",
   "version": "0.1.0",
-  "identifier": "io.github.nicolasmunozc.open-console-desktop",
+  "identifier": "io.github.nicolasmunozc.open-console",
   "build": { "frontendDist": "../page/dist" },
   "app": {
     "withGlobalTauri": false,
-    "enableGTKAppId": false,
+    "enableGTKAppId": true,
     "windows": [
       {
         "label": "main",

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Open Console
+Comment=Administra las consolas de Open Console
+Exec=sh -c "exec \\"\\$HOME/.local/bin/open-console-desktop\\""
+Icon=io.github.nicolasmunozc.open-console
+Terminal=false
+Categories=Utility;
+StartupNotify=true
+StartupWMClass=io.github.nicolasmunozc.open-console

@@ -13,6 +13,11 @@ publish = false
 members = [".", "admin"]
 resolver = "2"
 
+# Installed and started by the systemd user unit as ~/.local/bin/open-console-desktop.
+[[bin]]
+name = "open-console-desktop"
+path = "src/main.rs"
+
 [build-dependencies]
 tauri-build = { version = "=2.8.1", features = [] }
 

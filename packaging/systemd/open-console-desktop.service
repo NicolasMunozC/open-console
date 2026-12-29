@@ -1,0 +1,60 @@
+# Open Console desktop app as a systemd user service (T9, S5).
+#
+# Install and first run: docs/FIRST-RUN.md. The unit expects the release
+# binary at ~/.local/bin/open-console-desktop (with the page embedded) and the
+# daemon unit at ~/.config/systemd/user/ocd.service.
+
+[Unit]
+Description=Open Console desktop app
+# Start with the graphical session. Hyprland on Wayland activates
+# graphical-session.target; on a desktop that does not activate it, see
+# docs/FIRST-RUN.md for the alternative activation.
+After=graphical-session.target ocd.service
+PartOf=graphical-session.target
+# S5: the app brings the network service (ocd) up with it. Wants= and not
+# Requires=/BindsTo= on purpose: starting the app starts ocd.service, but
+# stopping or closing the app must never stop ocd or any running console.
+Wants=ocd.service
+
+# Sane start limits: if the app keeps crashing right after start, stop
+# retrying after 5 attempts in 2 minutes and leave the unit failed instead of
+# looping forever. Only a crash restarts it (Restart=on-failure): closing the
+# window exits cleanly with code 0 and systemd must not reopen it.
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Deterministic PATH for GTK/WebKit helper lookup and ~/.local/bin (the unit
+# runs ~/.local/bin/open-console-desktop and the doctor button runs
+# ~/.local/bin/ocd).
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=%h/.local/bin/open-console-desktop
+
+# Crash-only restart with exponential backoff (2 s, 6 s, 18 s, capped at
+# 30 s), bounded by the start limits above. Do not use Restart=always: closing
+# the window is a clean exit (code 0) and must not reopen the app.
+Restart=on-failure
+RestartSec=2
+RestartSteps=3
+RestartMaxDelaySec=30
+# The app has no long-lived children that must outlive it; a doctor run is a
+# short transient child, so 5 s is plenty for GTK to close.
+TimeoutStopSec=5
+
+# No sandboxing or hardening directives on purpose. This is a systemd *user*
+# service that must run pkexec for the firewall button ("Abrir el firewall"):
+#   - Protect*, Private*, RestrictNamespaces and similar options put the
+#     service in a user namespace where only the user's uid is mapped
+#     (uid_map "1000 1000 1"); setuid pkexec cannot become root there.
+#   - RestrictRealtime, LockPersonality and NoNewPrivileges itself imply
+#     NoNewPrivs=1 in a user manager, and setuid pkexec refuses to run with
+#     NoNewPrivs set.
+# So the app must run without those options, with the normal desktop session
+# for WebKitGTK and ~/.local/bin/ocd. Do not add back any Protect* / Private* /
+# Restrict* / Lock* / SystemCall* / MemoryDeny* / NoNewPrivileges / DynamicUser /
+# Read*Paths / Inaccessible* / Bind* / Temporary* / Capability* / RootDirectory /
+# RootImage / MountFlags / MountAPIVFS or similar option: it breaks pkexec.
+
+[Install]
+WantedBy=graphical-session.target
