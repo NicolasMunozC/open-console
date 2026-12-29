@@ -1015,13 +1015,18 @@ icon from `desktop/shell/icons/`. The app unit `Wants=` and `After=`
 `ocd.service`, so starting the app brings the network service up; stopping or
 closing the app never stops `ocd` or a console. Closing the window exits the
 app cleanly (the unit does not restart it); only a crash restarts it, with a
-start limit. The unit deliberately has no sandbox/hardening directives: in a
-systemd user manager `Protect*`, `Private*`, `RestrictNamespaces` and similar
-options put the service in a user namespace that maps only the user's uid
-(setuid `pkexec` cannot become root there), while `RestrictRealtime`,
-`LockPersonality` and `NoNewPrivileges` imply `NoNewPrivs=1` (so `pkexec`
-refuses to run). «Abrir el firewall» runs `pkexec`, so those options must stay
-out.
+start limit. The menu entry's id and icon are the GTK application id
+(`io.github.nicolasmunozc.open-console`), but its `StartupWMClass` is
+`open-console-desktop`, the window class the app really gets: GTK 3 uses the
+program name as the Wayland app id (tao sets no window role), which is what
+`hyprctl clients` shows. That `StartupWMClass` is what lets the desktop
+associate the window with the entry and its icon. The unit deliberately has no
+sandbox/hardening directives: in a systemd user manager `Protect*`, `Private*`,
+`RestrictNamespaces` and similar options put the service in a user namespace
+that maps only the user's uid (setuid `pkexec` cannot become root there), while
+`RestrictRealtime`, `LockPersonality` and `NoNewPrivileges` imply
+`NoNewPrivs=1` (so `pkexec` refuses to run). «Abrir el firewall» runs `pkexec`,
+so those options must stay out.
 
 Prerequisites for this step (same as `desktop/README.md`): Node `^22.12` (or
 `>=24`), `npm`, Rust, and the WebKitGTK 2.54 / GTK 3 development packages for

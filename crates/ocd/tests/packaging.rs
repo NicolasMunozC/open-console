@@ -11,6 +11,7 @@ const DESKTOP_UNIT: &str = "packaging/systemd/open-console-desktop.service";
 const DESKTOP_ENTRY: &str = "packaging/applications/io.github.nicolasmunozc.open-console.desktop";
 const DESKTOP_ICON: &str = "desktop/shell/icons/io.github.nicolasmunozc.open-console.svg";
 const TAURI_CONFIG: &str = "desktop/shell/tauri.conf.json";
+const SHELL_MAIN: &str = "desktop/shell/src/main.rs";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -39,6 +40,28 @@ fn unit_value(units: &[(String, String)], key: &str) -> Option<String> {
         .iter()
         .find(|(name, _)| name == key)
         .map(|(_, value)| value.clone())
+}
+
+/// The window class the app really gets on Wayland (the xdg-toplevel app id),
+/// read from the constant the shell logs and uses, never from the GTK
+/// application id: on the owner's Hyprland session `hyprctl clients` reports
+/// `open-console-desktop` (L18), because GTK 3 takes the Wayland app id from
+/// the program name (`g_get_prgname`, the installed binary name) and tao
+/// never sets a window role.
+fn shell_window_class() -> String {
+    let text = read_repo_file(SHELL_MAIN);
+    let prefix = "const WINDOW_CLASS: &str = \"";
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("WINDOW_CLASS constant in {SHELL_MAIN}"));
+    let rest = line[prefix.len()..].trim_end_matches(';');
+    let value = rest
+        .strip_suffix('"')
+        .unwrap_or_else(|| panic!("WINDOW_CLASS must be a string literal: {line}"));
+    assert!(!value.is_empty(), "WINDOW_CLASS must not be empty");
+    value.to_string()
 }
 
 fn desktop_entry_value(text: &str, key: &str) -> Option<String> {
@@ -221,7 +244,7 @@ fn desktop_unit_and_ocd_unit_verify_in_a_temp_dir_without_host_systemd() {
 }
 
 #[test]
-fn desktop_entry_matches_the_app_id_icon_and_install_path() {
+fn desktop_entry_matches_the_app_window_class_icon_and_install_path() {
     let text = read_repo_file(DESKTOP_ENTRY);
     assert_eq!(
         desktop_entry_value(&text, "Type").as_deref(),
@@ -240,9 +263,23 @@ fn desktop_entry_matches_the_app_id_icon_and_install_path() {
         exec.contains("$HOME/.local/bin/open-console-desktop"),
         "Exec must launch the installed binary under the user's home: {exec}"
     );
+    // StartupWMClass must name the window the app really opens, which is the
+    // constant the shell uses, not the GTK application id.
+    let window_class = shell_window_class();
     assert_eq!(
         desktop_entry_value(&text, "StartupWMClass").as_deref(),
-        Some(DESKTOP_APP_ID)
+        Some(window_class.as_str()),
+        "StartupWMClass must match the window class the app really gets ({window_class})"
+    );
+    let unit = units(&read_repo_file(DESKTOP_UNIT));
+    let exec_start = unit_value(&unit, "ExecStart").expect("ExecStart in the desktop unit");
+    let binary = exec_start
+        .rsplit('/')
+        .next()
+        .expect("program name in ExecStart");
+    assert_eq!(
+        window_class, binary,
+        "GTK on Wayland uses the program name as the window's app id, so the window class must be the installed binary's name"
     );
     assert_eq!(
         desktop_entry_value(&text, "Icon").as_deref(),

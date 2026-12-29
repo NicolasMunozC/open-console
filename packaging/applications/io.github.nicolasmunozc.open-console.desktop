@@ -7,4 +7,4 @@ Icon=io.github.nicolasmunozc.open-console
 Terminal=false
 Categories=Utility;
 StartupNotify=true
-StartupWMClass=io.github.nicolasmunozc.open-console
+StartupWMClass=open-console-desktop

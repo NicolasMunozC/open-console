@@ -719,10 +719,18 @@ namespace mapping only the user's uid (setuid `pkexec` cannot become root),
 and `RestrictRealtime`, `LockPersonality`/`NoNewPrivileges` imply
 `NoNewPrivs=1` (so `pkexec` refuses to run); «Abrir el firewall» needs `pkexec`.
 The menu entry is
-`packaging/applications/io.github.nicolasmunozc.open-console.desktop`; its id,
-`StartupWMClass` and the icon (`desktop/shell/icons/io.github.nicolasmunozc.open-console.svg`)
-match the GTK app id the shell sets (`io.github.nicolasmunozc.open-console`,
-`enableGTKAppId: true` in `tauri.conf.json`).
+`packaging/applications/io.github.nicolasmunozc.open-console.desktop`. Its id and
+icon (`desktop/shell/icons/io.github.nicolasmunozc.open-console.svg`) match the
+GTK application id the shell sets (`io.github.nicolasmunozc.open-console`,
+`enableGTKAppId: true` in `tauri.conf.json`). Its `StartupWMClass` is
+`open-console-desktop`, the window class the app really gets: GTK 3 takes the
+Wayland xdg-toplevel app id from the program name (glib's `g_get_prgname`,
+the installed binary) and tao never sets a window role, so the GTK application
+id is not the Wayland app id (the owner's Hyprland reports
+`open-console-desktop` in `hyprctl clients`, L18). The shell logs the real
+value (`window: created wm_class=open-console-desktop`) from its
+`WINDOW_CLASS` constant and `crates/ocd/tests/packaging.rs` ties the entry's
+`StartupWMClass` to it.
 
 One instance: `src/single_instance.rs` takes an advisory lock
 (`$XDG_RUNTIME_DIR/open-console/open-console-desktop.lock`) and binds a private

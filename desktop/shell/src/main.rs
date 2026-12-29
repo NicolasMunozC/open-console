@@ -20,7 +20,17 @@ use std::time::Instant;
 use tauri::webview::{NewWindowResponse, PermissionResponse};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindowBuilder};
 
-const APP_ID: &str = "open-console-desktop";
+/// Window class the desktop sees for the app window (the xdg-toplevel app id
+/// on Wayland).
+///
+/// GTK 3 takes the Wayland app id from the program name (glib's
+/// `g_get_prgname`, initialized to the binary name) and tao never sets a window
+/// role, so the window class is `open-console-desktop`, not the GTK
+/// application id (`io.github.nicolasmunozc.open-console`, passed to
+/// `gtk::Application::new` through `enableGTKAppId`). The desktop entry's
+/// `StartupWMClass` must equal this value or the desktop cannot associate the
+/// window with its icon; `crates/ocd/tests/packaging.rs` keeps both in sync.
+const WINDOW_CLASS: &str = "open-console-desktop";
 
 static START: OnceLock<Instant> = OnceLock::new();
 
@@ -303,7 +313,7 @@ fn main() {
                     false
                 })
                 .build()?;
-            log(&format!("window: created app_id={APP_ID}"));
+            log(&format!("window: created wm_class={WINDOW_CLASS}"));
 
             let show_app = app.handle().clone();
             if let Err(err) = std::thread::Builder::new()
