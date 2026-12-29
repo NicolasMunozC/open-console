@@ -1,12 +1,19 @@
 #![allow(dead_code)]
 #![allow(clippy::too_many_arguments)]
 
+use oc_admin::{
+    parse_operation, AdminClient, AdminError, AdminEvent, AdminOperation, ClientTimeouts, FeedEvent,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -545,6 +552,583 @@ impl FakePodman {
     pub fn invocations(&self) -> Vec<Vec<String>> {
         read_invocations(&self.log)
     }
+}
+
+/// Reserves a unique loopback port for a fake Sunshine server in this test
+/// process and never hands it out again.
+pub fn reserve_fake_port() -> u16 {
+    static RESERVED: std::sync::OnceLock<Mutex<BTreeSet<u16>>> = std::sync::OnceLock::new();
+    let reserved = RESERVED.get_or_init(|| Mutex::new(BTreeSet::new()));
+    loop {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind test port");
+        let port = listener.local_addr().expect("test port address").port();
+        drop(listener);
+        if !(21..65514).contains(&port) {
+            continue;
+        }
+        let mut used = reserved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if used.insert(port) {
+            return port;
+        }
+    }
+}
+
+/// Generates a self-signed certificate and key for fake Sunshine or client
+/// certificates, using the test's isolated environment.
+pub fn generate_test_cert(
+    world: &TestEnv,
+    dir: &Path,
+    name: &str,
+    common_name: &str,
+) -> (PathBuf, PathBuf) {
+    let cert = dir.join(format!("{name}-cert"));
+    let secret = dir.join(format!("{name}-secret"));
+    let out = world
+        .command("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            secret.to_str().expect("key path"),
+            "-out",
+            cert.to_str().expect("cert path"),
+            "-days",
+            "1",
+            "-subj",
+            &format!("/CN={common_name}"),
+        ])
+        .output()
+        .expect("run openssl for generated test certificates");
+    assert!(
+        out.status.success(),
+        "openssl failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (cert, secret)
+}
+
+/// A fake Sunshine HTTPS server driven by files under `control/`. Never
+/// touches a real Sunshine, console or host.
+pub struct FakeSunshine {
+    pub control: PathBuf,
+    pub port: u16,
+    child: Option<Child>,
+}
+
+impl FakeSunshine {
+    pub fn start(
+        world: &TestEnv,
+        control: &Path,
+        state: &Path,
+        password: &Path,
+        cert: &Path,
+        secret: &Path,
+        port: u16,
+    ) -> Self {
+        fs::create_dir_all(control).expect("create fake sunshine control");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("fake-sunshine.py");
+        let stderr_file = fs::File::create(control.join("sunshine-stderr.log"))
+            .expect("create fake sunshine stderr log");
+        let child = world
+            .command("/usr/bin/python3")
+            .arg(script)
+            .arg("--control")
+            .arg(control)
+            .arg("--state")
+            .arg(state)
+            .arg("--password")
+            .arg(password)
+            .arg("--cert")
+            .arg(cert)
+            .arg("--secret")
+            .arg(secret)
+            .arg("--port")
+            .arg(port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .expect("spawn fake sunshine");
+        Self {
+            control: control.to_path_buf(),
+            port,
+            child: Some(child),
+        }
+    }
+
+    pub fn set_pending(&self, entries: serde_json::Value) {
+        fs::write(self.control.join("pending.json"), entries.to_string())
+            .expect("write fake sunshine pending requests");
+    }
+}
+
+impl Drop for FakeSunshine {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Writes a minimal fully-installed Steam app manifest for tests.
+pub fn write_manifest(library: &Path, appid: u32, name: &str) {
+    fs::write(
+        library.join(format!("appmanifest_{appid}.acf")),
+        format!(
+            "\"AppState\"\n{{\n\t\"appid\"\t\"{appid}\"\n\t\"name\"\t\"{name}\"\n\t\"installdir\"\t\"App{appid}\"\n\t\"buildid\"\t\"1\"\n\t\"SizeOnDisk\"\t\"1\"\n\t\"StateFlags\"\t\"4\"\n}}\n"
+        ),
+    )
+    .expect("write fake app manifest");
+}
+
+/// Installs a fake Proton tool (manifest + executable marker) under `dir`.
+pub fn install_proton(dir: &Path, name: &str) {
+    let dir = dir.join(name);
+    fs::create_dir_all(&dir).expect("create fake proton dir");
+    fs::write(dir.join("toolmanifest.vdf"), "").expect("write fake proton manifest");
+    let proton = dir.join("proton");
+    fs::write(&proton, "#!/bin/sh\nexit 0\n").expect("write fake proton script");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&proton, fs::Permissions::from_mode(0o755)).expect("chmod fake proton");
+}
+
+/// Creates a local game folder with a fake executable and returns its canonical path.
+pub fn make_game_dir(root: &Path, folder: &str, exe: &str) -> PathBuf {
+    let dir = root.join(folder);
+    fs::create_dir_all(&dir).expect("create fake game dir");
+    fs::write(dir.join(exe), b"fake windows executable\n").expect("write fake game exe");
+    fs::canonicalize(&dir).expect("canonical fake game dir")
+}
+
+// --- Desktop contract test helpers (desktop_contract.rs) ---
+
+pub fn operation_name(op: &AdminOperation) -> &'static str {
+    match op {
+        AdminOperation::Status => "status",
+        AdminOperation::Profiles => "profiles",
+        AdminOperation::ProfileSaves { .. } => "profile_saves",
+        AdminOperation::ImportSaves { .. } => "import_saves",
+        AdminOperation::Consoles => "consoles",
+        AdminOperation::StartConsole { .. } => "start_console",
+        AdminOperation::StopConsole { .. } => "stop_console",
+        AdminOperation::RecheckConsole { .. } => "recheck_console",
+        AdminOperation::PickProfile { .. } => "pick_profile",
+        AdminOperation::ReleaseProfile { .. } => "release_profile",
+        AdminOperation::LaunchGame { .. } => "launch_game",
+        AdminOperation::CloseGame { .. } => "close_game",
+        AdminOperation::PairingRequests { .. } => "pairing_requests",
+        AdminOperation::PairingPin { .. } => "pairing_pin",
+        AdminOperation::Devices { .. } => "devices",
+        AdminOperation::UnpairDevice { .. } => "unpair_device",
+        AdminOperation::UnpairAll { .. } => "unpair_all",
+        AdminOperation::Games => "games",
+        AdminOperation::RescanGames => "rescan_games",
+        AdminOperation::GameDetail { .. } => "game_detail",
+        AdminOperation::ReloadConfig => "reload_config",
+        AdminOperation::AddProfile { .. } => "add_profile",
+        AdminOperation::AddConsole { .. } => "add_console",
+        AdminOperation::RemoveConsole { .. } => "remove_console",
+        AdminOperation::AddGame { .. } => "add_game",
+        AdminOperation::ConfirmGame { .. } => "confirm_game",
+        AdminOperation::RemoveGame { .. } => "remove_game",
+        AdminOperation::TestGame { .. } => "test_game",
+        AdminOperation::TestGameResult { .. } => "test_game_result",
+    }
+}
+
+pub fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
+    value
+        .get(key)
+        .unwrap_or_else(|| panic!("missing '{key}' in {value}"))
+}
+
+pub fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    field(value, key)
+        .as_str()
+        .unwrap_or_else(|| panic!("'{key}' must be a string in {value}"))
+}
+
+pub fn flag(value: &Value, key: &str) -> bool {
+    field(value, key)
+        .as_bool()
+        .unwrap_or_else(|| panic!("'{key}' must be a boolean in {value}"))
+}
+
+pub fn num(value: &Value, key: &str) -> u64 {
+    field(value, key)
+        .as_u64()
+        .unwrap_or_else(|| panic!("'{key}' must be a number in {value}"))
+}
+
+pub fn list<'a>(value: &'a Value, key: &str) -> &'a Vec<Value> {
+    field(value, key)
+        .as_array()
+        .unwrap_or_else(|| panic!("'{key}' must be an array in {value}"))
+}
+
+pub fn nullable_text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    match field(value, key) {
+        Value::Null => None,
+        Value::String(text) => Some(text),
+        other => panic!("'{key}' must be a string or null, got {other}"),
+    }
+}
+
+/// Checks presence and JSON type of the fields the page reads: `key:kind`
+/// with `s` string, `b` bool, `n` number, `a` array, `o` object and `?s`/`?b`
+/// nullable string/bool.
+pub fn shape(value: &Value, spec: &str) {
+    for item in spec.split_whitespace() {
+        let (key, kind) = item.split_once(':').expect("key:kind");
+        let actual = value
+            .get(key)
+            .unwrap_or_else(|| panic!("missing '{key}' in {value}"));
+        let ok = match kind {
+            "s" => actual.is_string(),
+            "b" => actual.is_boolean(),
+            "n" => actual.is_u64() || actual.is_i64(),
+            "a" => actual.is_array(),
+            "o" => actual.is_object(),
+            "?s" => actual.is_null() || actual.is_string(),
+            "?b" => actual.is_null() || actual.is_boolean(),
+            other => panic!("unknown kind '{other}'"),
+        };
+        assert!(ok, "field '{key}' must be {kind} in {value}");
+    }
+}
+
+fn set_env(cmd: &mut std::process::Command, key: &str, value: impl AsRef<std::ffi::OsStr>) {
+    std::process::Command::env(cmd, key, value);
+}
+
+pub struct ContractDaemon {
+    pub sunshine: FakeSunshine,
+    pub world: TestEnv,
+    pub fake: FakePodman,
+    child: Option<Child>,
+    pub port: u16,
+    pub client_cert: PathBuf,
+    pub manual_dir: PathBuf,
+    pub pending_dir: PathBuf,
+    pub edit_dir: PathBuf,
+    pub feed_dir: PathBuf,
+}
+
+impl ContractDaemon {
+    pub fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let world = TestEnv::new();
+        let fake = FakePodman::new(world.temp.path());
+        let temp = world.temp.path();
+        fs::create_dir_all(temp.join("hostdev/input")).unwrap();
+        fs::write(temp.join("uhid"), "").unwrap();
+        fs::write(
+            temp.join("passwd"),
+            "tester:x:1000:1000:Test:/tmp:/bin/sh\n",
+        )
+        .unwrap();
+        let groups: String = (1..=8)
+            .map(|index| format!("oc-console-{index}:x:{}:\n", 104010 + index))
+            .collect();
+        fs::write(temp.join("group"), groups).unwrap();
+        fs::write(temp.join("subgid"), "tester:100000:65536\n").unwrap();
+
+        let library = world.home.join(".local/share/Steam/steamapps");
+        fs::create_dir_all(library.join("common")).unwrap();
+        for name in ["Proton - Experimental", "Proton 11.0"] {
+            install_proton(&library.join("common"), name);
+        }
+        install_proton(
+            &world.home.join(".local/share/Steam/compatibilitytools.d"),
+            "GE-Proton11-14",
+        );
+        write_manifest(&library, 100, "Fake Game");
+        let save =
+            library.join("compatdata/100/pfx/drive_c/users/steamuser/Saved Games/Fake/save.dat");
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        fs::write(&save, b"pc save bytes\n").unwrap();
+
+        let games = world.home.join("Juegos");
+        let manual_dir = make_game_dir(&games, "Manual Game", "game.exe");
+        let pending_dir = make_game_dir(&games, "Pending Game", "game.exe");
+        let edit_dir = make_game_dir(&games, "Edit Game", "game.exe");
+        let feed_dir = make_game_dir(&games, "Feed Game", "game.exe");
+
+        let certs_dir = temp.join("certs");
+        fs::create_dir_all(&certs_dir).unwrap();
+        let (server_cert, server_secret) =
+            generate_test_cert(&world, &certs_dir, "sunshine", "127.0.0.1");
+        let (client_cert, _) = generate_test_cert(&world, &certs_dir, "client", "phone");
+        let session = world.xdg_data_home.join("open-console/consoles/1/session");
+        let sunshine_config = session.join(".config/sunshine");
+        let credentials = sunshine_config.join("credentials");
+        fs::create_dir_all(&credentials).unwrap();
+        let password_path = session.join("sunshine-web-password");
+        fs::write(&password_path, "contract-test-password").unwrap();
+        fs::set_permissions(&password_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let state_path = sunshine_config.join("sunshine_state.json");
+        fs::write(
+            &state_path,
+            json!({"root":{"uniqueid":"contract-state","named_devices":[]}}).to_string(),
+        )
+        .unwrap();
+        let ca = credentials.join(format!("ca{}.pem", "cert"));
+        fs::copy(&server_cert, &ca).unwrap();
+        fs::set_permissions(&ca, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let control = temp.join("sunshine-control");
+        fs::create_dir_all(&control).unwrap();
+        let port = reserve_fake_port();
+        let sunshine = FakeSunshine::start(
+            &world,
+            &control,
+            &state_path,
+            &password_path,
+            &server_cert,
+            &server_secret,
+            port,
+        );
+        let home_a = world.profile_home("a");
+        let home_b = world.profile_home("b");
+        fs::create_dir_all(world.config_dir()).unwrap();
+        fs::write(
+            world.config_path(),
+            format!(
+                "[[profiles]]\nid = \"a\"\nname = \"Profile A\"\nhome = \"{}\"\n\
+                 [[profiles]]\nid = \"b\"\nname = \"Profile B\"\nhome = \"{}\"\n\
+                 [[consoles]]\nindex = 1\nname = \"TV comedor\"\nport = {}\n\
+                 [library]\nsteamapps = \"{}\"\n",
+                home_a.display(),
+                home_b.display(),
+                port - 1,
+                library.display()
+            ),
+        )
+        .unwrap();
+        Self {
+            sunshine,
+            world,
+            fake,
+            child: None,
+            port,
+            client_cert,
+            manual_dir,
+            pending_dir,
+            edit_dir,
+            feed_dir,
+        }
+    }
+
+    pub fn spawn(&mut self) {
+        let temp = self.world.temp.path();
+        let mut cmd = self.world.ocd_command(&["serve"]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for (key, value) in [
+            ("OCD_PODMAN", self.fake.script.clone()),
+            ("OCD_HOST_DEV", temp.join("hostdev")),
+            ("OCD_UHID", temp.join("uhid")),
+            ("OCD_GPU_DEVICE", PathBuf::from("")),
+            ("OCD_GROUP_FILE", temp.join("group")),
+            ("OCD_SUBGID_FILE", temp.join("subgid")),
+            ("OCD_PASSWD_FILE", temp.join("passwd")),
+            ("OCD_USER", PathBuf::from("tester")),
+            ("OCD_LIB32_BINDS", PathBuf::from("")),
+            ("OCD_INSTANCE_ID", PathBuf::from("inst-test")),
+            ("OCD_PORT_PROBE", PathBuf::from("free")),
+            ("OCD_RECHECK_INTERVAL_MS", PathBuf::from("600000")),
+            ("OCD_REBUILD_BACKOFF_MS", PathBuf::from("20")),
+            ("OCD_EVENTS_BACKOFF_MS", PathBuf::from("20")),
+            ("OCD_GAMES_CACHE_TTL_MS", PathBuf::from("10")),
+            ("OCD_GAMES_CACHE_MAX_AGE_MS", PathBuf::from("20")),
+            ("OCD_PAIRING_CONFIRM_TIMEOUT_MS", PathBuf::from("1000")),
+            ("OCD_PAIRING_TIMEOUT_MS", PathBuf::from("1000")),
+            ("OCD_PAIRING_REQUEST_TIMEOUT_MS", PathBuf::from("1000")),
+            ("OCD_PAIRING_OPERATION_TIMEOUT_MS", PathBuf::from("3000")),
+        ] {
+            set_env(&mut cmd, key, value);
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0
+                    || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        self.child = Some(cmd.spawn().expect("spawn ocd serve"));
+    }
+
+    pub fn kill_daemon(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let pid = child.id() as i32;
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
+            }
+            let _ = child.wait();
+        }
+    }
+
+    pub fn client(&self) -> AdminClient {
+        AdminClient::with_timeouts(
+            self.world.admin_socket(),
+            ClientTimeouts {
+                request_ms: 5_000,
+                long_ms: 5_000,
+                ws_connect_ms: 500,
+                ws_keepalive_ms: 5_000,
+                ws_pong_ms: 500,
+                backoff_base_ms: 20,
+                backoff_max_ms: 40,
+            },
+        )
+    }
+}
+
+impl Drop for ContractDaemon {
+    fn drop(&mut self) {
+        self.kill_daemon();
+    }
+}
+
+pub async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+pub async fn wait_ready(client: &AdminClient) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(client.fetch_status().await, Ok(status) if status.ready) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("daemon becomes ready");
+}
+
+pub struct Harness {
+    client: AdminClient,
+    pub seen: BTreeSet<&'static str>,
+}
+
+impl Harness {
+    pub fn new(client: AdminClient) -> Self {
+        Self {
+            client,
+            seen: BTreeSet::new(),
+        }
+    }
+
+    pub async fn request(&mut self, value: Value) -> Result<Value, AdminError> {
+        let operation = parse_operation(&value)
+            .unwrap_or_else(|err| panic!("page JSON must parse {value}: {err}"));
+        self.seen.insert(operation_name(&operation));
+        self.client.execute(operation).await
+    }
+
+    pub async fn ok(&mut self, value: Value) -> Value {
+        match self.request(value.clone()).await {
+            Ok(answer) => answer,
+            Err(err) => panic!("{value} failed: {err} ({err:?})"),
+        }
+    }
+
+    pub async fn refusal(&mut self, value: Value, status: u16, code: &str, message_has: &str) {
+        let err = match self.request(value.clone()).await {
+            Ok(answer) => panic!("{value} must be refused, got {answer}"),
+            Err(err) => err,
+        };
+        match &err {
+            AdminError::Api {
+                status: actual,
+                code: actual_code,
+                message,
+            } => {
+                assert_eq!(*actual, status, "{value}: {err:?}");
+                assert_eq!(actual_code, code, "{value}: {err:?}");
+                assert!(
+                    message.contains(message_has),
+                    "{value}: {message:?} lacks {message_has:?}"
+                );
+            }
+            other => panic!("{value} must be a daemon API refusal, got {other:?}"),
+        }
+        assert_eq!(err.status(), Some(status));
+        assert_eq!(err.code(), code);
+        assert!(err.message().contains(message_has));
+    }
+
+    pub async fn refusals(&mut self, cases: &[(Value, u16, &str, &str)]) {
+        for (value, status, code, message_has) in cases {
+            self.refusal(value.clone(), *status, code, message_has)
+                .await;
+        }
+    }
+}
+
+pub async fn wait_feed(
+    rx: &mut mpsc::UnboundedReceiver<FeedEvent>,
+    label: &str,
+    mut matches: impl FnMut(&FeedEvent) -> bool,
+) -> FeedEvent {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = rx.recv().await.expect("feed closed");
+            if matches(&event) {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for feed {label}"))
+}
+
+pub async fn expect_snapshot(rx: &mut mpsc::UnboundedReceiver<FeedEvent>, label: &str) -> Value {
+    match wait_feed(rx, label, |event| {
+        matches!(
+            event,
+            FeedEvent::Event(AdminEvent::Snapshot { ready: true, .. })
+        )
+    })
+    .await
+    {
+        FeedEvent::Event(AdminEvent::Snapshot { snapshot, .. }) => snapshot,
+        _ => unreachable!(),
+    }
+}
+
+pub fn find_game<'a>(games: &'a [Value], source: &str, id: &str) -> &'a Value {
+    games
+        .iter()
+        .find(|game| text(game, "source") == source && text(game, "id") == id)
+        .unwrap_or_else(|| panic!("game {source}:{id} not listed in {games:?}"))
+}
+
+pub fn console_at(consoles: &[Value], index: u64) -> &Value {
+    consoles
+        .iter()
+        .find(|entry| num(entry, "index") == index)
+        .unwrap_or_else(|| panic!("console {index} not listed in {consoles:?}"))
 }
 
 /// A private D-Bus daemon in a temp directory. Never touches the real system

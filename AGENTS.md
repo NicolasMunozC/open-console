@@ -25,6 +25,8 @@ cargo test --workspace
 
 Tests check behaviour through the public interface (CLI, API), asserting exit code, stdout and stderr.
 
+`crates/ocd/tests/desktop_contract.rs` drives the real `ocd serve` with the desktop app's real admin client, protecting the page/daemon admin contract, its fields, refusals, events and edit semantics.
+
 New tests must spawn `ocd` only through the shared temp-environment constructor in `crates/ocd/tests/common/mod.rs` and must not depend on paths or ports used by a real daemon or console.
 
 ## Rules

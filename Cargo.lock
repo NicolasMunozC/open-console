@@ -670,6 +670,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-admin"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "oc-firewall"
 version = "0.1.0"
 dependencies = [
@@ -704,6 +715,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "oc-admin",
  "oc-steam",
  "rustls",
  "serde",
