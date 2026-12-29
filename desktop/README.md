@@ -104,7 +104,11 @@ Tauri commands (page -> host):
   system password; pkexec shows its own prompt. Failures return `{ code, message }`
   with distinct codes (`firewall_cancelled`, `firewall_not_authorized`,
   `firewall_helper_missing`, `firewall_unknown_firewall`, `firewall_partial`,
-  `firewall_conflict`, `firewall_root_required`, `firewall_failed`). This
+  `firewall_conflict`, `firewall_root_required`, `firewall_failed`,
+  `firewall_not_started`, `firewall_timeout`). The helper output is read with a
+  bounded capture, a generous deadline (5 minutes, since the system password
+  prompt can wait), and a timed-out child is killed and reaped with the outcome
+  reported as unknown; failing to start pkexec is reported separately. This
   reuses the CLI's exact program paths and arguments instead of the installed
   `ocd` binary because the app already has the daemon-validated console number
   and must keep fixed absolute paths and a fake-helper test seam; the CLI's
@@ -262,17 +266,25 @@ The consoles view implements S1, S2, S3 and S7 without a replace flow:
 - **Devices**: `GET /consoles/{n}/devices` is fetched for each running console
   (`devices` operation) and every paired device from the API is listed, with
   `Deshabilitado` when `enabled` is false; consoles that already have several
-  devices list them all. Consoles without devices offer `Emparejar
-  dispositivo`; consoles with a device never offer pairing (S7). Unpairing a
-  device asks for confirmation naming the device and console in
-  `ConfirmDialog` (`unpair_device`, `DELETE /consoles/{n}/devices/{uuid}`), and
-  multiple devices add `Desemparejar todos` (`unpair_all`) with the same
-  confirmation style; failures show Spanish messages plus the code. Stopped
-  consoles do not query Sunshine, explain that they need to be on, and disable
-  unpairing.
-- **Pairing**: pairing is offered only on an empty console; if that console is
-  off (for example just created) the panel explains the Moonlight steps and
-  offers `Encender consola` before polling. The panel explains in short steps
+  devices list them all. A console is only known empty from the answer of a
+  `devices` request for that console instance, in this running period and this
+  connection, newer than any pairing or unpairing attempt. Anything else is
+  shown as unknown (stopped consoles, loading, or a failed refresh) with how to
+  find out (turn it on, retry) and never offers pairing or the PIN field;
+  devices are refetched on reconnect and after every pairing attempt (success
+  or error, including failures whose fields say a device may be paired).
+  Consoles with a listed device never offer pairing (S7). Unpairing a device
+  asks for confirmation naming the device and console in `ConfirmDialog`
+  (`unpair_device`, `DELETE /consoles/{n}/devices/{uuid}`), and multiple devices
+  add `Desemparejar todos` (`unpair_all`) with the same confirmation style;
+  the confirmation is bound to the connection session, console instance,
+  running state and exact listed devices, and closes without sending if any of
+  them changes. Failures show Spanish messages for the device list or unpairing
+  (never pairing wording) plus the code. Stopped consoles do not query
+  Sunshine, explain that they need to be on, and disable unpairing.
+- **Pairing**: pairing is offered only on a known-empty running console; a new
+  console's guided flow is opening its firewall, turning it on, checking its
+  devices and only then offering pairing. The panel explains in short steps
   what to do in Moonlight, names the console (the discovery announced name when
   the API provides it) and the console port for adding the PC by hand when
   discovery does not list it, and only uses data the API gives. Waiting requests
@@ -290,9 +302,19 @@ The consoles view implements S1, S2, S3 and S7 without a replace flow:
   and when the panel closes, never stored, announced or included in errors.
   `console_has_device` (someone paired meanwhile) closes the panel, refreshes
   devices and explains truthfully to unpair first or create a new console; no
-  replace UI exists. On success the panel closes, devices are refreshed, the
+  replace UI exists. Additive outcome fields (`confirmed`, `paired`, `replaced`,
+  `remaining`, `unverified`) are shown truthfully on success and on errors
+  after a PIN was sent, always followed by a devices refresh; a pairing result
+  is applied to its console even if another panel was opened meanwhile (other
+  panels cannot start while a PIN is submitting). A typed PIN is cleared when
+  the selected request changes, an expired request message is not erased just
+  because one new request replaces it, and all waiting requests stay listed
+  after auto-selection. On success the panel closes, devices are refreshed, the
   card shows the device and a notice says the console is ready, with no dead
-  ends.
+  ends. Create errors use Spanish titles/bodies with the daemon message only as
+  a labelled detail; a timeout or lost connection says the outcome is unknown
+  and refetches consoles. Exit 3 firewall suggestions from the helper are shown
+  as readable text.
 
 ## Profiles and saves view (T5)
 

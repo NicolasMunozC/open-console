@@ -27,6 +27,7 @@
     devices = null,
     pairingOpen = false,
     pairingState = null,
+    pairingLocked = false,
     firewall = null,
     notice = null,
     hostName = '',
@@ -175,6 +176,7 @@
       devicesEntry={devices}
       {pairingOpen}
       {pairingState}
+      {pairingLocked}
       {hostName}
       {starting}
       {unpairEntry}

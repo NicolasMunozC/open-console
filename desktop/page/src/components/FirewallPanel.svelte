@@ -76,6 +76,10 @@
           </div>
           <div class="fix-label">Comando para abrir el firewall:</div>
           <code class="cmd">{remedy}</code>
+          {#if content?.detail}
+            <div class="fix-label">Detalle del ayudante del firewall:</div>
+            <pre class="cmd firewall-detail">{content.detail}</pre>
+          {/if}
           {#if content}
             <div class="detail-line">Código: {content.code}</div>
           {/if}

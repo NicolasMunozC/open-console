@@ -42,6 +42,14 @@ const FIREWALL_ERRORS = {
     'No se pudo completar la apertura del firewall',
     'El ayudante del firewall no terminó correctamente; no se pudo completar la apertura. La consola sigue creada; vuelve a intentarlo o usa el comando indicado.',
   ],
+  firewall_not_started: [
+    'No se pudo iniciar la petición de contraseña',
+    'No se pudo ejecutar pkexec para abrir el firewall, así que no se abrió ningún puerto. La consola sigue creada; vuelve a intentarlo o usa el comando indicado en una terminal.',
+  ],
+  firewall_timeout: [
+    'No se sabe si el firewall quedó abierto',
+    'La petición del firewall no terminó a tiempo y se detuvo. No se sabe si los puertos quedaron abiertos; vuelve a intentarlo o revisa el firewall del PC con el comando indicado.',
+  ],
   invalid_console: [
     'El número de consola no es válido',
     'La consola no se pudo identificar para abrir su firewall.',
@@ -52,12 +60,15 @@ const FIREWALL_ERRORS = {
 export function firewallErrorMessage(error) {
   const shaped = error && typeof error === 'object' ? /** @type {Record<string, unknown>} */ (error) : {};
   const code = typeof shaped.code === 'string' && shaped.code ? shaped.code : 'error';
+  const detail =
+    typeof shaped.message === 'string' && shaped.message.trim() ? shaped.message.trim() : null;
   const mapped = FIREWALL_ERRORS[code];
-  if (mapped) return { title: mapped[0], body: mapped[1], code };
+  if (mapped) return { title: mapped[0], body: mapped[1], code, detail };
   return {
     title: 'No se pudo abrir el firewall',
     body: 'El sistema no pudo abrir los puertos de la consola. La consola sigue creada; vuelve a intentarlo o usa el comando indicado.',
     code,
+    detail,
   };
 }
 
@@ -66,44 +77,93 @@ export function createConsoleError(error) {
   const shaped = error && typeof error === 'object' ? /** @type {Record<string, unknown>} */ (error) : {};
   const code = typeof shaped.code === 'string' && shaped.code ? shaped.code : 'error';
   const message = typeof shaped.message === 'string' ? shaped.message : '';
+  const detail = message.trim() ? message.trim() : null;
+  /** @param {string} title @param {string} body @param {boolean} [unknownOutcome] */
+  const make = (title, body, unknownOutcome = false) => ({
+    field: 'form',
+    title,
+    body,
+    code,
+    ...(detail ? { detail } : {}),
+    ...(unknownOutcome ? { unknownOutcome: true } : {}),
+  });
   if (code === 'invalid_config') {
-    return {
-      field: 'form',
-      title: 'No se pudo crear la consola',
-      body: 'El nombre de la consola no es válido. Revisa el nombre e inténtalo de nuevo.',
-      code,
-    };
+    return make(
+      'No se pudo crear la consola',
+      'El nombre de la consola no es válido. Revisa el nombre e inténtalo de nuevo.',
+    );
+  }
+  if (code === 'invalid_console_index') {
+    return make(
+      'No hay números libres para otra consola',
+      'El servicio ya tiene consolas en todos los números disponibles (del 1 al 8) o sus bloques de puertos están ocupados. Elimina una consola que no uses o libera los puertos y vuelve a intentarlo.',
+    );
   }
   if (code === 'config_in_use') {
-    return {
-      field: 'form',
-      title: 'El servicio está ocupado',
-      body: 'Hay otra operación en marcha. Espera un momento y vuelve a intentarlo.',
-      code,
-    };
+    return make(
+      'El servicio está ocupado',
+      'Hay otra operación en marcha. Espera un momento y vuelve a intentarlo.',
+    );
   }
   if (code === 'port_busy') {
-    return {
-      field: 'form',
-      title: 'No hay puertos libres para otra consola',
-      body: 'El PC no tiene un bloque de puertos libre para una consola nueva. Libera los puertos o detén el proceso que los usa.',
-      code,
-    };
+    return make(
+      'No hay puertos libres para otra consola',
+      'El PC no tiene un bloque de puertos libre para una consola nueva. Libera los puertos o detén el proceso que los usa.',
+    );
   }
-  if (code === 'daemon_stopped' || code === 'transport' || code === 'malformed') {
-    return {
-      field: 'form',
-      title: 'Se perdió la conexión con el servicio',
-      body: 'No se sabe si la consola llegó a crearse. Actualiza la lista de consolas antes de volver a intentarlo.',
-      code,
-    };
+  if (code === 'internal_error' && /no free console index/i.test(message)) {
+    return make(
+      'No hay números libres para otra consola',
+      'El servicio ya tiene consolas en todos los números disponibles (del 1 al 8) o sus bloques de puertos están ocupados. Elimina una consola que no uses o libera los puertos y vuelve a intentarlo.',
+    );
   }
-  return {
-    field: 'form',
-    title: 'No se pudo crear la consola',
-    body: message || 'El servicio rechazó la creación de la consola.',
-    code,
-  };
+  if (code === 'daemon_not_ready' || code === 'console_not_ready') {
+    return make(
+      'El servicio todavía no está listo',
+      'El servicio está preparando su estado y no llegó a crear la consola. Espera un momento y vuelve a intentarlo.',
+    );
+  }
+  if (code === 'config_write_failed' || code === 'io_error') {
+    return make(
+      'El servicio no pudo guardar la consola',
+      'No se pudo guardar la configuración del servicio, así que la consola no se creó. Revisa el detalle del servicio y vuelve a intentarlo.',
+    );
+  }
+  if (code === 'bad_request' || code === 'invalid_json') {
+    return make(
+      'El servicio rechazó la petición',
+      'La petición para crear la consola no es válida. Revisa el nombre e inténtalo de nuevo.',
+    );
+  }
+  if (code === 'timeout') {
+    return make(
+      'No se sabe si la consola se creó',
+      'El servicio no respondió a tiempo. La consola pudo haberse creado o no; actualiza la lista de consolas antes de volver a intentarlo.',
+      true,
+    );
+  }
+  if (
+    code === 'daemon_stopped' ||
+    code === 'transport' ||
+    code === 'malformed' ||
+    code === 'host_unavailable'
+  ) {
+    return make(
+      'No se sabe si la consola se creó',
+      'Se perdió la conexión con el servicio antes de saber si la consola llegó a crearse. Actualiza la lista de consolas antes de volver a intentarlo.',
+      true,
+    );
+  }
+  if (code === 'internal_error') {
+    return make(
+      'El servicio no pudo crear la consola',
+      'El servicio rechazó la creación de la consola. Revisa el detalle del servicio y vuelve a intentarlo.',
+    );
+  }
+  return make(
+    'No se pudo crear la consola',
+    'El servicio rechazó la creación de la consola. Revisa el detalle del servicio y vuelve a intentarlo.',
+  );
 }
 
 /** @param {unknown} response */
@@ -122,19 +182,68 @@ export function parseCreatedConsole(response) {
   return { index, name, port };
 }
 
+/** @param {unknown} value */
+function normalizeOutcomeDevices(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const shaped = /** @type {Record<string, unknown>} */ (item);
+    const uuid = typeof shaped.uuid === 'string' ? shaped.uuid : '';
+    const name =
+      typeof shaped.name === 'string' && shaped.name.trim()
+        ? shaped.name.trim()
+        : uuid || 'Dispositivo';
+    out.push({ name, uuid, enabled: shaped.enabled !== false });
+  }
+  return out;
+}
+
 /** @param {unknown} response */
-export function parsePaired(response) {
+export function parsePairingOutcome(response) {
   const shaped = response && typeof response === 'object' ? /** @type {Record<string, unknown>} */ (response) : {};
-  const paired =
+  const pairedRaw =
     shaped.paired && typeof shaped.paired === 'object'
       ? /** @type {Record<string, unknown>} */ (shaped.paired)
       : null;
-  if (!paired) return null;
-  const name =
-    typeof paired.name === 'string' && paired.name.trim() ? paired.name.trim() : 'Dispositivo';
-  const uuid = typeof paired.uuid === 'string' ? paired.uuid : '';
-  const remaining = Array.isArray(shaped.remaining)
-    ? shaped.remaining.filter((item) => item && typeof item === 'object')
-    : [];
-  return { name, uuid, enabled: paired.enabled !== false, remaining };
+  const paired = pairedRaw
+    ? {
+        name:
+          typeof pairedRaw.name === 'string' && pairedRaw.name.trim()
+            ? pairedRaw.name.trim()
+            : 'Dispositivo',
+        uuid: typeof pairedRaw.uuid === 'string' ? pairedRaw.uuid : '',
+        enabled: pairedRaw.enabled !== false,
+      }
+    : null;
+  const hasOutcome =
+    typeof shaped.confirmed === 'boolean' ||
+    Object.hasOwn(shaped, 'paired') ||
+    Object.hasOwn(shaped, 'replaced') ||
+    Object.hasOwn(shaped, 'remaining') ||
+    Object.hasOwn(shaped, 'unverified');
+  const confirmed =
+    typeof shaped.confirmed === 'boolean' ? shaped.confirmed : Boolean(paired);
+  return {
+    hasOutcome,
+    confirmed,
+    paired,
+    previously_paired: shaped.previously_paired === true,
+    replaced: normalizeOutcomeDevices(shaped.replaced),
+    remaining: normalizeOutcomeDevices(shaped.remaining),
+    unverified: normalizeOutcomeDevices(shaped.unverified),
+  };
+}
+
+/** @param {unknown} response */
+export function parsePaired(response) {
+  const outcome = parsePairingOutcome(response);
+  if (!outcome.paired) return null;
+  return {
+    ...outcome.paired,
+    confirmed: outcome.confirmed,
+    replaced: outcome.replaced,
+    remaining: outcome.remaining,
+    unverified: outcome.unverified,
+  };
 }

@@ -179,14 +179,16 @@ export function createAdminStore({ bridge }) {
   }
 
   function scheduleRebuildPoll() {
-    if (disposed || state.connection !== 'ready' || state.ready) {
+    const live = state.connection === 'ready' || state.connection === 'rebuilding';
+    if (disposed || !live || state.ready) {
       clearRebuildTimer();
       return;
     }
     if (rebuildTimer !== null) return;
     rebuildTimer = setTimeout(() => {
       rebuildTimer = null;
-      if (disposed || state.connection !== 'ready' || state.ready) return;
+      const stillLive = state.connection === 'ready' || state.connection === 'rebuilding';
+      if (disposed || !stillLive || state.ready) return;
       void refresh('status');
     }, REBUILD_POLL_MS);
   }
@@ -306,7 +308,7 @@ export function createAdminStore({ bridge }) {
         const live = state.connection === 'ready' || state.connection === 'rebuilding';
         if (resource === 'status') {
           if (state.ready) clearRebuildTimer();
-          else if (result !== 'failed') scheduleRebuildPoll();
+          else scheduleRebuildPoll();
         }
         if (live && state.stale[resource] && current !== generation) {
           void refresh(resource);

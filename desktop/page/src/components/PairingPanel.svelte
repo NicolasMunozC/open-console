@@ -6,6 +6,7 @@
     pairingState,
     hostName = '',
     starting = false,
+    canPair = true,
     onSelectRequest = () => {},
     onSubmitPin = async () => {},
     onClose = () => {},
@@ -15,14 +16,29 @@
   let pin = $state('');
   let localError = $state('');
   let inputEl = $state(/** @type {HTMLInputElement | null} */ (null));
+  let lastSelectedId = null;
 
   const requests = $derived(Array.isArray(pairingState?.requests) ? pairingState.requests : []);
   const selected = $derived(
     requests.find((request) => request && request.id === pairingState?.selectedId) ?? null,
   );
   const submitting = $derived(pairingState?.submitting === true);
-  const content = $derived(pairingState?.error ? pairingErrorMessage(pairingState.error) : null);
+  const content = $derived(
+    pairingState?.error
+      ? pairingErrorMessage(pairingState.error, pairingState.error.outcome ?? null)
+      : null,
+  );
   const displayName = $derived(hostName || item.name);
+
+  $effect(() => {
+    const id = selected?.id ?? null;
+    if (id !== lastSelectedId) {
+      lastSelectedId = id;
+      pin = '';
+      localError = '';
+      if (inputEl) inputEl.value = '';
+    }
+  });
 
   /** @param {Event} event */
   function onPinInput(event) {
@@ -92,58 +108,109 @@
       <button type="button" class="btn" onclick={() => onClose()}>Cancelar</button>
     </div>
   {:else if selected}
+    {#if requests.length > 1}
+      <div>
+        <div class="n-title">Hay varias solicitudes esperando</div>
+        <p class="small muted">Elige el dispositivo que quieres emparejar.</p>
+      </div>
+      <ul class="pair-requests">
+        {#each requests as request (request.id)}
+          <li class="device-row">
+            <div>
+              <div class="device-name">{request.name}</div>
+              {#if request.address}
+                <div class="small muted">{request.address}</div>
+              {/if}
+            </div>
+            <button
+              type="button"
+              class="btn small"
+              aria-label={`Elegir ${request.name}`}
+              aria-pressed={request.id === selected.id ? 'true' : undefined}
+              onclick={() => onSelectRequest(request.id)}
+            >
+              {request.id === selected.id ? 'Elegida' : 'Elegir'}
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
     <p class="pair-request">
       <strong>{selected.name}</strong> quiere emparejarse con {item.name}.
     </p>
-    <form class="stack pair-form" onsubmit={handleSubmit} novalidate>
-      <div class="field">
-        <label for={`pair-pin-${item.index}`}>PIN de 4 cifras que muestra Moonlight</label>
-        <input
-          class="input pin"
-          id={`pair-pin-${item.index}`}
-          name="pin"
-          type="text"
-          inputmode="numeric"
-          autocomplete="off"
-          maxlength="4"
-          value={pin}
-          bind:this={inputEl}
-          oninput={onPinInput}
-          aria-invalid={localError || content ? 'true' : undefined}
-          aria-describedby={`pair-pin-hint-${item.index}`}
-          disabled={submitting}
-        />
-        <div class="hint" id={`pair-pin-hint-${item.index}`}>
-          Solo los números que salen en la pantalla del dispositivo. Moonlight cambia el PIN cada
-          vez que lo pides.
-        </div>
-        {#if localError}
-          <div class="field-error" role="alert">{localError}</div>
-        {/if}
-        {#if content}
-          <div class="field-error pair-error" role="alert">
-            <span aria-hidden="true">!</span>
-            <span>
-              <strong>{content.title}.</strong> {content.body}
-              <span class="error-code">Código: {content.code}</span>
-            </span>
+    {#if canPair || submitting}
+      <form class="stack pair-form" onsubmit={handleSubmit} novalidate>
+        <div class="field">
+          <label for={`pair-pin-${item.index}`}>PIN de 4 cifras que muestra Moonlight</label>
+          <input
+            class="input pin"
+            id={`pair-pin-${item.index}`}
+            name="pin"
+            type="text"
+            inputmode="numeric"
+            autocomplete="off"
+            maxlength="4"
+            value={pin}
+            bind:this={inputEl}
+            oninput={onPinInput}
+            aria-invalid={localError || content ? 'true' : undefined}
+            aria-describedby={`pair-pin-hint-${item.index}`}
+            disabled={submitting}
+          />
+          <div class="hint" id={`pair-pin-hint-${item.index}`}>
+            Solo los números que salen en la pantalla del dispositivo. Moonlight cambia el PIN cada
+            vez que lo pides.
           </div>
-        {/if}
+          {#if localError}
+            <div class="field-error" role="alert">{localError}</div>
+          {/if}
+          {#if content}
+            <div class="field-error pair-error" role="alert">
+              <span aria-hidden="true">!</span>
+              <span>
+                <strong>{content.title}.</strong> {content.body}
+                <span class="error-code">Código: {content.code}</span>
+              </span>
+            </div>
+          {/if}
+        </div>
+        <div class="btn-row">
+          <button
+            type="submit"
+            class="btn primary"
+            disabled={submitting}
+            aria-busy={submitting ? 'true' : undefined}
+          >
+            {submitting ? 'Emparejando…' : 'Emparejar'}
+          </button>
+          <button type="button" class="btn" disabled={submitting} onclick={() => onClose()}>
+            Cancelar
+          </button>
+        </div>
+      </form>
+    {:else}
+      <div class="notice" role="status">
+        <div>
+          <div class="n-title">Comprobando el dispositivo de la consola</div>
+          <div class="n-body">
+            Todavía no se sabe con certeza si esta consola ya tiene un dispositivo; espera a que
+            termine la consulta o cierra el panel y vuelve a intentarlo desde la tarjeta.
+          </div>
+        </div>
       </div>
+      {#if content}
+        <div class="field-error pair-error" role="alert">
+          <span aria-hidden="true">!</span>
+          <span>
+            <strong>{content.title}.</strong> {content.body}
+            <span class="error-code">Código: {content.code}</span>
+          </span>
+        </div>
+      {/if}
       <div class="btn-row">
-        <button
-          type="submit"
-          class="btn primary"
-          disabled={submitting}
-          aria-busy={submitting ? 'true' : undefined}
-        >
-          {submitting ? 'Emparejando…' : 'Emparejar'}
-        </button>
-        <button type="button" class="btn" disabled={submitting} onclick={() => onClose()}>
-          Cancelar
-        </button>
+        <button type="button" class="btn" onclick={() => onClose()}>Cancelar</button>
       </div>
-    </form>
+    {/if}
   {:else if requests.length > 1}
     <div>
       <div class="n-title">Hay varias solicitudes esperando</div>

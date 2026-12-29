@@ -158,11 +158,11 @@ fn helper_stderr_detail_is_bounded_and_cancelled_does_not_include_detail() {
     assert_eq!(err.code, "firewall_conflict");
     assert!(err.message.contains("conflict with user rule 28989/tcp"));
 
-    let long_stderr = "x".repeat(900);
+    let long_stderr = "x".repeat(9000);
     let pkexec = fake_pkexec(temp.path(), &log, 1, &long_stderr);
     let err = open_console_firewall_with(1, &pkexec, &helper).expect_err("failure");
     assert_eq!(err.code, "firewall_failed");
-    assert!(err.message.chars().count() < 600);
+    assert!(err.message.chars().count() <= 4200);
 
     let pkexec = fake_pkexec(temp.path(), &log, 126, "prompt-cancelled-detail");
     let err = open_console_firewall_with(1, &pkexec, &helper).expect_err("cancelled");
@@ -171,13 +171,27 @@ fn helper_stderr_detail_is_bounded_and_cancelled_does_not_include_detail() {
 }
 
 #[test]
-fn missing_pkexec_returns_a_typed_failure() {
+fn missing_pkexec_returns_a_distinct_typed_failure() {
     let temp = TempDir::new();
     let helper = fake_helper(temp.path());
     let missing = temp.path().join("no-pkexec");
     let err = open_console_firewall_with(1, &missing, &helper).expect_err("cannot run");
-    assert_eq!(err.code, "firewall_failed");
+    assert_eq!(err.code, "firewall_not_started");
     assert!(err.message.contains("pkexec"));
+    assert_ne!(err.code, "firewall_timeout");
+}
+
+#[test]
+fn unmanaged_firewall_keeps_the_helpers_rule_suggestions_as_text() {
+    let temp = TempDir::new();
+    let log = temp.path().join("args.log");
+    let stderr = "oc-firewall: unmanaged nftables firewall\nadd equivalent rules yourself, for example:\n  nft add rule inet filter input ip saddr 192.168.1.0/24 tcp dport { 47989, 47984 } accept\n  nft add rule inet filter input ip saddr 192.168.1.0/24 udp dport { 47998 } accept";
+    let pkexec = fake_pkexec(temp.path(), &log, 3, stderr);
+    let helper = fake_helper(temp.path());
+    let err = open_console_firewall_with(2, &pkexec, &helper).expect_err("unmanaged");
+    assert_eq!(err.code, "firewall_unknown_firewall");
+    assert!(err.message.contains("add equivalent rules yourself"));
+    assert!(err.message.contains("nft add rule inet filter input"));
 }
 
 #[test]

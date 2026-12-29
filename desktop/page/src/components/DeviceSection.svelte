@@ -7,6 +7,7 @@
     devicesEntry = null,
     pairingOpen = false,
     pairingState = null,
+    pairingLocked = false,
     hostName = '',
     starting = false,
     unpairEntry = null,
@@ -21,8 +22,8 @@
   } = $props();
 
   const devices = $derived(Array.isArray(devicesEntry?.devices) ? devicesEntry.devices : []);
-  const loaded = $derived(devicesEntry?.loaded === true);
-  const loading = $derived(devicesEntry?.loading === true);
+  const known = $derived(devicesEntry?.status === 'known');
+  const loading = $derived(devicesEntry?.status === 'loading');
   const listError = $derived(devicesEntry?.error ? devicesErrorMessage(devicesEntry.error) : null);
   const unpairError = $derived(unpairEntry?.error ? unpairErrorMessage(unpairEntry.error) : null);
   const busy = $derived(
@@ -31,15 +32,17 @@
   const transitional = $derived(
     item.session?.state === 'starting' || item.session?.state === 'stopping',
   );
+  const canPair = $derived(known && devices.length === 0);
 </script>
 
-{#if !item.running && !loaded && !listError}
+{#if !item.running}
   <p class="small muted">
-    Enciende la consola para ver qué dispositivo tiene emparejado.
+    No se sabe si esta consola tiene un dispositivo emparejado. Enciende la consola para ver qué
+    dispositivo tiene emparejado.
   </p>
-{:else if loading && !loaded}
-  <p class="small muted" role="status">Cargando dispositivo…</p>
-{:else if listError && !loaded}
+{:else if loading && !known}
+  <p class="small muted" role="status">Comprobando qué dispositivo tiene emparejado…</p>
+{:else if listError && !known}
   <div class="notice err card-notice" role="alert">
     <div>
       <div class="n-title">{listError.title}</div>
@@ -52,7 +55,7 @@
       </div>
     </div>
   </div>
-{:else if loaded && devices.length > 0}
+{:else if known && devices.length > 0}
   <p class="small muted">
     {devices.length === 1
       ? 'Emparejado con esta consola · solo este dispositivo puede conectarse.'
@@ -80,9 +83,6 @@
       </li>
     {/each}
   </ul>
-  {#if !item.running}
-    <p class="small quiet">Enciende la consola para desemparejar un dispositivo.</p>
-  {/if}
   {#if devices.length > 1}
     <div class="btn-row device-actions">
       <button
@@ -100,7 +100,7 @@
   <p class="small quiet device-note">
     Para usar otro dispositivo en esta consola, desempareja el actual o crea una consola nueva.
   </p>
-{:else if loaded}
+{:else if known}
   {#if !pairingOpen}
     <div class="card-soft">
       <p class="small muted">
@@ -112,7 +112,7 @@
           type="button"
           class="btn small"
           aria-label={`Emparejar dispositivo en ${item.name}`}
-          disabled={transitional}
+          disabled={transitional || pairingLocked}
           onclick={() => onOpenPair()}
         >
           Emparejar dispositivo
@@ -120,18 +120,29 @@
       </div>
       {#if transitional}
         <div class="small quiet device-note">Espera a que la consola termine de cambiar de estado.</div>
+      {:else if pairingLocked}
+        <div class="small quiet device-note">Espera a que termine el emparejamiento en curso.</div>
       {/if}
     </div>
-  {:else}
-    <div class="device-actions">
-      <button type="button" class="btn small" onclick={() => onOpenPair()}>
-        Emparejar dispositivo
-      </button>
-    </div>
   {/if}
+{:else}
+  <div class="notice card-notice" role="status">
+    <div>
+      <div class="n-title">Aún no se sabe si esta consola tiene un dispositivo emparejado</div>
+      <div class="n-body">
+        Consulta la lista de dispositivos de la consola antes de emparejar; mientras no se sepa, no
+        se ofrece el PIN.
+      </div>
+      <div class="btn-row firewall-actions">
+        <button type="button" class="btn small" onclick={(event) => onRetryDevices(event.currentTarget)}>
+          Reintentar
+        </button>
+      </div>
+    </div>
+  </div>
 {/if}
 
-{#if listError && loaded}
+{#if listError && known}
   <div class="notice err card-notice" role="alert">
     <div>
       <div class="n-title">{listError.title}</div>
@@ -162,6 +173,7 @@
     pairingState={pairingState}
     {hostName}
     {starting}
+    {canPair}
     {onSelectRequest}
     {onSubmitPin}
     onClose={onClosePair}

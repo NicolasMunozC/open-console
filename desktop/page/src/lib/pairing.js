@@ -77,11 +77,11 @@ const PAIRING_ERRORS = {
   ],
   pairing_timeout: [
     'Moonlight no respondió a tiempo',
-    'La solicitud tardó demasiado. Pide un PIN nuevo en Moonlight y vuelve a intentarlo.',
+    'La solicitud tardó demasiado. El dispositivo puede haber quedado emparejado; revisa la lista de dispositivos antes de volver a intentarlo.',
   ],
   timeout: [
     'El servicio no respondió a tiempo',
-    'El emparejamiento tardó demasiado. Vuelve a intentarlo con una solicitud nueva de Moonlight.',
+    'No se sabe si el emparejamiento terminó. Revisa la lista de dispositivos antes de volver a intentarlo.',
   ],
   console_not_running: [
     'La consola está apagada',
@@ -129,15 +129,15 @@ const PAIRING_ERRORS = {
   ],
   sunshine_state_unavailable: [
     'No se pudo leer el estado de Sunshine',
-    'El servicio no pudo comprobar los dispositivos emparejados. Reinicia la consola y vuelve a intentarlo.',
+    'El servicio no pudo comprobar los dispositivos emparejados. Revisa la lista de dispositivos antes de volver a intentarlo.',
   ],
   pairing_not_confirmed: [
     'Moonlight no completó el emparejamiento',
-    'El PIN se aceptó, pero el dispositivo no apareció como emparejado. Pide un PIN nuevo en Moonlight y vuelve a intentarlo.',
+    'El PIN se envió, pero el dispositivo no apareció a tiempo como emparejado. Puede aparecer más tarde; revisa la lista de dispositivos antes de volver a intentarlo.',
   ],
   pairing_duplicate_cleanup_failed: [
     'No se pudo limpiar un emparejamiento anterior',
-    'Comprueba la lista de dispositivos de la consola y vuelve a intentarlo.',
+    'El dispositivo puede haberse emparejado o quedar algún dispositivo anterior; comprueba la lista de dispositivos de la consola y vuelve a intentarlo.',
   ],
   invalid_client_name: [
     'El nombre del dispositivo no es válido',
@@ -153,39 +153,199 @@ const PAIRING_ERRORS = {
   ],
   daemon_stopped: [
     'Se perdió la conexión con el servicio',
-    'El emparejamiento se detuvo. Cuando vuelva el servicio, vuelve a intentarlo.',
+    'No se sabe si el emparejamiento terminó. Cuando vuelva el servicio, revisa la lista de dispositivos antes de volver a intentarlo.',
   ],
   transport: [
     'Se perdió la conexión con el servicio',
-    'El emparejamiento se detuvo. Cuando vuelva el servicio, vuelve a intentarlo.',
+    'No se sabe si el emparejamiento terminó. Cuando vuelva el servicio, revisa la lista de dispositivos antes de volver a intentarlo.',
   ],
   malformed: [
     'Se perdió la conexión con el servicio',
-    'El emparejamiento se detuvo. Cuando vuelva el servicio, vuelve a intentarlo.',
+    'No se sabe si el emparejamiento terminó. Cuando vuelva el servicio, revisa la lista de dispositivos antes de volver a intentarlo.',
   ],
   host_unavailable: [
     'Se perdió la conexión con el servicio',
-    'El emparejamiento se detuvo. Cuando vuelva el servicio, vuelve a intentarlo.',
+    'No se sabe si el emparejamiento terminó. Cuando vuelva el servicio, revisa la lista de dispositivos antes de volver a intentarlo.',
+  ],
+};
+
+/** @param {Array<{ name?: string, uuid?: string }>} items */
+function outcomeNames(items) {
+  const names = items.map((item) => item.name || item.uuid || 'Dispositivo').filter(Boolean);
+  return names.join(', ');
+}
+
+/**
+ * @param {unknown} error
+ * @param {ReturnType<import('./consoleAdmin.js').parsePairingOutcome> | null} [outcome]
+ */
+export function pairingErrorMessage(error, outcome = null) {
+  const shaped = error && typeof error === 'object' ? /** @type {Record<string, unknown>} */ (error) : {};
+  const code = typeof shaped.code === 'string' && shaped.code ? shaped.code : 'error';
+  const mapped = PAIRING_ERRORS[code];
+  const base = mapped
+    ? { title: mapped[0], body: mapped[1], code }
+    : {
+        title: 'No se pudo emparejar',
+        body: 'El servicio rechazó el emparejamiento. Vuelve a intentarlo con una solicitud nueva de Moonlight.',
+        code,
+      };
+  if (!outcome || !outcome.hasOutcome) return base;
+  const remaining = outcomeNames(outcome.remaining || []);
+  const unverified = outcomeNames(outcome.unverified || []);
+  const notes = [];
+  if (remaining) notes.push(`Siguen emparejados: ${remaining}.`);
+  if (unverified) notes.push(`No se pudo confirmar si se quitaron: ${unverified}.`);
+  const noteText = notes.length ? ` ${notes.join(' ')}` : '';
+  if (outcome.confirmed === true && outcome.paired) {
+    const name = outcome.paired.name || outcome.paired.uuid || 'El dispositivo';
+    if (code === 'console_not_running') {
+      return {
+        title: 'La consola se apagó durante el emparejamiento',
+        body: `La consola se apagó, pero ${name} quedó emparejado.${noteText} Enciéndela y revisa la lista de dispositivos.`.replace(
+          /\s+/g,
+          ' ',
+        ),
+        code,
+      };
+    }
+    return {
+      title: `${name} quedó emparejado`,
+      body: `${name} quedó emparejado.${noteText} Revisa la lista de dispositivos de la consola.`.replace(
+        /\s+/g,
+        ' ',
+      ),
+      code,
+    };
+  }
+  if (code === 'pin_rejected') return base;
+  if (code === 'pairing_timeout') {
+    return {
+      title: 'No se pudo confirmar si el dispositivo quedó emparejado',
+      body: `El servicio no recibió a tiempo la respuesta de Moonlight. El dispositivo puede haber quedado emparejado; revisa la lista de dispositivos antes de volver a intentarlo.${noteText}`.trim(),
+      code,
+    };
+  }
+  if (code === 'pairing_not_confirmed') {
+    return {
+      title: 'No se pudo confirmar el emparejamiento',
+      body: `El PIN se envió, pero el dispositivo no apareció a tiempo en la lista. Puede aparecer más tarde; revisa la lista de dispositivos antes de volver a intentarlo.${noteText}`.trim(),
+      code,
+    };
+  }
+  if (code === 'pairing_duplicate_cleanup_failed') {
+    return {
+      title: 'El dispositivo no aparece en la lista tras emparejarlo',
+      body: `El servicio lo confirmó un momento, pero ya no aparece en la lista de dispositivos. Revisa la lista y vuelve a intentarlo.${noteText}`.trim(),
+      code,
+    };
+  }
+  if (code === 'console_not_running') {
+    return {
+      title: 'La consola se apagó durante el emparejamiento',
+      body: `No se pudo confirmar si el dispositivo quedó emparejado. Enciéndela y revisa la lista de dispositivos antes de volver a intentarlo.${noteText}`.trim(),
+      code,
+    };
+  }
+  return {
+    title: base.title,
+    body: `El PIN ya se envió, pero no se pudo confirmar si el dispositivo quedó emparejado. Puede haber quedado emparejado; revisa la lista de dispositivos antes de volver a intentarlo.${noteText}`.trim(),
+    code,
+  };
+}
+
+const DEVICES_ERRORS = {
+  console_not_running: [
+    'La consola está apagada',
+    'Enciéndela para ver qué dispositivo tiene emparejado.',
+  ],
+  console_not_found: [
+    'La consola ya no existe',
+    'La lista de consolas cambió. Actualiza la pantalla y elige otra consola.',
+  ],
+  pairing_busy: [
+    'La consola está ocupada',
+    'Hay una operación en marcha en esta consola. Espera a que termine y vuelve a consultar la lista de dispositivos.',
+  ],
+  sunshine_unavailable: [
+    'Sunshine no responde',
+    'No se pudo consultar la lista de dispositivos porque la consola no contestó. Comprueba que esté encendida y vuelve a intentarlo.',
+  ],
+  sunshine_auth_failed: [
+    'Sunshine rechazó la conexión del servicio',
+    'No se pudo consultar la lista de dispositivos porque el servicio no pudo autenticarse con Sunshine. Reinicia la consola y vuelve a intentarlo.',
+  ],
+  sunshine_unexpected_response: [
+    'Sunshine dio una respuesta inesperada',
+    'No se pudo leer la lista de dispositivos de la consola. Vuelve a intentarlo.',
+  ],
+  sunshine_bad_response: [
+    'Sunshine dio una respuesta no válida',
+    'No se pudo leer la lista de dispositivos de la consola. Vuelve a intentarlo.',
+  ],
+  sunshine_credentials_unavailable: [
+    'Faltan las credenciales de Sunshine',
+    'La consola no tiene listas sus credenciales de Sunshine, así que no se pudo consultar la lista de dispositivos. Reinicia la consola y vuelve a intentarlo.',
+  ],
+  sunshine_certificate_unavailable: [
+    'Falta el certificado de Sunshine',
+    'La consola no tiene su certificado de Sunshine, así que no se pudo consultar la lista de dispositivos. Reinicia la consola y vuelve a intentarlo.',
+  ],
+  sunshine_certificate_mismatch: [
+    'El certificado de la consola no coincide',
+    'Por seguridad no se consultó la lista de dispositivos. Reinicia la consola y vuelve a intentarlo.',
+  ],
+  sunshine_state_unavailable: [
+    'No se pudo leer el estado de Sunshine',
+    'No se pudo consultar la lista de dispositivos de la consola. Reinicia la consola y vuelve a intentarlo.',
+  ],
+  pairing_timeout: [
+    'La operación tardó demasiado',
+    'No se pudo consultar la lista de dispositivos a tiempo. Vuelve a intentarlo.',
+  ],
+  timeout: [
+    'El servicio no respondió a tiempo',
+    'No se pudo consultar la lista de dispositivos. Vuelve a intentarlo cuando el servicio responda.',
+  ],
+  daemon_stopped: [
+    'Se perdió la conexión con el servicio',
+    'No se pudo consultar la lista de dispositivos. Vuelve a intentarlo cuando vuelva el servicio.',
+  ],
+  transport: [
+    'Se perdió la conexión con el servicio',
+    'No se pudo consultar la lista de dispositivos. Vuelve a intentarlo cuando vuelva el servicio.',
+  ],
+  malformed: [
+    'Se perdió la conexión con el servicio',
+    'No se pudo consultar la lista de dispositivos. Vuelve a intentarlo cuando vuelva el servicio.',
+  ],
+  host_unavailable: [
+    'Se perdió la conexión con el servicio',
+    'No se pudo consultar la lista de dispositivos. Vuelve a intentarlo cuando vuelva el servicio.',
+  ],
+  internal_error: [
+    'El servicio no pudo consultar los dispositivos',
+    'El servicio falló al consultar la lista de dispositivos. Revisa el detalle y vuelve a intentarlo.',
   ],
 };
 
 /** @param {unknown} error */
-export function pairingErrorMessage(error) {
+export function devicesErrorMessage(error) {
   const shaped = error && typeof error === 'object' ? /** @type {Record<string, unknown>} */ (error) : {};
   const code = typeof shaped.code === 'string' && shaped.code ? shaped.code : 'error';
-  const mapped = PAIRING_ERRORS[code];
+  const mapped = DEVICES_ERRORS[code];
   if (mapped) return { title: mapped[0], body: mapped[1], code };
   return {
-    title: 'No se pudo emparejar',
-    body: 'El servicio rechazó el emparejamiento. Vuelve a intentarlo con una solicitud nueva de Moonlight.',
+    title: 'No se pudo cargar la lista de dispositivos',
+    body: 'El servicio no pudo consultar los dispositivos de la consola. Vuelve a intentarlo.',
     code,
   };
 }
 
 const UNPAIR_ERRORS = {
   device_not_found: [
-    'El dispositivo ya no estaba emparejado',
-    'La lista de dispositivos cambió. Se actualizó para mostrar los que siguen emparejados.',
+    'El dispositivo ya no estaba en la lista',
+    'La lista de dispositivos cambió. Se actualizó para mostrar los que siguen en la consola.',
   ],
   console_not_running: [
     'La consola está apagada',
@@ -200,38 +360,76 @@ const UNPAIR_ERRORS = {
     'Actualiza la lista de dispositivos y vuelve a intentarlo.',
   ],
   pairing_busy: [
-    'Ya hay un emparejamiento en marcha',
-    'Espera a que termine la otra operación de esta consola y vuelve a intentarlo.',
+    'La consola está ocupada',
+    'Hay una operación en marcha en esta consola. Espera a que termine y vuelve a intentar desemparejar.',
+  ],
+  sunshine_unavailable: [
+    'Sunshine no responde',
+    'No se pudo desemparejar porque la consola no contestó. Comprueba que esté encendida y vuelve a intentarlo.',
+  ],
+  sunshine_auth_failed: [
+    'Sunshine rechazó la conexión del servicio',
+    'No se pudo desemparejar porque el servicio no pudo autenticarse con Sunshine. Reinicia la consola y vuelve a intentarlo.',
+  ],
+  sunshine_unexpected_response: [
+    'Sunshine dio una respuesta inesperada',
+    'No se pudo desemparejar: la consola contestó algo que el servicio no entiende. Vuelve a intentarlo.',
+  ],
+  sunshine_bad_response: [
+    'Sunshine dio una respuesta no válida',
+    'No se pudo desemparejar: la consola contestó algo que el servicio no entiende. Vuelve a intentarlo.',
+  ],
+  sunshine_credentials_unavailable: [
+    'Faltan las credenciales de Sunshine',
+    'La consola no tiene listas sus credenciales de Sunshine, así que no se pudo desemparejar. Reinicia la consola y vuelve a intentarlo.',
+  ],
+  sunshine_certificate_unavailable: [
+    'Falta el certificado de Sunshine',
+    'La consola no tiene su certificado de Sunshine, así que no se pudo desemparejar. Reinicia la consola y vuelve a intentarlo.',
+  ],
+  sunshine_certificate_mismatch: [
+    'El certificado de la consola no coincide',
+    'Por seguridad no se envió la petición para desemparejar. Reinicia la consola y vuelve a intentarlo.',
+  ],
+  sunshine_state_unavailable: [
+    'No se pudo leer el estado de Sunshine',
+    'No se pudo comprobar la lista de dispositivos para desemparejar. Reinicia la consola y vuelve a intentarlo.',
+  ],
+  pairing_timeout: [
+    'La operación tardó demasiado',
+    'No se sabe si el dispositivo se desemparejó. Comprueba la lista de dispositivos antes de volver a intentarlo.',
+  ],
+  timeout: [
+    'El servicio no respondió a tiempo',
+    'No se sabe si el dispositivo se desemparejó. Comprueba la lista de dispositivos antes de volver a intentarlo.',
+  ],
+  daemon_stopped: [
+    'Se perdió la conexión con el servicio',
+    'No se sabe si el dispositivo se desemparejó. Comprueba la lista de dispositivos cuando vuelva la conexión.',
+  ],
+  transport: [
+    'Se perdió la conexión con el servicio',
+    'No se sabe si el dispositivo se desemparejó. Comprueba la lista de dispositivos cuando vuelva la conexión.',
+  ],
+  malformed: [
+    'Se perdió la conexión con el servicio',
+    'No se sabe si el dispositivo se desemparejó. Comprueba la lista de dispositivos cuando vuelva la conexión.',
+  ],
+  host_unavailable: [
+    'Se perdió la conexión con el servicio',
+    'No se sabe si el dispositivo se desemparejó. Comprueba la lista de dispositivos cuando vuelva la conexión.',
+  ],
+  internal_error: [
+    'El servicio no pudo desemparejar el dispositivo',
+    'El servicio falló al desemparejar. Revisa el detalle y vuelve a intentarlo.',
   ],
 };
-
-/** @param {unknown} error */
-export function devicesErrorMessage(error) {
-  const shaped = error && typeof error === 'object' ? /** @type {Record<string, unknown>} */ (error) : {};
-  const code = typeof shaped.code === 'string' && shaped.code ? shaped.code : 'error';
-  const mapped = UNPAIR_ERRORS[code] || PAIRING_ERRORS[code];
-  if (mapped) {
-    if (code === 'console_not_running') {
-      return {
-        title: 'La consola está apagada',
-        body: 'Enciéndela para ver qué dispositivo tiene emparejado.',
-        code,
-      };
-    }
-    return { title: mapped[0], body: mapped[1], code };
-  }
-  return {
-    title: 'No se pudo cargar el dispositivo',
-    body: 'El servicio no pudo consultar los dispositivos emparejados. Vuelve a intentarlo.',
-    code,
-  };
-}
 
 /** @param {unknown} error */
 export function unpairErrorMessage(error) {
   const shaped = error && typeof error === 'object' ? /** @type {Record<string, unknown>} */ (error) : {};
   const code = typeof shaped.code === 'string' && shaped.code ? shaped.code : 'error';
-  const mapped = UNPAIR_ERRORS[code] || PAIRING_ERRORS[code];
+  const mapped = UNPAIR_ERRORS[code];
   if (mapped) return { title: mapped[0], body: mapped[1], code };
   return {
     title: 'No se pudo desemparejar el dispositivo',

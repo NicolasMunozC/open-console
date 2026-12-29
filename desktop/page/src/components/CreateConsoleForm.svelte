@@ -3,7 +3,7 @@
 
   let name = $state('');
   let busy = $state(false);
-  let error = $state(/** @type {{ field?: string, title: string, body: string, code: string | null } | null} */ (null));
+  let error = $state(/** @type {{ field?: string, title: string, body: string, code: string | null, detail?: string | null, unknownOutcome?: boolean } | null} */ (null));
 
   /** @param {Event} event */
   function onNameInput(event) {
@@ -56,6 +56,7 @@
           <span aria-hidden="true">!</span>
           <span>
             <strong>{error.title}.</strong> {error.body}
+            {#if error.detail}<span class="detail-line">Detalle del servicio: {error.detail}</span>{/if}
             {#if error.code}<span class="error-code">Código: {error.code}</span>{/if}
           </span>
         </div>
@@ -71,6 +72,7 @@
         <span aria-hidden="true">!</span>
         <span>
           <strong>{error.title}.</strong> {error.body}
+          {#if error.detail}<span class="detail-line">Detalle del servicio: {error.detail}</span>{/if}
           {#if error.code}<span class="error-code">Código: {error.code}</span>{/if}
         </span>
       </div>

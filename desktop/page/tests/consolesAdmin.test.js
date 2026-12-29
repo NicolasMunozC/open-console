@@ -769,7 +769,7 @@ describe('pairing', () => {
     expect(text(card(h.target, 2))).not.toContain('2468');
   });
 
-  it('offers to start an empty console that is off before pairing', async () => {
+  it('guides a new console from firewall to turning it on, checking devices, and only then pairing', async () => {
     const bridge = makeManualBridge();
     bridge.setResponse('consoles', { consoles: [] });
     const h = await bootReady(bridge);
@@ -785,24 +785,35 @@ describe('pairing', () => {
     await click(h, button(section(h.target, 'consoles'), 'Crear consola'));
     await settle(24);
     await h.sync(() => {});
-    await click(h, button(card(h.target, 1), 'Emparejar dispositivo en Sala'));
-    expect(text(card(h.target, 1))).toContain('La consola está apagada');
-    expect(text(card(h.target, 1))).toContain('Enciéndela para empezar a emparejar');
-    expect(text(card(h.target, 1))).toContain('28989');
+    expect(card(h.target, 1)).toBeTruthy();
+    expect(text(card(h.target, 1))).not.toContain('no tiene ningún dispositivo emparejado');
+    expect(button(card(h.target, 1), 'Emparejar dispositivo en Sala')).toBeFalsy();
+    expect(text(card(h.target, 1))).toContain('No se sabe si esta consola tiene un dispositivo');
+
+    await click(h, button(card(h.target, 1), 'Abrir el firewall'));
+    expect(text(card(h.target, 1))).toContain('Firewall abierto para Sala');
 
     bridge.setResponse('consoles', {
       consoles: [
         { index: 1, name: 'Sala', port: 28989, running: true, session: { state: 'idle' } },
       ],
     });
+    bridge.setResponse('devices', { console: 1, devices: [] });
     bridge.setResponse('pairing_requests', { console: 1, requests: [] });
-    await click(h, button(card(h.target, 1), 'Encender consola'));
+    await click(h, button(card(h.target, 1), 'Encender consola Sala'));
     await settle(24);
     await h.sync(() => {});
     expect(bridge.requests.find((r) => r.op === 'start_console')?.console).toBe(1);
-    expect(text(card(h.target, 1))).toContain('Esperando a que Moonlight pida un PIN');
     const devicesRequest = bridge.requests.filter((r) => r.op === 'devices' && r.console === 1);
     expect(devicesRequest.length).toBeGreaterThan(0);
+    expect(text(card(h.target, 1))).toContain('no tiene ningún dispositivo emparejado');
+    const openPair = button(card(h.target, 1), 'Emparejar dispositivo en Sala');
+    expect(openPair).toBeTruthy();
+    await click(h, openPair);
+    await settle(16);
+    await h.sync(() => {});
+    expect(text(card(h.target, 1))).toContain('Esperando a que Moonlight pida un PIN');
+    expect(bridge.requests.filter((r) => r.op === 'pairing_requests').length).toBeGreaterThan(0);
   });
 });
 
@@ -1103,5 +1114,255 @@ describe('T3 advisories', () => {
     const unpairBtn = button(card(h.target, 1), 'Desemparejar Tablet de TV comedor');
     expect(unpairBtn && unpairBtn.disabled).toBe(false);
     expect(text(card(h.target, 1))).not.toContain('se desemparejó');
+  });
+});
+
+
+describe('T4 advisories', () => {
+  async function emptyConsole(bridge, list = []) {
+    bridge.setResponse('consoles', twoConsoles({ 2: { running: true } }));
+    bridge.setResponse('devices', (op) =>
+      op.console === 2 ? { console: 2, devices: list } : { console: 1, devices: [] },
+    );
+    const h = await bootReady(bridge);
+    await settle(16);
+    await h.sync(() => {});
+    return h;
+  }
+
+  it('clears a typed PIN when the selected request changes', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('pairing_requests', {
+      console: 2,
+      requests: [
+        { id: REQUEST_A, name: 'deck', address: '192.168.1.50' },
+        { id: REQUEST_B, name: 'phone', address: '192.168.1.51' },
+      ],
+    });
+    const h = await emptyConsole(bridge);
+    await click(h, button(card(h.target, 2), 'Emparejar dispositivo en Sala'));
+    await settle(16);
+    await h.sync(() => {});
+    await click(h, button(card(h.target, 2), 'Elegir phone'));
+    let input = card(h.target, 2).querySelector('input[name="pin"]');
+    expect(input).toBeTruthy();
+    await h.sync(() => {
+      input.value = '1234';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(input.value).toBe('1234');
+    await click(h, button(card(h.target, 2), 'Elegir deck'));
+    input = card(h.target, 2).querySelector('input[name="pin"]');
+    expect(input).toBeTruthy();
+    expect(input.value).toBe('');
+  });
+
+  it('keeps the expired message when one new request replaces the expired one', async () => {
+    vi.useFakeTimers();
+    try {
+      const bridge = makeManualBridge();
+      let list = [{ id: REQUEST_A, name: 'deck', address: '' }];
+      bridge.setResponse('pairing_requests', () => ({ console: 2, requests: list }));
+      const h = await emptyConsole(bridge);
+      await click(h, button(card(h.target, 2), 'Emparejar dispositivo en Sala'));
+      await settle(16);
+      await h.sync(() => {});
+      expect(text(card(h.target, 2))).toContain('deck quiere emparejarse con Sala');
+
+      list = [{ id: REQUEST_B, name: 'phone', address: '' }];
+      await vi.advanceTimersByTimeAsync(1600);
+      await settle(16);
+      await h.sync(() => {});
+      const view = text(card(h.target, 2));
+      expect(view).toContain('La solicitud de PIN expiró');
+      expect(view).toContain('phone quiere emparejarse con Sala');
+      expect(card(h.target, 2).querySelector('input[name="pin"]')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('lists a second request that arrives after auto-selection', async () => {
+    vi.useFakeTimers();
+    try {
+      const bridge = makeManualBridge();
+      let list = [{ id: REQUEST_A, name: 'deck', address: '' }];
+      bridge.setResponse('pairing_requests', () => ({ console: 2, requests: list }));
+      const h = await emptyConsole(bridge);
+      await click(h, button(card(h.target, 2), 'Emparejar dispositivo en Sala'));
+      await settle(16);
+      await h.sync(() => {});
+      list = [
+        { id: REQUEST_A, name: 'deck', address: '' },
+        { id: REQUEST_B, name: 'phone', address: '' },
+      ];
+      await vi.advanceTimersByTimeAsync(1600);
+      await settle(16);
+      await h.sync(() => {});
+      const panel = card(h.target, 2);
+      expect(text(panel)).toContain('phone');
+      expect(button(panel, 'Elegir phone')).toBeTruthy();
+      expect(panel.querySelector('input[name="pin"]')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not claim pairing stopped when the connection drops on transport', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('pairing_requests', {
+      console: 2,
+      requests: [{ id: REQUEST_A, name: 'deck', address: '' }],
+    });
+    const h = await emptyConsole(bridge);
+    await click(h, button(card(h.target, 2), 'Emparejar dispositivo en Sala'));
+    await settle(16);
+    await h.sync(() => {});
+    bridge.setFailure('pairing_pin', {
+      code: 'transport',
+      message: 'connection reset',
+    });
+    const input = card(h.target, 2).querySelector('input[name="pin"]');
+    await h.sync(() => {
+      input.value = '1234';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click(h, button(card(h.target, 2), 'Emparejar'));
+    await settle(16);
+    await h.sync(() => {});
+    const view = text(card(h.target, 2));
+    expect(view).toContain('No se sabe si el emparejamiento terminó');
+    expect(view).not.toMatch(/se detuvo/i);
+  });
+
+  it('drops old device state when a console is removed and re-added with the same name and port before refetching', async () => {
+    const bridge = makeManualBridge();
+    let list = [{ name: 'Old device', uuid: 'old-1', enabled: true }];
+    bridge.setResponse('consoles', twoConsoles({ 1: { running: true } }));
+    bridge.setResponse('devices', (op) =>
+      op.console === 1
+        ? { console: 1, devices: list }
+        : { console: 2, devices: [] },
+    );
+    const h = await bootReady(bridge);
+    await settle(16);
+    await h.sync(() => {});
+    expect(text(card(h.target, 1))).toContain('Old device');
+
+    list = [];
+    await h.sync(() => {
+      bridge.emitEvent({
+        type: 'state',
+        seq: 500,
+        snapshot: {
+          ready: true,
+          rebuild_error: null,
+          profiles: [{ id: 'alex', name: 'Alex', state: 'free' }],
+          consoles: [{ index: 2, name: 'Sala', port: 29089, running: false, session: { state: 'idle' } }],
+        },
+      });
+      bridge.emitEvent({
+        type: 'state',
+        seq: 501,
+        snapshot: {
+          ready: true,
+          rebuild_error: null,
+          profiles: [{ id: 'alex', name: 'Alex', state: 'free' }],
+          consoles: twoConsoles({ 1: { running: true } }).consoles,
+        },
+      });
+    });
+    await settle(24);
+    await h.sync(() => {});
+    const view = text(card(h.target, 1));
+    expect(view).not.toContain('Old device');
+    expect(view).toContain('no tiene ningún dispositivo emparejado');
+  });
+
+  it('says the create outcome is unknown on timeout and refetches consoles', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('consoles', { consoles: [] });
+    const h = await bootReady(bridge);
+    await click(h, button(section(h.target, 'consoles'), 'Crear mi primera consola'));
+    bridge.setFailure('add_console', { code: 'timeout', message: 'request timed out' });
+    const before = bridge.requests.filter((r) => r.op === 'consoles').length;
+    await click(h, button(section(h.target, 'consoles'), 'Crear consola'));
+    await settle(24);
+    await h.sync(() => {});
+    const view = text(section(h.target, 'consoles'));
+    expect(view).toContain('No se sabe si la consola se creó');
+    expect(view).toContain('Detalle del servicio: request timed out');
+    expect(bridge.requests.filter((r) => r.op === 'consoles').length).toBeGreaterThan(before);
+  });
+
+  it('shows exit 3 firewall rule suggestions as visible text', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('consoles', { consoles: [] });
+    const h = await bootReady(bridge);
+    bridge.setHandler('add_console', () => {
+      bridge.setResponse('consoles', twoConsoles({ 1: { running: false } }));
+      return Promise.resolve({ console: { index: 1, name: 'TV comedor', port: 28989 }, skipped: [] });
+    });
+    await click(h, button(section(h.target, 'consoles'), 'Crear mi primera consola'));
+    await click(h, button(section(h.target, 'consoles'), 'Crear consola'));
+    await settle(24);
+    await h.sync(() => {});
+    bridge.setFirewallHandler(() =>
+      Promise.reject({
+        code: 'firewall_unknown_firewall',
+        message:
+          'unmanaged firewall (helper exit 3): unmanaged nftables firewall\nadd equivalent rules yourself, for example:\n  nft add rule inet filter input ip saddr 192.168.1.0/24 tcp dport { 47989 } accept',
+      }),
+    );
+    await click(h, button(card(h.target, 1), 'Abrir el firewall'));
+    await settle(16);
+    await h.sync(() => {});
+    const view = text(card(h.target, 1));
+    expect(view).toContain('add equivalent rules yourself');
+    expect(view).toContain('nft add rule inet filter input');
+  });
+
+  it('uses truthful additive pairing outcome fields on an error', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('pairing_requests', {
+      console: 2,
+      requests: [{ id: REQUEST_A, name: 'deck', address: '' }],
+    });
+    let list = [];
+    const h = await emptyConsole(bridge, []);
+    bridge.setResponse('devices', (op) =>
+      op.console === 2 ? { console: 2, devices: list } : { console: 1, devices: [] },
+    );
+    await click(h, button(card(h.target, 2), 'Emparejar dispositivo en Sala'));
+    await settle(16);
+    await h.sync(() => {});
+    list = [
+      { name: 'deck', uuid: 'u-deck', enabled: true },
+      { name: 'old', uuid: 'u-old', enabled: true },
+    ];
+    bridge.setHandler('pairing_pin', () => {
+      throw {
+        code: 'pairing_duplicate_cleanup_failed',
+        message: 'could not confirm cleanup',
+        confirmed: true,
+        paired: { name: 'deck', uuid: 'u-deck', enabled: true },
+        replaced: [],
+        remaining: [],
+        unverified: [{ name: 'old', uuid: 'u-old', enabled: true }],
+      };
+    });
+    const input = card(h.target, 2).querySelector('input[name="pin"]');
+    await h.sync(() => {
+      input.value = '1234';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click(h, button(card(h.target, 2), 'Emparejar'));
+    await settle(24);
+    await h.sync(() => {});
+    const view = text(card(h.target, 2));
+    expect(view).not.toContain('no tiene ningún dispositivo emparejado');
+    expect(view).toContain('deck quedó emparejado');
+    expect(view).toContain('No se pudo confirmar si se quitaron: old');
+    expect(button(card(h.target, 2), 'Desemparejar deck de Sala')).toBeTruthy();
   });
 });
