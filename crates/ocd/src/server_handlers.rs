@@ -26,7 +26,7 @@ use crate::orchestrator::{
     ReportedGame,
 };
 use crate::pairing::{self, PairingError, PairingGate, PairingSlot};
-use crate::profile::validate_profile_for_config;
+use crate::profile::prepare_profile;
 use crate::providers::{GameProvider, GameSummary, ImageKind};
 use crate::registry::RegistryError;
 use crate::store::{with_config_lock, write_config_atomic};
@@ -1561,7 +1561,8 @@ fn config_validation_error(err: OcdError) -> ApiError {
 struct AddProfileRequest {
     id: String,
     name: String,
-    home: String,
+    #[serde(default)]
+    home: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2055,13 +2056,14 @@ async fn config_add_profile(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<
         let orchestrator = daemon.orchestrator.clone();
         with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
             let mut config = load_config(&path).map_err(ApiError::from)?;
-            let profile = validate_profile_for_config(
+            let mut prepared = prepare_profile(
                 &config,
                 &request.id,
                 &request.name,
-                Path::new(&request.home),
+                request.home.as_deref().map(Path::new),
             )
             .map_err(config_validation_error)?;
+            let profile = prepared.profile.clone();
             config.profiles.push(profile.clone());
             let persist_path = path.clone();
             let applied = orchestrator
@@ -2071,8 +2073,9 @@ async fn config_add_profile(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<
                     Ok(())
                 })
                 .map_err(ApiError::from)?;
+            prepared.disarm();
             Ok((
-                json!({"profile": {"id": profile.id, "name": profile.name}}),
+                json!({"profile": {"id": profile.id, "name": profile.name, "home": profile.home}}),
                 applied,
             ))
         })

@@ -129,7 +129,7 @@ Available while rebuilding: `200` with `ready:false` and a `rebuild_error` strin
 
 ### `GET /profiles`
 
-`200 {"profiles":[<admin profile>, ...]}`.
+`200 {"profiles":[<admin profile>, ...]}`. Admin profile entries never include `home` (only the `POST /config/profiles` response returns the home used).
 
 ### `POST /profiles/{id}/import-saves`
 
@@ -394,13 +394,15 @@ Before the first successful rebuild, only additions are accepted; removals or ch
 
 ### `POST /config/profiles`
 
-Adds a profile directly through the daemon (admin only; used by `ocd profile add` when a daemon is running).
+Adds a profile directly through the daemon (admin only; used by `ocd profile add` when a daemon is running). `home` is optional (additive). When it is absent, `ocd` creates or safely reuses the private default folder `$XDG_DATA_HOME/open-console-profiles/<id>` (or `$HOME/.local/share/open-console-profiles/<id>` when `XDG_DATA_HOME` is unset; see ADR 0007 and `docs/CONFIG.md`) and registers it. An existing folder at that default path is reused only when it is a real directory owned by the current user and empty; a non-empty one is refused with `400 invalid_config` telling to pass it explicitly as `home` if it is meant, symlink components are never followed, and a failure after creating the folder removes only the empty folders that call created. An explicit `home` behaves exactly as before. The response additively includes the home used in the admin response only: `GET /profiles` still omits `home` on both admin and slot sockets, and slots never receive homes.
 
 ```json
 // Request
 {"id":"c","name":"Profile C","home":"/home/example/profiles/c"}
+// Request without home (creates or safely reuses the default folder)
+{"id":"d","name":"Profile D"}
 // 200
-{"profile":{"id":"c","name":"Profile C"}}
+{"profile":{"id":"c","name":"Profile C","home":"/home/example/profiles/c"}}
 // 400 invalid_config (validation error), 409 config_in_use (busy)
 ```
 

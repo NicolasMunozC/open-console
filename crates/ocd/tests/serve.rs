@@ -2024,6 +2024,82 @@ fn refused_remove_keeps_the_console_in_the_file() {
 }
 
 #[test]
+fn config_add_profile_without_home_creates_default_home_and_returns_it() {
+    let mut f = TestDaemon::new();
+    f.start();
+    let response = f.admin(
+        "POST",
+        "/config/profiles",
+        Some(r#"{"id":"c","name":"Profile C"}"#),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let expected = f
+        .world
+        .xdg_data_home
+        .join("open-console-profiles")
+        .join("c");
+    let value = response.json();
+    assert_eq!(value["profile"]["id"], "c", "{value}");
+    assert_eq!(value["profile"]["name"], "Profile C", "{value}");
+    assert_eq!(
+        value["profile"]["home"],
+        expected.display().to_string(),
+        "{value}"
+    );
+    assert!(expected.is_dir());
+    assert_eq!(
+        fs::metadata(&expected).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(fs::read_dir(&expected).unwrap().count(), 0);
+    assert!(f
+        .config_text()
+        .contains(&format!("home = \"{}\"", expected.display())));
+
+    let profiles = f.admin("GET", "/profiles", None).json();
+    let entry = profiles["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|profile| profile["id"] == "c")
+        .expect("profile c listed");
+    assert!(
+        entry.get("home").is_none(),
+        "GET /profiles must not expose home: {entry}"
+    );
+
+    f.start_console(1);
+    let out = f.cli(&["profile", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains(&format!("c\tProfile C\t{}", expected.display())));
+
+    let before = f.config_text();
+    let lock = f.world.config_dir().join(".config.lock");
+    if lock.exists() {
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::set_permissions(f.world.config_dir(), fs::Permissions::from_mode(0o500)).unwrap();
+    let failed = f.admin(
+        "POST",
+        "/config/profiles",
+        Some(r#"{"id":"d","name":"Profile D"}"#),
+    );
+    fs::set_permissions(f.world.config_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(failed.status >= 400, "{}", failed.body);
+    assert_eq!(f.config_text(), before);
+    let unwritten = f
+        .world
+        .xdg_data_home
+        .join("open-console-profiles")
+        .join("d");
+    assert!(
+        !unwritten.exists(),
+        "failed daemon write must clean up its created folder: {}",
+        unwritten.display()
+    );
+}
+
+#[test]
 fn config_edits_while_rebuilding_accept_additions_and_refuse_removals() {
     let mut f = TestDaemon::new();
     f.fake.set("ps.rc", "125");

@@ -38,10 +38,13 @@
   let imports = $state(/** @type {Record<string, ImportEntry>} */ (idMap()));
   let now = $state(Date.now());
   let alive = false;
+  let autoSelected = false;
   let lastReady = false;
   let connectionSession = $state(0);
   let lastConnectionReady = false;
   let profileEpochsVersion = $state(0);
+  let nextProfileEpoch = 0;
+  let nextSavesSeq = 0;
 
   /** @type {Map<string, number>} */
   const profileEpochs = new Map();
@@ -116,13 +119,22 @@
     const ids = new Set(list.map((profile) => profile.id));
     for (const id of [...knownProfileIds]) {
       if (!ids.has(id)) {
-        profileEpochs.set(id, (profileEpochs.get(id) || 0) + 1);
-        profileEpochsVersion += 1;
         knownProfileIds.delete(id);
+        profileEpochs.delete(id);
         importInFlight.delete(id);
+        savesInflight.delete(id);
+        savesSeq.delete(id);
+        profileEpochsVersion += 1;
       }
     }
-    for (const id of ids) knownProfileIds.add(id);
+    for (const id of ids) {
+      if (!knownProfileIds.has(id)) {
+        knownProfileIds.add(id);
+        nextProfileEpoch += 1;
+        profileEpochs.set(id, nextProfileEpoch);
+        profileEpochsVersion += 1;
+      }
+    }
 
     let importsChanged = false;
     const nextImports = copyIdMap(imports);
@@ -144,10 +156,12 @@
     }
     if (savesChanged) saves = nextSaves;
 
+    if (list.length === 0) autoSelected = false;
     if (selectedProfileId && !ids.has(selectedProfileId)) {
       selectedProfileId = list.length > 0 ? list[0].id : null;
-    } else if (!selectedProfileId && list.length > 0) {
+    } else if (!selectedProfileId && list.length > 0 && !autoSelected) {
       selectedProfileId = list[0].id;
+      autoSelected = true;
     }
   });
 
@@ -201,7 +215,8 @@
   async function loadSaves(profileId) {
     if (!alive || !profileExists(profileId)) return;
     const epoch = profileEpochs.get(profileId) || 0;
-    const seq = (savesSeq.get(profileId) || 0) + 1;
+    nextSavesSeq += 1;
+    const seq = nextSavesSeq;
     savesSeq.set(profileId, seq);
     savesInflight.set(profileId, seq);
     const previous = saves[profileId];
@@ -275,7 +290,7 @@
   }
 
   /**
-   * @param {{ name: string, id: string, home: string }} payload
+   * @param {{ name: string, id: string, home?: string }} payload
    */
   async function createProfile(payload) {
     if (creating) {
@@ -289,12 +304,10 @@
     }
     creating = true;
     try {
-      const result = await bridge.request({
-        op: 'add_profile',
-        id: payload.id,
-        name: payload.name,
-        home: payload.home,
-      });
+      /** @type {{ op: string, id: string, name: string, home?: string }} */
+      const operation = { op: 'add_profile', id: payload.id, name: payload.name };
+      if (typeof payload.home === 'string') operation.home = payload.home;
+      const result = await bridge.request(operation);
       if (!alive) return { ok: true };
       const created =
         result && typeof result === 'object' && result.profile && typeof result.profile === 'object'
@@ -330,6 +343,10 @@
 
   /** @param {string} id */
   function selectProfile(id) {
+    if (!createOpen && selectedProfileId === id) {
+      selectedProfileId = null;
+      return;
+    }
     selectedProfileId = id;
     createOpen = false;
   }

@@ -6,6 +6,7 @@
   let name = $state('');
   let id = $state('');
   let home = $state('');
+  let homeMode = $state(/** @type {'new' | 'existing'} */ ('new'));
   let idTouched = $state(false);
   let busy = $state(false);
   let error = $state(/** @type {{ field: string, title: string, body: string, detail?: string | null, code: string | null } | null} */ (null));
@@ -24,8 +25,14 @@
 
   /** @param {Event} event */
   function onIdInput(event) {
-    idTouched = true;
-    id = /** @type {HTMLInputElement} */ (event.currentTarget).value;
+    const value = /** @type {HTMLInputElement} */ (event.currentTarget).value;
+    if (!value.trim()) {
+      idTouched = false;
+      id = slugifyProfileId(name);
+    } else {
+      idTouched = true;
+      id = value;
+    }
     if (error) error = null;
   }
 
@@ -35,12 +42,19 @@
     if (error) error = null;
   }
 
+  /** @param {'new' | 'existing'} mode */
+  function setHomeMode(mode) {
+    if (homeMode === mode) return;
+    homeMode = mode;
+    if (error) error = null;
+  }
+
   /** @param {SubmitEvent} event */
   async function handleSubmit(event) {
     event.preventDefault();
     if (busy) return;
     const trimmedName = name.trim();
-    const trimmedId = (idTouched ? id : id || slugifyProfileId(name)).trim();
+    const trimmedId = (id.trim() ? id : slugifyProfileId(name)).trim();
     const trimmedHome = home.trim();
     if (!trimmedName) {
       error = clientError('name', 'Escribe un nombre para el perfil', 'Se verá en la pantalla de perfiles de la consola.');
@@ -54,7 +68,7 @@
       );
       return;
     }
-    if (!trimmedHome) {
+    if (homeMode === 'existing' && !trimmedHome) {
       error = clientError(
         'home',
         'Escribe la carpeta del perfil',
@@ -65,13 +79,15 @@
     busy = true;
     error = null;
     try {
-      const result = await onCreate({
-        name: trimmedName,
-        id: trimmedId,
-        home: trimmedHome,
-      });
+      const payload =
+        homeMode === 'existing'
+          ? { name: trimmedName, id: trimmedId, home: trimmedHome }
+          : { name: trimmedName, id: trimmedId };
+      const result = await onCreate(payload);
       if (result && result.ok === false) {
-        error = createProfileError(result.error);
+        const mapped = createProfileError(result.error);
+        error =
+          homeMode === 'new' && mapped.field === 'home' ? { ...mapped, field: 'form' } : mapped;
       }
     } finally {
       busy = false;
@@ -147,37 +163,66 @@
       {/if}
     </div>
 
-    <div class="field">
-      <label for="profile-home">Carpeta del perfil</label>
-      <input
-        class="input"
-        id="profile-home"
-        name="home"
-        value={home}
-        oninput={onHomeInput}
-        placeholder="/home/tu-usuario/Perfiles/amigos"
-        aria-describedby="profile-home-hint"
-        aria-invalid={error?.field === 'home' ? 'true' : undefined}
-        disabled={busy}
-      />
-      <div class="hint" id="profile-home-hint">
-        Tiene que ser una carpeta que ya exista en el PC. El servicio la registra tal cual: no la
-        crea, no la mueve y no borra su contenido. Todavía no crea una carpeta nueva ni propone una
-        ruta predeterminada.
-      </div>
-      {#if error?.field === 'home'}
-        <div class="field-error" role="alert">
-          <span aria-hidden="true">!</span>
-          <span>
-            <strong>{error.title}.</strong> {error.body}
-            {#if error.detail}
-              <span class="error-detail">Detalle: {error.detail}</span>
-            {/if}
-            {#if error.code}<span class="error-code">Código: {error.code}</span>{/if}
-          </span>
+    <fieldset class="field">
+      <legend>Carpeta del perfil</legend>
+      <label class="home-choice">
+        <input
+          type="radio"
+          name="home-mode"
+          value="new"
+          checked={homeMode === 'new'}
+          onchange={() => setHomeMode('new')}
+          disabled={busy}
+        />
+        <span>Carpeta nueva (recomendado)</span>
+      </label>
+      <label class="home-choice">
+        <input
+          type="radio"
+          name="home-mode"
+          value="existing"
+          checked={homeMode === 'existing'}
+          onchange={() => setHomeMode('existing')}
+          disabled={busy}
+        />
+        <span>Usar una carpeta que ya existe</span>
+      </label>
+      {#if homeMode === 'existing'}
+        <label for="profile-home">Carpeta del perfil</label>
+        <input
+          class="input"
+          id="profile-home"
+          name="home"
+          value={home}
+          oninput={onHomeInput}
+          placeholder="/home/tu-usuario/Perfiles/amigos"
+          aria-describedby="profile-home-hint"
+          aria-invalid={error?.field === 'home' ? 'true' : undefined}
+          disabled={busy}
+        />
+        <div class="hint" id="profile-home-hint">
+          Tiene que ser una carpeta que ya exista en el PC, con su ruta completa. El servicio la
+          registra tal cual: no la mueve y no borra su contenido.
+        </div>
+        {#if error?.field === 'home'}
+          <div class="field-error" role="alert">
+            <span aria-hidden="true">!</span>
+            <span>
+              <strong>{error.title}.</strong> {error.body}
+              {#if error.detail}
+                <span class="error-detail">Detalle: {error.detail}</span>
+              {/if}
+              {#if error.code}<span class="error-code">Código: {error.code}</span>{/if}
+            </span>
+          </div>
+        {/if}
+      {:else}
+        <div class="hint" id="profile-home-hint">
+          El servicio crea una carpeta nueva y privada para el perfil dentro de su carpeta de datos.
+          Si esa carpeta ya existe y está vacía, la reutiliza; si tiene datos, no la usa.
         </div>
       {/if}
-    </div>
+    </fieldset>
 
     {#if error?.field === 'form'}
       <div class="field-error form-error" role="alert">

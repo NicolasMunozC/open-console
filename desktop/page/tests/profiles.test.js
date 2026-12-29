@@ -89,6 +89,19 @@ function fieldError(root, label) {
   return wrapper.querySelector('[role="alert"]');
 }
 
+async function chooseExistingHome(h, root) {
+  const label = [...root.querySelectorAll('label')].find(
+    (el) => (el.textContent || '').trim() === 'Usar una carpeta que ya existe',
+  );
+  expect(label, 'existing folder radio').toBeTruthy();
+  const input = label.querySelector('input[type="radio"]');
+  expect(input, 'existing folder radio input').toBeTruthy();
+  await h.sync(() => {
+    input.checked = true;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
 const PROFILES = {
   profiles: [
     { id: 'alex', name: 'Alex', state: 'free' },
@@ -371,6 +384,8 @@ describe('profiles list and creation', () => {
     await openProfiles(h);
 
     await click(h, button(profilesSection(h.target), '+ Nuevo perfil'));
+    const panel = h.target.querySelector('.create-panel');
+    await chooseExistingHome(h, panel);
     const name = field(h.target, 'Nombre del perfil').control;
     const id = field(h.target, 'Identificador').control;
     const home = field(h.target, 'Carpeta del perfil').control;
@@ -412,6 +427,7 @@ describe('profiles list and creation', () => {
     await openProfiles(h);
 
     await click(h, button(profilesSection(h.target), '+ Nuevo perfil'));
+    await chooseExistingHome(h, h.target.querySelector('.create-panel'));
     const name = field(h.target, 'Nombre del perfil').control;
     const id = field(h.target, 'Identificador').control;
     const home = field(h.target, 'Carpeta del perfil').control;
@@ -456,6 +472,7 @@ describe('profiles list and creation', () => {
     await openProfiles(h);
 
     await click(h, button(profilesSection(h.target), '+ Nuevo perfil'));
+    await chooseExistingHome(h, h.target.querySelector('.create-panel'));
     const name = field(h.target, 'Nombre del perfil').control;
     const id = field(h.target, 'Identificador').control;
     const home = field(h.target, 'Carpeta del perfil').control;
@@ -503,6 +520,7 @@ describe('profiles list and creation', () => {
     const h = await bootReady(bridge);
     await openProfiles(h);
     await click(h, button(profilesSection(h.target), '+ Nuevo perfil'));
+    await chooseExistingHome(h, h.target.querySelector('.create-panel'));
     const name = field(h.target, 'Nombre del perfil').control;
     const home = field(h.target, 'Carpeta del perfil').control;
     await h.sync(() => {
@@ -1017,7 +1035,7 @@ describe('T5 blockers', () => {
     const { bridge, h } = await start();
     bridge.setFailure('add_profile', { code: 'invalid_operation', message: "invalid game id 'Mi Perfil'" });
     await click(h, button(profilesSection(h.target), '+ Nuevo perfil'));
-    for (const [id, v] of [['profile-name', 'Mi'], ['profile-id', 'Mi Perfil'], ['profile-home', '/tmp/x']]) {
+    for (const [id, v] of [['profile-name', 'Mi'], ['profile-id', 'Mi Perfil']]) {
       await type(h, h.target.querySelector(`#${id}`), v);
     }
     await click(h, button(profilesSection(h.target), 'Crear perfil'));
@@ -1297,7 +1315,7 @@ describe('T5 blockers', () => {
     const h = await bootReady(bridge);
     await openProfiles(h);
     await click(h, button(profilesSection(h.target), '+ Nuevo perfil'));
-    for (const [id, v] of [['profile-name', 'Amigos'], ['profile-id', 'amigos'], ['profile-home', '/home/ana/Perfiles/amigos']]) {
+    for (const [id, v] of [['profile-name', 'Amigos'], ['profile-id', 'amigos']]) {
       await type(h, h.target.querySelector(`#${id}`), v);
     }
     await click(h, button(profilesSection(h.target), 'Crear perfil'));
@@ -1329,7 +1347,7 @@ describe('T5 blockers', () => {
     await openProfiles(h);
     const newButton = () => button(profilesSection(h.target), '+ Nuevo perfil');
     await click(h, newButton());
-    for (const [id, v] of [['profile-name', 'Amigos'], ['profile-id', 'amigos'], ['profile-home', '/home/ana/Perfiles/amigos']]) {
+    for (const [id, v] of [['profile-name', 'Amigos'], ['profile-id', 'amigos']]) {
       await type(h, h.target.querySelector(`#${id}`), v);
     }
     await click(h, button(profilesSection(h.target), 'Crear perfil'));
@@ -1563,5 +1581,265 @@ describe('T5 state maps keyed by external ids', () => {
     const list = savesListErrorMessage({ code: 'constructor', message: 'el servicio dijo algo raro' });
     expect(list.title).toBe('No se pudieron cargar las partidas');
     expect(list.body).toBe('El servicio no pudo cargar la lista de partidas.');
+  });
+});
+
+describe('T5 default profile home and review fixes', () => {
+  const type = (h, el, v) =>
+    h.sync(() => {
+      el.value = v;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+  function radio(root, labelText) {
+    const labels = [...root.querySelectorAll('label')];
+    const match = labels.find((el) => (el.textContent || '').trim() === labelText);
+    expect(match, `radio label ${labelText}`).toBeTruthy();
+    const input = match.querySelector('input[type="radio"]');
+    expect(input, `radio input for ${labelText}`).toBeTruthy();
+    return input;
+  }
+
+  async function choose(h, input) {
+    await h.sync(() => {
+      input.checked = true;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  }
+
+  function formAlert(root) {
+    return root.querySelector('.create-panel [role="alert"]');
+  }
+
+  it('defaults to a new folder, sends no home, and hides the path field', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', { profiles: [PROFILES.profiles[0]] });
+    setSaves(bridge, []);
+    bridge.setHandler('add_profile', (op) => {
+      bridge.setResponse('profiles', {
+        profiles: [...PROFILES.profiles, { id: op.id, name: op.name, state: 'free' }],
+      });
+      return Promise.resolve({ profile: { id: op.id, name: op.name } });
+    });
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    await click(h, button(profilesSection(h.target), '+ Nuevo perfil'));
+
+    const panel = h.target.querySelector('.create-panel');
+    expect(text(panel)).toContain('Carpeta nueva (recomendado)');
+    expect(text(panel)).toContain('Usar una carpeta que ya existe');
+    expect(text(panel)).not.toContain('no la crea');
+    expect(text(panel)).not.toContain('no crea');
+    const fresh = radio(panel, 'Carpeta nueva (recomendado)');
+    const existing = radio(panel, 'Usar una carpeta que ya existe');
+    expect(fresh.checked).toBe(true);
+    expect(existing.checked).toBe(false);
+    expect(panel.querySelector('#profile-home')).toBeNull();
+
+    await type(h, panel.querySelector('#profile-name'), 'Amigos');
+    expect(panel.querySelector('#profile-id').value).toBe('amigos');
+    await click(h, button(panel, 'Crear perfil'));
+    await settle(16);
+    await settle(16);
+    await h.sync(() => {});
+
+    const add = bridge.requests.filter((r) => r.op === 'add_profile');
+    expect(add).toHaveLength(1);
+    expect(add[0]).toMatchObject({ id: 'amigos', name: 'Amigos' });
+    expect(Object.hasOwn(add[0], 'home')).toBe(false);
+    expect(profileCard(h.target, 'amigos')).toBeTruthy();
+  });
+
+  it('shows the path field for an existing folder and sends it', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', { profiles: [PROFILES.profiles[0]] });
+    setSaves(bridge, []);
+    bridge.setHandler('add_profile', (op) => {
+      bridge.setResponse('profiles', {
+        profiles: [...PROFILES.profiles, { id: op.id, name: op.name, state: 'free' }],
+      });
+      return Promise.resolve({ profile: { id: op.id, name: op.name } });
+    });
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    await click(h, button(profilesSection(h.target), '+ Nuevo perfil'));
+    const panel = h.target.querySelector('.create-panel');
+    await choose(h, radio(panel, 'Usar una carpeta que ya existe'));
+    const homeField = field(h.target, 'Carpeta del perfil');
+    expect(text(panel)).not.toContain('no la crea');
+    expect(text(panel)).not.toContain('no crea');
+    await type(h, panel.querySelector('#profile-name'), 'Amigos');
+    await type(h, homeField.control, '/home/ana/Perfiles/amigos');
+    await click(h, button(panel, 'Crear perfil'));
+    await settle(16);
+    await settle(16);
+    await h.sync(() => {});
+    const add = bridge.requests.filter((r) => r.op === 'add_profile');
+    expect(add).toHaveLength(1);
+    expect(add[0]).toMatchObject({
+      id: 'amigos',
+      name: 'Amigos',
+      home: '/home/ana/Perfiles/amigos',
+    });
+  });
+
+  it('requires a path only for the existing folder choice', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', { profiles: [PROFILES.profiles[0]] });
+    setSaves(bridge, []);
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    await click(h, button(profilesSection(h.target), '+ Nuevo perfil'));
+    const panel = h.target.querySelector('.create-panel');
+    await choose(h, radio(panel, 'Usar una carpeta que ya existe'));
+    await type(h, panel.querySelector('#profile-name'), 'Amigos');
+    await click(h, button(panel, 'Crear perfil'));
+    await settle(16);
+    expect(fieldError(h.target, 'Carpeta del perfil')).toBeTruthy();
+    expect(bridge.requests.filter((r) => r.op === 'add_profile')).toHaveLength(0);
+  });
+
+  it('shows a non-empty default folder error truthfully and suggests the existing folder choice', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', { profiles: [PROFILES.profiles[0]] });
+    setSaves(bridge, []);
+    bridge.setFailure('add_profile', {
+      code: 'invalid_config',
+      status: 400,
+      message:
+        "default profile home '/home/ana/.local/share/open-console-profiles/amigos' already exists and is not empty; pass it explicitly as home (--home) if you want to use it",
+    });
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    await click(h, button(profilesSection(h.target), '+ Nuevo perfil'));
+    const panel = h.target.querySelector('.create-panel');
+    await type(h, panel.querySelector('#profile-name'), 'Amigos');
+    await click(h, button(panel, 'Crear perfil'));
+    await settle(16);
+    const alert = formAlert(h.target);
+    expect(alert).toBeTruthy();
+    expect(alert.textContent).toContain('Usar una carpeta que ya existe');
+    expect(alert.textContent).toContain('ya existe');
+    expect(alert.textContent).toContain('invalid_config');
+    expect(panel.querySelector('#profile-home')).toBeNull();
+  });
+
+  it('collapses an open profile card with Ocultar and keeps aria-expanded right', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    setSaves(bridge, SAVES.games);
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    const alex = () => profileCard(h.target, 'alex');
+    const header = () => alex().querySelector('.phead');
+    expect(header().getAttribute('aria-expanded')).toBe('true');
+    await click(h, header());
+    expect(header().getAttribute('aria-expanded')).toBe('false');
+    expect(text(header())).toContain('Ver partidas');
+    expect(alex().querySelector('.pbody')).toBeFalsy();
+    await click(h, header());
+    expect(header().getAttribute('aria-expanded')).toBe('true');
+    expect(alex().querySelector('.pbody')).toBeTruthy();
+    await click(h, profileCard(h.target, 'bea').querySelector('.phead'));
+    expect(header().getAttribute('aria-expanded')).toBe('false');
+    expect(profileCard(h.target, 'bea').querySelector('.phead').getAttribute('aria-expanded')).toBe(
+      'true',
+    );
+  });
+
+  it('clears the edited identifier and derives it from the name again', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', { profiles: [PROFILES.profiles[0]] });
+    setSaves(bridge, []);
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    await click(h, button(profilesSection(h.target), '+ Nuevo perfil'));
+    const panel = h.target.querySelector('.create-panel');
+    const name = panel.querySelector('#profile-name');
+    const id = panel.querySelector('#profile-id');
+    await type(h, name, 'Amigos');
+    expect(id.value).toBe('amigos');
+    await type(h, id, 'otro');
+    expect(id.value).toBe('otro');
+    await type(h, id, '');
+    expect(id.value).toBe('amigos');
+    await type(h, name, 'Amigos Dos');
+    expect(id.value).toBe('amigos-dos');
+  });
+
+  it('does not let an old saves answer land on a re-created profile', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', { profiles: [PROFILES.profiles[0]] });
+    const oldSaves = deferred();
+    const newSaves = deferred();
+    let calls = 0;
+    bridge.setHandler('profile_saves', () => {
+      calls += 1;
+      return calls === 1 ? oldSaves.promise : newSaves.promise;
+    });
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    expect(calls).toBeGreaterThan(0);
+
+    await h.sync(() =>
+      bridge.emitEvent({
+        type: 'state',
+        seq: 2,
+        snapshot: { ready: true, rebuild_error: null, profiles: [] },
+      }),
+    );
+    await settle(16);
+    await h.sync(() => {});
+    await h.sync(() =>
+      bridge.emitEvent({
+        type: 'state',
+        seq: 3,
+        snapshot: {
+          ready: true,
+          rebuild_error: null,
+          profiles: [{ id: 'alex', name: 'Alex', state: 'free' }],
+        },
+      }),
+    );
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    await settle(16);
+    expect(calls).toBeGreaterThan(1);
+    newSaves.resolve({
+      profile: 'alex',
+      games: [
+        {
+          name: 'New Game',
+          source: 'steam',
+          id: '1000',
+          size: 0,
+          in_profile: false,
+          pc_has_data: true,
+        },
+      ],
+    });
+    await settle(16);
+    await h.sync(() => {});
+    expect(text(profilesSection(h.target))).toContain('New Game');
+
+    oldSaves.resolve({
+      profile: 'alex',
+      games: [
+        {
+          name: 'Old Game',
+          source: 'steam',
+          id: '999',
+          size: 0,
+          in_profile: false,
+          pc_has_data: true,
+        },
+      ],
+    });
+    await settle(16);
+    await h.sync(() => {});
+    const section = text(profilesSection(h.target));
+    expect(section).toContain('New Game');
+    expect(section).not.toContain('Old Game');
   });
 });

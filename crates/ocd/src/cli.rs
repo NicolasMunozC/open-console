@@ -29,8 +29,8 @@ commands:\n\
 \x20 status      show daemon status\n\
 \x20 doctor [--json]\n\
 \x20             check this PC is ready for Open Console\n\
-\x20 profile add <id> --name <name> --home <dir>\n\
-\x20             register an existing directory as a profile\n\
+\x20 profile add <id> --name <name> [--home <dir>]\n\
+\x20             register a profile; without --home create its private folder\n\
 \x20 profile list\n\
 \x20 profile import-saves <profile> <source> <game> [--replace] [--from <dir>]\n\
 \x20             copy the PC's Proton prefix into the profile's lib-upper layer\n\
@@ -199,14 +199,16 @@ fn profile_add(args: &[String]) -> Result<(), OcdError> {
     }
     let id = id.ok_or_else(|| OcdError::usage("missing profile id"))?;
     let name = name.ok_or_else(|| OcdError::usage("missing required option '--name'"))?;
-    let home = home.ok_or_else(|| OcdError::usage("missing required option '--home'"))?;
-    let body = json!({"id": id, "name": name, "home": home}).to_string();
+    let body = match &home {
+        Some(home) => json!({"id": id, "name": name, "home": home}).to_string(),
+        None => json!({"id": id, "name": name}).to_string(),
+    };
     if admin_call_if_running("POST", "/config/profiles", Some(&body))?.is_some() {
         println!("added profile '{id}'");
         return Ok(());
     }
     let config_path = config_path_from_env()?;
-    let added = add_profile(&config_path, &id, &name, Path::new(&home))?;
+    let added = add_profile(&config_path, &id, &name, home.as_deref().map(Path::new))?;
     println!("added profile '{}'", added.profile.id);
     Ok(())
 }

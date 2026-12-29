@@ -357,6 +357,24 @@ export function createProfileError(error) {
     };
   }
   if (code === 'invalid_config') {
+    if (lower.includes('already exists and is not empty') || lower.includes('pass it explicitly as home')) {
+      return {
+        field: 'home',
+        title: 'La carpeta nueva del perfil ya existe y tiene datos',
+        body: 'El servicio no usa una carpeta con contenido para un perfil nuevo. Si esa carpeta es tuya, elige «Usar una carpeta que ya existe» e indica su ruta; si no, usa otro identificador.',
+        detail,
+        code,
+      };
+    }
+    if (lower.includes('default profile') && (lower.includes('symlink') || lower.includes('not owned') || lower.includes('cannot create') || lower.includes('cannot use'))) {
+      return {
+        field: 'home',
+        title: 'No se pudo preparar la carpeta nueva del perfil',
+        body: 'El servicio no pudo crear ni reutilizar la carpeta nueva del perfil en su ubicación habitual. Revisa el detalle; si esa ruta está ocupada por un enlace o por datos de otra persona, elige «Usar una carpeta que ya existe» e indica una carpeta propia.',
+        detail,
+        code,
+      };
+    }
     if (lower.includes('already exists') || lower.includes('duplicate profile id')) {
       return {
         field: 'id',
@@ -380,7 +398,7 @@ export function createProfileError(error) {
         return {
           field: 'home',
           title: 'La carpeta no existe en el PC',
-          body: 'Crea la carpeta o elige una carpeta que ya exista; el servicio no crea carpetas nuevas.',
+          body: 'Crea la carpeta o elige una carpeta que ya exista en el PC; también puedes usar «Carpeta nueva (recomendado)».',
           detail,
           code,
         };
