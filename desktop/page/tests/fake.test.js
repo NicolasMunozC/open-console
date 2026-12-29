@@ -153,7 +153,38 @@ describe('fake admin bridge', () => {
         name: 'Mal',
         home: '/home/example/profiles/x',
       }),
-    ).rejects.toMatchObject({ code: 'invalid_config' });
+    ).rejects.toMatchObject({
+      code: 'invalid_operation',
+      message:
+        "invalid profile id '../x': must be 1-32 characters of a-z, 0-9, '-' or '_', starting with a letter or digit",
+    });
+    await expect(
+      bridge.request({
+        op: 'add_profile',
+        id: 'Mi Perfil',
+        name: 'Mi',
+        home: '/home/example/profiles/mi',
+      }),
+    ).rejects.toMatchObject({
+      code: 'invalid_operation',
+      message:
+        "invalid profile id 'Mi Perfil': must be 1-32 characters of a-z, 0-9, '-' or '_', starting with a letter or digit",
+    });
+    await expect(
+      bridge.request({ op: 'profile_saves', profile: 'Mi Perfil' }),
+    ).rejects.toMatchObject({ code: 'invalid_operation' });
+    await expect(
+      bridge.request({
+        op: 'import_saves',
+        profile: 'Mi Perfil',
+        source: 'steam',
+        id: '332310',
+        replace: false,
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_operation' });
+    await expect(
+      bridge.request({ op: 'pick_profile', console: 1, profile: 'Mi Perfil' }),
+    ).rejects.toMatchObject({ code: 'invalid_operation' });
     const added = await bridge.request({
       op: 'add_profile',
       id: 'carla',

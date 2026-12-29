@@ -1,6 +1,7 @@
 <script>
   import {
     formatElapsed,
+    importBlockNotice,
     importErrorMessage,
     importResultContent,
     importTargetText,
@@ -13,6 +14,8 @@
     profile,
     savesState = null,
     importEntry = null,
+    localPaths = {},
+    onLocalPathChange = () => {},
     now = Date.now(),
     onImport = () => {},
     onRetry = () => {},
@@ -20,12 +23,15 @@
     onReload = () => {},
   } = $props();
 
-  let localPaths = $state(/** @type {Record<string, string>} */ ({}));
   let localErrors = $state(/** @type {Record<string, string>} */ ({}));
 
   const busy = $derived(importEntry?.status === 'busy');
+  const block = $derived(importBlockNotice(profile));
+  const importBlocked = $derived(Boolean(block));
   const importContent = $derived(
-    importEntry?.status === 'error' ? importErrorMessage(importEntry.error) : null,
+    importEntry?.status === 'error'
+      ? importErrorMessage(importEntry.error, { from: importEntry.from })
+      : null,
   );
   const resultContent = $derived(
     importEntry?.status === 'done' ? importResultContent(importEntry.result) : null,
@@ -62,7 +68,7 @@
 
   /** @param {string} id @param {string} value */
   function setLocalPath(id, value) {
-    localPaths = { ...localPaths, [id]: value };
+    onLocalPathChange(id, value);
     if (localErrors[id]) {
       const next = { ...localErrors };
       delete next[id];
@@ -71,23 +77,11 @@
   }
 </script>
 
-{#if profile.state === 'in_use' && profile.message !== 'importing saves' && !busy}
+{#if block && !busy}
   <div class="notice card-notice profile-use-notice" role="status">
     <div>
-      <div class="n-title">
-        {profile.name} está en uso en {profile.console_name || 'una consola'}
-      </div>
-      <div class="n-body">
-        Puedes preparar sus partidas, pero no abrirlo en otra consola hasta que se cierre la
-        sesión del televisor.
-      </div>
-    </div>
-  </div>
-{:else if profile.state === 'in_use' && profile.message === 'importing saves' && !busy}
-  <div class="notice card-notice" role="status">
-    <div>
-      <div class="n-title">El perfil está reservado por una importación</div>
-      <div class="n-body">Espera a que termine la importación en curso antes de lanzar otra.</div>
+      <div class="n-title">{block.title}</div>
+      <div class="n-body">{block.body}</div>
     </div>
   </div>
 {/if}
@@ -142,11 +136,15 @@
     <div>
       <div class="n-title">{importContent.title}</div>
       <div class="n-body">{importContent.body}</div>
+      {#if importContent.detail}
+        <div class="detail-line">Detalle: {importContent.detail}</div>
+      {/if}
       <div class="detail-line">Código: {importContent.code}</div>
       <div class="btn-row import-actions">
         <button
           type="button"
           class="btn small primary"
+          disabled={importBlocked}
           onclick={(event) => onRetry(event.currentTarget)}
         >
           Volver a intentar
@@ -164,9 +162,10 @@
         No se sabe si terminó la importación de {importEntry.name}
       </div>
       <div class="n-body">
-        Se perdió la conexión con el servicio durante la copia. El resultado es desconocido: no se
-        sabe si las partidas se copiaron. Hemos actualizado la lista de partidas del perfil para ver
-        qué hay ahora.
+        Se perdió la conexión con el servicio antes de recibir la respuesta de la importación. El
+        resultado es desconocido: no se sabe si la importación llegó a empezar o si las partidas se
+        copiaron. La lista de partidas del perfil se actualizará cuando el servicio vuelva a estar
+        disponible.
       </div>
       {#if importEntry.error?.code}
         <div class="detail-line">Código: {importEntry.error.code}</div>
@@ -175,6 +174,7 @@
         <button
           type="button"
           class="btn small primary"
+          disabled={importBlocked}
           onclick={(event) => onRetry(event.currentTarget)}
         >
           Volver a intentar
@@ -190,6 +190,9 @@
     <div>
       <div class="n-title">{listError.title}</div>
       <div class="n-body">{listError.body}</div>
+      {#if listError.detail}
+        <div class="detail-line">Detalle: {listError.detail}</div>
+      {/if}
       <div class="detail-line">Código: {listError.code}</div>
       <div class="btn-row import-actions">
         <button type="button" class="btn small" onclick={() => onReload()}>Reintentar</button>
@@ -228,7 +231,7 @@
                 <button
                   type="button"
                   class="btn small primary"
-                  disabled={busy}
+                  disabled={busy || importBlocked}
                   aria-busy={row.gameBusy ? 'true' : undefined}
                   onclick={(event) => importSteam(row.game, event.currentTarget)}
                 >
@@ -253,13 +256,13 @@
                   value={localPaths[row.game.id] || ''}
                   oninput={(event) => setLocalPath(row.game.id, event.currentTarget.value)}
                   placeholder="/ruta/al/prefijo/en/el/PC"
-                  disabled={busy}
+                  disabled={busy || importBlocked}
                   aria-invalid={localErrors[row.game.id] ? 'true' : undefined}
                 />
                 <button
                   type="button"
                   class="btn small primary"
-                  disabled={busy}
+                  disabled={busy || importBlocked}
                   aria-busy={row.gameBusy ? 'true' : undefined}
                   onclick={(event) => importLocal(row.game, event.currentTarget)}
                 >

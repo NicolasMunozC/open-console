@@ -120,59 +120,167 @@ export function isConnectionLoss(code) {
   );
 }
 
+/**
+ * Why importing into a profile is unavailable right now, or null when it is free.
+ * The daemon refuses an import into a held profile with 409 profile_in_use.
+ * @param {any} profile
+ */
+export function importBlockNotice(profile) {
+  if (!profile || typeof profile !== 'object') return null;
+  if (profile.state === 'free') return null;
+  if (profile.state === 'in_use') {
+    if (profile.message === 'importing saves') {
+      return {
+        title: 'El perfil está reservado por una importación',
+        body: 'No se pueden importar partidas mientras otra importación esté usando el perfil. Espera a que termine; se podrá importar cuando quede libre.',
+      };
+    }
+    const consoleName =
+      typeof profile.console_name === 'string' && profile.console_name
+        ? profile.console_name
+        : 'una consola';
+    return {
+      title: `${profile.name || 'El perfil'} está en uso en ${consoleName}`,
+      body: `No se pueden importar partidas mientras el perfil esté en uso en ${consoleName}. Espera a que se cierre la sesión o libéralo en Consolas; se podrá importar cuando quede libre.`,
+    };
+  }
+  if (profile.state === 'conflict') {
+    return {
+      title: 'El perfil está en uso en varias consolas',
+      body: 'No se pueden importar partidas mientras el perfil esté en uso en varias consolas. Espera a que se libere; se podrá importar cuando quede libre.',
+    };
+  }
+  if (profile.state === 'unknown') {
+    return {
+      title: 'No se sabe si el perfil está libre',
+      body: 'No se pueden importar partidas mientras el estado del perfil sea desconocido. Espera a que se actualice en Consolas; se podrá importar cuando quede libre.',
+    };
+  }
+  return {
+    title: 'El perfil no está disponible para importar',
+    body: 'No se pueden importar partidas mientras el perfil no esté libre.',
+  };
+}
+
+/**
+ * The replace confirmation is bound to the exact facts it showed.
+ * @param {any} expected
+ * @param {any} current
+ */
+export function replaceConfirmationValid(expected, current) {
+  if (!expected || !current) return false;
+  if (current.connection !== 'ready' || current.ready !== true) return false;
+  if (current.connectionSession !== expected.connectionSession) return false;
+  const profile = current.profile;
+  if (!profile || typeof profile !== 'object') return false;
+  if (profile.id !== expected.profileId) return false;
+  if (current.profileEpoch !== expected.profileEpoch) return false;
+  if ((profile.name || profile.id) !== expected.profileName) return false;
+  if (profile.state !== expected.profileState) return false;
+  const game = current.game;
+  if (!game || typeof game !== 'object') return false;
+  if (game.source !== expected.source || game.id !== expected.gameId) return false;
+  if ((game.name || 'este juego') !== expected.gameName) return false;
+  if ((game.in_profile === true) !== expected.inProfile) return false;
+  if ((game.pc_has_data === true) !== expected.pcHasData) return false;
+  const from =
+    typeof current.from === 'string' && current.from.trim() ? current.from.trim() : null;
+  if (from !== expected.from) return false;
+  return true;
+}
+
 const IMPORT_ERRORS = {
   saves_already_present: {
     title: 'Ya hay partidas de este juego en el perfil',
-    body: 'El perfil recibió partidas de este juego después de cargar la lista. Actualiza la lista y confirma el reemplazo si quieres sustituirlas; la copia anterior se conserva como respaldo y no se borra.',
+    body: 'El perfil ya tiene datos de este juego y esta importación no pidió reemplazarlos. Actualiza la lista y confirma el reemplazo si quieres sustituirlos; la copia anterior se conserva como respaldo y no se borra.',
   },
   game_running_on_pc: {
-    title: 'El juego está abierto en el PC',
-    body: 'Cierra el juego en el PC y vuelve a intentar la importación. No se copió nada.',
+    title: 'El prefijo del juego está en uso en el PC',
+    body: 'El servicio encontró un proceso usando el prefijo de este juego en el PC. Ciérralo o espera a que termine y vuelve a intentar la importación. No se copió nada al perfil.',
   },
   legacy_profile_layer: {
     title: 'El perfil tiene una capa de una versión anterior',
-    body: 'No se puede importar en este perfil sin arriesgar sus datos. Crea un perfil nuevo y vuelve a intentarlo allí; no se tocó nada.',
+    body: 'El perfil no tiene el formato actual y el servicio no importa en él para no arriesgar sus datos. Crea un perfil nuevo y vuelve a intentarlo allí; no se tocó nada.',
   },
   insufficient_space: {
     title: 'No hay espacio suficiente en el PC',
-    body: 'Libera espacio en el disco donde está el perfil y vuelve a intentar la importación. No se copió nada.',
+    body: 'El servicio necesita espacio libre en el disco donde guarda sus datos para copiar las partidas; el destino es su carpeta de datos, no la carpeta del perfil. Libera espacio en ese disco y vuelve a intentar la importación. No se copió nada.',
   },
   profile_in_use: {
     title: 'El perfil está en uso',
-    body: 'El perfil está abierto en una consola o lo está usando otra importación. Ciérralo o espera a que termine y vuelve a intentarlo.',
+    body: 'El perfil está en uso por una consola o por otra importación. Espera a que se libere (cierra la sesión o espera a que termine la importación) y vuelve a intentarlo. No se copió nada.',
   },
   profile_may_be_in_use: {
-    title: 'El perfil está en uso',
-    body: 'El perfil puede estar abierto en una consola o lo está usando otra importación. Ciérralo o espera a que termine y vuelve a intentarlo.',
+    title: 'No se sabe si el perfil está en uso',
+    body: 'El estado de una consola no se pudo leer, así que el servicio no puede confirmar que el perfil esté libre. Espera a que la consola se actualice o revísala en Consolas y vuelve a intentarlo. No se copió nada.',
   },
   saves_not_found: {
     title: 'No hay partidas para importar en el PC',
-    body: 'El PC no tiene un prefijo de este juego para copiar. Comprueba que el juego se haya abierto en el PC y vuelve a intentarlo.',
+    body: (context) =>
+      context.from
+        ? 'La carpeta indicada en el PC no existe o no se puede leer. Revisa la ruta y vuelve a intentarlo.'
+        : 'El PC no tiene la carpeta de prefijo de este juego para copiar. Comprueba que el juego se haya abierto en el PC y que la biblioteca de Steam sea la correcta; vuelve a intentarlo.',
   },
   profile_not_found: {
     title: 'El perfil ya no existe',
-    body: 'La lista de perfiles cambió mientras se importaba. Actualiza y elige otro perfil.',
+    body: 'La lista de perfiles cambió mientras se importaba. Actualiza la lista y elige otro perfil.',
   },
   game_not_found: {
     title: 'El juego ya no está configurado',
     body: 'El juego local ya no aparece en la configuración del PC. Actualiza la lista y vuelve a intentarlo.',
   },
   invalid_saves_path: {
-    title: 'La carpeta de partidas no es válida',
-    body: 'El servicio encontró un enlace o un archivo en lugar de una carpeta de partidas. Revisa el perfil en el PC o crea uno nuevo.',
+    title: 'La ruta de las partidas no es válida',
+    body: (context) =>
+      context.from
+        ? 'El servicio rechazó la ruta indicada para la importación. Revisa el detalle del servicio: para una carpeta del PC debe ser una ruta absoluta sin «..», una carpeta real (no un enlace simbólico) y contener una carpeta pfx real; revisa también que las rutas del perfil en el servicio sean reales. Corrige la ruta y vuelve a intentarlo.'
+        : 'El servicio rechazó una ruta de la importación. Revisa el detalle del servicio: las rutas de origen y las carpetas del perfil en el servicio deben ser carpetas reales, sin enlaces simbólicos, y la carpeta del PC debe contener una carpeta pfx real. Corrige la ruta y vuelve a intentarlo.',
+  },
+  bad_request: {
+    title: 'La petición de importación no es válida',
+    body: 'El servicio rechazó los datos de la importación. Revisa la carpeta indicada (solo se usa en juegos locales) y vuelve a intentarlo.',
+  },
+  invalid_game_id: {
+    title: 'El identificador del juego no es válido',
+    body: 'El servicio no acepta el identificador de este juego para su origen. Actualiza la lista y vuelve a intentarlo.',
+  },
+  invalid_game_source: {
+    title: 'El origen del juego no es válido',
+    body: 'El servicio no reconoce el origen de este juego. Actualiza la lista y vuelve a intentarlo.',
+  },
+  daemon_not_ready: {
+    title: 'El servicio se está preparando',
+    body: 'El servicio todavía no está listo para importar. Espera a que termine de prepararse y vuelve a intentarlo.',
+  },
+  io_error: {
+    title: 'El servicio falló al copiar las partidas',
+    body: 'El servicio falló al leer o escribir durante la importación. Revisa el detalle y vuelve a intentarlo; si el perfil ya tenía partidas de este juego, comprueba la lista antes de repetir.',
   },
 };
 
-/** @param {any} error */
-export function importErrorMessage(error) {
+/**
+ * @param {any} error
+ * @param {{ from?: string | null }} [options]
+ */
+export function importErrorMessage(error, options = {}) {
   const code = typeof error?.code === 'string' && error.code ? error.code : 'error';
   const mapped = IMPORT_ERRORS[code];
-  if (mapped) return { title: mapped.title, body: mapped.body, code, generic: false };
   const message =
-    typeof error?.message === 'string' && error.message
-      ? error.message
-      : 'El servicio no explicó el motivo.';
-  return { title: 'No se pudieron importar las partidas', body: message, code, generic: true };
+    typeof error?.message === 'string' && error.message ? error.message : null;
+  const context = { from: typeof options?.from === 'string' && options.from ? options.from : null };
+  if (mapped) {
+    const body = typeof mapped.body === 'function' ? mapped.body(context) : mapped.body;
+    return { title: mapped.title, body, detail: message, code, generic: false };
+  }
+  return {
+    title: 'No se pudieron importar las partidas',
+    body: message
+      ? 'El servicio no pudo completar la importación.'
+      : 'El servicio no explicó el motivo.',
+    detail: message,
+    code,
+    generic: true,
+  };
 }
 
 const SAVES_LIST_ERRORS = {
@@ -185,8 +293,12 @@ const SAVES_LIST_ERRORS = {
     body: 'La lista de perfiles cambió. Elige otro perfil o actualiza la lista.',
   },
   invalid_saves_path: {
-    title: 'La carpeta de partidas del perfil no es válida',
-    body: 'El servicio encontró un enlace o un archivo donde esperaba una carpeta. Revisa el perfil en el PC o crea uno nuevo.',
+    title: 'La ruta de las partidas del perfil no es válida',
+    body: 'El servicio no pudo leer las partidas del perfil porque una ruta de sus datos no cumple el formato esperado (por ejemplo, un enlace simbólico o un archivo donde debería haber una carpeta o el marcador del perfil). Revisa el detalle del servicio; si el problema está en los datos de este perfil, usa otro perfil.',
+  },
+  daemon_not_ready: {
+    title: 'El servicio se está preparando',
+    body: 'El servicio todavía no está listo para listar las partidas. Espera a que termine de prepararse y vuelve a intentarlo.',
   },
 };
 
@@ -194,25 +306,43 @@ const SAVES_LIST_ERRORS = {
 export function savesListErrorMessage(error) {
   const code = typeof error?.code === 'string' && error.code ? error.code : 'error';
   const mapped = SAVES_LIST_ERRORS[code];
-  if (mapped) return { title: mapped.title, body: mapped.body, code };
   const message =
-    typeof error?.message === 'string' && error.message
-      ? error.message
-      : 'El servicio no explicó el motivo.';
-  return { title: 'No se pudieron cargar las partidas', body: message, code };
+    typeof error?.message === 'string' && error.message ? error.message : null;
+  if (mapped) return { title: mapped.title, body: mapped.body, detail: message, code };
+  return {
+    title: 'No se pudieron cargar las partidas',
+    body: message
+      ? 'El servicio no pudo cargar la lista de partidas.'
+      : 'El servicio no explicó el motivo.',
+    detail: message,
+    code,
+  };
 }
 
 /** @param {any} error */
 export function createProfileError(error) {
   const code = typeof error?.code === 'string' && error.code ? error.code : 'error';
   const message = typeof error?.message === 'string' ? error.message : '';
+  const detail = message || null;
   const lower = message.toLowerCase();
+  const idRule =
+    'Usa de 1 a 32 caracteres: letras minúsculas, números, guiones o guiones bajos, empezando por letra o número.';
+  if (code === 'invalid_operation') {
+    return {
+      field: 'id',
+      title: 'El identificador no es válido',
+      body: idRule,
+      detail: lower.includes('game id') ? null : detail,
+      code,
+    };
+  }
   if (code === 'invalid_config') {
-    if (lower.includes('already exists')) {
+    if (lower.includes('already exists') || lower.includes('duplicate profile id')) {
       return {
         field: 'id',
         title: 'Ya hay un perfil con ese identificador',
         body: 'Elige otro identificador para este perfil.',
+        detail,
         code,
       };
     }
@@ -220,7 +350,8 @@ export function createProfileError(error) {
       return {
         field: 'id',
         title: 'El identificador no es válido',
-        body: 'Usa de 1 a 32 caracteres: letras minúsculas, números, guiones o guiones bajos, empezando por letra o número.',
+        body: idRule,
+        detail,
         code,
       };
     }
@@ -230,6 +361,7 @@ export function createProfileError(error) {
           field: 'home',
           title: 'La carpeta no existe en el PC',
           body: 'Crea la carpeta o elige una carpeta que ya exista; el servicio no crea carpetas nuevas.',
+          detail,
           code,
         };
       }
@@ -238,6 +370,7 @@ export function createProfileError(error) {
           field: 'home',
           title: 'Esa ruta no es una carpeta',
           body: 'Elige una carpeta del PC.',
+          detail,
           code,
         };
       }
@@ -246,12 +379,14 @@ export function createProfileError(error) {
           field: 'home',
           title: 'La carpeta debe ser una ruta absoluta',
           body: 'Empieza por /, por ejemplo /home/tu-usuario/Perfiles/amigos.',
+          detail,
           code,
         };
       }
       if (
         lower.includes('already used') ||
         lower.includes('nested') ||
+        lower.includes('same home') ||
         lower.includes('overlap') ||
         lower.includes('must not') ||
         lower.includes('contain')
@@ -259,14 +394,16 @@ export function createProfileError(error) {
         return {
           field: 'home',
           title: 'Esa carpeta no se puede usar para el perfil',
-          body: 'No puede ser tu carpeta personal, la biblioteca de Steam, la carpeta del servicio ni estar anidada con otro perfil. Elige otra carpeta.',
+          body: 'No puede ser tu carpeta personal ni contenerla, ni la biblioteca de Steam, ni la carpeta del servicio, ni estar anidada o repetida con otro perfil. Elige otra carpeta.',
+          detail,
           code,
         };
       }
       return {
         field: 'home',
         title: 'La carpeta del perfil no es válida',
-        body: message || 'Elige otra carpeta del PC.',
+        body: 'Revisa la carpeta del perfil y vuelve a intentarlo.',
+        detail,
         code,
       };
     }
@@ -274,7 +411,8 @@ export function createProfileError(error) {
       return {
         field: 'name',
         title: 'El nombre del perfil no es válido',
-        body: 'Escribe un nombre para el perfil.',
+        body: 'Escribe un nombre para el perfil; no puede estar vacío ni contener caracteres de control.',
+        detail,
         code,
       };
     }
@@ -282,29 +420,44 @@ export function createProfileError(error) {
       return {
         field: 'id',
         title: 'El identificador no es válido',
-        body: 'Usa de 1 a 32 caracteres: letras minúsculas, números, guiones o guiones bajos, empezando por letra o número.',
+        body: idRule,
+        detail,
         code,
       };
     }
     return {
       field: 'form',
       title: 'No se pudo crear el perfil',
-      body: message || 'Revisa los datos e inténtalo de nuevo.',
+      body: 'El servicio rechazó los datos del perfil. Revisa el detalle y vuelve a intentarlo.',
+      detail,
       code,
     };
   }
   if (code === 'config_in_use') {
     return {
       field: 'form',
-      title: 'El servicio está ocupado',
-      body: 'Hay otra operación en marcha. Espera un momento y vuelve a intentarlo.',
+      title: 'El servicio está ocupado o la configuración está en uso',
+      body: 'El servicio rechazó el cambio de configuración porque hay otra operación en marcha o la configuración está en uso. Espera a que termine y vuelve a intentarlo.',
+      detail,
+      code,
+    };
+  }
+  if (isConnectionLoss(code)) {
+    return {
+      field: 'form',
+      title: 'No se sabe si el perfil se creó',
+      body: 'Se perdió la conexión con el servicio antes de recibir la respuesta. El resultado es desconocido: el perfil puede haberse creado o no. La lista de perfiles se actualizará cuando vuelva la conexión; compruébala antes de intentarlo de nuevo.',
+      detail: null,
       code,
     };
   }
   return {
     field: 'form',
     title: 'No se pudo crear el perfil',
-    body: message || 'El servicio no explicó el motivo.',
+    body: message
+      ? 'El servicio no pudo crear el perfil.'
+      : 'El servicio no explicó el motivo.',
+    detail,
     code,
   };
 }

@@ -517,3 +517,34 @@ async fn oversized_request_body_is_refused_before_sending_with_daemons_code() {
     assert!(socket.exists());
     drop(server);
 }
+
+#[test]
+fn profile_id_operations_use_profile_validation_and_truthful_messages() {
+    let rule = "must be 1-32 characters of a-z, 0-9, '-' or '_', starting with a letter or digit";
+    let cases = [
+        json!({"op": "add_profile", "id": "Mi Perfil", "name": "Mi", "home": "/tmp/x"}),
+        json!({"op": "add_profile", "id": "../x", "name": "Mal", "home": "/tmp/x"}),
+        json!({"op": "profile_saves", "profile": "Mi Perfil"}),
+        json!({"op": "import_saves", "profile": "Mi Perfil", "source": "steam", "id": "332310"}),
+        json!({"op": "pick_profile", "console": 1, "profile": "Mi Perfil"}),
+    ];
+    for op in cases {
+        let err = parse_operation(&op).expect_err(&format!("{op} must be refused"));
+        assert_eq!(err.code(), "invalid_operation", "{op}");
+        let rendered = format!("{err}");
+        assert!(
+            rendered.starts_with("invalid profile id "),
+            "{op}: {rendered}"
+        );
+        assert!(rendered.contains(rule), "{op}: {rendered}");
+        assert!(!rendered.contains("game id"), "{op}: {rendered}");
+    }
+
+    let valid = [
+        json!({"op": "add_profile", "id": "c", "name": "Profile C", "home": "/home/example/profiles/c"}),
+        json!({"op": "add_profile", "id": "a-1_b", "name": "Amigos", "home": "/home/example/profiles/a"}),
+    ];
+    for op in valid {
+        parse_operation(&op).unwrap_or_else(|err| panic!("{op}: {err}"));
+    }
+}

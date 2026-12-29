@@ -578,12 +578,22 @@ fn valid_pairing_request(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn req_profile(obj: &Map<String, Value>) -> Result<String, AdminError> {
-    let profile = req_str(obj, "profile")?;
-    if !valid_id(&profile) {
-        return Err(invalid(format!("invalid profile id '{profile}'")));
+fn invalid_profile_id(value: &str) -> AdminError {
+    invalid(format!(
+        "invalid profile id '{value}': must be 1-32 characters of a-z, 0-9, '-' or '_', starting with a letter or digit"
+    ))
+}
+
+fn req_profile_id(obj: &Map<String, Value>, key: &str) -> Result<String, AdminError> {
+    let id = req_str(obj, key)?;
+    if !valid_id(&id) {
+        return Err(invalid_profile_id(&id));
     }
-    Ok(profile)
+    Ok(id)
+}
+
+fn req_profile(obj: &Map<String, Value>) -> Result<String, AdminError> {
+    req_profile_id(obj, "profile")
 }
 
 fn req_game_id(obj: &Map<String, Value>, key: &str) -> Result<String, AdminError> {
@@ -750,9 +760,8 @@ pub fn parse_operation(value: &Value) -> Result<AdminOperation, AdminError> {
         }
         "add_profile" => {
             ensure_only(obj, op, &["id", "name", "home"])?;
-            let id = req_game_id(obj, "id")?;
             Ok(AdminOperation::AddProfile {
-                id,
+                id: req_profile_id(obj, "id")?,
                 name: req_str(obj, "name")?,
                 home: req_str(obj, "home")?,
             })

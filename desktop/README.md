@@ -213,32 +213,49 @@ until edited) and the home folder, and sends `add_profile` (`POST
 the current daemon validates and registers it in place and neither creates a
 directory nor exposes a default profile-home base or the `$HOME` path, so this
 view does not invent a "new default home" nor add a file-picker dependency; a
-daemon API change would be needed to offer that option. The submit button disables and guards against
-double clicks while the request runs; the daemon's `invalid_config` validation
-errors are translated to Spanish and shown next to the name, id or home field
-(the home field covers not existing, not a directory, relative, overlapping or
-duplicated homes, and a duplicate id gets its own field error), with the code
-(`Código: invalid_config`); `config_in_use` and unknown failures stay on the
-form with the daemon message and code.
+daemon API change would be needed to offer that option. The submit button and
+`+ Nuevo perfil` are disabled and guarded against double clicks while the request
+runs;
+an invalid profile id refused by the shell (`invalid_operation`) is shown next
+to the id field with the daemon's profile-id rule (never a `game id` message),
+the daemon's `invalid_config` validation errors are translated to Spanish and
+shown next to the name, id or home field (the home field covers not existing,
+not a directory, relative, overlapping or duplicated homes, and a duplicate id
+gets its own field error), with the code (`Código: invalid_config`) and the
+daemon message as detail; `config_in_use` and unknown failures stay on the form
+with a message valid for their causes, the daemon message as detail and the
+code. If the connection drops while creating, the form says the result is
+unknown, does not claim the profile was or was not created, and the profile
+list is refetched (immediately if still connected, otherwise on reconnect).
 
 Opening a profile fetches `GET /profiles/{id}/saves` (`profile_saves`) and
 shows each game's name, source, whether it is in the profile (with its size when
 present) and whether the PC has data to import (`pc_has_data`; local games
 always report `false` and let the person type the explicit PC prefix folder
 required by `from`). Empty and load-error states are separate:
-`legacy_profile_layer`, `invalid_saves_path` and `profile_not_found` have clear
-Spanish explanations, and other failures fall back to the daemon message and
-code. Steam appids and other identifiers are only sent in requests, never
-displayed or logged.
+`legacy_profile_layer`, `invalid_saves_path` and `profile_not_found` have
+Spanish explanations with the daemon message as detail and the code, and other
+failures fall back to the daemon message and code. A profile held by a console
+(or reserved by another import, in conflict or with unknown state) shows that
+importing is unavailable until it is released and disables the import controls
+with that reason visible; when an event reports the profile free they are
+re-enabled. Game rows show the names returned by the API; for a game with
+profile data but no installed manifest that name contains the identifier
+(`Steam app <appid>` or `Local game <id>`). Identifiers are only sent in
+requests and are never logged.
 
 Importing one game shows what is copied from where to where (PC Steam Proton
 prefix to the profile, or the typed PC folder for a local game; the PC copy is
 never changed). When the game already exists in the profile, `ConfirmDialog`
 asks for confirmation naming the exact profile and game, saying the save will
-be replaced and the previous copy is kept as a backup and never deleted; the
-`replace: true` flag is only sent after accepting that confirmation for that
-exact profile and game. Cancel/Escape sends nothing, and retrying after a
-failure always asks again instead of sending `replace: true` automatically.
+be replaced and the previous copy is kept as a backup and never deleted. The
+confirmation is bound to the facts it showed (profile instance, source, game id
+and name, `in_profile`, `pc_has_data`, the explicit `from` path and the
+connection session): if the connection leaves ready or a refetch changes any of
+them, the dialog closes and nothing is sent; `replace: true` only leaves from a
+live confirmation for that exact profile and game. Cancel/Escape sends nothing,
+and retrying after a failure always asks again instead of sending
+`replace: true` automatically.
 `import_saves` has no client deadline: each profile has its own busy state with
 no fake progress bar or percentage, shows elapsed time (updated every second)
 and says the copy can take several minutes; double clicks and a second import
@@ -249,16 +266,26 @@ switching to `Consolas` and back.
 
 Completed imports show the returned file/symlink/byte counts, any skipped
 entries (`path` + `kind`) and the backup location when the API returns one. A
-dropped daemon connection (`daemon_stopped`, `transport`, `malformed`,
-`host_unavailable`, `timeout`) marks the result as unknown instead of claiming
-success or failure and refetches the profile's saves (when the connection
-returns, too). Error codes `saves_already_present`, `game_running_on_pc`,
-`legacy_profile_layer`, `insufficient_space`, `profile_in_use` /
-`profile_may_be_in_use`, `saves_not_found`, `profile_not_found` and
-`game_not_found` get clear Spanish messages with what to do plus
-`Código: <code>`; other codes show the daemon message and code. If a profile
-disappears (event snapshot) its selection/saves/import feedback is dropped
-without ghost errors, and its in-flight answer is ignored.
+lost connection (`daemon_stopped`, `transport`, `malformed`, `host_unavailable`,
+`timeout`) marks the result as unknown without claiming success, failure, that
+the copy had started or that the list was already refreshed: it says the
+request or its answer may not have reached the daemon and that the profile's
+saves are refetched when the connection returns. Error codes
+`saves_already_present`, `game_running_on_pc`, `legacy_profile_layer`,
+`insufficient_space`, `profile_in_use` / `profile_may_be_in_use`,
+`saves_not_found`, `profile_not_found`, `game_not_found`, `invalid_saves_path`,
+`bad_request`, `invalid_game_id`, `invalid_game_source`, `daemon_not_ready` and
+`io_error` get Spanish messages that state only what the code proves, with the
+daemon message as `Detalle:` and `Código: <code>`; `invalid_saves_path` lists
+the valid path rules instead of blaming the profile or telling everyone to
+create a new one, `saves_not_found` distinguishes an explicit `from` folder
+from a Steam prefix, and `insufficient_space` points at the daemon data folder
+disk (the copy destination), not the profile folder. Other codes show the
+daemon message as detail and the code. If a profile disappears (event snapshot)
+its selection/saves/import feedback is dropped without ghost errors, and its
+in-flight answer is ignored; if the same id is re-created while an old import
+is still in flight, the new profile can start its own import and the old answer
+never clears or overwrites it.
 
 To reach each state with the fake bridge in the browser: default data shows the
 existing replace confirmation on `LEGO Worlds`, a direct import on `Hollow
