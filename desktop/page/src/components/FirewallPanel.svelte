@@ -14,10 +14,10 @@
   const missing = $derived.by(() => {
     if (entry?.status !== 'open') return [];
     const list = Array.isArray(devices?.devices) ? devices.devices : [];
-    const devicesKnown = devices?.loaded === true;
+    const devicesDone = devices?.status === 'known' && list.length > 0;
     const missingList = [];
     if (item.running !== true) missingList.push('encender la consola');
-    if (devicesKnown && list.length === 0) missingList.push('emparejar el dispositivo');
+    if (!devicesDone) missingList.push('emparejar el dispositivo');
     return missingList;
   });
   const hideOpenNotice = $derived(entry?.status === 'open' && missing.length === 0);

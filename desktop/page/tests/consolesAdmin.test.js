@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { makeManualBridge, mountApp, ops, settle, text } from './helpers.js';
+import { pairingErrorMessage } from '../src/lib/pairing.js';
 
 let cleanup = [];
 
@@ -1437,4 +1438,149 @@ describe('T4 advisories', () => {
     expect(view).toContain('No se pudo confirmar si se quitaron: old');
     expect(button(card(h.target, 2), 'Desemparejar deck de Sala')).toBeTruthy();
   });
+  it('keeps the submitting state when a poll no longer lists the request', async () => {
+    vi.useFakeTimers();
+    try {
+      const bridge = makeManualBridge();
+      bridge.setResponse('consoles', twoConsoles({ 2: { running: true } }));
+      bridge.setResponse('devices', {
+        console: 2,
+        devices: [],
+      });
+      let polls = 0;
+      bridge.setHandler('pairing_requests', () => {
+        polls += 1;
+        return {
+          console: 2,
+          requests:
+            polls === 1
+              ? [{ id: REQUEST_A, name: 'deck', address: '192.168.1.50' }]
+              : [],
+        };
+      });
+      const h = await bootReady(bridge);
+      await settle(16);
+      await h.sync(() => {});
+      await click(h, button(card(h.target, 2), 'Emparejar dispositivo en Sala'));
+      await settle(16);
+      await h.sync(() => {});
+      const input = card(h.target, 2).querySelector('input[name="pin"]');
+      await h.sync(() => {
+        input.value = '1234';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      const pending = deferred();
+      bridge.setHandler('pairing_pin', () => pending.promise);
+      await click(h, button(card(h.target, 2), 'Emparejar'));
+      expect(text(card(h.target, 2))).toContain('Emparejando…');
+      await vi.advanceTimersByTimeAsync(1600);
+      await settle(16);
+      await h.sync(() => {});
+      const panel = card(h.target, 2);
+      expect(text(panel)).toContain('Emparejando…');
+      expect(button(panel, 'Emparejando…')?.disabled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows a pairing_duplicate_cleanup_failed error on the card when the device list closes the panel', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('consoles', twoConsoles({ 2: { running: true } }));
+    let list = [];
+    bridge.setResponse('devices', (op) =>
+      op.console === 2 ? { console: 2, devices: list } : { console: 1, devices: [] },
+    );
+    bridge.setResponse('pairing_requests', {
+      console: 2,
+      requests: [{ id: REQUEST_A, name: 'deck', address: '192.168.1.50' }],
+    });
+    const h = await bootReady(bridge);
+    await settle(16);
+    await h.sync(() => {});
+    await click(h, button(card(h.target, 2), 'Emparejar dispositivo en Sala'));
+    await settle(16);
+    await h.sync(() => {});
+    list = [{ name: 'deck', uuid: 'u-deck', enabled: true }];
+    bridge.setFailure('pairing_pin', {
+      code: 'pairing_duplicate_cleanup_failed',
+      message: 'could not confirm cleanup',
+    });
+    const input = card(h.target, 2).querySelector('input[name="pin"]');
+    await h.sync(() => {
+      input.value = '1234';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click(h, button(card(h.target, 2), 'Emparejar'));
+    await settle(24);
+    await h.sync(() => {});
+    const view = text(card(h.target, 2));
+    expect(view).toContain('No se pudo limpiar un emparejamiento anterior');
+    expect(view).toContain('pairing_duplicate_cleanup_failed');
+    expect(view).toContain('deck');
+  });
+
+  it('does not claim the PIN was not sent on certificate mismatch unless the outcome proves it', () => {
+    expect(pairingErrorMessage({ code: 'sunshine_certificate_mismatch' }).body).not.toMatch(
+      /no se envió el PIN/i,
+    );
+    const withPaired = pairingErrorMessage(
+      { code: 'sunshine_certificate_mismatch' },
+      {
+        hasOutcome: true,
+        confirmed: true,
+        paired: { name: 'deck', uuid: 'u-deck', enabled: true },
+        replaced: [],
+        remaining: [],
+        unverified: [],
+      },
+    );
+    expect(withPaired.title).toContain('deck quedó emparejado');
+    expect(withPaired.body).toContain('Revisa la lista de dispositivos');
+  });
+
+  it('only labels real helper output as firewall helper detail and explains a missing auth agent', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('consoles', { consoles: [] });
+    const h = await bootReady(bridge);
+    bridge.setHandler('add_console', () => {
+      bridge.setResponse('consoles', twoConsoles({ 1: { running: false } }));
+      return Promise.resolve({ console: { index: 1, name: 'TV comedor', port: 28989 }, skipped: [] });
+    });
+    await click(h, button(section(h.target, 'consoles'), 'Crear mi primera consola'));
+    await click(h, button(section(h.target, 'consoles'), 'Crear consola'));
+    await settle(24);
+    await h.sync(() => {});
+
+    bridge.setFirewallHandler(() =>
+      Promise.reject({
+        code: 'firewall_not_authorized',
+        message: 'not authorized or no authentication agent (pkexec exit 127)',
+      }),
+    );
+    await click(h, button(card(h.target, 1), 'Abrir el firewall'));
+    await settle(16);
+    await h.sync(() => {});
+    let view = text(card(h.target, 1));
+    expect(view).toContain('No hay un agente de autenticación');
+    expect(view).toContain('ocd console firewall 1 open');
+    expect(view).not.toContain('Detalle del ayudante del firewall');
+    expect(view).not.toContain('not authorized or no authentication agent');
+
+    bridge.setFirewallHandler(() =>
+      Promise.reject({
+        code: 'firewall_failed',
+        message:
+          'helper failed (helper exit 1): conflict with user rule 28989/tcp',
+      }),
+    );
+    await click(h, button(card(h.target, 1), 'Reintentar abrir el firewall'));
+    await settle(16);
+    await h.sync(() => {});
+    view = text(card(h.target, 1));
+    expect(view).toContain('Detalle del ayudante del firewall');
+    expect(view).toContain('conflict with user rule 28989/tcp');
+    expect(view).not.toContain('helper failed');
+  });
+
 });

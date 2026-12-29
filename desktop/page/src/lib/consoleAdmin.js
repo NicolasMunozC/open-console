@@ -15,8 +15,8 @@ const FIREWALL_ERRORS = {
     'No se abrió el firewall porque se canceló el aviso de contraseña del sistema. La consola sigue creada; puedes volver a intentarlo cuando quieras.',
   ],
   firewall_not_authorized: [
-    'No se pudo pedir la contraseña del sistema',
-    'No hay autorización o agente de autenticación disponible para pkexec. Abre los puertos con el comando indicado en una terminal.',
+    'No hay un agente de autenticación',
+    'No hay un agente de autenticación gráfico (polkit) disponible para pedir la contraseña del sistema. Instálalo o abre los puertos con el comando indicado en una terminal.',
   ],
   firewall_helper_missing: [
     'El ayudante del firewall no está instalado',
@@ -48,7 +48,11 @@ const FIREWALL_ERRORS = {
   ],
   firewall_timeout: [
     'No se sabe si el firewall quedó abierto',
-    'La petición del firewall no terminó a tiempo y se detuvo. No se sabe si los puertos quedaron abiertos; vuelve a intentarlo o revisa el firewall del PC con el comando indicado.',
+    'La petición del firewall no terminó a tiempo. No se sabe si los puertos quedaron abiertos; vuelve a intentarlo o revisa el firewall del PC con el comando indicado.',
+  ],
+  firewall_pending: [
+    'Ya hay una petición del firewall en marcha',
+    'La petición anterior de esta consola todavía sigue viva. Espera a que termine antes de volver a intentarlo; no se sabe si alcanzó a abrir los puertos.',
   ],
   invalid_console: [
     'El número de consola no es válido',
@@ -56,12 +60,46 @@ const FIREWALL_ERRORS = {
   ],
 };
 
+const HELPER_DETAIL_PREFIXES = {
+  firewall_failed: [
+    'helper failed (helper exit 1): ',
+    'helper rejected the request (helper exit 2): ',
+  ],
+  firewall_unknown_firewall: ['unmanaged firewall (helper exit 3): '],
+  firewall_partial: ['partial firewall change (helper exit 4): '],
+  firewall_conflict: ['conflict with a user firewall rule (helper exit 5): '],
+};
+
+/**
+ * Only the helper's own output goes in the helper-detail block; the app's
+ * synthesized English explanation (pkexec/spawn/timeout messages) never does.
+ * @param {string} code
+ * @param {unknown} message
+ */
+function helperDetailFromMessage(code, message) {
+  if (typeof message !== 'string' || !message) return null;
+  const prefixes = HELPER_DETAIL_PREFIXES[code] || [];
+  let remainder = null;
+  for (const prefix of prefixes) {
+    if (message.startsWith(prefix)) {
+      remainder = message.slice(prefix.length);
+      break;
+    }
+  }
+  if (remainder === null && code === 'firewall_failed') {
+    const match = /^helper failed \(exit \d+\): /.exec(message);
+    if (match) remainder = message.slice(match[0].length);
+  }
+  if (remainder === null) return null;
+  const trimmed = remainder.trim();
+  return trimmed || null;
+}
+
 /** @param {unknown} error */
 export function firewallErrorMessage(error) {
   const shaped = error && typeof error === 'object' ? /** @type {Record<string, unknown>} */ (error) : {};
   const code = typeof shaped.code === 'string' && shaped.code ? shaped.code : 'error';
-  const detail =
-    typeof shaped.message === 'string' && shaped.message.trim() ? shaped.message.trim() : null;
+  const detail = helperDetailFromMessage(code, shaped.message);
   const mapped = FIREWALL_ERRORS[code];
   if (mapped) return { title: mapped[0], body: mapped[1], code, detail };
   return {

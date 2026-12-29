@@ -139,3 +139,22 @@ describe('T4 messages and status retry', () => {
     store.dispose();
   });
 });
+
+
+describe('T4 N2', () => {
+  it('drops the "only pairing is left" line once a device is listed', async () => {
+    let consoles = [], list = [];
+    const b = bridge([], () => list);
+    b.setResponse('consoles', () => ({ consoles }));
+    b.setHandler('add_console', () => { consoles = [con(1, false)]; return { console: con(1, false) }; });
+    b.setHandler('start_console', () => { consoles = [con(1, true)]; return { running: true }; });
+    b.setHandler('pairing_pin', () => { list = [dev('n')]; return { paired: dev('n'), remaining: [] }; });
+    const h = await boot(b);
+    await click(h, btn(h.target, 'Crear mi primera consola'));
+    await click(h, btn(h.target, 'Crear consola'));
+    await click(h, btn(card(h, 1), 'Abrir el firewall'));
+    await click(h, btn(card(h, 1), 'Encender consola C1'));
+    await submit(h);
+    expect(text(card(h, 1))).not.toContain('Ya solo falta');
+  });
+});

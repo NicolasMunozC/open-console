@@ -107,10 +107,16 @@ Tauri commands (page -> host):
   with distinct codes (`firewall_cancelled`, `firewall_not_authorized`,
   `firewall_helper_missing`, `firewall_unknown_firewall`, `firewall_partial`,
   `firewall_conflict`, `firewall_root_required`, `firewall_failed`,
-  `firewall_not_started`, `firewall_timeout`). The helper output is read with a
-  bounded capture, a generous deadline (5 minutes, since the system password
-  prompt can wait), and a timed-out child is killed and reaped with the outcome
-  reported as unknown; failing to start pkexec is reported separately. This
+  `firewall_not_started`, `firewall_timeout`, `firewall_pending`). The helper
+  output is read with a bounded capture and a generous deadline (5 minutes,
+  since the system password prompt can wait). On deadline the call returns at
+  once with the outcome reported as unknown; a detached thread reaps the child
+  whenever it ends, and a retry while that child is still alive for the same
+  console is refused as `firewall_pending` instead of piling up processes. The
+  timeout message never claims the process was killed unless that succeeded and
+  was reaped. pkexec is invoked with `--disable-internal-agent`, stdin closed
+  and its own session/group so it only uses the graphical polkit agent; a
+  missing agent maps to a clear Spanish message with the remedy command. This
   reuses the CLI's exact program paths and arguments instead of the installed
   `ocd` binary because the app already has the daemon-validated console number
   and must keep fixed absolute paths and a fake-helper test seam; the CLI's
@@ -327,7 +333,12 @@ The consoles view implements S1, S2, S3 and S7 without a replace flow:
   ends. Create errors use Spanish titles/bodies with the daemon message only as
   a labelled detail; a timeout or lost connection says the outcome is unknown
   and refetches consoles. Exit 3 firewall suggestions from the helper are shown
-  as readable text.
+  as readable text; only the helper's own output appears under the helper-detail
+  label, never the app's synthesized English messages. While a PIN is
+  submitting the submitting state stays visible even if the next poll drops
+  that request, and a pairing error that closes the panel because a device is
+  now listed is shown on the card. The firewall open notice treats unknown
+  device state as not done and hides only once a device is listed.
 
 ## Profiles and saves view (T5)
 

@@ -17,18 +17,24 @@
   let localError = $state('');
   let inputEl = $state(/** @type {HTMLInputElement | null} */ (null));
   let lastSelectedId = null;
+  let lastSelected = $state(/** @type {any} */ (null));
 
   const requests = $derived(Array.isArray(pairingState?.requests) ? pairingState.requests : []);
   const selected = $derived(
     requests.find((request) => request && request.id === pairingState?.selectedId) ?? null,
   );
   const submitting = $derived(pairingState?.submitting === true);
+  const shownSelected = $derived(selected ?? (submitting ? lastSelected : null));
   const content = $derived(
     pairingState?.error
       ? pairingErrorMessage(pairingState.error, pairingState.error.outcome ?? null)
       : null,
   );
   const displayName = $derived(hostName || item.name);
+
+  $effect(() => {
+    if (selected) lastSelected = selected;
+  });
 
   $effect(() => {
     const id = selected?.id ?? null;
@@ -107,7 +113,7 @@
       </button>
       <button type="button" class="btn" onclick={() => onClose()}>Cancelar</button>
     </div>
-  {:else if selected}
+  {:else if shownSelected}
     {#if requests.length > 1}
       <div>
         <div class="n-title">Hay varias solicitudes esperando</div>
@@ -126,17 +132,17 @@
               type="button"
               class="btn small"
               aria-label={`Elegir ${request.name}`}
-              aria-pressed={request.id === selected.id ? 'true' : undefined}
+              aria-pressed={request.id === shownSelected.id ? 'true' : undefined}
               onclick={() => onSelectRequest(request.id)}
             >
-              {request.id === selected.id ? 'Elegida' : 'Elegir'}
+              {request.id === shownSelected.id ? 'Elegida' : 'Elegir'}
             </button>
           </li>
         {/each}
       </ul>
     {/if}
     <p class="pair-request">
-      <strong>{selected.name}</strong> quiere emparejarse con {item.name}.
+      <strong>{shownSelected.name}</strong> quiere emparejarse con {item.name}.
     </p>
     {#if canPair || submitting}
       <form class="stack pair-form" onsubmit={handleSubmit} novalidate>

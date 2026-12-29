@@ -125,7 +125,7 @@ const PAIRING_ERRORS = {
   ],
   sunshine_certificate_mismatch: [
     'El certificado de la consola no coincide',
-    'Por seguridad no se envió el PIN. Reinicia la consola y vuelve a intentarlo.',
+    'La conexión con Sunshine presentó un certificado distinto del guardado. Reinicia la consola y vuelve a intentarlo; si ya habías enviado el PIN, revisa la lista de dispositivos.',
   ],
   sunshine_state_unavailable: [
     'No se pudo leer el estado de Sunshine',

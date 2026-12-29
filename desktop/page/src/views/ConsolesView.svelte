@@ -32,7 +32,7 @@
   } = $props();
 
   /**
-   * @typedef {{ code: string, message: string, status?: number }} ErrorShape
+   * @typedef {{ code: string, message: string, status?: number, outcome?: any }} ErrorShape
    * @typedef {{ epoch: number, token: number, busy: 'start' | 'stop' | null, lastAction: 'start' | 'stop' | null, error: ErrorShape | null, warnings: string[], syncing: boolean, confirmedRunning: boolean | null }} Feedback
    * @typedef {{ epoch: number, connectionSession: number, runningPeriod: number, attemptSeq: number, status: 'loading' | 'known' | 'unknown', devices: any[], error: ErrorShape | null }} DevicesEntry
    * @typedef {{ epoch: number, token: number, status: 'pending' | 'opening' | 'open' | 'needs', error: ErrorShape | null }} FirewallEntry
@@ -1342,8 +1342,19 @@
     }
     const dev = visibleDeviceEntry(entry.index, entry.epoch);
     if (!entry.submitting && dev && dev.status === 'known' && dev.devices.length > 0) {
+      const failed = entry.error;
       clearPollTimer();
       pairing = null;
+      if (failed) {
+        const content = pairingErrorMessage(failed, failed.outcome ?? null);
+        setNotice(entry.index, entry.epoch, {
+          kind: 'err',
+          title: content.title,
+          body: content.body,
+          code: content.code,
+        });
+        announce(`${content.title}: ${content.body}`);
+      }
     }
   });
 
