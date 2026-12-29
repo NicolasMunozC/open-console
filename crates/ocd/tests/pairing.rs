@@ -3565,3 +3565,44 @@ fn conflicting_content_length_headers_are_refused() {
     let response = f.admin("GET", "/consoles/1/devices", None);
     assert_eq!(response.status, 200, "{}", response.body);
 }
+
+#[test]
+fn partially_unreadable_list_after_removal_reports_old_unverified_not_replaced() {
+    let fixture = Fixture::new(&[]);
+    fixture.start_console();
+    fixture.set_state_devices(vec![
+        json!({"name":"phone","cert":"old-cert","uuid":OLD_UUID,"enabled":"true"}),
+    ]);
+    fixture.pending(vec![pending_entry(
+        REQUEST_ONE,
+        "tablet",
+        "192.168.1.50",
+        "1234",
+        &fixture.certs.client_a_cert,
+    )]);
+    fixture.set_control("list_corrupt_after_unpair");
+    let response = fixture.admin(
+        "POST",
+        "/consoles/1/pairing/pin",
+        Some(r#"{"pin":"1234","replace":true}"#),
+    );
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert_eq!(response.error_code(), "pairing_duplicate_cleanup_failed");
+    let body = response.json();
+    assert_eq!(body["confirmed"], true);
+    assert_eq!(body["paired"]["uuid"], NEW_UUID);
+    assert_eq!(body["replaced"], json!([]));
+    assert_eq!(body["remaining"], json!([]));
+    assert_eq!(
+        body["unverified"],
+        json!([{"name":"phone","uuid":OLD_UUID}])
+    );
+    let message = response.error_message();
+    assert!(message.contains("was paired"), "{message}");
+    assert!(message.contains(OLD_UUID), "{message}");
+    assert!(message.contains("unverified"), "{message}");
+    assert!(message.contains("ocd console devices 1"), "{message}");
+    assert!(!message.contains("could not be removed"), "{message}");
+    assert!(!message.contains("same certificate"), "{message}");
+    assert!(!message.contains("pair again"), "{message}");
+}

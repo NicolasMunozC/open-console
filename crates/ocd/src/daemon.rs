@@ -1775,9 +1775,29 @@ pub fn run_serve() -> Result<(), OcdError> {
                         }
                     };
                     if remove {
-                        let (_, marker_cleared) = drop_test_attempt(&state, id, None);
-                        if marker_cleared {
-                            state.publish_games_changed("local", id);
+                        if let Some((_removed, had_marker)) =
+                            remove_test_attempt_entry(&state, id, None)
+                        {
+                            if had_marker {
+                                let state_for_clear = state.clone();
+                                let id_for_clear = id.clone();
+                                let clear = move || {
+                                    if clear_test_marker(&state_for_clear, &id_for_clear) {
+                                        state_for_clear
+                                            .publish_games_changed("local", &id_for_clear);
+                                    }
+                                };
+                                if config_lock_is_free(&state.config_path) {
+                                    clear();
+                                } else {
+                                    match tokio::runtime::Handle::try_current() {
+                                        Ok(handle) => {
+                                            handle.spawn_blocking(clear);
+                                        }
+                                        Err(_) => clear(),
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1898,14 +1918,15 @@ where
     )
 }
 
-/// Remove an in-memory test attempt (matching `attempt_id` when given) and
-/// any persisted launched marker for the same game. Returns whether an
-/// attempt was removed and whether the config marker was cleared.
-pub(crate) fn drop_test_attempt(
+/// Remove the in-memory test attempt (matching `attempt_id` when given).
+/// Returns `None` when the attempt does not match, otherwise whether an
+/// attempt was removed and whether the config snapshot still has a launched
+/// marker for the game.
+fn remove_test_attempt_entry(
     daemon: &DaemonState,
     id: &str,
     attempt_id: Option<u64>,
-) -> (bool, bool) {
+) -> Option<(bool, bool)> {
     let mut attempts = daemon
         .test_attempts
         .lock()
@@ -1915,7 +1936,7 @@ pub(crate) fn drop_test_attempt(
         None => attempt_id.is_none(),
     };
     if !matches {
-        return (false, false);
+        return None;
     }
     let removed = attempts.remove(id, attempt_id).is_some();
     let had_marker = daemon
@@ -1928,16 +1949,66 @@ pub(crate) fn drop_test_attempt(
                 && game.state == crate::config::LocalGameState::Pending
                 && (game.test_launched || game.test_definition.is_some())
         });
-    let mut marker_cleared = false;
-    if had_marker {
-        if let Ok((true, _)) = mutate_test_bookkeeping::<_, OcdError>(daemon, id, |config| {
+    Some((removed, had_marker))
+}
+
+/// Non-blocking probe used only to decide whether test-marker bookkeeping can
+/// run now or must be offloaded to the blocking pool. The real work still
+/// happens under the cross-process config lock in `with_config_lock`.
+fn config_lock_is_free(config_path: &Path) -> bool {
+    let Some(dir) = config_path.parent() else {
+        return false;
+    };
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true);
+    let file = match options.open(dir.join(".config.lock")) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        true
+    }
+}
+
+/// Clear a persisted launched marker under the config lock. Returns whether
+/// the marker was cleared.
+pub(crate) fn clear_test_marker(daemon: &DaemonState, id: &str) -> bool {
+    matches!(
+        mutate_test_bookkeeping::<_, OcdError>(daemon, id, |config| {
             Ok(crate::local_game::clear_local_game_test_launch_in_config(
                 config, id,
             ))
-        }) {
-            marker_cleared = true;
-        }
-    }
+        }),
+        Ok((true, _))
+    )
+}
+
+/// Remove an in-memory test attempt (matching `attempt_id` when given) and
+/// any persisted launched marker for the same game. Returns whether an
+/// attempt was removed and whether the config marker was cleared.
+pub(crate) fn drop_test_attempt(
+    daemon: &DaemonState,
+    id: &str,
+    attempt_id: Option<u64>,
+) -> (bool, bool) {
+    let Some((removed, had_marker)) = remove_test_attempt_entry(daemon, id, attempt_id) else {
+        return (false, false);
+    };
+    let marker_cleared = had_marker && clear_test_marker(daemon, id);
     (removed, marker_cleared)
 }
 

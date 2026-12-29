@@ -246,6 +246,10 @@ class Handler(BaseHTTPRequestHandler):
                         "enabled": truthy(device.get("enabled", True)),
                     }
                 )
+            if os.path.exists(control_path("list_corrupt_after_unpair")) and os.path.exists(
+                control_path("unpair.started")
+            ):
+                named_certs.append({"name": "damaged", "enabled": True})
             self.send_json(200, {"named_certs": named_certs, "status": True})
             return
         self.send_json(404, {"status": False, "error": "not found"})

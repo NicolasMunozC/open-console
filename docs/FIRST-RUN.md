@@ -177,6 +177,14 @@ The two phase-0 profiles are the Steam homes under `spikes/.state`. They hold
 the signed-in accounts: `ocd` registers them **in place** (never copies, moves
 or writes to them), and they must not be deleted or shared.
 
+Profiles can also be added without `--home`: `ocd profile add <id> --name
+"<name>"` creates a private folder at `$XDG_DATA_HOME/open-console-profiles/<id>`
+(default `~/.local/share/open-console-profiles/<id>`). An existing default
+folder is reused only when it is empty and yours (owned by you); a non-empty
+one is refused and can be passed explicitly with `--home` if it is the folder
+you want. The phase-0 accounts below must keep using their existing homes
+with `--home`.
+
 Before registering, make sure no phase-0 spike slot is still running with those
 homes:
 
@@ -232,8 +240,21 @@ stderr. Use `--no-firewall` when you want to skip the automatic firewall step
 
 If it fails:
 
-- `ocd: profile 'a' home does not exist or is not a directory: …`: run the
-  command from the repository root, or use the real absolute path.
+- `ocd: profile home does not exist: …` or `ocd: profile home is not a
+  directory: …`: with `--home`, run the command from the repository root or
+  use the real absolute existing directory. Without `--home` the equivalent
+  errors name the default folder (`cannot use default profile home …`).
+- `ocd: profile 'a' already exists`, `ocd: invalid profile id …` or `ocd:
+  profile name must not be empty`: choose another id or fix the name; nothing
+  was written.
+- `ocd: default profile home '…' already exists and is not empty; pass it
+  explicitly as home (--home) if you want to use it`: the default folder
+  already holds data; keep it and pass that folder with `--home`, or choose
+  another profile id. `ocd` never deletes or reuses its contents implicitly.
+- `ocd: default profile folder '…' is not owned by the current user` or
+  `ocd: cannot use default profile home '…': component '…' is a symlink;
+  symlink components are not followed`: fix `$XDG_DATA_HOME`/ownership, or
+  pass an explicit real directory with `--home`; symlinks are never followed.
 - `ocd: invalid config …`: the home overlaps `$HOME`, the library, the config
   or the data directory; report the message.
 - `console 1 skipped: port … is busy`: another process holds a port of the
@@ -575,18 +596,20 @@ password, the PIN or certificates.
    `replaced N old device(s): '<name>' (<uuid>), ...`; if the PIN fails, the
    old device stays paired and working. A Sunshine HTTP error on one removal
    does not stop the command from trying the remaining old devices within the
-   operation deadline; only a connection error that means Sunshine is gone
-   stops it. If the operation deadline expires while confirming the new
-   device, the answer is `pairing_timeout` and says the device may have been
-   recorded. If an old device is known to remain
+   operation deadline; a timeout on a single removal or a connection error
+   that means Sunshine is gone also stops trying the rest. If the operation
+   deadline expires while confirming the new device, the answer is
+   `pairing_timeout` and says the device may have been recorded. If an old device is known to remain
    (final device list still shows it), the command exits `1` with the exact
    `ocd console unpair 1 <uuid>` command(s) to retry. If old removals are
    unverified (for example the device list becomes unreadable, the console
    stops, the operation deadline expires, or the new device is missing from
    the list afterwards), the command exits `1` and says truthfully that the
    new device was paired (when confirmed) and which old devices remain or are
-   unverified; check `ocd console devices 1` and never unpair blindly. The
-   CLI exits `0` only when everything is confirmed. (`Sunshine
+   unverified (a final device list that is unreadable or only partially
+   readable is never taken as clean success); check `ocd console devices 1`
+   and never unpair blindly. The CLI exits `0` only when everything is
+   confirmed. (`Sunshine
    2026.914.233613` otherwise refuses a certificate stored in two records,
    which appears on the phone as `pairing failed, the client is not
    authorized. Certificate verification failed.` and in the Sunshine log as

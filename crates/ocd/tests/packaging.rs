@@ -1,11 +1,10 @@
 mod common;
 
-use common::TempDir;
+use common::{validator_command, TempDir};
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::Command;
 
 const DESKTOP_APP_ID: &str = "io.github.nicolasmunozc.open-console";
 const DESKTOP_UNIT: &str = "packaging/systemd/open-console-desktop.service";
@@ -190,15 +189,16 @@ fn desktop_unit_and_ocd_unit_verify_in_a_temp_dir_without_host_systemd() {
     fs::create_dir_all(&config).expect("create temp config dir");
     fs::create_dir_all(&runtime).expect("create temp runtime dir");
     fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).expect("chmod temp runtime");
-    let verify = Command::new("systemd-analyze")
+    let mut verify_cmd = validator_command("systemd-analyze");
+    verify_cmd
         .args(["--user", "verify", "--man=no"])
         .arg(unit_dir.join("open-console-desktop.service"))
         .env("SYSTEMD_UNIT_PATH", format!("{}:", unit_dir.display()))
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &config)
         .env("XDG_RUNTIME_DIR", &runtime)
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
-        .output();
+        .env_remove("DBUS_SESSION_BUS_ADDRESS");
+    let verify = verify_cmd.output();
     let output = match verify {
         Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -284,7 +284,9 @@ fn desktop_entry_validates_in_a_temp_dir() {
         .path()
         .join("io.github.nicolasmunozc.open-console.desktop");
     fs::copy(repo_root().join(DESKTOP_ENTRY), &copy).expect("copy desktop entry");
-    let output = Command::new("desktop-file-validate").arg(&copy).output();
+    let mut validate_cmd = validator_command("desktop-file-validate");
+    validate_cmd.arg(&copy);
+    let output = validate_cmd.output();
     let output = match output {
         Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {

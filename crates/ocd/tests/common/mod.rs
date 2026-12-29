@@ -413,6 +413,22 @@ impl TestEnv {
     }
 }
 
+const EXTERNAL_VALIDATORS: &[&str] = &["systemd-analyze", "desktop-file-validate"];
+
+/// Build a command for an external validator binary from a fixed allow list
+/// with a clean environment (only the inherited PATH). Callers add any
+/// test-specific variables afterwards.
+pub fn validator_command(program: &str) -> Command {
+    assert!(
+        EXTERNAL_VALIDATORS.contains(&program),
+        "external validator '{program}' is not in the allowed list"
+    );
+    let mut cmd = Command::new(program);
+    cmd.env_clear();
+    cmd.env("PATH", TestEnv::inherited_path());
+    cmd
+}
+
 pub fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }

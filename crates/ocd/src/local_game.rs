@@ -19,7 +19,8 @@ pub struct LocalGameInput {
     pub name: String,
     pub dir: String,
     pub exe: String,
-    pub args: Vec<String>,
+    /// `None` when the request omitted `args`; `Some(vec![])` is explicit none.
+    pub args: Option<Vec<String>>,
     pub proton: Option<String>,
     pub no_conhost: bool,
     pub from: Option<String>,
@@ -30,11 +31,12 @@ pub struct ConfirmOutcome {
     pub game: LocalGame,
     pub linked_shortcut: Option<String>,
     pub hints: Vec<crate::game_detect::LinkHint>,
+    pub warning: Option<String>,
 }
 
 impl ConfirmOutcome {
-    pub fn hint_message(&self, confirmed_id: &str) -> Option<String> {
-        crate::game_detect::link_hint_message(confirmed_id, &self.hints)
+    pub fn hint_message(&self) -> Option<String> {
+        crate::game_detect::link_hint_message(&self.game, &self.hints)
     }
 }
 
@@ -1168,7 +1170,8 @@ fn validate_local_game_for_config_inner(
 ) -> Result<LocalGame, OcdError> {
     validate_game_id(&input.id).map_err(OcdError::Failure)?;
     validate_game_name(&input.id, &input.name).map_err(OcdError::Failure)?;
-    validate_args(&input.id, &input.args).map_err(OcdError::Failure)?;
+    let args = input.args.clone().unwrap_or_default();
+    validate_args(&input.id, &args).map_err(OcdError::Failure)?;
     if let Some(proton) = &input.proton {
         validate_proton_name(proton).map_err(OcdError::Failure)?;
     }
@@ -1319,7 +1322,7 @@ fn validate_local_game_for_config_inner(
         name: input.name.clone(),
         dir: canonical_dir,
         exe: input.exe.clone(),
-        args: input.args.clone(),
+        args,
         proton: Some(proton),
         runner: "proton".to_string(),
         no_conhost: input.no_conhost,
@@ -1360,10 +1363,29 @@ pub fn confirm_local_game_in_config(
         &input.id,
         Path::new(&input.dir),
         &input.exe,
-        &input.args,
+        input.args.as_deref().unwrap_or(&[]),
         input.from.as_deref(),
     )
     .map_err(OcdError::Failure)?;
+    let mut warning = None;
+    if input.args.is_none() {
+        match &link.detected_target {
+            Some(target) => match &target.args {
+                Some(args) => input.args = Some(args.clone()),
+                None => {
+                    input.args = Some(Vec::new());
+                    let detail = target
+                        .args_error
+                        .as_deref()
+                        .unwrap_or("the launch options could not be parsed as plain arguments");
+                    warning = Some(format!(
+                        "the detected shortcut's launch options were not carried: {detail}"
+                    ));
+                }
+            },
+            None => input.args = Some(Vec::new()),
+        }
+    }
     if input.proton.is_none() {
         if let Some(proton) = link
             .linked
@@ -1392,6 +1414,7 @@ pub fn confirm_local_game_in_config(
         linked_shortcut: link.linked.as_ref().and_then(|l| l.detected_id.clone()),
         hints: link.hints,
         game,
+        warning,
     })
 }
 
