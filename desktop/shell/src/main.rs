@@ -224,14 +224,18 @@ fn main() {
         SingletonOutcome::Primary(guard) => Some(guard),
         SingletonOutcome::Secondary { show_sent, error } => {
             if show_sent {
-                log("instance: show sent to the running instance");
-            } else {
-                log(&format!(
-                    "instance: another instance holds the lock but show failed: {}",
-                    error.unwrap_or_else(|| "unknown error".to_string())
-                ));
+                log("instance: show acknowledged by the running instance");
+                return;
             }
-            return;
+            log(&format!(
+                "instance: another instance holds the lock but did not acknowledge show: {}",
+                error.unwrap_or_else(|| "unknown error".to_string())
+            ));
+            // Exit non-zero so a menu/autostart start reports failure. Under the
+            // systemd unit Restart=on-failure retries are bounded by the start
+            // limit (5 per 120 s), leaving a failed unit, not a loop; each retry
+            // re-checks the lock and becomes primary once the stuck process exits.
+            std::process::exit(1);
         }
         SingletonOutcome::Disabled { reason } => {
             log(&format!("instance: {reason}"));
@@ -308,8 +312,11 @@ fn main() {
                     while show_rx.recv().is_ok() {
                         let handle = show_app.clone();
                         let callback_handle = handle.clone();
-                        let _ =
-                            handle.run_on_main_thread(move || show_main_window(&callback_handle));
+                        if let Err(err) =
+                            handle.run_on_main_thread(move || show_main_window(&callback_handle))
+                        {
+                            log(&format!("instance: show on main thread failed: {err}"));
+                        }
                     }
                 })
             {

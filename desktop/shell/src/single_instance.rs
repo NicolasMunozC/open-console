@@ -23,11 +23,15 @@ pub const LOCK_FILE_NAME: &str = "open-console-desktop.lock";
 pub const SOCKET_FILE_NAME: &str = "open-console-desktop.sock";
 
 const SHOW_REQUEST: &[u8] = b"show\n";
+const SHOW_ACK: &[u8] = b"ok\n";
 const MAX_REQUEST_BYTES: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_RETRY: Duration = Duration::from_millis(10);
 const ACCEPT_POLL: Duration = Duration::from_millis(25);
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(200);
+const ACCEPT_LOG_EVERY: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_millis(250);
+const ACK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// What this process should do after trying to become the single instance.
 pub enum SingletonOutcome {
@@ -82,9 +86,26 @@ impl Drop for PrimaryInstance {
     }
 }
 
+fn lock_disabled(lock_path: &Path, err: io::Error) -> SingletonOutcome {
+    SingletonOutcome::Disabled {
+        reason: format!(
+            "cannot lock single-instance file {}: {err}",
+            lock_path.display()
+        ),
+    }
+}
+
 /// Acquires the singleton lock or signals the running instance. `on_show` is
 /// called from the listener thread for each accepted `show` request.
 pub fn acquire(runtime_base: &Path, on_show: impl Fn() + Send + 'static) -> SingletonOutcome {
+    acquire_impl(runtime_base, on_show, 0)
+}
+
+fn acquire_impl(
+    runtime_base: &Path,
+    on_show: impl Fn() + Send + 'static,
+    injected_accept_errors: usize,
+) -> SingletonOutcome {
     let dir = runtime_base.join(RUNTIME_SUBDIR);
     if let Err(err) = ensure_runtime_subdir(&dir) {
         return SingletonOutcome::Disabled {
@@ -116,16 +137,26 @@ pub fn acquire(runtime_base: &Path, on_show: impl Fn() + Send + 'static) -> Sing
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             let socket_path = dir.join(SOCKET_FILE_NAME);
-            return match signal_show(&socket_path) {
-                Ok(()) => SingletonOutcome::Secondary {
-                    show_sent: true,
-                    error: None,
+            match signal_show(&socket_path) {
+                Ok(()) => {
+                    return SingletonOutcome::Secondary {
+                        show_sent: true,
+                        error: None,
+                    }
+                }
+                Err(err) => match lock_file.try_lock() {
+                    Ok(()) => {}
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        return SingletonOutcome::Secondary {
+                            show_sent: false,
+                            error: Some(format!("cannot signal {}: {err}", socket_path.display())),
+                        }
+                    }
+                    Err(std::fs::TryLockError::Error(lock_err)) => {
+                        return lock_disabled(&lock_path, lock_err)
+                    }
                 },
-                Err(err) => SingletonOutcome::Secondary {
-                    show_sent: false,
-                    error: Some(format!("cannot signal {}: {err}", socket_path.display())),
-                },
-            };
+            }
         }
         Err(std::fs::TryLockError::Error(err)) => {
             return SingletonOutcome::Disabled {
@@ -176,17 +207,34 @@ pub fn acquire(runtime_base: &Path, on_show: impl Fn() + Send + 'static) -> Sing
     let callback: Box<dyn Fn() + Send> = Box::new(on_show);
     let listener_thread = match thread::Builder::new()
         .name("single-instance".to_string())
-        .spawn(move || loop {
-            if thread_stop.load(Ordering::Relaxed) {
-                break;
-            }
-            match listener.accept() {
-                Ok((stream, _)) => handle_connection(stream, &*callback),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(ACCEPT_POLL);
+        .spawn(move || {
+            let mut injected_errors = injected_accept_errors;
+            let mut last_error_log: Option<Instant> = None;
+            loop {
+                if thread_stop.load(Ordering::Relaxed) {
+                    break;
                 }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                let accepted = if injected_errors > 0 {
+                    injected_errors -= 1;
+                    Err(io::Error::other("injected accept error"))
+                } else {
+                    listener.accept()
+                };
+                match accepted {
+                    Ok((stream, _)) => handle_connection(stream, &*callback),
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(ACCEPT_POLL);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        let now = Instant::now();
+                        if last_error_log.is_none_or(|last| now - last >= ACCEPT_LOG_EVERY) {
+                            eprintln!("[desktop] instance: accept error: {err}; retrying");
+                            last_error_log = Some(now);
+                        }
+                        thread::sleep(ACCEPT_ERROR_PAUSE);
+                    }
+                }
             }
         }) {
         Ok(handle) => handle,
@@ -283,7 +331,15 @@ fn signal_show(socket: &Path) -> io::Result<()> {
                 stream.set_write_timeout(Some(Duration::from_millis(500)))?;
                 stream.write_all(SHOW_REQUEST)?;
                 stream.flush()?;
-                let _ = stream.shutdown(std::net::Shutdown::Write);
+                stream.shutdown(std::net::Shutdown::Write)?;
+                stream.set_read_timeout(Some(ACK_TIMEOUT))?;
+                let mut ack = [0u8; SHOW_ACK.len()];
+                stream
+                    .read_exact(&mut ack)
+                    .map_err(|err| io::Error::other(format!("no acknowledge: {err}")))?;
+                if ack != SHOW_ACK {
+                    return Err(io::Error::other("invalid show acknowledgement"));
+                }
                 return Ok(());
             }
             Err(err) => {
@@ -318,6 +374,7 @@ fn handle_connection(mut stream: UnixStream, on_show: &dyn Fn()) {
     }
     if request == SHOW_REQUEST || request == b"show" {
         on_show();
+        let _ = stream.write_all(SHOW_ACK);
     }
 }
 
@@ -612,6 +669,60 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(2))
             .expect("new primary works after the old one drops");
         drop(guard);
+    }
+
+    #[test]
+    fn accept_errors_do_not_kill_the_listener() {
+        let base = TempBase::new();
+        let (tx, rx) = mpsc::channel::<()>();
+        let _guard = primary(acquire_impl(&base.path, move || tx.send(()).unwrap(), 3));
+        thread::sleep(ACCEPT_ERROR_PAUSE * 3 + Duration::from_millis(50));
+        assert!(matches!(
+            acquire(&base.path, || panic!("must not become primary")),
+            SingletonOutcome::Secondary {
+                show_sent: true,
+                error: None
+            }
+        ));
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("show after errors");
+    }
+
+    #[test]
+    fn show_without_acknowledgement_is_not_reported_as_sent() {
+        let base = TempBase::new();
+        let dir = base.runtime();
+        fs::create_dir_all(&dir).unwrap();
+        let (lock_path, socket_path) = (dir.join(LOCK_FILE_NAME), dir.join(SOCKET_FILE_NAME));
+        let open_locked = || {
+            let lock = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .unwrap();
+            lock.try_lock().unwrap();
+            lock
+        };
+        let lock = open_locked();
+        let _listener = UnixListener::bind(&socket_path).unwrap();
+        match acquire(&base.path, || panic!("must not become primary")) {
+            SingletonOutcome::Secondary {
+                show_sent: false,
+                error: Some(error),
+            } => assert!(error.contains("acknowledge"), "clear reason: {error}"),
+            _ => panic!("no acknowledgement must not report success"),
+        }
+        drop(lock);
+        fs::remove_file(&socket_path).unwrap();
+        let lock = open_locked();
+        let _listener = UnixListener::bind(&socket_path).unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(lock);
+        });
+        let _guard = primary(acquire(&base.path, || {}));
+        releaser.join().unwrap();
     }
 
     #[test]
