@@ -3697,3 +3697,123 @@ fn cli_pair_accepts_a_success_answer_without_the_confirmed_field() {
     assert_eq!(stdout(&out), "paired device 'deck' with console 1\n");
     assert!(stderr(&out).is_empty());
 }
+
+#[test]
+fn cli_pair_refuses_a_success_status_without_a_named_paired_device() {
+    let cases = [
+        ("empty object", "{}".to_string()),
+        ("empty body", String::new()),
+        (
+            "paired null with confirmed",
+            json!({"console": 1, "confirmed": true, "paired": null}).to_string(),
+        ),
+        (
+            "paired null without confirmed",
+            json!({"console": 1, "paired": null}).to_string(),
+        ),
+        (
+            "paired with empty strings",
+            json!({
+                "console": 1,
+                "confirmed": true,
+                "paired": {"name": "", "uuid": ""},
+                "previously_paired": false,
+                "replaced": [],
+                "remaining": [],
+                "unverified": []
+            })
+            .to_string(),
+        ),
+        (
+            "paired with empty strings and no confirmed",
+            json!({"console": 1, "paired": {"name": "", "uuid": ""}}).to_string(),
+        ),
+    ];
+    for (label, body) in cases {
+        let env = TestEnv::new();
+        let server = serve_one_admin_answer(&env, "200 OK", &body);
+        let out = env.ocd(&["console", "pair", "1", "1234"]);
+        server.join().expect("join fake admin server");
+        assert_eq!(out.status.code(), Some(1), "{label}");
+        assert!(stdout(&out).is_empty(), "{label}: {}", stdout(&out));
+        assert_eq!(
+            stderr(&out),
+            "ocd: the answer didn't say which device was paired; check with: ocd console devices 1\n",
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn cli_pair_reports_an_unconfirmed_answer_as_not_confirmed() {
+    let env = TestEnv::new();
+    let body = json!({
+        "console": 1,
+        "confirmed": false,
+        "paired": null,
+        "previously_paired": false,
+        "replaced": [],
+        "remaining": [],
+        "unverified": []
+    })
+    .to_string();
+    let server = serve_one_admin_answer(&env, "200 OK", &body);
+    let out = env.ocd(&["console", "pair", "1", "1234"]);
+    server.join().expect("join fake admin server");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).is_empty());
+    assert_eq!(
+        stderr(&out),
+        "ocd: pairing for console 1 was not confirmed\n"
+    );
+}
+
+#[test]
+fn cli_pair_never_describes_an_error_without_confirmed_as_confirmed() {
+    let env = TestEnv::new();
+    let body = json!({
+        "error": {
+            "code": "pairing_duplicate_cleanup_failed",
+            "message": "original failure text"
+        },
+        "console": 1,
+        "paired": {"name": "new-deck", "uuid": NEW_UUID},
+        "previously_paired": false,
+        "replaced": [{"name": "old-phone", "uuid": OLD_UUID}],
+        "remaining": [],
+        "unverified": []
+    })
+    .to_string();
+    let server = serve_one_admin_answer(&env, "502 Bad Gateway", &body);
+    let out = env.ocd(&["console", "pair", "1", "1234"]);
+    server.join().expect("join fake admin server");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).is_empty());
+    let err = stderr(&out);
+    assert_eq!(
+        err,
+        format!(
+            "ocd: original failure text; the answer named device 'new-deck'; replaced 1 old device: 'old-phone' ({OLD_UUID})\n"
+        )
+    );
+    assert!(!err.contains("paired device"), "{err}");
+    assert!(!err.contains("1234"), "{err}");
+}
+
+#[test]
+fn cli_pair_prints_only_the_original_error_without_outcome_fields() {
+    let env = TestEnv::new();
+    let body = json!({
+        "error": {
+            "code": "console_has_device",
+            "message": "console 1 already has a paired device"
+        }
+    })
+    .to_string();
+    let server = serve_one_admin_answer(&env, "409 Conflict", &body);
+    let out = env.ocd(&["console", "pair", "1", "1234"]);
+    server.join().expect("join fake admin server");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).is_empty());
+    assert_eq!(stderr(&out), "ocd: console 1 already has a paired device\n");
+}

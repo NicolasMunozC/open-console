@@ -1145,37 +1145,58 @@ fn console_pair(args: &[String]) -> Result<(), OcdError> {
             });
         }
     };
-    let confirmed = value
-        .get("confirmed")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let paired = value.get("paired").cloned().unwrap_or(Value::Null);
-    let name = paired.get("name").and_then(Value::as_str).unwrap_or("");
+    let confirmed = value.get("confirmed").and_then(Value::as_bool);
+    let paired = value.get("paired");
+    let paired_name = paired
+        .and_then(|device| device.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let paired_uuid = paired
+        .and_then(|device| device.get("uuid"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let device = PairingDevice {
+        present: paired.is_some(),
+        named: paired.map(Value::is_object).unwrap_or(false)
+            && (!paired_name.is_empty() || !paired_uuid.is_empty()),
+        label: if paired_name.is_empty() {
+            paired_uuid
+        } else {
+            paired_name
+        },
+    };
     let replaced = pairing_device_summaries(value.get("replaced"));
     let remaining = pairing_device_summaries(value.get("remaining"));
     let unverified = pairing_device_summaries(value.get("unverified"));
     if let Some(original) = original_error {
-        let message = if pairing_has_outcome_fields(&value) {
-            format!(
-                "{original}; {}",
-                pairing_outcome_details(index, confirmed, name, &replaced, &remaining, &unverified)
-            )
-        } else {
-            original
+        let message = match pairing_outcome_details(
+            index,
+            confirmed,
+            &device,
+            &replaced,
+            &remaining,
+            &unverified,
+        ) {
+            Some(details) => format!("{original}; {details}"),
+            None => original,
         };
         return Err(OcdError::failure(message));
     }
-    if confirmed && remaining.is_empty() && unverified.is_empty() {
-        println!("paired device '{name}' with console {index}");
+    if confirmed != Some(false) && device.named && remaining.is_empty() && unverified.is_empty() {
+        println!("paired device '{}' with console {index}", device.label);
         if !replaced.is_empty() {
             println!("replaced {}", describe_pairing_devices(&replaced));
         }
         return Ok(());
     }
-    let mut message = if confirmed {
-        format!("paired device '{name}' with console {index}")
-    } else {
+    let mut message = if confirmed == Some(false) {
         format!("pairing for console {index} was not confirmed")
+    } else if !device.named {
+        format!(
+            "the answer didn't say which device was paired; check with: ocd console devices {index}"
+        )
+    } else {
+        format!("paired device '{}' with console {index}", device.label)
     };
     if !replaced.is_empty() {
         message.push_str(&format!(
@@ -1203,50 +1224,60 @@ fn console_pair(args: &[String]) -> Result<(), OcdError> {
     Err(OcdError::failure(message))
 }
 
-fn pairing_has_outcome_fields(value: &Value) -> bool {
-    value.is_object()
-        && ["confirmed", "paired", "replaced", "remaining", "unverified"]
-            .iter()
-            .any(|field| value.get(*field).is_some())
+struct PairingDevice<'a> {
+    present: bool,
+    named: bool,
+    label: &'a str,
 }
 
 fn pairing_outcome_details(
     index: u32,
-    confirmed: bool,
-    name: &str,
+    confirmed: Option<bool>,
+    device: &PairingDevice<'_>,
     replaced: &[(String, String)],
     remaining: &[(String, String)],
     unverified: &[(String, String)],
-) -> String {
-    let mut message = if confirmed {
-        format!("paired device '{name}' with console {index}")
-    } else {
-        format!("pairing for console {index} was not confirmed")
-    };
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    match confirmed {
+        Some(true) if device.named => {
+            parts.push(format!(
+                "paired device '{}' with console {index}",
+                device.label
+            ));
+        }
+        Some(true) => parts.push(format!(
+            "the answer didn't say which device was paired; check with: ocd console devices {index}"
+        )),
+        Some(false) => parts.push(format!("pairing for console {index} was not confirmed")),
+        None => {
+            if device.present && device.named {
+                parts.push(format!("the answer named device '{}'", device.label));
+            }
+        }
+    }
     if !replaced.is_empty() {
-        message.push_str(&format!(
-            "; replaced {}",
-            describe_pairing_devices(replaced)
-        ));
+        parts.push(format!("replaced {}", describe_pairing_devices(replaced)));
     }
     if !remaining.is_empty() {
-        let label = if confirmed {
+        let label = if confirmed == Some(true) && device.named {
             "still paired"
         } else {
             "previous devices remain paired"
         };
-        message.push_str(&format!(
-            "; {label} {}",
-            describe_pairing_devices(remaining)
-        ));
+        parts.push(format!("{label} {}", describe_pairing_devices(remaining)));
     }
     if !unverified.is_empty() {
-        message.push_str(&format!(
-            "; unverified whether removed {}; check with ocd console devices {index}",
+        parts.push(format!(
+            "unverified whether removed {}; check with ocd console devices {index}",
             describe_pairing_devices(unverified)
         ));
     }
-    message
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
 }
 
 fn pairing_device_summaries(value: Option<&Value>) -> Vec<(String, String)> {
