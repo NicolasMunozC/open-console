@@ -144,6 +144,9 @@ impl From<PairingError> for ApiError {
             PairingError::DeviceNotFound { .. } => {
                 ApiError::new(StatusCode::NOT_FOUND, "device_not_found", message)
             }
+            PairingError::ConsoleHasDevice { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "console_has_device", message)
+            }
             PairingError::Busy { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "pairing_busy", message)
             }

@@ -41,7 +41,7 @@ commands:\n\
 \x20 console start <n>\n\
 \x20 console stop <n>\n\
 \x20 console recheck <n>\n\
-\x20 console pair <n> <pin> [--name <name>] [--request <id>]\n\
+\x20 console pair <n> <pin> [--name <name>] [--request <id>] [--replace]\n\
 \x20             approve a waiting Moonlight pairing request\n\
 \x20 console pair <n> --list\n\
 \x20             list Moonlight pairing requests waiting for a PIN\n\
@@ -591,6 +591,7 @@ fn console_pair(args: &[String]) -> Result<(), OcdError> {
     let mut name: Option<String> = None;
     let mut request: Option<String> = None;
     let mut list = false;
+    let mut replace = false;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -614,6 +615,13 @@ fn console_pair(args: &[String]) -> Result<(), OcdError> {
                 }
                 i += 2;
             }
+            "--replace" => {
+                if replace {
+                    return Err(OcdError::usage("option '--replace' given twice"));
+                }
+                replace = true;
+                i += 1;
+            }
             "--list" => {
                 if list {
                     return Err(OcdError::usage("option '--list' given twice"));
@@ -631,7 +639,7 @@ fn console_pair(args: &[String]) -> Result<(), OcdError> {
         }
     }
     if list {
-        if positional.len() != 1 || name.is_some() || request.is_some() {
+        if positional.len() != 1 || name.is_some() || request.is_some() || replace {
             return Err(OcdError::usage("usage: ocd console pair <n> --list"));
         }
         let index = parse_console_number(&positional, "pair")?;
@@ -657,7 +665,7 @@ fn console_pair(args: &[String]) -> Result<(), OcdError> {
     }
     if positional.len() != 2 {
         return Err(OcdError::usage(
-            "usage: ocd console pair <n> <pin> [--name <name>] [--request <id>]",
+            "usage: ocd console pair <n> <pin> [--name <name>] [--request <id>] [--replace]",
         ));
     }
     let index = parse_console_number(&positional[..1], "pair")?;
@@ -686,6 +694,9 @@ fn console_pair(args: &[String]) -> Result<(), OcdError> {
     if let Some(request) = request {
         body["request"] = json!(request);
     }
+    if replace {
+        body["replace"] = json!(true);
+    }
     let value = admin_call(
         "POST",
         &format!("/consoles/{index}/pairing/pin"),
@@ -693,18 +704,76 @@ fn console_pair(args: &[String]) -> Result<(), OcdError> {
     )?;
     let paired = value.get("paired").cloned().unwrap_or(Value::Null);
     let name = paired.get("name").and_then(Value::as_str).unwrap_or("");
+    let replaced = pairing_device_summaries(value.get("replaced"));
+    let remaining = pairing_device_summaries(value.get("remaining"));
+    if !remaining.is_empty() {
+        let mut message = format!("paired device '{name}' with console {index}");
+        if !replaced.is_empty() {
+            message.push_str(&format!(
+                "; replaced {}",
+                describe_pairing_devices(&replaced)
+            ));
+        }
+        message.push_str(&format!(
+            ", but could not remove {}; retry with: ",
+            describe_pairing_devices(&remaining)
+        ));
+        let retries: Vec<String> = remaining
+            .iter()
+            .map(|(_, uuid)| format!("ocd console unpair {index} {uuid}"))
+            .collect();
+        message.push_str(&retries.join(", "));
+        return Err(OcdError::failure(message));
+    }
     println!("paired device '{name}' with console {index}");
-    let replaced = value
-        .get("replaced")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0);
-    if replaced == 1 {
-        println!("the device had been paired before; removed 1 old record");
-    } else if replaced > 1 {
-        println!("the device had been paired before; removed {replaced} old records");
+    if !replaced.is_empty() {
+        println!("replaced {}", describe_pairing_devices(&replaced));
     }
     Ok(())
+}
+
+fn pairing_device_summaries(value: Option<&Value>) -> Vec<(String, String)> {
+    value
+        .and_then(Value::as_array)
+        .map(|devices| {
+            devices
+                .iter()
+                .map(|device| {
+                    let name = device
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let uuid = device
+                        .get("uuid")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    (name, uuid)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn describe_pairing_devices(devices: &[(String, String)]) -> String {
+    let noun = if devices.len() == 1 {
+        "old device"
+    } else {
+        "old devices"
+    };
+    let labels = devices
+        .iter()
+        .map(|(name, uuid)| {
+            if name.is_empty() {
+                format!("'<unnamed>' ({uuid})")
+            } else {
+                format!("'{name}' ({uuid})")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{} {noun}: {labels}", devices.len())
 }
 
 fn console_devices(args: &[String]) -> Result<(), OcdError> {

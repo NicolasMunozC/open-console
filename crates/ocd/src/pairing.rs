@@ -69,6 +69,8 @@ pub struct PairedDevice {
 pub struct PairOutcome {
     pub device: PairedDevice,
     pub replaced: Vec<PairedDevice>,
+    pub remaining: Vec<PairedDevice>,
+    pub previously_paired: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +132,10 @@ pub enum PairingError {
     DeviceNotFound {
         console: u32,
         device: String,
+    },
+    ConsoleHasDevice {
+        console: u32,
+        devices: Vec<PairedDevice>,
     },
     Busy {
         console: u32,
@@ -278,6 +284,25 @@ impl fmt::Display for PairingError {
             Self::DeviceNotFound { console, device } => {
                 write!(f, "console {console} has no paired device '{device}'")
             }
+            Self::ConsoleHasDevice { console, devices } => {
+                let labels = devices
+                    .iter()
+                    .map(device_label)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if devices.len() == 1 {
+                    write!(
+                        f,
+                        "console {console} already has a paired device {labels}; use replace to pair a new device and remove it (CLI: --replace, API: \"replace\": true)"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "console {console} already has {} paired devices: {labels}; use replace to pair a new device and remove them (CLI: --replace, API: \"replace\": true)",
+                        devices.len()
+                    )
+                }
+            }
             Self::Busy { console } => write!(
                 f,
                 "console {console} already has a pairing or unpairing in progress"
@@ -306,6 +331,14 @@ pub fn valid_device_id(device: &str) -> bool {
         && device
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn device_label(device: &PairedDevice) -> String {
+    if device.name.is_empty() {
+        format!("'<unnamed>' ({})", device.uuid)
+    } else {
+        format!("'{}' ({})", device.name, device.uuid)
+    }
 }
 
 fn sanitize_text(value: &str, max_chars: usize) -> String {
@@ -1342,6 +1375,7 @@ pub fn unpair_all(
     client.unpair_all()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn pair_device(
     data_dir: &Path,
     console: u32,
@@ -1349,12 +1383,19 @@ pub fn pair_device(
     pin: &str,
     requested_name: Option<&str>,
     requested_id: Option<&str>,
+    replace: bool,
     check: &dyn Fn() -> bool,
 ) -> Result<PairOutcome, PairingError> {
     let deadline = Deadline::new(operation_timeout());
     let client = SunshineClient::new(data_dir, console, port, check, deadline);
     client.ensure_live()?;
     let before = client.devices()?;
+    if !replace && !before.is_empty() {
+        return Err(PairingError::ConsoleHasDevice {
+            console,
+            devices: before,
+        });
+    }
     let pending = client.pending_requests()?;
     if pending.is_empty() {
         return Err(PairingError::NoPendingRequest { console });
@@ -1429,7 +1470,7 @@ pub fn pair_device(
         .cloned()
         .ok_or(PairingError::StateUnavailable { console })?;
     let normalized_new = normalize_cert(&new_state.cert);
-    let old_records: Vec<StateDevice> = state_devices
+    let duplicate_old: Vec<StateDevice> = state_devices
         .iter()
         .filter(|entry| {
             entry.uuid != new_device.uuid
@@ -1438,9 +1479,33 @@ pub fn pair_device(
         })
         .cloned()
         .collect();
+    let previously_paired = !duplicate_old.is_empty();
 
-    if !old_records.is_empty() {
-        for old in &old_records {
+    // The new device is confirmed first. Only now remove the previous devices
+    // (every old record when replacing, plus same-certificate duplicates).
+    let mut to_remove: Vec<PairedDevice> = Vec::new();
+    for old in &before {
+        if old.uuid == new_device.uuid {
+            continue;
+        }
+        to_remove.push(old.clone());
+    }
+    for old in &duplicate_old {
+        if old.uuid == new_device.uuid || to_remove.iter().any(|device| device.uuid == old.uuid) {
+            continue;
+        }
+        to_remove.push(PairedDevice {
+            name: sanitize_text(&old.name, MAX_CLIENT_NAME_BYTES),
+            uuid: old.uuid.clone(),
+            enabled: old.enabled,
+        });
+    }
+
+    let mut replaced = Vec::new();
+    let mut remaining = Vec::new();
+    if !to_remove.is_empty() {
+        let mut outcomes: Vec<(PairedDevice, bool)> = Vec::new();
+        for old in to_remove {
             client.ensure_live()?;
             let payload = json!({"uuid": old.uuid}).to_string();
             let response = client.request_json(
@@ -1455,34 +1520,46 @@ pub fn pair_device(
                 Err(error @ PairingError::ConsoleNotRunning { .. }) => return Err(error),
                 Err(_) => false,
             };
-            if !removed {
-                return Err(PairingError::DuplicateCleanupFailed { console });
-            }
+            outcomes.push((old, removed));
         }
-        client.ensure_live()?;
-        let after_cleanup = client
-            .devices()
-            .map_err(|_| PairingError::DuplicateCleanupFailed { console })?;
-        let new_still_present = after_cleanup
-            .iter()
-            .any(|device| device.uuid == new_device.uuid);
-        let old_still_present = old_records
-            .iter()
-            .any(|old| after_cleanup.iter().any(|device| device.uuid == old.uuid));
-        if !new_still_present || old_still_present {
-            return Err(PairingError::DuplicateCleanupFailed { console });
+        match client.devices() {
+            Ok(after_cleanup) => {
+                if !after_cleanup
+                    .iter()
+                    .any(|device| device.uuid == new_device.uuid)
+                {
+                    return Err(PairingError::DuplicateCleanupFailed { console });
+                }
+                for (old, _) in outcomes {
+                    let still_present = after_cleanup.iter().any(|device| device.uuid == old.uuid);
+                    if still_present {
+                        remaining.push(old);
+                    } else {
+                        replaced.push(old);
+                    }
+                }
+            }
+            Err(error @ PairingError::ConsoleNotRunning { .. }) => return Err(error),
+            Err(_) => {
+                if outcomes.iter().any(|(_, removed)| !removed) {
+                    for (old, removed) in outcomes {
+                        if removed {
+                            replaced.push(old);
+                        } else {
+                            remaining.push(old);
+                        }
+                    }
+                } else {
+                    return Err(PairingError::DuplicateCleanupFailed { console });
+                }
+            }
         }
     }
 
     Ok(PairOutcome {
         device: new_device,
-        replaced: old_records
-            .into_iter()
-            .map(|old| PairedDevice {
-                name: sanitize_text(&old.name, MAX_CLIENT_NAME_BYTES),
-                uuid: old.uuid,
-                enabled: old.enabled,
-            })
-            .collect(),
+        replaced,
+        remaining,
+        previously_paired,
     })
 }
