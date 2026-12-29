@@ -1,4 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { mount, unmount, flushSync, tick } from 'svelte';
+import ConsolesView from '../src/views/ConsolesView.svelte';
 import { makeManualBridge, mountApp, ops, settle, text } from './helpers.js';
 import { normalizeDevices, normalizePairingRequests } from '../src/lib/pairing.js';
 
@@ -109,6 +111,75 @@ describe('consoles advisories', () => {
     await settle(10);
     await flush(h);
     expect(text(card(h, 1))).toContain('Encendida');
+  });
+
+  it('clears the confirmed running state when fresh console data arrives after a failed refresh', async () => {
+    const b = makeManualBridge();
+    b.setResponse('devices', { devices: [] });
+    const h = await boot(b, [con(1, false)]);
+    b.setHandler('start_console', () => Promise.resolve({ console: 1, running: true, warnings: [] }));
+    b.setHandler('consoles', () =>
+      Promise.reject({ code: 'transport', message: 'connection reset by peer' }),
+    );
+    await click(h, btn(h.target, 'Encender consola C1'));
+    await flush(h);
+    expect(text(card(h, 1))).toContain('Encendida');
+
+    // A later fresh listing says the console is stopped; the old override must not stick.
+    b.setHandler('consoles', () => Promise.resolve({ consoles: [con(1, false)] }));
+    await h.sync(() => b.emitEvent(stateEvent([con(1, false)])));
+    await flush(h);
+    expect(text(card(h, 1))).toContain('Apagada');
+    expect(btn(card(h, 1), 'Encender consola C1')).toBeTruthy();
+  });
+
+  it('handles a rejected refresh after start without an unhandled rejection', async () => {
+    const seen = [];
+    const onUnhandled = (err) => seen.push(err);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const b = makeManualBridge();
+      b.setHandler('start_console', () =>
+        Promise.resolve({ console: 1, running: true, warnings: [] }),
+      );
+      const target = document.createElement('div');
+      document.body.appendChild(target);
+      const store = {
+        refresh: () => Promise.reject(new Error('refresh failed')),
+        refreshFresh: () => Promise.reject(new Error('refresh failed')),
+      };
+      const app = mount(ConsolesView, {
+        target,
+        props: {
+          viewState: {
+            connection: 'ready',
+            ready: true,
+            resyncSeq: 0,
+            errors: {},
+            consoles: [con(1, false)],
+            profiles: PROFILES.profiles,
+            games: [],
+            stale: {},
+          },
+          bridge: b,
+          store,
+          announce: () => {},
+        },
+      });
+      cleanup.push(async () => {
+        await unmount(app);
+        target.remove();
+      });
+      await tick();
+      await flushSync(() => target.querySelector('[aria-label="Encender consola C1"]').click());
+      await settle(20);
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(seen).toEqual([]);
+      expect(text(card({ target }, 1))).toContain('Encendida');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 
   it('closes the create form when the new console appears in a later list update', async () => {

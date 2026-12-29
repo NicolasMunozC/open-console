@@ -1777,6 +1777,67 @@ describe('configured Proton defaults (proton_default)', () => {
     });
   });
 
+  it('marks Proton touched on typing, clearing and paste and keeps an untouched Proton on edit', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [
+        gameWithProton({ id: 'typed-proton', name: 'Typed Proton' }),
+        gameWithProton({ id: 'cleared-proton', name: 'Cleared Proton' }),
+        gameWithProton({ id: 'pasted-proton', name: 'Pasted Proton' }),
+        gameWithProton({ id: 'untouched-proton', name: 'Untouched Proton' }),
+      ],
+    });
+    bridge.setHandler('confirm_game', (op) =>
+      Promise.resolve({ game: { id: op.id, name: op.name, state: 'pending' } }),
+    );
+    const h = await bootReady(bridge);
+    await openGames(h);
+
+    async function edit(id) {
+      const opened = await openGameCard(h, id, 'Editar datos y volver a probar');
+      await click(h, opened.action);
+      const form = gameCard(h.target, id).querySelector('[data-game-form]');
+      return { form, proton: field(form, 'Proton').control };
+    }
+    async function save(form) {
+      await click(h, button(form, 'Guardar y volver a probar'));
+      await settle(16);
+      await h.sync(() => {});
+      await settle(16);
+    }
+
+    let current = await edit('typed-proton');
+    await setValue(h, current.proton, 'Proton - Experimental');
+    await save(current.form);
+    let op = bridge.requests.find((r) => r.op === 'confirm_game' && r.id === 'typed-proton');
+    expect(op).toMatchObject({ edit: true, proton: 'Proton - Experimental' });
+
+    current = await edit('cleared-proton');
+    await setValue(h, current.proton, '');
+    await save(current.form);
+    op = bridge.requests.find((r) => r.op === 'confirm_game' && r.id === 'cleared-proton');
+    expect(op).toMatchObject({ edit: true, proton: '' });
+
+    current = await edit('pasted-proton');
+    await h.sync(() => {
+      current.proton.dispatchEvent(new Event('paste', { bubbles: true }));
+      current.proton.value = 'GE-Proton10-1';
+      current.proton.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await save(current.form);
+    op = bridge.requests.find((r) => r.op === 'confirm_game' && r.id === 'pasted-proton');
+    expect(op).toMatchObject({ edit: true, proton: 'GE-Proton10-1' });
+
+    current = await edit('untouched-proton');
+    await setValue(h, field(current.form, 'Nombre del juego').control, 'Untouched Proton Edited');
+    await save(current.form);
+    op = bridge.requests.find((r) => r.op === 'confirm_game' && r.id === 'untouched-proton');
+    expect(op).toMatchObject({ edit: true, name: 'Untouched Proton Edited' });
+    expect(op.proton).toBeUndefined();
+  });
+
   it('shows the PC default for a detected entry and omits its untouched Proton on first confirmation', async () => {
     const bridge = makeManualBridge();
     bridge.setResponse('profiles', PROFILES);

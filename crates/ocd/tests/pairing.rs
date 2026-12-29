@@ -3606,3 +3606,94 @@ fn partially_unreadable_list_after_removal_reports_old_unverified_not_replaced()
     assert!(!message.contains("same certificate"), "{message}");
     assert!(!message.contains("pair again"), "{message}");
 }
+
+fn serve_one_admin_answer(env: &TestEnv, status: &str, body: &str) -> std::thread::JoinHandle<()> {
+    use std::os::unix::net::UnixListener;
+    fs::create_dir_all(env.runtime_dir()).expect("create runtime dir");
+    let listener = UnixListener::bind(env.admin_socket()).expect("bind fake admin socket");
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept admin request");
+        let mut request = [0u8; 4096];
+        let _ = stream.read(&mut request);
+        stream
+            .write_all(response.as_bytes())
+            .expect("write fake admin response");
+        stream.flush().expect("flush fake admin response");
+    })
+}
+
+#[test]
+fn cli_pair_reports_the_http_failure_when_the_body_is_not_json() {
+    let env = TestEnv::new();
+    let server = serve_one_admin_answer(&env, "502 Bad Gateway", "not json at all");
+    let out = env.ocd(&["console", "pair", "1", "1234"]);
+    server.join().expect("join fake admin server");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).is_empty());
+    assert_eq!(
+        stderr(&out),
+        "ocd: daemon returned HTTP 502: not json at all\n"
+    );
+}
+
+#[test]
+fn cli_pair_keeps_the_original_error_and_the_outcome_fields_on_json_errors() {
+    let env = TestEnv::new();
+    let body = json!({
+        "error": {"code": "pairing_duplicate_cleanup_failed", "message": "original failure text"},
+        "console": 1,
+        "confirmed": true,
+        "paired": {"name": "new-deck", "uuid": NEW_UUID},
+        "previously_paired": false,
+        "replaced": [{"name": "old-phone", "uuid": OLD_UUID}],
+        "remaining": [{"name": "old-tablet", "uuid": TABLET_UUID}],
+        "unverified": [{"name": "old-tv", "uuid": "cccccccc-1111-2222-3333-444444444444"}]
+    })
+    .to_string();
+    let server = serve_one_admin_answer(&env, "502 Bad Gateway", &body);
+    let out = env.ocd(&["console", "pair", "1", "1234"]);
+    server.join().expect("join fake admin server");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).is_empty());
+    let err = stderr(&out);
+    assert!(err.contains("original failure text"), "{err}");
+    assert!(
+        err.contains("paired device 'new-deck' with console 1"),
+        "{err}"
+    );
+    assert!(err.contains(&format!("'old-phone' ({OLD_UUID})")), "{err}");
+    assert!(
+        err.contains(&format!("'old-tablet' ({TABLET_UUID})")),
+        "{err}"
+    );
+    assert!(
+        err.contains("'old-tv' (cccccccc-1111-2222-3333-444444444444)"),
+        "{err}"
+    );
+    assert!(err.contains("ocd console devices 1"), "{err}");
+    assert!(!err.contains("1234"), "{err}");
+}
+
+#[test]
+fn cli_pair_accepts_a_success_answer_without_the_confirmed_field() {
+    let env = TestEnv::new();
+    let body = json!({
+        "console": 1,
+        "paired": {"name": "deck", "uuid": NEW_UUID, "enabled": true},
+        "previously_paired": false,
+        "replaced": [],
+        "remaining": [],
+        "unverified": []
+    })
+    .to_string();
+    let server = serve_one_admin_answer(&env, "200 OK", &body);
+    let out = env.ocd(&["console", "pair", "1", "1234"]);
+    server.join().expect("join fake admin server");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "paired device 'deck' with console 1\n");
+    assert!(stderr(&out).is_empty());
+}
