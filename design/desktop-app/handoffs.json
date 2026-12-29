@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "chosen": "02-consolas-primero.html",
+  "handoffs": {
+    "02-consolas-primero.html": {
+      "status": "sent",
+      "queued": false,
+      "sentAt": "2026-12-29T00:09:05.336Z",
+      "startedAt": null,
+      "implementedAt": null,
+      "feature": "odd/tasks/phase-2-desktop-app.md"
+    }
+  }
+}
