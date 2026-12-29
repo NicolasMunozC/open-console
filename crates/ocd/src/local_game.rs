@@ -671,7 +671,7 @@ fn proton_folder_version(name: &str) -> Option<Vec<u32>> {
     for ch in rest.chars() {
         if ch.is_ascii_digit() {
             current.push(ch);
-        } else if ch == '.' && !current.is_empty() {
+        } else if (ch == '.' || ch == '-') && !current.is_empty() {
             parts.push(current.parse::<u32>().ok()?);
             current.clear();
         } else {
@@ -1403,9 +1403,7 @@ fn validate_local_game_for_config_inner(
 
 pub fn add_local_game(config_path: &Path, input: LocalGameInput) -> Result<LocalGame, OcdError> {
     update_config(config_path, |config| {
-        let game = validate_local_game_for_config(config, &input)?;
-        config.games.push(game.clone());
-        Ok(game)
+        add_local_game_in_config(config, &input)
     })
 }
 
@@ -1414,7 +1412,8 @@ pub fn add_local_game_in_config(
     input: &LocalGameInput,
 ) -> Result<LocalGame, OcdError> {
     let game = validate_local_game_for_config(config, input)?;
-    config.games.push(game.clone());
+    refuse_game_dir_change(config, &game.id, &game.dir)?;
+    replace_game_entry(config, &game);
     Ok(game)
 }
 
@@ -1535,6 +1534,28 @@ fn replace_game_entry(config: &mut Config, game: &LocalGame) {
     config.invalid_games.retain(|entry| entry.id != game.id);
 }
 
+fn existing_game_dir(config: &Config, id: &str) -> Option<PathBuf> {
+    if let Some(game) = config.games.iter().find(|game| game.id == id) {
+        return Some(game.dir.clone());
+    }
+    config
+        .invalid_games
+        .iter()
+        .find(|game| game.id == id)
+        .and_then(|game| raw_edit_defaults(&game.raw).dir)
+}
+
+fn refuse_game_dir_change(config: &Config, id: &str, new_dir: &Path) -> Result<(), OcdError> {
+    let old_dir = existing_game_dir(config, id);
+    if old_dir
+        .as_deref()
+        .is_some_and(|current| resolved_home(current) == new_dir)
+    {
+        return Ok(());
+    }
+    refuse_overlay_dir_change(id, old_dir.as_deref(), new_dir)
+}
+
 fn refuse_overlay_dir_change(
     id: &str,
     old_dir: Option<&Path>,
@@ -1577,11 +1598,6 @@ fn confirm_local_game_edit_in_config(
         .as_ref()
         .and_then(|game| game.detected_shortcut.clone())
         .or_else(|| raw_defaults.detected_shortcut.clone());
-    let existing_dir = existing_valid
-        .as_ref()
-        .map(|game| game.dir.clone())
-        .or_else(|| raw_defaults.dir.clone());
-
     let mut input = input.clone();
     if input.args.is_none() {
         input.args = Some(match &existing_valid {
@@ -1633,13 +1649,7 @@ fn confirm_local_game_edit_in_config(
         .as_ref()
         .map(|linked| linked.identity_key.clone());
 
-    let old_folder_changes = match &existing_dir {
-        Some(current_dir) => resolved_home(current_dir) != game.dir,
-        None => true,
-    };
-    if old_folder_changes {
-        refuse_overlay_dir_change(&id, existing_dir.as_deref(), &game.dir)?;
-    }
+    refuse_game_dir_change(config, &id, &game.dir)?;
 
     if let Some(current) = &existing_valid {
         let same_definition = same_console_definition(config, current, &game);
@@ -1731,23 +1741,24 @@ pub fn confirm_local_game_in_config(
             input.proton = Some(proton);
         }
     }
+    let has_raw_invalid = config
+        .invalid_games
+        .iter()
+        .any(|entry| entry.id == input.id);
     let mut game = validate_local_game_for_config_inner(
         config,
         &input,
         crate::config::LocalGameState::Pending,
         true,
-        false,
+        has_raw_invalid,
         false,
     )?;
     game.detected_shortcut = link
         .linked
         .as_ref()
         .map(|linked| linked.identity_key.clone());
-    if let Some(index) = config.games.iter().position(|entry| entry.id == game.id) {
-        config.games[index] = game.clone();
-    } else {
-        config.games.push(game.clone());
-    }
+    refuse_game_dir_change(config, &game.id, &game.dir)?;
+    replace_game_entry(config, &game);
     Ok(ConfirmOutcome {
         linked_shortcut: link.linked.as_ref().and_then(|l| l.detected_id.clone()),
         hints: link.hints,

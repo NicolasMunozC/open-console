@@ -7,7 +7,7 @@ use crate::store::{with_config_lock, write_config_atomic};
 use std::ffi::{CString, OsString};
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -20,8 +20,7 @@ pub struct AddedProfile {
 struct CreatedDir {
     parent: OwnedFd,
     name: CString,
-    dev: libc::dev_t,
-    ino: libc::ino_t,
+    identity: Option<(libc::dev_t, libc::ino_t)>,
 }
 
 /// Removes only the empty directories this call created, in reverse order and
@@ -59,17 +58,28 @@ impl Drop for HomeGuard {
                     libc::AT_SYMLINK_NOFOLLOW,
                 )
             };
-            if rc == 0
-                && stat.st_dev == dir.dev
-                && stat.st_ino == dir.ino
+            let same = rc == 0
                 && (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR
-            {
-                unsafe {
+                && match dir.identity {
+                    Some((dev, ino)) => stat.st_dev == dev && stat.st_ino == ino,
+                    None => stat.st_uid == crate::config::current_euid(),
+                };
+            if same {
+                let removed = unsafe {
                     libc::unlinkat(
                         dir.parent.as_raw_fd(),
                         dir.name.as_ptr(),
                         libc::AT_REMOVEDIR,
-                    );
+                    )
+                };
+                if removed != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::NotFound {
+                        eprintln!(
+                            "ocd: warning: cannot remove empty default profile folder '{}': {err}",
+                            dir.name.to_string_lossy()
+                        );
+                    }
                 }
             }
         }
@@ -239,10 +249,11 @@ fn fd_uid(fd: RawFd) -> io::Result<u32> {
 
 fn dir_is_empty(fd: RawFd) -> io::Result<bool> {
     let dup = dup_fd(fd)?;
-    let raw = unsafe { libc::fdopendir(dup.into_raw_fd()) };
+    let raw = unsafe { libc::fdopendir(dup.as_raw_fd()) };
     if raw.is_null() {
         return Err(io::Error::last_os_error());
     }
+    std::mem::forget(dup);
     let mut empty = true;
     loop {
         unsafe {
@@ -365,9 +376,21 @@ fn ensure_default_profile_home(target: &Path) -> Result<(PathBuf, HomeGuard), Oc
         let mut attempts = 0;
         let dir = loop {
             attempts += 1;
+            let parent = dup_fd(current.as_raw_fd()).map_err(|err| {
+                OcdError::failure(format!(
+                    "cannot use default profile home '{}': cannot keep parent of '{}': {err}",
+                    target.display(),
+                    label
+                ))
+            })?;
             let rc = unsafe { libc::mkdirat(current.as_raw_fd(), cname.as_ptr(), 0o700) };
             if rc == 0 {
                 created = true;
+                guard.dirs.push(CreatedDir {
+                    parent,
+                    name: cname.clone(),
+                    identity: None,
+                });
                 let stat = stat_at(current.as_raw_fd(), &cname).map_err(|err| {
                     OcdError::failure(format!(
                         "cannot use default profile home '{}': cannot inspect '{}': {err}",
@@ -375,19 +398,9 @@ fn ensure_default_profile_home(target: &Path) -> Result<(PathBuf, HomeGuard), Oc
                         label
                     ))
                 })?;
-                let parent = dup_fd(current.as_raw_fd()).map_err(|err| {
-                    OcdError::failure(format!(
-                        "cannot use default profile home '{}': cannot keep parent of '{}': {err}",
-                        target.display(),
-                        label
-                    ))
-                })?;
-                guard.dirs.push(CreatedDir {
-                    parent,
-                    name: cname.clone(),
-                    dev: stat.st_dev,
-                    ino: stat.st_ino,
-                });
+                if let Some(entry) = guard.dirs.last_mut() {
+                    entry.identity = Some((stat.st_dev, stat.st_ino));
+                }
                 match open_dir_at(current.as_raw_fd(), &cname) {
                     Ok(dir) => break dir,
                     Err(err) => {
