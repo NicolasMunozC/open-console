@@ -21,6 +21,8 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADER_COUNT: usize = 64;
 const MAX_JSON_BODY: usize = 4 * 1024 * 1024;
 const MAX_CHUNKED_OVERHEAD: usize = 64 * 1024;
+/// Same bound and code as the daemon's request parser (`MAX_BODY_BYTES`).
+pub const MAX_REQUEST_BODY: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ClientTimeouts {
@@ -94,13 +96,38 @@ impl AdminClient {
             }
             None => None,
         };
+        if let Some(body) = &body {
+            if body.len() > MAX_REQUEST_BODY {
+                return Err(AdminError::Api {
+                    status: 413,
+                    code: "body_too_large".to_string(),
+                    message: format!("request body exceeds {MAX_REQUEST_BODY} bytes"),
+                });
+            }
+        }
         let timeout_ms = match spec.timeout {
-            TimeoutClass::Normal => self.timeouts.request_ms,
-            TimeoutClass::Long => self.timeouts.long_ms,
+            TimeoutClass::Normal => Some(self.timeouts.request_ms),
+            TimeoutClass::Long => Some(self.timeouts.long_ms),
+            TimeoutClass::Unbounded => None,
         };
-        let raw = self
-            .http_request(spec.method, &spec.path, body.as_deref(), timeout_ms)
-            .await?;
+        let raw = match timeout_ms {
+            Some(timeout_ms) => {
+                self.http_request(spec.method, &spec.path, body.as_deref(), timeout_ms)
+                    .await?
+            }
+            None => {
+                // Imports have no daemon-side deadline; a dead daemon is still
+                // noticed when the Unix socket closes (EOF or reset).
+                http_request_inner(
+                    &self.socket,
+                    spec.method,
+                    &spec.path,
+                    body.as_deref(),
+                    MAX_JSON_BODY,
+                )
+                .await?
+            }
+        };
         if !(200..300).contains(&raw.status) {
             return Err(api_error(raw.status, &raw.body));
         }
@@ -461,12 +488,24 @@ fn parse_chunked(buf: &[u8], max_body: usize) -> Result<Option<Vec<u8>>, AdminEr
             }
             return Ok(None);
         }
-        if out.len() + size > max_body {
+        let total = out
+            .len()
+            .checked_add(size)
+            .ok_or_else(|| AdminError::TooLarge {
+                message: "daemon answer is too large".to_string(),
+            })?;
+        if total > max_body {
             return Err(AdminError::TooLarge {
                 message: "daemon answer is too large".to_string(),
             });
         }
-        if buf.len() < pos + size + 2 {
+        let chunk_end = pos
+            .checked_add(size)
+            .and_then(|end| end.checked_add(2))
+            .ok_or_else(|| AdminError::TooLarge {
+                message: "daemon answer is too large".to_string(),
+            })?;
+        if buf.len() < chunk_end {
             return Ok(None);
         }
         out.extend_from_slice(&buf[pos..pos + size]);

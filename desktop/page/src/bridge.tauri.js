@@ -31,48 +31,75 @@ export function createTauriBridge({ invoke = realInvoke, listen = realListen } =
   const connectionCallbacks = new Set();
   const eventCallbacks = new Set();
   let lastConnection = null;
-  let started = false;
-  let listening = null;
+  let sessionCounter = 0;
+  let session = 0;
   let unlisteners = [];
 
-  function stopIfIdle() {
-    if (connectionCallbacks.size === 0 && eventCallbacks.size === 0) {
-      for (const off of unlisteners.splice(0)) {
-        try {
-          off();
-        } catch {
-          // ignore
-        }
+  function isActive() {
+    return connectionCallbacks.size > 0 || eventCallbacks.size > 0;
+  }
+
+  function removeListeners(list) {
+    for (const off of list.splice(0)) {
+      try {
+        off();
+      } catch {
+        // ignore
       }
-      started = false;
-      listening = null;
     }
   }
 
+  function stopIfIdle() {
+    if (isActive() || session === 0) return;
+    session = 0;
+    removeListeners(unlisteners);
+  }
+
   async function start() {
-    if (started) return;
-    started = true;
+    if (session !== 0) return;
+    const token = ++sessionCounter;
+    session = token;
+    const offs = [];
+    let ok = false;
     try {
       const offConnection = await listen('admin:connection', (event) => {
+        if (session !== token) return;
         const state = event?.payload ?? 'connecting';
         lastConnection = state;
         for (const cb of [...connectionCallbacks]) cb(state);
       });
+      if (typeof offConnection === 'function') offs.push(offConnection);
+      if (session !== token || !isActive()) return;
+
       const offEvent = await listen('admin:event', (event) => {
+        if (session !== token) return;
         const payload = event?.payload;
         for (const cb of [...eventCallbacks]) cb(payload);
       });
-      unlisteners = [offConnection, offEvent].filter((fn) => typeof fn === 'function');
+      if (typeof offEvent === 'function') offs.push(offEvent);
+      if (session !== token || !isActive()) return;
+
+      unlisteners = offs.splice(0);
       await invoke('admin_ready');
+      ok = true;
     } catch {
       // Tauri is absent (for example the built page opened in a browser);
       // the page keeps its connection screen without crashing.
+    } finally {
+      if (session === token) {
+        if (!ok || !isActive()) {
+          session = 0;
+          removeListeners(unlisteners);
+          removeListeners(offs);
+        }
+      } else {
+        removeListeners(offs);
+      }
     }
   }
 
   function ensureStarted() {
-    if (!listening) listening = start();
-    return listening;
+    if (session === 0) void start();
   }
 
   function onConnection(cb) {

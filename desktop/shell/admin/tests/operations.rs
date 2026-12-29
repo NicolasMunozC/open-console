@@ -131,3 +131,356 @@ fn admin_socket_path_uses_xdg_runtime_layout_never_tcp_or_slot() {
     assert!(!text.contains("consoles/"));
     assert!(!text.contains("tcp"));
 }
+
+#[test]
+fn pin_never_appears_in_debug_output() {
+    let pin = "9137";
+    let request = "0123456789abcdef0123456789abcdef";
+    let operation = parse_operation(&json!({
+        "op": "pairing_pin",
+        "console": 2,
+        "pin": pin,
+        "name": "deck",
+        "request": request
+    }))
+    .unwrap();
+    for rendered in [
+        format!("{operation:?}"),
+        format!("{operation:#?}"),
+        format!("{:?}", vec![&operation]),
+        format!("{:?}", Some(&operation)),
+    ] {
+        assert!(!rendered.contains(pin), "PIN leaked in {rendered}");
+    }
+
+    let spec = operation.spec();
+    for rendered in [
+        format!("{spec:?}"),
+        format!("{spec:#?}"),
+        format!("{:?}", vec![&spec]),
+        format!("{:?}", Some(&spec)),
+    ] {
+        assert!(
+            !rendered.contains(pin),
+            "PIN leaked in spec debug: {rendered}"
+        );
+    }
+    assert!(format!("{operation:?}").contains("PairingPin"));
+    assert_eq!(
+        spec.body
+            .as_ref()
+            .unwrap()
+            .get("pin")
+            .and_then(|v| v.as_str()),
+        Some(pin),
+        "the real request body still carries the PIN"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_allow_listed_operation_matches_the_documented_route_and_body() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let recorded = Arc::new(Mutex::new(Vec::<HttpRequest>::new()));
+    let rec = recorded.clone();
+    let server = FakeAdmin::start(
+        &socket,
+        Arc::new(move |req| {
+            rec.lock().unwrap().push(req.clone());
+            Reply::json(200, r#"{"ok":true}"#)
+        }),
+    );
+    let client = AdminClient::with_timeouts(socket, fast_timeouts());
+
+    let cases: Vec<(serde_json::Value, &str, &str, Option<serde_json::Value>)> = vec![
+        (json!({"op":"status"}), "GET", "/status", None),
+        (json!({"op":"profiles"}), "GET", "/profiles", None),
+        (
+            json!({"op":"profile_saves","profile":"a"}),
+            "GET",
+            "/profiles/a/saves",
+            None,
+        ),
+        (
+            json!({"op":"import_saves","profile":"a","source":"steam","id":"332310","replace":true}),
+            "POST",
+            "/profiles/a/import-saves",
+            Some(json!({"source":"steam","id":"332310","replace":true})),
+        ),
+        (
+            json!({"op":"import_saves","profile":"a","source":"local","id":"my-game","from":"/home/example/pc-prefix"}),
+            "POST",
+            "/profiles/a/import-saves",
+            Some(
+                json!({"source":"local","id":"my-game","replace":false,"from":"/home/example/pc-prefix"}),
+            ),
+        ),
+        (json!({"op":"consoles"}), "GET", "/consoles", None),
+        (
+            json!({"op":"start_console","console":2}),
+            "POST",
+            "/consoles/2/start",
+            None,
+        ),
+        (
+            json!({"op":"stop_console","console":2}),
+            "POST",
+            "/consoles/2/stop",
+            None,
+        ),
+        (
+            json!({"op":"recheck_console","console":2}),
+            "POST",
+            "/consoles/2/recheck",
+            None,
+        ),
+        (
+            json!({"op":"pick_profile","console":1,"profile":"a"}),
+            "POST",
+            "/consoles/1/profile",
+            Some(json!({"profile":"a"})),
+        ),
+        (
+            json!({"op":"release_profile","console":1}),
+            "DELETE",
+            "/consoles/1/profile",
+            None,
+        ),
+        (
+            json!({"op":"launch_game","console":1,"source":"steam","id":"332310"}),
+            "POST",
+            "/consoles/1/launch",
+            Some(json!({"source":"steam","id":"332310"})),
+        ),
+        (
+            json!({"op":"close_game","console":1}),
+            "POST",
+            "/consoles/1/close-game",
+            None,
+        ),
+        (
+            json!({"op":"pairing_requests","console":3}),
+            "GET",
+            "/consoles/3/pairing/requests",
+            None,
+        ),
+        (
+            json!({
+                "op":"pairing_pin",
+                "console":3,
+                "pin":"1234",
+                "name":"deck",
+                "request":"0123456789abcdef0123456789abcdef"
+            }),
+            "POST",
+            "/consoles/3/pairing/pin",
+            Some(json!({
+                "pin":"1234",
+                "name":"deck",
+                "request":"0123456789abcdef0123456789abcdef"
+            })),
+        ),
+        (
+            json!({"op":"pairing_pin","console":3,"pin":"1234"}),
+            "POST",
+            "/consoles/3/pairing/pin",
+            Some(json!({"pin":"1234"})),
+        ),
+        (
+            json!({"op":"devices","console":3}),
+            "GET",
+            "/consoles/3/devices",
+            None,
+        ),
+        (
+            json!({"op":"unpair_device","console":3,"uuid":"device-1"}),
+            "DELETE",
+            "/consoles/3/devices/device-1",
+            None,
+        ),
+        (
+            json!({"op":"unpair_all","console":3}),
+            "DELETE",
+            "/consoles/3/devices",
+            None,
+        ),
+        (json!({"op":"games"}), "GET", "/games", None),
+        (
+            json!({"op":"game_detail","source":"steam","id":"332310"}),
+            "GET",
+            "/games/steam/332310",
+            None,
+        ),
+        (
+            json!({"op":"reload_config"}),
+            "POST",
+            "/config/reload",
+            None,
+        ),
+        (
+            json!({"op":"add_profile","id":"c","name":"Profile C","home":"/home/example/profiles/c"}),
+            "POST",
+            "/config/profiles",
+            Some(json!({"id":"c","name":"Profile C","home":"/home/example/profiles/c"})),
+        ),
+        (
+            json!({"op":"add_console","name":"Extra"}),
+            "POST",
+            "/config/consoles",
+            Some(json!({"name":"Extra"})),
+        ),
+        (
+            json!({"op":"add_console"}),
+            "POST",
+            "/config/consoles",
+            Some(json!({"name":null})),
+        ),
+        (
+            json!({"op":"remove_console","console":2}),
+            "DELETE",
+            "/config/consoles/2",
+            None,
+        ),
+        (
+            json!({
+                "op":"add_game",
+                "id":"graveyard-keeper",
+                "name":"Graveyard Keeper",
+                "dir":"/home/example/Juegos/Graveyard Keeper v1.4",
+                "exe":"Graveyard Keeper.exe",
+                "args":["--windowed"],
+                "proton":"GE-Proton11-14",
+                "no_conhost":true
+            }),
+            "POST",
+            "/config/games",
+            Some(json!({
+                "id":"graveyard-keeper",
+                "name":"Graveyard Keeper",
+                "dir":"/home/example/Juegos/Graveyard Keeper v1.4",
+                "exe":"Graveyard Keeper.exe",
+                "args":["--windowed"],
+                "proton":"GE-Proton11-14",
+                "no_conhost":true
+            })),
+        ),
+        (
+            json!({"op":"remove_game","id":"my-game"}),
+            "DELETE",
+            "/config/games/my-game",
+            None,
+        ),
+    ];
+
+    for (index, (op, method, path, body)) in cases.iter().enumerate() {
+        let operation = parse_operation(op).unwrap_or_else(|err| panic!("{op}: {err}"));
+        client
+            .execute(operation)
+            .await
+            .unwrap_or_else(|err| panic!("{op}: {err}"));
+        let req = recorded.lock().unwrap()[index].clone();
+        assert_eq!(req.method, *method, "{op}: method");
+        assert_eq!(req.path, *path, "{op}: path");
+        match body {
+            None => assert!(req.body.is_empty(), "{op}: unexpected body {:?}", req.body),
+            Some(expected) => {
+                let actual: serde_json::Value =
+                    serde_json::from_str(&req.body).unwrap_or_else(|err| panic!("{op}: {err}"));
+                assert_eq!(&actual, expected, "{op}: body");
+            }
+        }
+    }
+    assert_eq!(recorded.lock().unwrap().len(), cases.len());
+    drop(server);
+}
+
+#[test]
+fn launch_and_recheck_wait_at_least_as_long_as_the_daemon_bounds() {
+    assert!(ClientTimeouts::default().long_ms >= 115_000);
+    assert_eq!(
+        parse_operation(&json!({"op":"launch_game","console":1,"source":"steam","id":"332310"}))
+            .unwrap()
+            .spec()
+            .timeout,
+        TimeoutClass::Long
+    );
+    assert_eq!(
+        parse_operation(&json!({"op":"recheck_console","console":1}))
+            .unwrap()
+            .spec()
+            .timeout,
+        TimeoutClass::Long
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_saves_is_not_cut_short_while_the_daemon_is_still_working() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let server = FakeAdmin::start(
+        &socket,
+        Arc::new(|_| Reply::delayed_json(200, r#"{"profile":"a"}"#, 250)),
+    );
+    let client = AdminClient::with_timeouts(
+        socket,
+        ClientTimeouts {
+            request_ms: 80,
+            long_ms: 80,
+            ws_connect_ms: 500,
+            ws_keepalive_ms: 5_000,
+            ws_pong_ms: 500,
+            backoff_base_ms: 20,
+            backoff_max_ms: 40,
+        },
+    );
+    let imported = client
+        .execute(AdminOperation::ImportSaves {
+            profile: "a".to_string(),
+            source: "steam".to_string(),
+            id: "332310".to_string(),
+            replace: false,
+            from: None,
+        })
+        .await
+        .expect("import must wait for the daemon instead of using the long timeout");
+    assert_eq!(imported["profile"], json!("a"));
+    drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_request_body_is_refused_before_sending_with_daemons_code() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let recorded = Arc::new(Mutex::new(Vec::<HttpRequest>::new()));
+    let rec = recorded.clone();
+    let server = FakeAdmin::start(
+        &socket,
+        Arc::new(move |req| {
+            rec.lock().unwrap().push(req.clone());
+            Reply::json(200, r#"{"profile":{"id":"a"}}"#)
+        }),
+    );
+    let client = AdminClient::with_timeouts(socket.clone(), fast_timeouts());
+    let operation = AdminOperation::AddProfile {
+        id: "a".to_string(),
+        name: "x".repeat(70_000),
+        home: "/home/example/profiles/a".to_string(),
+    };
+    let err = client
+        .execute(operation)
+        .await
+        .expect_err("oversized body must be refused");
+    assert!(matches!(
+        &err,
+        AdminError::Api {
+            status: 413,
+            ref code,
+            ref message
+        } if code == "body_too_large" && message == "request body exceeds 65536 bytes"
+    ));
+    assert_eq!(err.status(), Some(413));
+    assert_eq!(err.code(), "body_too_large");
+    assert!(recorded.lock().unwrap().is_empty());
+    assert!(socket.exists());
+    drop(server);
+}

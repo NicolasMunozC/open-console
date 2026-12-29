@@ -320,3 +320,321 @@ async fn status_not_ready_then_ready_becomes_rebuilding_then_ready() {
     let _ = recorded.lock().unwrap().len();
     drop(server);
 }
+
+fn custom_timeouts(base: u64, max: u64) -> ClientTimeouts {
+    ClientTimeouts {
+        request_ms: 500,
+        long_ms: 500,
+        ws_connect_ms: 500,
+        ws_keepalive_ms: 5_000,
+        ws_pong_ms: 500,
+        backoff_base_ms: base,
+        backoff_max_ms: max,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backoff_grows_when_the_stream_upgrades_and_drops_at_once() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let attempts = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let seen = attempts.clone();
+    let server = FakeAdmin::start(
+        &socket,
+        Arc::new(move |req| match req.path.as_str() {
+            "/status" => Reply::json(200, r#"{"ready":true,"rebuild_error":null}"#),
+            "/events" => {
+                seen.lock().unwrap().push(Instant::now());
+                Reply::ws(vec![], 0)
+            }
+            _ => Reply::json(200, "{}"),
+        }),
+    );
+    let client = AdminClient::with_timeouts(socket, custom_timeouts(40, 800));
+    let mut feed = AdminFeed::new(client);
+    let _ = tokio::time::timeout(Duration::from_millis(900), async {
+        loop {
+            feed.next().await;
+        }
+    })
+    .await;
+    let times = attempts.lock().unwrap().clone();
+    assert!(times.len() >= 4, "attempts: {}", times.len());
+    let first_gap = times[1].duration_since(times[0]);
+    let later_gap = times[times.len() - 1].duration_since(times[times.len() - 2]);
+    assert!(
+        later_gap >= first_gap * 2,
+        "backoff did not grow: first={first_gap:?} later={later_gap:?}"
+    );
+    drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backoff_grows_when_the_stream_sends_bad_first_frames() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let attempts = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let seen = attempts.clone();
+    let server = FakeAdmin::start(
+        &socket,
+        Arc::new(move |req| match req.path.as_str() {
+            "/status" => Reply::json(200, r#"{"ready":true,"rebuild_error":null}"#),
+            "/events" => {
+                seen.lock().unwrap().push(Instant::now());
+                Reply::ws(vec!["not json".to_string()], 0)
+            }
+            _ => Reply::json(200, "{}"),
+        }),
+    );
+    let client = AdminClient::with_timeouts(socket, custom_timeouts(40, 800));
+    let mut feed = AdminFeed::new(client);
+    let _ = tokio::time::timeout(Duration::from_millis(900), async {
+        loop {
+            feed.next().await;
+        }
+    })
+    .await;
+    let times = attempts.lock().unwrap().clone();
+    assert!(times.len() >= 4, "attempts: {}", times.len());
+    let first_gap = times[1].duration_since(times[0]);
+    let later_gap = times[times.len() - 1].duration_since(times[times.len() - 2]);
+    assert!(
+        later_gap >= first_gap * 2,
+        "backoff did not grow: first={first_gap:?} later={later_gap:?}"
+    );
+    drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unparseable_frame_is_skipped_with_a_resync_not_a_reconnect_loop() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let ws_count = Arc::new(AtomicUsize::new(0));
+    let count = ws_count.clone();
+    let server = FakeAdmin::start(
+        &socket,
+        Arc::new(move |req| match req.path.as_str() {
+            "/status" => Reply::json(200, r#"{"ready":true,"rebuild_error":null}"#),
+            "/events" => {
+                count.fetch_add(1, Ordering::SeqCst);
+                Reply::ws(
+                    vec![
+                        snapshot_event("snapshot", 1, true, None),
+                        "not json".to_string(),
+                        json!({"type":"game","seq":3,"console":1,"source":"steam","id":"1","state":"running"}).to_string(),
+                    ],
+                    500,
+                )
+            }
+            _ => Reply::json(200, "{}"),
+        }),
+    );
+    let client = AdminClient::with_timeouts(socket, fast_timeouts());
+    let mut feed = AdminFeed::new(client);
+    let mut saw_snapshot = false;
+    let mut saw_resync = false;
+    let mut saw_game = false;
+    let deadline = Instant::now() + Duration::from_millis(1_000);
+    while Instant::now() < deadline && !(saw_snapshot && saw_resync && saw_game) {
+        match next_within(&mut feed, 700).await {
+            FeedEvent::Event(AdminEvent::Snapshot { .. }) => saw_snapshot = true,
+            FeedEvent::Event(AdminEvent::Resync { .. }) => saw_resync = true,
+            FeedEvent::Event(AdminEvent::Game { .. }) => saw_game = true,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_snapshot && saw_resync && saw_game,
+        "events were not skipped-and-resynced"
+    );
+    assert_eq!(
+        ws_count.load(Ordering::SeqCst),
+        1,
+        "must not reconnect for one bad frame"
+    );
+    drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_real_snapshot_above_64_kib_is_accepted() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let ws_count = Arc::new(AtomicUsize::new(0));
+    let count = ws_count.clone();
+    let big_snapshot = json!({
+        "type": "snapshot",
+        "seq": 1,
+        "snapshot": {
+            "ready": true,
+            "rebuild_error": null,
+            "profiles": [{"id": "a", "name": "x".repeat(80_000), "state": "free"}],
+            "consoles": [],
+        }
+    })
+    .to_string();
+    assert!(big_snapshot.len() > 80_000);
+    let server = FakeAdmin::start(
+        &socket,
+        Arc::new(move |req| match req.path.as_str() {
+            "/status" => Reply::json(200, r#"{"ready":true,"rebuild_error":null}"#),
+            "/events" => {
+                count.fetch_add(1, Ordering::SeqCst);
+                Reply::ws(vec![big_snapshot.clone()], 500)
+            }
+            _ => Reply::json(200, "{}"),
+        }),
+    );
+    let client = AdminClient::with_timeouts(socket, fast_timeouts());
+    let mut feed = AdminFeed::new(client);
+    let mut saw_snapshot = false;
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline && !saw_snapshot {
+        if let FeedEvent::Event(AdminEvent::Snapshot { snapshot, .. }) =
+            next_within(&mut feed, 600).await
+        {
+            assert_eq!(
+                snapshot["profiles"][0]["name"].as_str().unwrap().len(),
+                80_000
+            );
+            saw_snapshot = true;
+        }
+    }
+    assert!(saw_snapshot, "large snapshot was not delivered");
+    assert_eq!(ws_count.load(Ordering::SeqCst), 1);
+    drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn later_rebuild_error_text_reaches_the_event_stream() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let server = FakeAdmin::start(
+        &socket,
+        Arc::new(move |req| match req.path.as_str() {
+            "/status" => {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Reply::json(200, r#"{"ready":false,"rebuild_error":"first error"}"#)
+                } else {
+                    Reply::json(200, r#"{"ready":false,"rebuild_error":"second error"}"#)
+                }
+            }
+            "/events" => Reply::ws(vec![], 0),
+            _ => Reply::json(200, "{}"),
+        }),
+    );
+    let client = AdminClient::with_timeouts(socket, custom_timeouts(30, 100));
+    let mut feed = AdminFeed::new(client);
+    let mut saw_second = false;
+    let deadline = Instant::now() + Duration::from_millis(1_000);
+    while Instant::now() < deadline && !saw_second {
+        if let FeedEvent::Event(event) = next_within(&mut feed, 500).await {
+            let value = event.to_json();
+            let text = value.to_string();
+            if text.contains("second error") {
+                saw_second = true;
+            }
+        }
+    }
+    assert!(saw_second, "changed rebuild error never reached the stream");
+    drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backoff_resets_only_after_a_valid_snapshot_and_short_stable_time() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let attempts = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let seen = attempts.clone();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let conns = connections.clone();
+    let server = FakeAdmin::start(
+        &socket,
+        Arc::new(move |req| match req.path.as_str() {
+            "/status" => Reply::json(200, r#"{"ready":true,"rebuild_error":null}"#),
+            "/events" => {
+                seen.lock().unwrap().push(Instant::now());
+                let n = conns.fetch_add(1, Ordering::SeqCst);
+                match n {
+                    0 => Reply::ws(vec![], 0),
+                    1 => Reply::ws(vec![snapshot_event("snapshot", 1, true, None)], 10),
+                    2 => Reply::ws(vec![snapshot_event("snapshot", 2, true, None)], 1_150),
+                    3 => Reply::ws(vec![], 0),
+                    _ => Reply::ws(vec![snapshot_event("snapshot", 4, true, None)], 200),
+                }
+            }
+            _ => Reply::json(200, "{}"),
+        }),
+    );
+    let client = AdminClient::with_timeouts(socket, custom_timeouts(30, 500));
+    let mut feed = AdminFeed::new(client);
+    let _ = tokio::time::timeout(Duration::from_millis(2_200), async {
+        loop {
+            feed.next().await;
+        }
+    })
+    .await;
+    let times = attempts.lock().unwrap().clone();
+    assert!(times.len() >= 5, "attempts: {}", times.len());
+    let first_gap = times[1].duration_since(times[0]);
+    let short_valid_gap = times[2].duration_since(times[1]);
+    let after_stable_gap = times[4].duration_since(times[3]);
+    assert!(
+        short_valid_gap > first_gap,
+        "a valid snapshot that drops before the stable time must not reset backoff: first={first_gap:?} short_valid={short_valid_gap:?}"
+    );
+    assert!(
+        after_stable_gap <= first_gap * 3,
+        "backoff did not reset after a stable valid stream: first={first_gap:?} after_stable={after_stable_gap:?}"
+    );
+    drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_frame_falls_back_to_http_resync_without_flapping() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let ws_count = Arc::new(AtomicUsize::new(0));
+    let count = ws_count.clone();
+    let server = FakeAdmin::start(
+        &socket,
+        Arc::new(move |req| match req.path.as_str() {
+            "/status" => Reply::json(200, r#"{"ready":true,"rebuild_error":null}"#),
+            "/events" => {
+                count.fetch_add(1, Ordering::SeqCst);
+                Reply::ws(
+                    vec![
+                        "x".repeat(4 * 1024 * 1024 + 64),
+                        json!({"type":"game","seq":3,"console":1,"source":"steam","id":"1","state":"running"}).to_string(),
+                    ],
+                    300,
+                )
+            }
+            _ => Reply::json(200, "{}"),
+        }),
+    );
+    let client = AdminClient::with_timeouts(socket, fast_timeouts());
+    let mut feed = AdminFeed::new(client);
+    let mut saw_resync = false;
+    let mut saw_game = false;
+    let deadline = Instant::now() + Duration::from_millis(1_200);
+    while Instant::now() < deadline && !(saw_resync && saw_game) {
+        match next_within(&mut feed, 700).await {
+            FeedEvent::Event(AdminEvent::Resync { .. }) => saw_resync = true,
+            FeedEvent::Event(AdminEvent::Game { .. }) => saw_game = true,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_resync && saw_game,
+        "oversized frame did not fall back to resync"
+    );
+    assert_eq!(
+        ws_count.load(Ordering::SeqCst),
+        1,
+        "oversized frame must not flap reconnects"
+    );
+    drop(server);
+}

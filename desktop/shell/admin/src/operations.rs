@@ -5,6 +5,7 @@
 
 use crate::error::AdminError;
 use serde_json::{json, Map, Value};
+use std::fmt;
 
 const MAX_CONSOLE_INDEX: u32 = 8;
 
@@ -12,9 +13,12 @@ const MAX_CONSOLE_INDEX: u32 = 8;
 pub enum TimeoutClass {
     Normal,
     Long,
+    /// No overall deadline: the daemon bounds this operation itself and a
+    /// dead daemon is noticed when its socket closes (EOF or reset).
+    Unbounded,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct RequestSpec {
     pub method: &'static str,
     pub path: String,
@@ -22,7 +26,7 @@ pub struct RequestSpec {
     pub timeout: TimeoutClass,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum AdminOperation {
     Status,
     Profiles,
@@ -137,7 +141,7 @@ impl AdminOperation {
                     method: "POST",
                     path: format!("/profiles/{profile}/import-saves"),
                     body: Some(body),
-                    timeout: TimeoutClass::Long,
+                    timeout: TimeoutClass::Unbounded,
                 }
             }
             AdminOperation::Consoles => simple("GET", "/consoles", TimeoutClass::Normal),
@@ -157,7 +161,7 @@ impl AdminOperation {
                 method: "POST",
                 path: format!("/consoles/{console}/recheck"),
                 body: None,
-                timeout: TimeoutClass::Normal,
+                timeout: TimeoutClass::Long,
             },
             AdminOperation::PickProfile { console, profile } => RequestSpec {
                 method: "POST",
@@ -179,7 +183,7 @@ impl AdminOperation {
                 method: "POST",
                 path: format!("/consoles/{console}/launch"),
                 body: Some(json!({"source": source, "id": id})),
-                timeout: TimeoutClass::Normal,
+                timeout: TimeoutClass::Long,
             },
             AdminOperation::CloseGame { console } => RequestSpec {
                 method: "POST",
@@ -285,6 +289,168 @@ impl AdminOperation {
                 body: None,
                 timeout: TimeoutClass::Normal,
             },
+        }
+    }
+}
+
+fn redact_request_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (key, item) in map {
+                if key == "pin" {
+                    out.insert(key.clone(), Value::String("<redacted>".to_string()));
+                } else {
+                    out.insert(key.clone(), redact_request_value(item));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_request_value).collect()),
+        other => other.clone(),
+    }
+}
+
+impl fmt::Debug for RequestSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let body = self.body.as_ref().map(redact_request_value);
+        f.debug_struct("RequestSpec")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("body", &body)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl fmt::Debug for AdminOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AdminOperation::Status => f.debug_tuple("Status").finish(),
+            AdminOperation::Profiles => f.debug_tuple("Profiles").finish(),
+            AdminOperation::ProfileSaves { profile } => f
+                .debug_struct("ProfileSaves")
+                .field("profile", profile)
+                .finish(),
+            AdminOperation::ImportSaves {
+                profile,
+                source,
+                id,
+                replace,
+                from,
+            } => f
+                .debug_struct("ImportSaves")
+                .field("profile", profile)
+                .field("source", source)
+                .field("id", id)
+                .field("replace", replace)
+                .field("from", from)
+                .finish(),
+            AdminOperation::Consoles => f.debug_tuple("Consoles").finish(),
+            AdminOperation::StartConsole { console } => f
+                .debug_struct("StartConsole")
+                .field("console", console)
+                .finish(),
+            AdminOperation::StopConsole { console } => f
+                .debug_struct("StopConsole")
+                .field("console", console)
+                .finish(),
+            AdminOperation::RecheckConsole { console } => f
+                .debug_struct("RecheckConsole")
+                .field("console", console)
+                .finish(),
+            AdminOperation::PickProfile { console, profile } => f
+                .debug_struct("PickProfile")
+                .field("console", console)
+                .field("profile", profile)
+                .finish(),
+            AdminOperation::ReleaseProfile { console } => f
+                .debug_struct("ReleaseProfile")
+                .field("console", console)
+                .finish(),
+            AdminOperation::LaunchGame {
+                console,
+                source,
+                id,
+            } => f
+                .debug_struct("LaunchGame")
+                .field("console", console)
+                .field("source", source)
+                .field("id", id)
+                .finish(),
+            AdminOperation::CloseGame { console } => f
+                .debug_struct("CloseGame")
+                .field("console", console)
+                .finish(),
+            AdminOperation::PairingRequests { console } => f
+                .debug_struct("PairingRequests")
+                .field("console", console)
+                .finish(),
+            AdminOperation::PairingPin {
+                console,
+                pin: _,
+                name,
+                request,
+            } => f
+                .debug_struct("PairingPin")
+                .field("console", console)
+                .field("pin", &"<redacted>")
+                .field("name", name)
+                .field("request", request)
+                .finish(),
+            AdminOperation::Devices { console } => {
+                f.debug_struct("Devices").field("console", console).finish()
+            }
+            AdminOperation::UnpairDevice { console, uuid } => f
+                .debug_struct("UnpairDevice")
+                .field("console", console)
+                .field("uuid", uuid)
+                .finish(),
+            AdminOperation::UnpairAll { console } => f
+                .debug_struct("UnpairAll")
+                .field("console", console)
+                .finish(),
+            AdminOperation::Games => f.debug_tuple("Games").finish(),
+            AdminOperation::GameDetail { source, id } => f
+                .debug_struct("GameDetail")
+                .field("source", source)
+                .field("id", id)
+                .finish(),
+            AdminOperation::ReloadConfig => f.debug_tuple("ReloadConfig").finish(),
+            AdminOperation::AddProfile { id, name, home } => f
+                .debug_struct("AddProfile")
+                .field("id", id)
+                .field("name", name)
+                .field("home", home)
+                .finish(),
+            AdminOperation::AddConsole { name } => {
+                f.debug_struct("AddConsole").field("name", name).finish()
+            }
+            AdminOperation::RemoveConsole { console } => f
+                .debug_struct("RemoveConsole")
+                .field("console", console)
+                .finish(),
+            AdminOperation::AddGame {
+                id,
+                name,
+                dir,
+                exe,
+                args,
+                proton,
+                no_conhost,
+            } => f
+                .debug_struct("AddGame")
+                .field("id", id)
+                .field("name", name)
+                .field("dir", dir)
+                .field("exe", exe)
+                .field("args", args)
+                .field("proton", proton)
+                .field("no_conhost", no_conhost)
+                .finish(),
+            AdminOperation::RemoveGame { id } => {
+                f.debug_struct("RemoveGame").field("id", id).finish()
+            }
         }
     }
 }

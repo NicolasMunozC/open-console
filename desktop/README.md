@@ -40,19 +40,39 @@ no TCP, no slot socket) and exposes:
   profiles and saves, pairing/devices, games, config additions/removals); the
   page supplies an operation object, never a path or HTTP method, and unknown
   operations or fields are refused before any socket connection;
-- timeouts on every request (short for reads/ordinary calls, a bounded long
-  timeout for lifecycle/saves/pairing operations), on WebSocket connect and
-  first frame, and keepalive ping/pong on the event stream;
+- timeouts on every request (short for reads/ordinary calls, the long timeout
+  for `launch`, `recheck`, lifecycle, close-game and pairing operations so it
+  covers the daemon's own bounds up to 115 s). `import_saves` has no client
+  deadline because the daemon has none: a copy may run for minutes, and a dead
+  daemon is still noticed at once when its Unix socket closes (EOF or reset),
+  while connecting and writing keep their short bound. Every request has a
+  deadline on WebSocket connect and first frame, and keepalive ping/pong on the
+  event stream;
+- request bodies over the daemon's `65536`-byte limit are refused before
+  connecting with the same `413`/`body_too_large` code and message;
+- chunked HTTP decoding uses checked arithmetic and returns typed errors
+  (success, trailers, incomplete and oversized chunks are covered by tests);
 - `AdminError` that preserves the daemon's error `code` and `message` (and HTTP
-  `status`), plus typed stopped/timeout/transport/malformed/too-large errors;
+  `status`), plus typed stopped/timeout/transport/malformed/too-large errors.
+  Pairing PINs never appear in errors, logs or `Debug` output: `Debug` on both
+  `AdminOperation` and `RequestSpec` redacts the PIN, including inside wrapped
+  bodies;
 - `AdminFeed` with connection states `connecting`, `ready`, `rebuilding`,
   `stopped`, bounded exponential reconnect backoff (250 ms doubling to 30 s by
-  default), and a synthetic `{"type":"resync","reason":"reconnected"}` event
-  before the first event after a reconnect so the page marks everything stale
-  and refetches;
+  default; it grows across immediate drops and bad first frames and resets only
+  after a valid snapshot plus 1 s of stable stream), and a synthetic
+  `{"type":"resync","reason":"reconnected"}` event before the first event after
+  a reconnect so the page marks everything stale and refetches. One
+  unparseable or oversized frame after the snapshot is skipped with a synthetic
+  resync on the same stream instead of reconnecting; an oversized initial
+  snapshot falls back to an HTTP status read plus resync. The parse cap is
+  4 MiB (matching the HTTP JSON answer bound, above any snapshot built from
+  daemon bodies bounded at 64 KiB), with an 8 MiB transport allowance;
+- while rebuilding, each changed `rebuild_error` text from `GET /status` is
+  emitted as a synthetic state event so it reaches the page;
 - parsing of admin snapshots/state, library warnings, game, game_ended,
-  game_details and unknown additive events; malformed frames or dropped streams
-  reconnect.
+  game_details and unknown additive events; malformed first frames or dropped
+  streams reconnect with growing backoff.
 
 The HTTP/1.1-over-Unix-socket request parser and the bounded-backoff WebSocket
 feed loop are a deliberately small duplicate of
@@ -87,8 +107,17 @@ lets tests inject connection changes, events and request failures.
 snapshot/state events, updates `ready`/`rebuild_error`, keeps `stale` flags per
 resource and refetches after a reconnect (`resync` invalidates everything;
 `library_warning` refetches games; `game`/`game_ended` refetch consoles;
-`game_details` marks that detail stale). Request failures keep the daemon's
-`code` and `message` in `state.error` and leave previous data intact.
+`game_details` marks that detail stale). A per-resource generation number makes
+an invalidation that lands during an in-flight fetch queue exactly one more
+fetch, and discards an older HTTP answer so a newer event snapshot always wins.
+Request failures keep the daemon's `code` and `message` per resource in
+`state.errors[resource]` (with `state.error` as the latest active error), cleared
+only by that resource's success, and leave previous data intact. A replayed
+snapshot while the connection is `stopped` or `connecting` is ignored and cannot
+mark the daemon ready or old data fresh; `main.rs` also clears its replay buffer
+whenever the connection is not `ready`. The Tauri bridge cancels and unlistens a
+pending `start()` when the last subscriber leaves, so later subscriptions never
+duplicate listeners.
 
 ## Build, run and test
 

@@ -21,6 +21,7 @@ export function makeManualBridge() {
   const requests = [];
   const responses = new Map();
   const failures = new Map();
+  const handlers = new Map();
 
   function responseFor(op) {
     const key = op.op;
@@ -39,6 +40,12 @@ export function makeManualBridge() {
     },
     setFailure(op, error) {
       failures.set(op, error);
+    },
+    setHandler(op, handler) {
+      handlers.set(op, handler);
+    },
+    clearHandler(op) {
+      handlers.delete(op);
     },
     emitConnection(state) {
       currentConnection = state;
@@ -63,6 +70,9 @@ export function makeManualBridge() {
     request(op) {
       requests.push(op);
       const key = op.op;
+      if (handlers.has(key)) {
+        return Promise.resolve().then(() => handlers.get(key)(op));
+      }
       if (failures.has(key)) {
         const error = failures.get(key);
         return Promise.reject(typeof error === 'function' ? error(op) : error);

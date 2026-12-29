@@ -131,3 +131,72 @@ async fn successful_operation_parses_json_and_empty_body_is_null() {
     assert_eq!(released, serde_json::Value::Null);
     drop(server);
 }
+
+fn chunked_response(chunks: &[&str], trailer: Option<&str>) -> Vec<u8> {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    );
+    for chunk in chunks {
+        raw.extend_from_slice(format!("{:x}\r\n{}\r\n", chunk.len(), chunk).as_bytes());
+    }
+    raw.extend_from_slice(b"0\r\n");
+    if let Some(trailer) = trailer {
+        raw.extend_from_slice(trailer.as_bytes());
+    }
+    raw.extend_from_slice(b"\r\n");
+    raw
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chunked_decoding_handles_success_trailers_incomplete_and_too_large() {
+    for (raw, expected) in [
+        (
+            chunked_response(&[r#"{"consoles":[{"#, r#""index":1}]}"#], None),
+            Some(serde_json::json!({"consoles": [{"index": 1}]})),
+        ),
+        (
+            chunked_response(
+                &[r#"{"consoles":["#, r#"{"index":2}]}"#],
+                Some("X-Trailer: ignored\r\n"),
+            ),
+            Some(serde_json::json!({"consoles": [{"index": 2}]})),
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":".to_vec(),
+            None,
+        ),
+    ] {
+        let temp = TempDir::new();
+        let socket = temp.path().join("ocd.sock");
+        let server = FakeAdmin::start(&socket, Arc::new(move |_| Reply::raw(&raw)));
+        let client = AdminClient::with_timeouts(socket, fast_timeouts(500));
+        let result = client.execute(AdminOperation::Consoles).await;
+        match expected {
+            Some(value) => assert_eq!(result.unwrap(), value),
+            None => {
+                let err = result.expect_err("incomplete chunked body must fail");
+                assert!(matches!(err, AdminError::Malformed { .. }), "{err:?}");
+            }
+        }
+        drop(server);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn huge_chunk_size_is_an_error_not_a_panic() {
+    let temp = TempDir::new();
+    let socket = temp.path().join("ocd.sock");
+    let raw =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\n"
+            .to_vec();
+    let server = FakeAdmin::start(&socket, Arc::new(move |_| Reply::raw(&raw)));
+    let client = AdminClient::with_timeouts(socket, fast_timeouts(500));
+    let err = client
+        .execute(AdminOperation::Consoles)
+        .await
+        .expect_err("huge chunk size must fail");
+    assert!(matches!(err, AdminError::TooLarge { .. }), "{err:?}");
+    assert_eq!(err.code(), "too_large");
+    drop(server);
+}

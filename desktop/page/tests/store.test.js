@@ -259,3 +259,210 @@ describe('admin store event invalidation', () => {
     expect(state.stale.games).toBe(true);
   });
 });
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe('admin store in-flight invalidation and errors', () => {
+  for (const [name, emit, resource] of [
+    [
+      'game',
+      (bridge) =>
+        bridge.emitEvent({
+          type: 'game',
+          seq: 40,
+          console: 1,
+          source: 'steam',
+          id: '332310',
+          state: 'running',
+        }),
+      'consoles',
+    ],
+    ['resync', (bridge) => bridge.emitEvent({ type: 'resync', reason: 'reconnected' }), 'consoles'],
+    [
+      'reconnect',
+      (bridge) => {
+        bridge.emitConnection('connecting');
+        bridge.emitConnection('ready');
+      },
+      'consoles',
+    ],
+    ['unknown', (bridge) => bridge.emitEvent({ type: 'future_event', seq: 41 }), 'consoles'],
+  ]) {
+    it(`keeps one follow-up fetch when a ${name} invalidation lands during a fetch`, async () => {
+      const bridge = makeManualBridge();
+      const store = makeStore(bridge);
+      await readyWithData(bridge, store);
+
+      const pending = [];
+      bridge.setHandler(resource, () => {
+        const next = deferred();
+        pending.push(next);
+        return next.promise;
+      });
+
+      const first = store.refresh(resource);
+      await settle();
+      expect(ops(bridge.requests).filter((op) => op === resource)).toEqual([resource]);
+      expect(pending).toHaveLength(1);
+
+      emit(bridge, store);
+      await settle();
+
+      pending[0].resolve({
+        consoles: [{ index: 99, name: 'Older answer', port: 29999, running: false }],
+      });
+      await first;
+      await settle();
+
+      expect(ops(bridge.requests).filter((op) => op === resource)).toEqual([resource, resource]);
+      expect(pending).toHaveLength(2);
+
+      pending[1].resolve({
+        consoles: [{ index: 2, name: 'Newer answer', port: 29089, running: true }],
+      });
+      await settle();
+
+      expect(store.getState().consoles.map((c) => c.index)).toEqual([2]);
+      expect(store.getState().stale[resource]).toBe(false);
+      expect(ops(bridge.requests).filter((op) => op === resource)).toEqual([resource, resource]);
+    });
+  }
+
+  it('does not let an older HTTP answer overwrite a newer event snapshot', async () => {
+    const bridge = makeManualBridge();
+    const store = makeStore(bridge);
+    await readyWithData(bridge, store);
+
+    const pending = [];
+    bridge.setHandler('consoles', () => {
+      const next = deferred();
+      pending.push(next);
+      return next.promise;
+    });
+    const fetch = store.refresh('consoles');
+    await settle();
+
+    bridge.emitEvent({
+      type: 'state',
+      seq: 42,
+      snapshot: {
+        ready: true,
+        rebuild_error: null,
+        profiles: [{ id: 'alex', name: 'Alex', state: 'free' }],
+        consoles: [{ index: 3, name: 'Event snapshot', port: 29289, running: true }],
+      },
+    });
+    await settle();
+
+    pending[0].resolve({
+      consoles: [{ index: 1, name: 'Old HTTP answer', port: 28989, running: false }],
+    });
+    await fetch;
+    await settle();
+
+    const state = store.getState();
+    expect(state.consoles.map((c) => c.index)).toEqual([3]);
+    expect(state.consoles[0].name).toBe('Event snapshot');
+    expect(state.stale.consoles).toBe(false);
+  });
+
+  it('keeps errors per resource and clears only the successful resource error', async () => {
+    const bridge = makeManualBridge();
+    const store = makeStore(bridge);
+    await readyWithData(bridge, store);
+
+    bridge.setFailure('games', {
+      code: 'library_unavailable',
+      message: 'library failed',
+      status: 503,
+    });
+    bridge.setFailure('consoles', {
+      code: 'podman_unavailable',
+      message: 'podman failed',
+      status: 503,
+    });
+    await store.refresh('games');
+    await store.refresh('consoles');
+    expect(store.getState().errors.games).toEqual({
+      code: 'library_unavailable',
+      message: 'library failed',
+      status: 503,
+    });
+    expect(store.getState().errors.consoles).toEqual({
+      code: 'podman_unavailable',
+      message: 'podman failed',
+      status: 503,
+    });
+
+    await store.refresh('profiles');
+    expect(store.getState().errors.games.message).toBe('library failed');
+    expect(store.getState().errors.consoles.message).toBe('podman failed');
+    expect(store.getState().error).not.toBeNull();
+
+    bridge.setHandler('games', () => Promise.resolve({ games: [] }));
+    await store.refresh('games');
+    expect(store.getState().errors.games).toBeUndefined();
+    expect(store.getState().errors.consoles.message).toBe('podman failed');
+
+    bridge.setHandler('consoles', () => Promise.resolve({ consoles: [] }));
+    await store.refresh('consoles');
+    expect(store.getState().errors.consoles).toBeUndefined();
+    expect(store.getState().error).toBeNull();
+  });
+
+  it('a replayed snapshot never makes a stopped daemon ready nor old data fresh', async () => {
+    const bridge = makeManualBridge();
+    const store = makeStore(bridge);
+    await readyWithData(bridge, store);
+
+    const oldSnapshot = {
+      type: 'snapshot',
+      seq: 50,
+      snapshot: {
+        ready: true,
+        rebuild_error: null,
+        profiles: [{ id: 'old', name: 'Old', state: 'free' }],
+        consoles: [{ index: 7, name: 'Old console', port: 29589, running: true }],
+      },
+    };
+
+    bridge.emitConnection('stopped');
+    await settle();
+    bridge.emitEvent(oldSnapshot);
+    await settle();
+    let state = store.getState();
+    expect(state.connection).toBe('stopped');
+    expect(state.ready).toBe(false);
+    expect(state.stale).toMatchObject({
+      status: true,
+      profiles: true,
+      consoles: true,
+      games: true,
+    });
+
+    bridge.emitConnection('ready');
+    await settle();
+    bridge.emitConnection('stopped');
+    await settle();
+    state = store.getState();
+    expect(state.ready).toBe(false);
+    expect(state.stale.profiles).toBe(true);
+    expect(state.stale.consoles).toBe(true);
+
+    bridge.emitEvent(oldSnapshot);
+    bridge.emitConnection('stopped');
+    await settle();
+    state = store.getState();
+    expect(state.connection).toBe('stopped');
+    expect(state.ready).toBe(false);
+    expect(state.stale.profiles).toBe(true);
+  });
+});

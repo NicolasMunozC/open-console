@@ -21,6 +21,7 @@
     consoles: [],
     games: [],
     stale: {},
+    errors: {},
     error: null,
   };
 

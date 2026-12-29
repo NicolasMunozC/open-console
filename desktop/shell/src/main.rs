@@ -41,14 +41,18 @@ fn admin_ready(app: AppHandle, shared: State<'_, Arc<Shared>>) -> Result<(), Str
         .map_err(|_| "connection state is poisoned")?;
     app.emit("admin:connection", connection.as_str())
         .map_err(|err| err.to_string())?;
-    let last = shared
-        .last_event
-        .lock()
-        .map_err(|_| "last event is poisoned")?
-        .clone();
-    if let Some(event) = last {
-        app.emit("admin:event", event)
-            .map_err(|err| err.to_string())?;
+    // Only a live, ready daemon may replay its last snapshot/state: a stopped
+    // or rebuilding daemon must not resurrect old ready/fresh data.
+    if connection == ConnectionState::Ready {
+        let last = shared
+            .last_event
+            .lock()
+            .map_err(|_| "last event is poisoned")?
+            .clone();
+        if let Some(event) = last {
+            app.emit("admin:event", event)
+                .map_err(|err| err.to_string())?;
+        }
     }
     Ok(())
 }
@@ -112,6 +116,11 @@ fn spawn_feed(client: AdminClient, app: AppHandle, shared: Arc<Shared>) {
                 FeedEvent::Connection(state) => {
                     if let Ok(mut guard) = shared.connection.lock() {
                         *guard = state;
+                    }
+                    if state != ConnectionState::Ready {
+                        if let Ok(mut last) = shared.last_event.lock() {
+                            *last = None;
+                        }
                     }
                     log(&format!("connection: {state}"));
                     let _ = app.emit("admin:connection", state.as_str());

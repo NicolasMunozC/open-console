@@ -15,6 +15,7 @@
  * @property {Console[]} consoles
  * @property {Game[]} games
  * @property {Record<string, boolean>} stale
+ * @property {Record<string, AdminErrorShape>} errors
  * @property {AdminErrorShape | null} error
  * @typedef {{ getState: () => StoreState, subscribe: (cb: (state: StoreState) => void) => () => void, refresh: (resource: string) => Promise<boolean>, invalidate: (resource: string) => void, invalidateAll: () => void, dispose: () => void }} AdminStore
  */
@@ -49,6 +50,7 @@ export function createAdminStore({ bridge }) {
       consoles: true,
       games: true,
     },
+    errors: {},
     error: null,
   };
 
@@ -56,14 +58,22 @@ export function createAdminStore({ bridge }) {
   const listeners = new Set();
   /** @type {Map<string, Promise<boolean>>} */
   const inflight = new Map();
-  /** @type {Map<string, boolean>} */
-  const pending = new Map();
+  /** @type {Map<string, number>} */
+  const generations = new Map();
+  /** @type {string | null} */
+  let lastErrorResource = null;
 
   /** @returns {StoreState} */
   function getState() {
+    /** @type {Record<string, AdminErrorShape>} */
+    const errors = {};
+    for (const [resource, error] of Object.entries(state.errors)) {
+      errors[resource] = { ...error };
+    }
     return {
       ...state,
       stale: { ...state.stale },
+      errors,
       error: state.error ? { ...state.error } : null,
     };
   }
@@ -97,13 +107,43 @@ export function createAdminStore({ bridge }) {
   }
 
   /** @param {string} resource */
-  function invalidate(resource) {
+  function bump(resource) {
+    generations.set(resource, (generations.get(resource) || 0) + 1);
+  }
+
+  /** @param {string} resource */
+  function markStale(resource) {
     state.stale[resource] = true;
-    if (inflight.has(resource)) pending.set(resource, true);
+    bump(resource);
+  }
+
+  /**
+   * @param {string} resource
+   * @param {AdminErrorShape} error
+   */
+  function setResourceError(resource, error) {
+    state.errors[resource] = error;
+    lastErrorResource = resource;
+    state.error = error;
+  }
+
+  /** @param {string} resource */
+  function clearResourceError(resource) {
+    delete state.errors[resource];
+    if (lastErrorResource === resource) {
+      const remaining = Object.keys(state.errors);
+      lastErrorResource = remaining.length ? remaining[remaining.length - 1] : null;
+    }
+    state.error = lastErrorResource ? state.errors[lastErrorResource] || null : null;
+  }
+
+  /** @param {string} resource */
+  function invalidate(resource) {
+    markStale(resource);
   }
 
   function invalidateAll() {
-    for (const resource of RESOURCES) state.stale[resource] = true;
+    for (const resource of RESOURCES) markStale(resource);
   }
 
   /**
@@ -141,31 +181,34 @@ export function createAdminStore({ bridge }) {
     if (!RESOURCES.includes(resource)) return Promise.resolve(false);
     const running = inflight.get(resource);
     if (running) return running;
+    const generation = generations.get(resource) || 0;
     const operation = OPERATIONS[resource];
     const promise = Promise.resolve()
       .then(() => bridge.request(operation))
       .then(
         (value) => {
+          if ((generations.get(resource) || 0) !== generation) return 'superseded';
           applyResource(resource, value);
           state.stale[resource] = false;
-          state.error = null;
-          return true;
+          clearResourceError(resource);
+          return 'applied';
         },
         (err) => {
-          state.error = normalizeError(err);
+          if ((generations.get(resource) || 0) !== generation) return 'superseded';
+          setResourceError(resource, normalizeError(err));
           state.stale[resource] = true;
-          return false;
+          return 'failed';
         },
       )
       .then((result) => {
         inflight.delete(resource);
-        const queued = pending.get(resource) === true;
-        pending.delete(resource);
+        const current = generations.get(resource) || 0;
         notify();
-        if (queued && state.stale[resource]) {
+        const live = state.connection === 'ready' || state.connection === 'rebuilding';
+        if (live && state.stale[resource] && current !== generation) {
           void refresh(resource);
         }
-        return result;
+        return result === 'applied';
       });
     inflight.set(resource, promise);
     return promise;
@@ -198,6 +241,44 @@ export function createAdminStore({ bridge }) {
     }
   }
 
+  /**
+   * @param {Record<string, unknown>} snapshot
+   * @returns {boolean} whether the snapshot was accepted as live state
+   */
+  function applySnapshot(snapshot) {
+    const connection = state.connection;
+    const live = connection === 'ready' || connection === 'rebuilding';
+    if (!live) return false;
+    if (connection !== 'ready' && snapshot.ready === true) return false;
+
+    if (typeof snapshot.ready === 'boolean') {
+      if (snapshot.ready === false) {
+        state.ready = false;
+      } else if (connection === 'ready') {
+        state.ready = true;
+      }
+    }
+    if (Object.hasOwn(snapshot, 'rebuild_error')) {
+      state.rebuild_error =
+        typeof snapshot.rebuild_error === 'string' ? snapshot.rebuild_error : null;
+    }
+    if (Array.isArray(snapshot.profiles)) {
+      state.profiles = /** @type {Profile[]} */ (snapshot.profiles);
+      state.stale.profiles = false;
+      bump('profiles');
+    }
+    if (Array.isArray(snapshot.consoles)) {
+      state.consoles = /** @type {Console[]} */ (snapshot.consoles);
+      state.stale.consoles = false;
+      bump('consoles');
+    }
+    if (typeof snapshot.ready === 'boolean') {
+      state.stale.status = false;
+      bump('status');
+    }
+    return true;
+  }
+
   /** @param {AdminEvent} event */
   function handleEvent(event) {
     if (!event || typeof event !== 'object' || typeof event.type !== 'string') return;
@@ -210,28 +291,23 @@ export function createAdminStore({ bridge }) {
           notify();
         }
         break;
+      case 'status': {
+        const live = state.connection === 'ready' || state.connection === 'rebuilding';
+        if (live && applySnapshot(event)) {
+          state.stale.status = false;
+          bump('status');
+          clearResourceError('status');
+        }
+        notify();
+        break;
+      }
       case 'snapshot':
       case 'state': {
         const snapshot =
           event.snapshot && typeof event.snapshot === 'object'
             ? /** @type {Record<string, unknown>} */ (event.snapshot)
             : null;
-        if (snapshot) {
-          if (typeof snapshot.ready === 'boolean') state.ready = snapshot.ready;
-          if (Object.hasOwn(snapshot, 'rebuild_error')) {
-            state.rebuild_error =
-              typeof snapshot.rebuild_error === 'string' ? snapshot.rebuild_error : null;
-          }
-          if (Array.isArray(snapshot.profiles)) {
-            state.profiles = /** @type {Profile[]} */ (snapshot.profiles);
-            state.stale.profiles = false;
-          }
-          if (Array.isArray(snapshot.consoles)) {
-            state.consoles = /** @type {Console[]} */ (snapshot.consoles);
-            state.stale.consoles = false;
-          }
-          if (typeof snapshot.ready === 'boolean') state.stale.status = false;
-        }
+        if (snapshot) applySnapshot(snapshot);
         notify();
         if (state.connection === 'ready' && state.ready && state.stale.games) {
           void refresh('games');

@@ -102,3 +102,71 @@ describe('Tauri admin bridge adapter', () => {
     await settle();
   });
 });
+
+describe('Tauri bridge start/stop races', () => {
+  it('cleans up when unsubscribed while listen is pending and never duplicates listeners', async () => {
+    const active = new Map();
+    const unlistened = [];
+    const pending = [];
+    const invoke = vi.fn(async () => null);
+    const listen = vi.fn((event, handler) => {
+      if (!active.has(event)) active.set(event, new Set());
+      active.get(event).add(handler);
+      return new Promise((resolve) => {
+        pending.push({
+          event,
+          handler,
+          resolve: () =>
+            resolve(() => {
+              active.get(event)?.delete(handler);
+              unlistened.push(event);
+            }),
+        });
+      });
+    });
+    const b = createTauriBridge({ invoke, listen });
+
+    const off = b.onConnection(() => {});
+    expect(listen).toHaveBeenCalledTimes(1);
+    expect(pending).toHaveLength(1);
+    off();
+    pending.shift().resolve();
+    await settle();
+
+    expect(unlistened).toEqual(['admin:connection']);
+    expect(active.get('admin:connection')?.size ?? 0).toBe(0);
+    expect(listen).toHaveBeenCalledTimes(1);
+    expect(invoke).not.toHaveBeenCalled();
+
+    const states = [];
+    const events = [];
+    const offConnection = b.onConnection((state) => states.push(state));
+    const offEvent = b.onEvent((event) => events.push(event));
+    expect(listen).toHaveBeenCalledTimes(2);
+    expect(pending).toHaveLength(1);
+    pending.shift().resolve();
+    await settle();
+    expect(listen).toHaveBeenCalledTimes(3);
+    expect(pending).toHaveLength(1);
+    pending.shift().resolve();
+    await settle();
+
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(active.get('admin:connection')?.size).toBe(1);
+    expect(active.get('admin:event')?.size).toBe(1);
+    for (const handler of active.get('admin:connection')) {
+      handler({ payload: 'ready' });
+    }
+    for (const handler of active.get('admin:event')) {
+      handler({ payload: { type: 'resync', reason: 'reconnected' } });
+    }
+    expect(states).toEqual(['ready']);
+    expect(events).toEqual([{ type: 'resync', reason: 'reconnected' }]);
+
+    offConnection();
+    offEvent();
+    await settle();
+    expect(active.get('admin:connection')?.size ?? 0).toBe(0);
+    expect(active.get('admin:event')?.size ?? 0).toBe(0);
+  });
+});

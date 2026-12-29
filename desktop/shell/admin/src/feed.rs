@@ -6,14 +6,22 @@ use crate::ConnectionState;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
-const MAX_WS_MESSAGE: usize = 64 * 1024;
+/// Daemon snapshots carry profiles and consoles whose names can come from
+/// daemon bodies up to `MAX_BODY_BYTES` (64 KiB); match the HTTP JSON answer
+/// bound so a real snapshot is never rejected.
+const MAX_WS_MESSAGE: usize = 4 * 1024 * 1024;
+/// Leave headroom above the parse cap so an oversized text frame is read and
+/// skipped with a resync instead of desynchronising the frame stream.
+const MAX_WS_FRAME_ALLOWANCE: usize = 2 * MAX_WS_MESSAGE;
+/// Reset reconnect backoff only after a valid snapshot and this stable time.
+const STREAM_STABLE: Duration = Duration::from_millis(1_000);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AdminEvent {
@@ -106,6 +114,7 @@ enum ConnectFailure {
 enum WsRead {
     Text(String),
     FirstIgnored,
+    TooLarge,
     Closed,
 }
 
@@ -119,6 +128,8 @@ pub struct AdminFeed {
     ever_connected: bool,
     reconnect_on_snapshot: bool,
     first_frame: bool,
+    stable_since: Option<Instant>,
+    last_status: Option<(bool, Option<String>)>,
 }
 
 impl AdminFeed {
@@ -134,6 +145,8 @@ impl AdminFeed {
             ever_connected: false,
             reconnect_on_snapshot: false,
             first_frame: false,
+            stable_since: None,
+            last_status: None,
         }
     }
 
@@ -149,11 +162,39 @@ impl AdminFeed {
     }
 
     fn drop_ws(&mut self) {
+        if self
+            .stable_since
+            .is_some_and(|since| since.elapsed() >= STREAM_STABLE)
+        {
+            self.backoff_ms = self.client.timeouts.backoff_base_ms.max(1);
+        }
+        self.stable_since = None;
         self.ws = None;
         self.first_frame = false;
         self.reconnect_on_snapshot = false;
-        self.backoff_ms = self.client.timeouts.backoff_base_ms.max(1);
         self.need_backoff = true;
+    }
+
+    fn note_polled_status(&mut self, status: &Status) {
+        let key = (status.ready, status.rebuild_error.clone());
+        if self.last_status.as_ref() == Some(&key) {
+            return;
+        }
+        self.last_status = Some(key);
+        if status.ready {
+            return;
+        }
+        let rebuild_error = status.rebuild_error.clone();
+        let snapshot = json!({
+            "ready": false,
+            "rebuild_error": rebuild_error,
+        });
+        self.pending.push_back(FeedEvent::Event(AdminEvent::State {
+            seq: 0,
+            ready: false,
+            rebuild_error,
+            snapshot,
+        }));
     }
 
     async fn connect(&mut self) -> Result<(), ConnectFailure> {
@@ -171,8 +212,8 @@ impl AdminFeed {
                 }
             })?;
             let mut config = WebSocketConfig::default();
-            config.max_message_size = Some(MAX_WS_MESSAGE);
-            config.max_frame_size = Some(MAX_WS_MESSAGE);
+            config.max_message_size = Some(MAX_WS_FRAME_ALLOWANCE);
+            config.max_frame_size = Some(MAX_WS_FRAME_ALLOWANCE);
             let (ws, _) = tokio_tungstenite::client_async_with_config(
                 "ws://ocd/events",
                 stream,
@@ -195,7 +236,7 @@ impl AdminFeed {
                 self.ever_connected = true;
                 self.reconnect_on_snapshot = was_connected;
                 self.first_frame = true;
-                self.backoff_ms = self.client.timeouts.backoff_base_ms.max(1);
+                self.stable_since = None;
                 self.ws = Some(ws);
                 Ok(())
             }
@@ -225,7 +266,8 @@ impl AdminFeed {
                     }
                 }
                 match self.client.fetch_status().await {
-                    Ok(Status { ready: true, .. }) => {
+                    Ok(status @ Status { ready: true, .. }) => {
+                        self.note_polled_status(&status);
                         self.queue_state(ConnectionState::Connecting);
                         if let Some(event) = self.pending.pop_front() {
                             return event;
@@ -252,9 +294,10 @@ impl AdminFeed {
                             }
                         }
                     }
-                    Ok(_not_ready) => {
+                    Ok(not_ready) => {
                         self.need_backoff = true;
                         self.queue_state(ConnectionState::Rebuilding);
+                        self.note_polled_status(&not_ready);
                         if let Some(event) = self.pending.pop_front() {
                             return event;
                         }
@@ -262,6 +305,7 @@ impl AdminFeed {
                     }
                     Err(AdminError::NotRunning { .. }) => {
                         self.need_backoff = true;
+                        self.last_status = None;
                         self.queue_state(ConnectionState::Stopped);
                         if let Some(event) = self.pending.pop_front() {
                             return event;
@@ -298,6 +342,7 @@ impl AdminFeed {
                                 WsRead::FirstIgnored
                             }
                         }
+                        Ok(Some(Err(err))) if is_too_large_error(&err) => WsRead::TooLarge,
                         Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) | Err(_) => {
                             WsRead::Closed
                         }
@@ -309,6 +354,20 @@ impl AdminFeed {
             };
             match read {
                 WsRead::FirstIgnored => continue,
+                WsRead::TooLarge => {
+                    // The stream cannot continue after an oversized frame; the
+                    // resync makes the page refetch over HTTP and the backoff
+                    // keeps the reconnect from flapping.
+                    self.drop_ws();
+                    self.queue_state(ConnectionState::Connecting);
+                    self.pending.push_back(FeedEvent::Event(AdminEvent::Resync {
+                        reason: "frame_too_large".to_string(),
+                    }));
+                    if let Some(event) = self.pending.pop_front() {
+                        return event;
+                    }
+                    continue;
+                }
                 WsRead::Closed => {
                     self.drop_ws();
                     self.queue_state(ConnectionState::Connecting);
@@ -318,18 +377,48 @@ impl AdminFeed {
                     continue;
                 }
                 WsRead::Text(text) => {
-                    let event = match parse_event_frame(&text) {
-                        Ok(event) => event,
-                        Err(()) => {
-                            self.drop_ws();
-                            self.queue_state(ConnectionState::Connecting);
-                            if let Some(event) = self.pending.pop_front() {
-                                return event;
+                    if self.first_frame && text.len() > MAX_WS_MESSAGE {
+                        // Fall back to HTTP for an oversized initial snapshot
+                        // instead of reconnecting and flapping on the same frame.
+                        let status = self.client.fetch_status().await;
+                        self.first_frame = false;
+                        self.reconnect_on_snapshot = false;
+                        match status {
+                            Ok(status) => {
+                                self.note_polled_status(&status);
+                                let state = if status.ready {
+                                    ConnectionState::Ready
+                                } else {
+                                    ConnectionState::Rebuilding
+                                };
+                                self.queue_state(state);
                             }
-                            continue;
+                            Err(AdminError::NotRunning { .. }) => {
+                                self.drop_ws();
+                                self.queue_state(ConnectionState::Stopped);
+                            }
+                            Err(_) => {
+                                self.queue_state(ConnectionState::Connecting);
+                            }
                         }
-                    };
+                        self.pending.push_back(FeedEvent::Event(AdminEvent::Resync {
+                            reason: "frame_too_large".to_string(),
+                        }));
+                        return self.pending.pop_front().expect("queued");
+                    }
+                    let parsed = parse_event_frame(&text);
                     if self.first_frame {
+                        let event = match parsed {
+                            Ok(event) => event,
+                            Err(()) => {
+                                self.drop_ws();
+                                self.queue_state(ConnectionState::Connecting);
+                                if let Some(event) = self.pending.pop_front() {
+                                    return event;
+                                }
+                                continue;
+                            }
+                        };
                         let ready = match &event {
                             AdminEvent::Snapshot { ready, .. } => *ready,
                             _ => {
@@ -342,6 +431,7 @@ impl AdminFeed {
                             }
                         };
                         self.first_frame = false;
+                        self.stable_since = Some(Instant::now());
                         let reconnect = self.reconnect_on_snapshot;
                         self.reconnect_on_snapshot = false;
                         if reconnect {
@@ -358,6 +448,25 @@ impl AdminFeed {
                         self.pending.push_back(FeedEvent::Event(event));
                         return self.pending.pop_front().expect("queued");
                     }
+                    let event = match parsed {
+                        Ok(event) => event,
+                        Err(()) => {
+                            // Skip one unparseable or oversized frame and resync
+                            // over HTTP without dropping the stream.
+                            let reason = if text.len() > MAX_WS_MESSAGE {
+                                "frame_too_large"
+                            } else {
+                                "malformed_event"
+                            };
+                            self.pending.push_back(FeedEvent::Event(AdminEvent::Resync {
+                                reason: reason.to_string(),
+                            }));
+                            if let Some(event) = self.pending.pop_front() {
+                                return event;
+                            }
+                            continue;
+                        }
+                    };
                     if let AdminEvent::Snapshot { ready, .. } | AdminEvent::State { ready, .. } =
                         &event
                     {
@@ -390,6 +499,7 @@ async fn read_ws_frame(
                     return WsRead::Closed;
                 }
             }
+            Ok(Some(Err(err))) if is_too_large_error(&err) => return WsRead::TooLarge,
             Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => return WsRead::Closed,
             Ok(Some(Ok(_))) => {}
             Err(_) => {
@@ -398,6 +508,7 @@ async fn read_ws_frame(
                 }
                 match timeout(Duration::from_millis(pong_ms.max(1)), ws.next()).await {
                     Ok(Some(Ok(Message::Text(text)))) => return WsRead::Text(text.to_string()),
+                    Ok(Some(Err(err))) if is_too_large_error(&err) => return WsRead::TooLarge,
                     Ok(Some(Ok(Message::Pong(_)))) => {}
                     Ok(Some(Ok(Message::Ping(payload)))) => {
                         if ws.send(Message::Pong(payload)).await.is_err() {
@@ -413,6 +524,15 @@ async fn read_ws_frame(
             }
         }
     }
+}
+
+fn is_too_large_error(err: &tokio_tungstenite::tungstenite::Error) -> bool {
+    matches!(
+        err,
+        tokio_tungstenite::tungstenite::Error::Capacity(
+            tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong { .. }
+        )
+    )
 }
 
 fn parse_event_frame(text: &str) -> Result<AdminEvent, ()> {
