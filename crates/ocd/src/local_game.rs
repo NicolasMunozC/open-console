@@ -1732,13 +1732,14 @@ pub fn confirm_local_game_in_config(
             None => input.args = Some(Vec::new()),
         }
     }
+    let mut preserve_absent_proton = false;
     if input.proton.is_none() {
-        if let Some(proton) = link
-            .linked
-            .as_ref()
-            .and_then(|linked| linked.proton.clone())
-        {
-            input.proton = Some(proton);
+        if let Some(linked) = link.linked.as_ref() {
+            if linked.proton_default {
+                preserve_absent_proton = true;
+            } else if let Some(proton) = linked.proton.clone() {
+                input.proton = Some(proton);
+            }
         }
     }
     let has_raw_invalid = config
@@ -1751,7 +1752,7 @@ pub fn confirm_local_game_in_config(
         crate::config::LocalGameState::Pending,
         true,
         has_raw_invalid,
-        false,
+        preserve_absent_proton,
     )?;
     game.detected_shortcut = link
         .linked

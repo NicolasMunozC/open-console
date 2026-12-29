@@ -1677,6 +1677,209 @@ fn refused_test_leaves_profile_unchanged() {
 }
 
 #[test]
+fn detected_entries_report_proton_default_for_own_default_and_unresolved_tools() {
+    let d = Daemon::new();
+    let own_dir = make_game_dir(&d.world.home.join("Juegos"), "Own Proton", "game.exe");
+    let default_dir = make_game_dir(
+        &d.world.home.join("Juegos"),
+        "Default Proton Shortcut",
+        "game.exe",
+    );
+    let unresolved_dir = make_game_dir(&d.world.home.join("Juegos"), "Unresolved Tool", "game.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "76561198000000701",
+        &[
+            ShortcutFixture {
+                name: "Own Proton",
+                exe: own_dir.join("game.exe"),
+                start: own_dir.clone(),
+                proton: Some("GE-Proton11-14"),
+                app_id: None,
+                launch_options: "",
+            },
+            ShortcutFixture {
+                name: "Default Proton Shortcut",
+                exe: default_dir.join("game.exe"),
+                start: default_dir.clone(),
+                proton: None,
+                app_id: None,
+                launch_options: "",
+            },
+            ShortcutFixture {
+                name: "Unresolved Tool",
+                exe: unresolved_dir.join("game.exe"),
+                start: unresolved_dir.clone(),
+                proton: Some("proton_63"),
+                app_id: None,
+                launch_options: "",
+            },
+        ],
+    );
+    for (method, path) in [("GET", "/games"), ("POST", "/games/rescan")] {
+        let response = d.admin(method, path, None);
+        assert_eq!(response.status, 200, "{method} {path}: {}", response.body);
+        let games = response.json();
+        let find = |name: &str| {
+            games["games"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|game| game["detected"] == true && game["name"] == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing {name} in {method} {path}: {games}"))
+        };
+        let own = find("Own Proton");
+        assert_eq!(own["proton"], "GE-Proton11-14", "{method} {path}: {own}");
+        assert_eq!(own["proton_default"], false, "{method} {path}: {own}");
+
+        let default = find("Default Proton Shortcut");
+        assert_eq!(
+            default["proton"], "Proton - Experimental",
+            "{method} {path}: {default}"
+        );
+        assert_eq!(
+            default["proton_default"], true,
+            "{method} {path}: {default}"
+        );
+
+        let unresolved = find("Unresolved Tool");
+        assert_eq!(
+            unresolved["proton"], "Proton - Experimental",
+            "{method} {path}: {unresolved}"
+        );
+        assert_eq!(
+            unresolved["proton_default"], true,
+            "{method} {path}: {unresolved}"
+        );
+        let reason = unresolved["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains("proton_63") && reason.to_lowercase().contains("default"),
+            "{method} {path}: {unresolved}"
+        );
+    }
+}
+
+#[test]
+fn confirming_detected_without_proton_stores_own_proton_or_none_for_default() {
+    let d = Daemon::new();
+    let own_dir = make_game_dir(&d.world.home.join("Juegos"), "Own Confirm", "own.exe");
+    let default_dir = make_game_dir(
+        &d.world.home.join("Juegos"),
+        "Default Confirm",
+        "default.exe",
+    );
+    let unresolved_dir = make_game_dir(
+        &d.world.home.join("Juegos"),
+        "Unresolved Confirm",
+        "unresolved.exe",
+    );
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "76561198000000702",
+        &[
+            ShortcutFixture {
+                name: "Own Confirm",
+                exe: own_dir.join("own.exe"),
+                start: own_dir.clone(),
+                proton: Some("GE-Proton11-14"),
+                app_id: None,
+                launch_options: "",
+            },
+            ShortcutFixture {
+                name: "Default Confirm",
+                exe: default_dir.join("default.exe"),
+                start: default_dir.clone(),
+                proton: None,
+                app_id: None,
+                launch_options: "",
+            },
+            ShortcutFixture {
+                name: "Unresolved Confirm",
+                exe: unresolved_dir.join("unresolved.exe"),
+                start: unresolved_dir.clone(),
+                proton: Some("proton_63"),
+                app_id: None,
+                launch_options: "",
+            },
+        ],
+    );
+    let detected = d.admin("POST", "/games/rescan", None).json();
+    let detected_id = |name: &str| {
+        detected["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|game| game["detected"] == true && game["name"] == name)
+            .and_then(|game| game["id"].as_str())
+            .unwrap_or_else(|| panic!("missing detected {name}: {detected}"))
+            .to_string()
+    };
+    let confirm = |id: &str, name: &str, dir: &Path, exe: &str| {
+        let out = d.cli(&[
+            "game",
+            "confirm",
+            id,
+            "--name",
+            name,
+            "--dir",
+            arg(dir),
+            "--exe",
+            exe,
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    };
+    let own_id = detected_id("Own Confirm");
+    confirm(&own_id, "Own Confirm", &own_dir, "own.exe");
+    let default_id = detected_id("Default Confirm");
+    confirm(&default_id, "Default Confirm", &default_dir, "default.exe");
+    let unresolved_id = detected_id("Unresolved Confirm");
+    confirm(
+        &unresolved_id,
+        "Unresolved Confirm",
+        &unresolved_dir,
+        "unresolved.exe",
+    );
+
+    let config: toml::Value =
+        toml::from_str(&fs::read_to_string(d.world.config_path()).unwrap()).unwrap();
+    let entry = |id: &str| {
+        config["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|game| game["id"].as_str() == Some(id))
+            .unwrap()
+            .clone()
+    };
+
+    let own = d.admin_local_game(&own_id).unwrap();
+    assert_eq!(own["state"], "pending", "{own}");
+    assert_eq!(own["proton"], "GE-Proton11-14", "{own}");
+    assert_eq!(own["proton_default"], false, "{own}");
+    assert_eq!(
+        entry(&own_id)["proton"].as_str(),
+        Some("GE-Proton11-14"),
+        "{config}"
+    );
+
+    for (id, label) in [
+        (&default_id, "Default Confirm"),
+        (&unresolved_id, "Unresolved Confirm"),
+    ] {
+        let game = d.admin_local_game(id).unwrap();
+        assert_eq!(game["state"], "pending", "{label}: {game}");
+        assert_eq!(game["proton"], "Proton - Experimental", "{label}: {game}");
+        assert_eq!(game["proton_default"], true, "{label}: {game}");
+        let raw = entry(id);
+        assert!(
+            raw.get("proton").is_none(),
+            "{label} pinned the PC fallback: {raw}"
+        );
+    }
+}
+
+#[test]
 fn confirm_without_proton_uses_detected_shortcut_proton() {
     let daemon = Daemon::new();
     let dir = make_game_dir(

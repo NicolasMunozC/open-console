@@ -1777,7 +1777,7 @@ describe('configured Proton defaults (proton_default)', () => {
     });
   });
 
-  it('sends an empty default instead of pinning when confirming a non-edit entry marked as PC default', async () => {
+  it('shows the PC default for a detected entry and omits its untouched Proton on first confirmation', async () => {
     const bridge = makeManualBridge();
     bridge.setResponse('profiles', PROFILES);
     bridge.setResponse('consoles', CONSOLES);
@@ -1803,6 +1803,7 @@ describe('configured Proton defaults (proton_default)', () => {
     const h = await bootReady(bridge);
     await openGames(h);
     const opened = await openGameCard(h, 'det-default', 'Confirmar datos');
+    expect(text(opened.card)).toContain('Proton por defecto del PC (Proton - Experimental)');
     await click(h, opened.action);
     const form = gameCard(h.target, 'det-default').querySelector('[data-game-form]');
     expect(field(form, 'Proton').control.value).toBe('');
@@ -1816,9 +1817,84 @@ describe('configured Proton defaults (proton_default)', () => {
       op: 'confirm_game',
       id: 'det-default',
       from: 'det-default',
-      proton: '',
     });
+    expect(op.proton).toBeUndefined();
     expect(op.edit).toBeUndefined();
+  });
+
+  it('omits an untouched Proton for a detected pinned entry and sends a typed one over the PC default', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('consoles', CONSOLES);
+    bridge.setResponse('games', {
+      games: [
+        localGame({
+          id: 'det-pinned',
+          name: 'Detected Pinned',
+          detected: true,
+          state: 'pending',
+          dir: '/home/ana/Juegos/Detected Pinned',
+          exe: 'Pinned.exe',
+          proton: 'GE-Proton11-14',
+          proton_default: false,
+          args: [],
+          launch_options: '',
+        }),
+        localGame({
+          id: 'det-typed',
+          name: 'Detected Typed',
+          detected: true,
+          state: 'pending',
+          dir: '/home/ana/Juegos/Detected Typed',
+          exe: 'Typed.exe',
+          proton: 'Proton - Experimental',
+          proton_default: true,
+          args: [],
+          launch_options: '',
+        }),
+      ],
+    });
+    bridge.setHandler('confirm_game', (op) =>
+      Promise.resolve({ game: { id: op.id, name: op.name, state: 'pending' } }),
+    );
+    const h = await bootReady(bridge);
+    await openGames(h);
+
+    const pinnedOpened = await openGameCard(h, 'det-pinned', 'Confirmar datos');
+    expect(text(pinnedOpened.card)).toContain('GE-Proton11-14');
+    expect(text(pinnedOpened.card)).not.toContain('Proton por defecto del PC');
+    await click(h, pinnedOpened.action);
+    let form = gameCard(h.target, 'det-pinned').querySelector('[data-game-form]');
+    expect(field(form, 'Proton').control.value).toBe('GE-Proton11-14');
+    expect(text(form)).not.toContain('Por defecto del PC:');
+    await click(h, button(form, 'Confirmar juego'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const pinnedOp = bridge.requests.find(
+      (r) => r.op === 'confirm_game' && r.id === 'det-pinned',
+    );
+    expect(pinnedOp).toMatchObject({ op: 'confirm_game', id: 'det-pinned', from: 'det-pinned' });
+    expect(pinnedOp.proton).toBeUndefined();
+
+    const typedOpened = await openGameCard(h, 'det-typed', 'Confirmar datos');
+    await click(h, typedOpened.action);
+    form = gameCard(h.target, 'det-typed').querySelector('[data-game-form]');
+    expect(field(form, 'Proton').control.value).toBe('');
+    await setValue(h, field(form, 'Proton').control, 'GE-Proton11-14');
+    await click(h, button(form, 'Confirmar juego'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const typedOp = bridge.requests.find(
+      (r) => r.op === 'confirm_game' && r.id === 'det-typed',
+    );
+    expect(typedOp).toMatchObject({
+      op: 'confirm_game',
+      id: 'det-typed',
+      from: 'det-typed',
+      proton: 'GE-Proton11-14',
+    });
   });
 });
 

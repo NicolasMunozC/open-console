@@ -31,8 +31,9 @@ pub struct GameSummary {
     pub args: Option<Vec<String>>,
     /// Configured local games only: per-game conhost workaround flag.
     pub no_conhost: Option<bool>,
-    /// Configured local games only: true when the game uses the PC default
-    /// Proton because no proton is stored.
+    /// Local games only: true when the entry uses the PC default Proton
+    /// (configured game with no stored proton, or detected shortcut with no
+    /// own Proton that resolves to an installed tool).
     pub proton_default: Option<bool>,
 }
 

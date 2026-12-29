@@ -488,10 +488,10 @@ and one line says they appear by themselves on the consoles.
   its reason, and ready. Only ready cards say the consoles can open them;
   pending and unavailable cards say the consoles do not list them yet. The
   generated/local entries carry `dir`, `exe`, `proton`, `reason`, `detected`,
-  configured `proton_default` and (detected only) `launch_options`/`args` from
-  the admin API. When `proton_default` is `true` the card shows `Proton por
-  defecto del PC (<effective Proton>)`; when `false` or absent it shows the
-  value as before. The origin is
+  `proton_default` on configured and detected entries and (detected only)
+  `launch_options`/`args` from the admin API. When `proton_default` is `true`
+  the card shows `Proton por defecto del PC (<effective Proton>)`; when `false`
+  or absent it shows the value as before. The origin is
   «Acceso directo de Steam» only when the API says so (`detected: true` or an
   additive link field); otherwise configured local games show the neutral
   `Juego local`, never claiming «Añadido a mano». Unavailable reasons and
@@ -502,14 +502,16 @@ and one line says they appear by themselves on the consoles.
   `library_unavailable`/`daemon_not_ready`/connection failures and refreshes
   the shared games list from the store afterwards.
 - **Confirm detected**: the form is prefilled with name, folder, executable,
-  Proton and arguments, all editable. When `proton_default` is `true` the
-  Proton field starts empty with the hint `Por defecto del PC: <effective
-  Proton>` instead of prefilling the resolved default as if it were chosen.
-  Detected candidates currently omit `proton_default` in `GET /games`, so the
-  app cannot tell when a detected entry's `proton` is only the PC default;
-  first confirmation keeps sending the shown value (or `""` when emptied) as
-  before until the contract exposes that distinction. Arguments are one row
-  each with
+  Proton and arguments, all editable. Detected entries use the same
+  `proton_default` rule as configured ones: when `true` the Proton field
+  starts empty with the hint `Por defecto del PC: <effective Proton>`, and
+  when `false` it shows the shortcut's chosen Proton. An untouched Proton is
+  omitted from a first confirmation too, so the daemon stores the shortcut's
+  own Proton if it has one and nothing (the PC default) if it does not; a
+  Proton typed by the person, or a touched empty field (`""`, the explicit PC
+  default), is sent as shown. With an older daemon that omits
+  `proton_default` the app keeps today's behaviour: it shows `proton` as a
+  value and sends it untouched. Arguments are one row each with
   `Añadir argumento` / `Quitar` buttons: a row is one complete argument, an
   empty row is an empty argument, and spaces or line breaks inside a row survive
   exactly (so `["a b", "", "\"q\""]` and arguments containing newlines
@@ -519,8 +521,9 @@ and one line says they appear by themselves on the consoles.
   (`%command%`, environment assignments, unbalanced quotes…), the complete
   `launch_options` string and its reason are shown next to the empty arguments
   rows. The form always sends `from: <detected-id>` (the detected entry's
-  original id) so linking is explicit, and sends the Proton field as shown
-  (`""` when emptied explicitly selects the PC default). Opening a game form
+  original id) so linking is explicit, omits an untouched Proton when the
+  daemon reports `proton_default`, and sends the Proton field as shown when
+  touched (`""` when emptied explicitly selects the PC default). Opening a game form
   focuses its first field; cancelling or saving returns focus to the control
   that opened it or to the card. Confirming stores the game as `pending`;
   `linked_shortcut`, `hint` and `link_hint` in the answer are handled: the hint
@@ -545,9 +548,9 @@ and one line says they appear by themselves on the consoles.
   pinning today's effective default); changing Proton sends the typed text, or
   `""` when emptied to explicitly use the PC default. A game that uses the PC
   default (`proton_default: true`) opens with an empty Proton field and the
-  default hint, so an untouched edit omits Proton and any non-edit confirmation
-  sends `""` (the PC default) instead of pinning the resolved default; typing a
-  Proton value sends it explicitly. Before saving, the form
+  default hint, so an untouched edit or first confirmation omits Proton
+  instead of pinning the resolved default; typing a Proton value sends it
+  explicitly. Before saving, the form
   warns that changing a ready game makes it pending until it is tested again
   and that consoles stop seeing it; an edit that changes nothing keeps a ready
   game ready and the card says it is still ready, and the answer's real `state`
@@ -632,8 +635,9 @@ path reachable from a fresh page). `confirm_game` with `edit: true` prefills
 configured games' `args`/`no_conhost`/`proton_default`, keeps a ready game
 ready when nothing changes, turns any change into pending, keeps current
 values for absent arguments/conhost/Proton, records `proton_default` on
-`add_game`/`confirm_game` (true when no Proton is pinned), and treats
-`proton: ""` as the explicit PC default;
+`add_game`/`confirm_game` (true when no Proton is pinned, and on a first
+confirmation of a detected entry absent `proton` keeps the shortcut's own
+Proton or the default), and treats `proton: ""` as the explicit PC default;
 it refuses edits while the game is open or has a test in progress
 (`test_in_progress`/`game_running`) or when the game does not exist
 (`game_not_found`). `add_profile` without `home` gets a default fake home and an

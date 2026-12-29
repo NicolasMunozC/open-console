@@ -12,7 +12,7 @@ use oc_admin::{AdminEvent, AdminFeed, ConnectionState, FeedEvent};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 const REQUEST_ONE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -58,6 +58,34 @@ const ALL_OPERATIONS: &[&str] = &[
 #[tokio::test(flavor = "multi_thread")]
 async fn desktop_contract_matches_the_real_app_and_daemon() {
     let mut fixture = ContractDaemon::new();
+    let steam_root = fixture.world.home.join(".local/share/Steam");
+    let detected_own_dir = fixture.world.home.join("Juegos/Contract Own Proton");
+    let detected_default_dir = fixture.world.home.join("Juegos/Contract Default Proton");
+    for (dir, exe) in [
+        (&detected_own_dir, "own.exe"),
+        (&detected_default_dir, "default.exe"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(exe), b"Windows executable bytes\n").unwrap();
+    }
+    write_contract_shortcuts(
+        &steam_root,
+        "1",
+        &[
+            ContractShortcut {
+                name: "Contract Own Proton",
+                exe: detected_own_dir.join("own.exe"),
+                start: detected_own_dir.clone(),
+                proton: Some("GE-Proton11-14"),
+            },
+            ContractShortcut {
+                name: "Contract Default Proton",
+                exe: detected_default_dir.join("default.exe"),
+                start: detected_default_dir.clone(),
+                proton: None,
+            },
+        ],
+    );
     fixture.spawn();
     let client = fixture.client();
     wait_ready(&client).await;
@@ -104,6 +132,28 @@ async fn desktop_contract_matches_the_real_app_and_daemon() {
     assert_eq!(text(steam, "state"), "ready");
     assert_eq!(nullable_text(steam, "reason"), None);
 
+    let local_list = list(&games, "games");
+    let detected_own = local_list
+        .iter()
+        .find(|game| text(game, "name") == "Contract Own Proton")
+        .expect("detected own-proton shortcut");
+    shape(
+        detected_own,
+        "source:s id:s name:s fully_installed:b state:s reason:?s dir:s exe:s proton:s proton_default:b detected:b",
+    );
+    assert_eq!(text(detected_own, "proton"), "GE-Proton11-14");
+    assert!(!flag(detected_own, "proton_default"));
+    let detected_default = local_list
+        .iter()
+        .find(|game| text(game, "name") == "Contract Default Proton")
+        .expect("detected default-proton shortcut");
+    shape(
+        detected_default,
+        "source:s id:s name:s fully_installed:b state:s reason:?s dir:s exe:s proton:s proton_default:b detected:b",
+    );
+    assert_eq!(text(detected_default, "proton"), "Proton - Experimental");
+    assert!(flag(detected_default, "proton_default"));
+
     let detail = h
         .ok(json!({"op": "game_detail", "source": "steam", "id": "100"}))
         .await;
@@ -116,6 +166,24 @@ async fn desktop_contract_matches_the_real_app_and_daemon() {
     let rescanned = h.ok(json!({"op": "rescan_games"})).await;
     shape(&rescanned, "games:a");
     find_game(list(&rescanned, "games"), "steam", "100");
+    for (name, expected) in [
+        ("Contract Own Proton", false),
+        ("Contract Default Proton", true),
+    ] {
+        let detected = list(&rescanned, "games")
+            .iter()
+            .find(|game| text(game, "name") == name)
+            .unwrap_or_else(|| panic!("missing detected {name} in {rescanned}"));
+        shape(
+            detected,
+            "source:s id:s name:s fully_installed:b state:s reason:?s dir:s exe:s proton:s proton_default:b detected:b",
+        );
+        assert_eq!(
+            flag(detected, "proton_default"),
+            expected,
+            "{name}: {detected}"
+        );
+    }
 
     let saves = h.ok(json!({"op": "profile_saves", "profile": "a"})).await;
     shape(&saves, "profile:s games:a");
@@ -202,10 +270,20 @@ async fn desktop_contract_matches_the_real_app_and_daemon() {
     assert_eq!(text(created_game, "state"), "ready");
     let games_after = h.ok(json!({"op": "games"})).await;
     let manual = find_game(list(&games_after, "games"), "local", "manual");
-    shape(manual, "source:s id:s name:s fully_installed:b state:s reason:?s dir:s exe:s proton:s args:a no_conhost:b");
+    shape(manual, "source:s id:s name:s fully_installed:b state:s reason:?s dir:s exe:s proton:s args:a no_conhost:b proton_default:b");
     assert_eq!(text(manual, "dir"), manual_dir);
     assert_eq!(list(manual, "args"), &vec![json!("--windowed")]);
     assert!(!flag(manual, "no_conhost"));
+    assert!(!flag(manual, "proton_default"));
+    let added_default = h
+        .ok(json!({"op": "add_game", "id": "manual-default", "name": "Manual Default", "dir": manual_dir, "exe": "game.exe", "args": [], "proton": "", "no_conhost": false}))
+        .await;
+    shape(field(&added_default, "game"), "id:s name:s state:s");
+    let games_default = h.ok(json!({"op": "games"})).await;
+    let manual_default = find_game(list(&games_default, "games"), "local", "manual-default");
+    shape(manual_default, "source:s id:s name:s fully_installed:b state:s reason:?s dir:s exe:s proton:s args:a no_conhost:b proton_default:b");
+    assert_eq!(text(manual_default, "proton"), "Proton - Experimental");
+    assert!(flag(manual_default, "proton_default"));
     h.refusal(json!({"op": "add_game", "id": "manual", "name": "Duplicate", "dir": manual_dir, "exe": "game.exe", "args": [], "proton": "Proton - Experimental", "no_conhost": false}), 400, "invalid_config", "already exists").await;
 
     let pending_dir = fixture.pending_dir.display().to_string();
@@ -561,6 +639,11 @@ async fn edit_semantics_keep_absent_fields_use_default_proton_and_clear_with_emp
         "empty proton must select the PC default; got {}",
         field(game, "proton")
     );
+    expect!(
+        flag(game, "proton_default"),
+        "empty proton must report proton_default true; got {}",
+        field(game, "proton_default")
+    );
 
     // [] clears args; absent no_conhost/proton keep their values.
     h.ok(json!({"op": "confirm_game", "id": "editgame", "name": "Edit Game No Args", "dir": dir, "exe": "game.exe", "edit": true, "args": []})).await;
@@ -588,4 +671,86 @@ async fn edit_semantics_keep_absent_fields_use_default_proton_and_clear_with_emp
         failures.len(),
         failures.join("\n- ")
     );
+}
+
+struct ContractShortcut<'a> {
+    name: &'a str,
+    exe: PathBuf,
+    start: PathBuf,
+    proton: Option<&'a str>,
+}
+
+fn contract_cstr(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(text.as_bytes());
+    out.push(0);
+}
+
+fn contract_vdf_string(out: &mut Vec<u8>, key: &str, value: &str) {
+    out.push(1);
+    contract_cstr(out, key);
+    contract_cstr(out, value);
+}
+
+fn contract_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn write_contract_shortcuts(steam_root: &Path, account: &str, fixtures: &[ContractShortcut]) {
+    let mut shortcuts = Vec::new();
+    shortcuts.push(0);
+    contract_cstr(&mut shortcuts, "shortcuts");
+    for (index, fixture) in fixtures.iter().enumerate() {
+        shortcuts.push(0);
+        contract_cstr(&mut shortcuts, &index.to_string());
+        contract_vdf_string(&mut shortcuts, "AppName", fixture.name);
+        contract_vdf_string(
+            &mut shortcuts,
+            "Exe",
+            &format!("\"{}\"", fixture.exe.display()),
+        );
+        contract_vdf_string(
+            &mut shortcuts,
+            "StartDir",
+            &format!("\"{}\"", fixture.start.display()),
+        );
+        contract_vdf_string(&mut shortcuts, "LaunchOptions", "");
+        shortcuts.push(8);
+    }
+    shortcuts.push(8);
+    let shortcuts_path = steam_root
+        .join("userdata")
+        .join(account)
+        .join("config/shortcuts.vdf");
+    fs::create_dir_all(shortcuts_path.parent().unwrap()).unwrap();
+    fs::write(&shortcuts_path, shortcuts).unwrap();
+    let mut config = String::from(
+        "\"InstallConfigStore\"\n{\n  \"Software\"\n  {\n    \"Valve\"\n    {\n      \"Steam\"\n      {\n        \"CompatToolMapping\"\n        {\n",
+    );
+    for fixture in fixtures {
+        if let Some(proton) = fixture.proton {
+            let raw_exe = format!("\"{}\"", fixture.exe.display());
+            let appid =
+                contract_crc32(format!("{raw_exe}{}", fixture.name).as_bytes()) | 0x8000_0000;
+            config.push_str(&format!(
+                "          \"{appid}\"\n          {{\n            \"name\" \"{proton}\"\n            \"config\" \"\"\n            \"priority\" \"250\"\n          }}\n"
+            ));
+        }
+    }
+    config.push_str("        }\n      }\n    }\n  }\n}\n");
+    let config_path = steam_root.join("config/config.vdf");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    if !config_path.exists() {
+        fs::write(&config_path, config).unwrap();
+    }
 }

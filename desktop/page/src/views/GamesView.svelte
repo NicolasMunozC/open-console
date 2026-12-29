@@ -408,6 +408,7 @@
         noConhost: game.no_conhost === true,
       },
       protonDefault: usesDefaultProton ? game.proton || '' : null,
+      protonDefaultKnown: typeof game.proton_default === 'boolean',
       launchOptions: showOptions ? game.launch_options : null,
       launchReason: showOptions ? game.reason || null : null,
       argsUnknown: false,
@@ -440,6 +441,7 @@
         noConhost: hasNoConhost ? game.no_conhost === true : false,
       },
       protonDefault: usesDefaultProton ? game.proton || '' : null,
+      protonDefaultKnown: typeof game.proton_default === 'boolean',
       launchOptions: null,
       launchReason: null,
       argsUnknown: !hasArgs,
@@ -461,6 +463,7 @@
       fingerprint: null,
       initial: { id: '', name: '', dir: '', exe: '', proton: '', args: [], noConhost: false },
       protonDefault: null,
+      protonDefaultKnown: false,
       launchOptions: null,
       launchReason: null,
       argsUnknown: false,
@@ -518,7 +521,9 @@
       operation = {
         op: 'confirm_game',
         ...base,
-        proton: protonValue,
+        ...(payload.protonTouched === true || current.protonDefaultKnown !== true
+          ? { proton: protonValue }
+          : {}),
         no_conhost: payload.noConhost === true,
         ...(argsTouched ? { args: argsValue } : {}),
         ...(current.detectedId ? { from: current.detectedId } : {}),

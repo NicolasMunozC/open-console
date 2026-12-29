@@ -145,6 +145,9 @@ pub struct LinkedShortcut {
     pub detected_id: Option<String>,
     pub identity_key: String,
     pub proton: Option<String>,
+    /// True when the shortcut has no Proton of its own that resolves to an
+    /// installed tool, so `proton` only shows the PC default.
+    pub proton_default: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +170,7 @@ struct DetectedShortcut {
     name: String,
     identity_key: String,
     proton: Option<String>,
+    proton_default: bool,
     canonical_dir: PathBuf,
     exe_identity: PathBuf,
     rel_exe: String,
@@ -346,12 +350,12 @@ fn shortcut_proton_and_notes(
     config: &Config,
     library: &Path,
     shortcut: &oc_steam::Shortcut,
-) -> (Option<String>, Vec<String>) {
+) -> (Option<String>, bool, Vec<String>) {
     let default = resolve_default_proton(config);
     let mut notes = Vec::new();
-    let proton = match shortcut.compat_tool.as_deref().map(str::trim) {
+    match shortcut.compat_tool.as_deref().map(str::trim) {
         Some(raw) if !raw.is_empty() => match resolve_compat_mapping_tool(library, raw) {
-            Some(resolved) => Some(resolved),
+            Some(resolved) => (Some(resolved), false, notes),
             None => {
                 match &default {
                     Some(default_name) => notes.push(format!(
@@ -361,12 +365,11 @@ fn shortcut_proton_and_notes(
                         "Steam compatibility tool '{raw}' could not be resolved and no PC default Proton is installed"
                     )),
                 }
-                default
+                (default, true, notes)
             }
         },
-        _ => default,
-    };
-    (proton, notes)
+        _ => (default, true, notes),
+    }
 }
 
 fn bounded_notes_reason(notes: &[String]) -> Option<String> {
@@ -388,6 +391,7 @@ struct ResolvedShortcut {
     raw_options: String,
     identity_key: String,
     proton: Option<String>,
+    proton_default: bool,
     args: Option<Vec<String>>,
     args_error: Option<String>,
     notes: Vec<String>,
@@ -423,7 +427,7 @@ fn resolve_shortcut(
     let rel_exe = relative_exe_string(&relative)?;
     let raw_options = shortcut.launch_options.clone();
     let identity_key = shortcut_identity_key(&exe_identity, &canonical_dir, &raw_options);
-    let (proton, mut notes) = shortcut_proton_and_notes(config, library, shortcut);
+    let (proton, proton_default, mut notes) = shortcut_proton_and_notes(config, library, shortcut);
     let mut unavailable = None;
     let mut args_error = None;
     let args = if raw_options.len() > MAX_DETECTED_LAUNCH_OPTIONS_BYTES {
@@ -466,6 +470,7 @@ fn resolve_shortcut(
         raw_options: launch_options.unwrap_or_default(),
         identity_key,
         proton,
+        proton_default,
         args,
         args_error,
         notes,
@@ -530,6 +535,7 @@ fn detected_entries(config: &Config) -> Vec<DetectedShortcut> {
             name: resolved.name,
             identity_key: resolved.identity_key,
             proton: resolved.proton,
+            proton_default: resolved.proton_default,
             canonical_dir: resolved.canonical_dir,
             exe_identity: resolved.exe_identity,
             rel_exe: resolved.rel_exe,
@@ -596,7 +602,7 @@ pub fn detected_local_games(config: &Config) -> Vec<GameSummary> {
             launch_options: entry.launch_options,
             args: entry.args,
             no_conhost: None,
-            proton_default: None,
+            proton_default: Some(entry.proton_default),
         });
     }
     detected
@@ -700,6 +706,7 @@ fn resolve_link_with(
                 detected_id: Some(entry.id.clone()),
                 identity_key: entry.identity_key.clone(),
                 proton: entry.proton.clone(),
+                proton_default: entry.proton_default,
             }),
             hints: Vec::new(),
             detected_target: Some(target(entry)),
@@ -712,6 +719,7 @@ fn resolve_link_with(
                 detected_id: entry.map(|entry| entry.id.clone()),
                 identity_key: link,
                 proton: entry.and_then(|entry| entry.proton.clone()),
+                proton_default: entry.is_some_and(|entry| entry.proton_default),
             }),
             hints: Vec::new(),
             detected_target: None,
@@ -725,6 +733,7 @@ fn resolve_link_with(
                         detected_id: Some(entry.id.clone()),
                         identity_key: entry.identity_key.clone(),
                         proton: entry.proton.clone(),
+                        proton_default: entry.proton_default,
                     }),
                     hints: Vec::new(),
                     detected_target: Some(target(entry)),
@@ -752,6 +761,7 @@ fn resolve_link_with(
                     detected_id: Some(entry.id.clone()),
                     identity_key: entry.identity_key.clone(),
                     proton: entry.proton.clone(),
+                    proton_default: entry.proton_default,
                 }),
                 hints: Vec::new(),
                 detected_target: None,
