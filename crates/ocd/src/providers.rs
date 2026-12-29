@@ -31,6 +31,9 @@ pub struct GameSummary {
     pub args: Option<Vec<String>>,
     /// Configured local games only: per-game conhost workaround flag.
     pub no_conhost: Option<bool>,
+    /// Configured local games only: true when the game uses the PC default
+    /// Proton because no proton is stored.
+    pub proton_default: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -202,6 +205,7 @@ mod tests {
             launch_options: None,
             args: None,
             no_conhost: None,
+            proton_default: None,
         }
     }
 

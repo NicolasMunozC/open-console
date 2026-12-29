@@ -16,7 +16,7 @@ use crate::console::{
 };
 use crate::error::OcdError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -913,6 +913,7 @@ impl PodmanRuntime {
             .collect();
         let mut warnings: Vec<String> = Vec::new();
         let mut existing_games: Vec<&LocalGame> = Vec::new();
+        let mut game_protons: BTreeMap<String, String> = BTreeMap::new();
         for game in &self.config.local_games {
             if let Some(reason) = crate::local_game::local_game_unavailable_reason_with(
                 game,
@@ -930,6 +931,16 @@ impl PodmanRuntime {
                 ));
                 continue;
             }
+            let Some(proton) =
+                crate::local_game::effective_proton_at(&self.config.library_steamapps, game)
+            else {
+                warnings.push(format!(
+                    "local game '{}' is unavailable and was skipped: no Proton tool found in the Steam library or compatibilitytools.d",
+                    game.id
+                ));
+                continue;
+            };
+            game_protons.insert(game.id.clone(), proton);
             existing_games.push(game);
         }
         let mounted_games: Vec<String> =
@@ -987,7 +998,7 @@ impl PodmanRuntime {
 
         let container_gid = self.resolve_container_gid(console.index)?;
         self.prepare_host_layout(console.index, &existing_profiles)?;
-        self.write_local_game_metadata(&metadata_dir, &existing_games)?;
+        self.write_local_game_metadata(&metadata_dir, &existing_games, &game_protons)?;
 
         self.check_image_contract()?;
 
@@ -2056,6 +2067,7 @@ impl PodmanRuntime {
         &self,
         metadata_dir: &Path,
         games: &[&LocalGame],
+        game_protons: &BTreeMap<String, String>,
     ) -> Result<(), RuntimeError> {
         ensure_private_dir(metadata_dir)?;
         let entries = fs::read_dir(metadata_dir).map_err(|err| RuntimeError::Io {
@@ -2091,12 +2103,19 @@ impl PodmanRuntime {
                 bytes.extend_from_slice(value.as_bytes());
                 bytes.push(0);
             };
+            let proton = game_protons
+                .get(&game.id)
+                .map(String::as_str)
+                .unwrap_or("-");
             push_pair("runner", &game.runner);
             push_pair(
                 "definition",
-                &crate::local_game::local_game_definition_fingerprint(game),
+                &crate::local_game::local_game_definition_fingerprint_with_proton(
+                    game,
+                    Some(proton),
+                ),
             );
-            push_pair("proton", game.proton.as_deref().unwrap_or("-"));
+            push_pair("proton", proton);
             push_pair("exe", &game.exe);
             push_pair("no_conhost", if game.no_conhost { "1" } else { "0" });
             for arg in &game.args {

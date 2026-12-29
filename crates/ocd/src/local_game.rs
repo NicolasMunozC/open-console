@@ -150,13 +150,13 @@ fn validate_args(id: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn local_game_metadata_size(game: &LocalGame) -> u64 {
+fn local_game_metadata_size(game: &LocalGame, definition: &str, proton: &str) -> u64 {
     fn pair(key: &str, value: &str) -> u64 {
         key.len() as u64 + 1 + value.len() as u64 + 1
     }
     let mut size = pair("runner", &game.runner)
-        + pair("definition", &local_game_definition_fingerprint(game))
-        + pair("proton", game.proton.as_deref().unwrap_or("-"))
+        + pair("definition", definition)
+        + pair("proton", proton)
         + pair("exe", &game.exe)
         + pair("no_conhost", if game.no_conhost { "1" } else { "0" });
     for arg in &game.args {
@@ -165,8 +165,12 @@ fn local_game_metadata_size(game: &LocalGame) -> u64 {
     size
 }
 
-fn validate_local_game_metadata_size(game: &LocalGame) -> Result<(), String> {
-    let size = local_game_metadata_size(game);
+fn validate_local_game_metadata_size(
+    game: &LocalGame,
+    definition: &str,
+    proton: &str,
+) -> Result<(), String> {
+    let size = local_game_metadata_size(game, definition, proton);
     if size > MAX_LOCAL_GAME_METADATA_BYTES {
         return Err(format!(
             "game '{}' launch metadata would be {size} bytes, over the {MAX_LOCAL_GAME_METADATA_BYTES}-byte limit; shorten or remove arguments",
@@ -208,7 +212,8 @@ pub fn validate_local_game_static(game: &LocalGame) -> Result<(), String> {
     }
     validate_exe_syntax(&game.id, &game.exe)?;
     validate_args(&game.id, &game.args)?;
-    validate_local_game_metadata_size(game)?;
+    let definition = local_game_definition_fingerprint_with_proton(game, game.proton.as_deref());
+    validate_local_game_metadata_size(game, &definition, game.proton.as_deref().unwrap_or("-"))?;
     if let Some(proton) = &game.proton {
         validate_proton_name(proton)?;
     }
@@ -844,6 +849,22 @@ pub fn resolve_default_proton_at(library: &Path) -> Option<String> {
     names.into_iter().next()
 }
 
+/// Effective Proton a configured game runs: its stored tool, or the PC
+/// default when the config stores none (explicit default or legacy entry).
+pub fn effective_proton_at(library: &Path, game: &LocalGame) -> Option<String> {
+    match game.proton.as_deref() {
+        Some(name) if !name.is_empty() => Some(name.to_string()),
+        _ => resolve_default_proton_at(library),
+    }
+}
+
+pub fn effective_proton_for_config(config: &Config, game: &LocalGame) -> Option<String> {
+    match game.proton.as_deref() {
+        Some(name) if !name.is_empty() => Some(name.to_string()),
+        _ => resolve_default_proton(config),
+    }
+}
+
 fn dir_tree_has_file(path: &Path) -> bool {
     let Ok(entries) = fs::read_dir(path) else {
         return true;
@@ -1069,7 +1090,17 @@ pub fn local_game_status(config: &Config, game: &LocalGame) -> LocalGameStatus {
 /// Stable fingerprint of a local game's launch definition. Marker fields
 /// (`state`, `reason`, `test_launched`, `test_definition`, `detected_shortcut`)
 /// are not part of the definition.
-pub fn local_game_definition_fingerprint(game: &LocalGame) -> String {
+pub fn local_game_definition_fingerprint(config: &Config, game: &LocalGame) -> String {
+    let proton = effective_proton_for_config(config, game);
+    local_game_definition_fingerprint_with_proton(game, proton.as_deref())
+}
+
+/// Fingerprint with an already resolved effective Proton (used when the
+/// runtime writes console metadata from its library path).
+pub fn local_game_definition_fingerprint_with_proton(
+    game: &LocalGame,
+    proton: Option<&str>,
+) -> String {
     use sha1::{Digest, Sha1};
     let mut hasher = Sha1::new();
     hasher.update(b"local-game-definition-v1\0");
@@ -1085,7 +1116,7 @@ pub fn local_game_definition_fingerprint(game: &LocalGame) -> String {
         push(arg.as_bytes());
     }
     push(b"--args-end--");
-    push(game.proton.as_deref().unwrap_or("").as_bytes());
+    push(proton.unwrap_or("").as_bytes());
     push(game.runner.as_bytes());
     push(if game.no_conhost { b"1" } else { b"0" });
     format!("{:x}", hasher.finalize())
@@ -1137,8 +1168,12 @@ fn local_game_metadata_definition(metadata_path: &Path) -> Result<Option<String>
 
 /// Strict check used for test launches: the metadata must carry the current
 /// definition fingerprint.
-pub fn local_game_metadata_matches(metadata_path: &Path, game: &LocalGame) -> bool {
-    let expected = local_game_definition_fingerprint(game);
+pub fn local_game_metadata_matches(
+    metadata_path: &Path,
+    config: &Config,
+    game: &LocalGame,
+) -> bool {
+    let expected = local_game_definition_fingerprint(config, game);
     matches!(
         local_game_metadata_definition(metadata_path),
         Ok(Some(value)) if value == expected
@@ -1148,10 +1183,15 @@ pub fn local_game_metadata_matches(metadata_path: &Path, game: &LocalGame) -> bo
 /// Ready-game launch check: metadata written by an older daemon without a
 /// definition field still lets a ready game launch as before, while a present
 /// definition must match and unreadable or oversized metadata is refused.
-pub fn local_game_ready_launch_check(metadata_path: &Path, game: &LocalGame) -> Result<(), String> {
+pub fn local_game_ready_launch_check(
+    metadata_path: &Path,
+    config: &Config,
+    game: &LocalGame,
+) -> Result<(), String> {
+    let expected = local_game_definition_fingerprint(config, game);
     match local_game_metadata_definition(metadata_path)? {
         None => Ok(()),
-        Some(value) if value == local_game_definition_fingerprint(game) => Ok(()),
+        Some(value) if value == expected => Ok(()),
         Some(_) => Err(
             "the mounted local game definition does not match the current definition".to_string(),
         ),
@@ -1354,7 +1394,10 @@ fn validate_local_game_for_config_inner(
         test_definition: None,
         detected_shortcut: None,
     };
-    validate_local_game_metadata_size(&game).map_err(OcdError::Failure)?;
+    let effective = effective_proton_for_config(config, &game);
+    let definition = local_game_definition_fingerprint_with_proton(&game, effective.as_deref());
+    validate_local_game_metadata_size(&game, &definition, effective.as_deref().unwrap_or("-"))
+        .map_err(OcdError::Failure)?;
     Ok(game)
 }
 
@@ -1400,8 +1443,16 @@ fn local_game_profile_game_overlay_with_data(data_dir: Option<&Path>, id: &str) 
 }
 
 #[derive(Default)]
+enum RawArgs {
+    #[default]
+    Absent,
+    Read(Vec<String>),
+    Unreadable,
+}
+
+#[derive(Default)]
 struct RawEditDefaults {
-    args: Option<Vec<String>>,
+    args: RawArgs,
     no_conhost: Option<bool>,
     proton: Option<String>,
     dir: Option<PathBuf>,
@@ -1412,15 +1463,20 @@ fn raw_edit_defaults(raw: &toml::Value) -> RawEditDefaults {
     let Some(table) = raw.as_table() else {
         return RawEditDefaults::default();
     };
-    let args = table
-        .get("args")
-        .and_then(toml::Value::as_array)
-        .and_then(|values| {
-            values
+    let args = match table.get("args") {
+        None => RawArgs::Absent,
+        Some(toml::Value::Array(values)) => {
+            match values
                 .iter()
                 .map(|value| value.as_str().map(str::to_string))
                 .collect::<Option<Vec<_>>>()
-        });
+            {
+                Some(args) => RawArgs::Read(args),
+                None => RawArgs::Unreadable,
+            }
+        }
+        Some(_) => RawArgs::Unreadable,
+    };
     let no_conhost = table.get("no_conhost").and_then(toml::Value::as_bool);
     let proton = table
         .get("proton")
@@ -1445,12 +1501,6 @@ fn raw_edit_defaults(raw: &toml::Value) -> RawEditDefaults {
     }
 }
 
-fn effective_proton(config: &Config, game: &LocalGame) -> Option<String> {
-    game.proton
-        .clone()
-        .or_else(|| resolve_default_proton(config))
-}
-
 /// Compare what a console would actually run. The shortcut link is not part
 /// of the definition, and an absent stored Proton equals the resolved default.
 fn same_console_definition(config: &Config, a: &LocalGame, b: &LocalGame) -> bool {
@@ -1461,7 +1511,7 @@ fn same_console_definition(config: &Config, a: &LocalGame, b: &LocalGame) -> boo
         && a.args == b.args
         && a.no_conhost == b.no_conhost
         && a.runner == b.runner
-        && effective_proton(config, a) == effective_proton(config, b)
+        && effective_proton_for_config(config, a) == effective_proton_for_config(config, b)
 }
 
 fn replace_game_entry(config: &mut Config, game: &LocalGame) {
@@ -1536,7 +1586,15 @@ fn confirm_local_game_edit_in_config(
     if input.args.is_none() {
         input.args = Some(match &existing_valid {
             Some(current) => current.args.clone(),
-            None => raw_defaults.args.unwrap_or_default(),
+            None => match &raw_defaults.args {
+                RawArgs::Absent => Vec::new(),
+                RawArgs::Read(args) => args.clone(),
+                RawArgs::Unreadable => {
+                    return Err(OcdError::failure(format!(
+                        "game '{id}' has arguments in the raw entry that cannot be read; pass --arg values or --no-args (API args) explicitly"
+                    )))
+                }
+            },
         });
     }
     if input.no_conhost.is_none() {
@@ -1586,7 +1644,11 @@ fn confirm_local_game_edit_in_config(
     if let Some(current) = &existing_valid {
         let same_definition = same_console_definition(config, current, &game);
         let link_changed = current.detected_shortcut != game.detected_shortcut;
-        if same_definition && current.state == crate::config::LocalGameState::Ready && !link_changed
+        let proton_representation_changed = current.proton != game.proton;
+        if same_definition
+            && current.state == crate::config::LocalGameState::Ready
+            && !link_changed
+            && !proton_representation_changed
         {
             return Ok(ConfirmOutcome {
                 game: current.clone(),
@@ -1597,9 +1659,10 @@ fn confirm_local_game_edit_in_config(
                 edit: true,
             });
         }
-        if same_definition && link_changed {
+        if same_definition && (link_changed || proton_representation_changed) {
             let mut updated = current.clone();
             updated.detected_shortcut = game.detected_shortcut.clone();
+            updated.proton = game.proton.clone();
             replace_game_entry(config, &updated);
             return Ok(ConfirmOutcome {
                 game: updated,
@@ -1732,7 +1795,7 @@ pub fn mark_local_game_test_launched_in_config(
     if config.games[index].state != crate::config::LocalGameState::Pending {
         return Err(OcdError::failure(format!("game '{id}' is not pending")));
     }
-    let definition = local_game_definition_fingerprint(&config.games[index]);
+    let definition = local_game_definition_fingerprint(config, &config.games[index]);
     config.games[index].test_launched = true;
     config.games[index].test_definition = Some(definition);
     Ok(config.games[index].clone())
@@ -1789,7 +1852,7 @@ pub fn record_local_game_test_result_in_config(
             "game '{id}' has no test launch to report; run 'ocd game test' first"
         )));
     }
-    let current_definition = local_game_definition_fingerprint(&game);
+    let current_definition = local_game_definition_fingerprint(config, &game);
     if game.test_definition.as_deref() != Some(current_definition.as_str()) {
         return Err(OcdError::failure(format!(
             "game '{id}' has no test launch to report for its current definition; run 'ocd game test' first"
