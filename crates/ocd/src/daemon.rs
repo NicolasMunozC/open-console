@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, ReadBuf};
@@ -169,11 +169,17 @@ pub(crate) struct TestAttempt {
     pub console: Option<u32>,
 }
 
+#[derive(Debug, Clone)]
+struct TestCancellation {
+    message: String,
+    finalized: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct TestAttemptRegistry {
     next_id: u64,
     attempts: HashMap<String, TestAttempt>,
-    cancellations: HashMap<u64, String>,
+    cancellations: HashMap<u64, TestCancellation>,
 }
 
 impl TestAttemptRegistry {
@@ -214,11 +220,7 @@ impl TestAttemptRegistry {
         attempt_id
     }
 
-    pub(crate) fn cancel_starting_for_console(
-        &mut self,
-        console: u32,
-        reason: &str,
-    ) -> Vec<String> {
+    pub(crate) fn cancel_starting_for_console(&mut self, console: u32, reason: &str) -> Vec<u64> {
         let doomed: Vec<(String, u64)> = self
             .attempts
             .iter()
@@ -229,13 +231,31 @@ impl TestAttemptRegistry {
             .collect();
         for (id, attempt_id) in &doomed {
             self.attempts.remove(id);
-            self.cancellations.insert(*attempt_id, reason.to_string());
+            self.cancellations.insert(
+                *attempt_id,
+                TestCancellation {
+                    message: reason.to_string(),
+                    finalized: false,
+                },
+            );
         }
-        doomed.into_iter().map(|(id, _)| id).collect()
+        doomed
+            .into_iter()
+            .map(|(_, attempt_id)| attempt_id)
+            .collect()
     }
 
-    pub(crate) fn take_cancellation(&mut self, attempt_id: u64) -> Option<String> {
-        self.cancellations.remove(&attempt_id)
+    fn finalize_cancellations(&mut self, attempt_ids: &[u64], message: &str) {
+        for attempt_id in attempt_ids {
+            if let Some(cancellation) = self.cancellations.get_mut(attempt_id) {
+                cancellation.message = message.to_string();
+                cancellation.finalized = true;
+            }
+        }
+    }
+
+    pub(crate) fn discard_cancellation(&mut self, attempt_id: u64) {
+        self.cancellations.remove(&attempt_id);
     }
 
     pub(crate) fn promote(&mut self, id: &str, attempt_id: u64, definition: &str) -> bool {
@@ -317,6 +337,7 @@ pub struct DaemonState {
     pub shutdown: watch::Receiver<bool>,
     pub test_launch_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) test_attempts: Mutex<TestAttemptRegistry>,
+    test_attempt_changed: Condvar,
 }
 
 pub struct ConsoleOpGuard {
@@ -389,6 +410,7 @@ impl DaemonState {
             shutdown,
             test_launch_lock: Arc::new(tokio::sync::Mutex::new(())),
             test_attempts: Mutex::new(TestAttemptRegistry::default()),
+            test_attempt_changed: Condvar::new(),
         })
     }
 
@@ -409,19 +431,66 @@ impl DaemonState {
         attempts.keep_matching_config(&config.games);
     }
 
-    pub(crate) fn cancel_starting_test_attempts_for_console(&self, console: u32, reason: &str) {
+    pub(crate) fn cancel_starting_test_attempts_for_console(
+        &self,
+        console: u32,
+        reason: &str,
+    ) -> Vec<u64> {
         let mut attempts = self
             .test_attempts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        attempts.cancel_starting_for_console(console, reason);
+        attempts.cancel_starting_for_console(console, reason)
     }
 
-    pub(crate) fn take_test_attempt_cancellation(&self, attempt_id: u64) -> Option<String> {
+    pub(crate) fn finalize_test_attempt_cancellations(&self, attempt_ids: &[u64], message: &str) {
+        if attempt_ids.is_empty() {
+            return;
+        }
+        let mut attempts = self
+            .test_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        attempts.finalize_cancellations(attempt_ids, message);
+        self.test_attempt_changed.notify_all();
+    }
+
+    pub(crate) fn discard_test_attempt_cancellation(&self, attempt_id: u64) {
         self.test_attempts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take_cancellation(attempt_id)
+            .discard_cancellation(attempt_id);
+    }
+
+    pub(crate) fn wait_test_attempt_cancellation(&self, attempt_id: u64) -> String {
+        let mut attempts = self
+            .test_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            let Some(cancellation) = attempts.cancellations.get(&attempt_id) else {
+                return "the test launch ended before it could be recorded".to_string();
+            };
+            if cancellation.finalized {
+                let message = cancellation.message.clone();
+                attempts.cancellations.remove(&attempt_id);
+                return message;
+            }
+            let (guard, wait) = self
+                .test_attempt_changed
+                .wait_timeout(attempts, Duration::from_secs(125))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            attempts = guard;
+            if wait.timed_out() {
+                return attempts
+                    .cancellations
+                    .get(&attempt_id)
+                    .map(|cancellation| cancellation.message.clone())
+                    .unwrap_or_else(|| {
+                        "the test launch ended before it could be recorded".to_string()
+                    });
+            }
+        }
     }
 
     pub fn rebuild_error(&self) -> Option<String> {
@@ -1615,7 +1684,6 @@ fn spawn_signal_handler(tx: watch::Sender<bool>) {
 pub fn run_serve() -> Result<(), OcdError> {
     let runtime_dir = runtime_dir_from_env()?;
     let config_path = config_path_from_env()?;
-    let config = load_config(&config_path)?;
     ensure_private_dir(&runtime_dir).map_err(|err| {
         OcdError::failure(format!(
             "cannot prepare runtime directory {}: {err}",
@@ -1644,22 +1712,28 @@ pub fn run_serve() -> Result<(), OcdError> {
     let _daemon_lock = lock_file;
     let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
 
-    let runtime_config = RuntimeConfig::for_config(&config)?;
-    let mut runtime_config = runtime_config;
-    runtime_config.runtime_dir = runtime_dir.clone();
     let use_free_probe = crate::test_overrides::var("OCD_PORT_PROBE").as_deref() == Some("free");
-    let runtime = if use_free_probe {
-        struct FreeProbe;
-        impl crate::console::PortProbe for FreeProbe {
-            fn first_busy_port(&self, _base: u16) -> Result<Option<u16>, OcdError> {
-                Ok(None)
-            }
-        }
-        PodmanRuntime::new(runtime_config, Box::new(FreeProbe))
-    } else {
-        PodmanRuntime::with_system_probe(runtime_config)
-    };
-    let orchestrator = Arc::new(Orchestrator::new(config.clone(), runtime));
+    let (config, orchestrator) = crate::store::with_config_lock(
+        &config_path,
+        || -> Result<(Config, Arc<Orchestrator>), OcdError> {
+            let config = load_config(&config_path)?;
+            let mut runtime_config = RuntimeConfig::for_config(&config)?;
+            runtime_config.runtime_dir = runtime_dir.clone();
+            let runtime = if use_free_probe {
+                struct FreeProbe;
+                impl crate::console::PortProbe for FreeProbe {
+                    fn first_busy_port(&self, _base: u16) -> Result<Option<u16>, OcdError> {
+                        Ok(None)
+                    }
+                }
+                PodmanRuntime::new(runtime_config, Box::new(FreeProbe))
+            } else {
+                PodmanRuntime::with_system_probe(runtime_config)
+            };
+            let orchestrator = Arc::new(Orchestrator::new(config.clone(), runtime));
+            Ok((config, orchestrator))
+        },
+    )?;
     let recheck = recheck_interval();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let state = DaemonState::new(

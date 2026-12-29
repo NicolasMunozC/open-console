@@ -563,9 +563,20 @@ fn slot_orchestrator_error(
         }
         _ => None,
     };
+    let not_available_reason = match &err {
+        OrchestratorError::GameNotAvailableWithReason { reason, .. } => Some(reason.clone()),
+        _ => None,
+    };
     let api = ApiError::from(err);
     if let Some(message) = in_use_message {
         return ApiError { message, ..api };
+    }
+    if let Some(reason) = not_available_reason {
+        return ApiError::new(
+            StatusCode::CONFLICT,
+            "game_not_available",
+            format!("the game is not available in this console: {reason}; restart the console"),
+        );
     }
     slot_error(api)
 }
@@ -644,21 +655,48 @@ async fn admin_stop(
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
     let console = parse_console(&n)?;
-    ctx.daemon.cancel_starting_test_attempts_for_console(
+    let cancelled = ctx.daemon.cancel_starting_test_attempts_for_console(
         console,
-        &format!("console {console} is stopping during the test launch"),
+        &format!("console {console} stop requested during the test launch"),
     );
-    run_orchestrator(
-        &ctx.daemon,
-        console,
-        false,
-        RequestPriority::AdminLifecycle,
-        move |orch| {
-            orch.stop_console(console)?;
-            Ok(())
-        },
-    )
-    .await?;
+    let daemon = ctx.daemon.clone();
+    let task = tokio::spawn(async move {
+        let result = run_orchestrator(
+            &daemon,
+            console,
+            false,
+            RequestPriority::AdminLifecycle,
+            move |orch| {
+                orch.stop_console(console)?;
+                Ok(())
+            },
+        )
+        .await;
+        match &result {
+            Ok(()) => daemon.finalize_test_attempt_cancellations(
+                &cancelled,
+                &format!("console {console} was stopped during the test launch"),
+            ),
+            Err(err) => daemon.finalize_test_attempt_cancellations(
+                &cancelled,
+                &format!(
+                    "console {console} stop failed during the test launch: {}",
+                    err.message
+                ),
+            ),
+        }
+        result
+    });
+    match task.await {
+        Ok(result) => result?,
+        Err(_) => {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "console stop task failed",
+            ))
+        }
+    }
     Ok(Json(json!({"console": console, "running": false})))
 }
 
@@ -1810,11 +1848,7 @@ async fn run_admin_test_launch_task(
                 match promote_test_attempt(daemon.clone(), id.clone(), attempt_id).await {
                     Ok(true) => daemon.publish_games_changed("local", &id),
                     Ok(false) => {
-                        let reason = daemon
-                            .take_test_attempt_cancellation(attempt_id)
-                            .unwrap_or_else(|| {
-                                "the test launch ended before it could be recorded".to_string()
-                            });
+                        let reason = daemon.wait_test_attempt_cancellation(attempt_id);
                         let (_, marker_cleared) = drop_test_attempt(&daemon, &id, Some(attempt_id));
                         if marker_cleared {
                             daemon.publish_games_changed("local", &id);
@@ -1843,7 +1877,7 @@ async fn run_admin_test_launch_task(
         }
         Err(err) => {
             if let Some(attempt_id) = attempt_id {
-                let _ = daemon.take_test_attempt_cancellation(attempt_id);
+                daemon.discard_test_attempt_cancellation(attempt_id);
                 let (_, marker_cleared) = drop_test_attempt(&daemon, &id, Some(attempt_id));
                 if marker_cleared {
                     daemon.publish_games_changed("local", &id);
@@ -2047,18 +2081,20 @@ async fn reload_config(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> 
     let value = run_config_task(&ctx.daemon, move |daemon| {
         let path = daemon.config_path.clone();
         let orchestrator = daemon.orchestrator.clone();
-        let candidate = load_config(&path).map_err(ApiError::from)?;
-        let applied = orchestrator
-            .reload_config(candidate)
-            .map_err(ApiError::from)?;
-        Ok((
-            json!({
-                "reloaded": true,
-                "profiles": applied.profiles.len(),
-                "consoles": applied.consoles.len(),
-            }),
-            applied,
-        ))
+        with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
+            let candidate = load_config(&path).map_err(ApiError::from)?;
+            let applied = orchestrator
+                .reload_config(candidate)
+                .map_err(ApiError::from)?;
+            Ok((
+                json!({
+                    "reloaded": true,
+                    "profiles": applied.profiles.len(),
+                    "consoles": applied.consoles.len(),
+                }),
+                applied,
+            ))
+        })
     })
     .await?;
     Ok(Json(value))

@@ -3087,6 +3087,24 @@ fn oversized_launch_metadata_refuses_ready_launch_with_clear_reason() {
         "{}",
         launch.body
     );
+    let slot_launch = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"oversized"}"#),
+    );
+    assert_eq!(slot_launch.status, 409, "{}", slot_launch.body);
+    assert_eq!(slot_launch.json()["error"]["code"], "game_not_available");
+    let slot_message = slot_launch.json()["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase();
+    assert!(
+        slot_message.contains("metadata")
+            && (slot_message.contains("large") || slot_message.contains("limit")),
+        "{}",
+        slot_launch.body
+    );
 }
 
 #[test]
@@ -3353,10 +3371,10 @@ fn console_stop_during_launch_ends_attempt_with_truthful_error() {
     std::thread::sleep(Duration::from_millis(100));
     d.fake.clear("oc-profile.launch.gate");
     wait_for_path(&d.fake.control.join("stop.started"));
-    let response = test.join().unwrap();
     d.fake.clear("stop.gate");
     let stopped = stop.join().unwrap();
     assert_eq!(stopped.status, 200, "{}", stopped.body);
+    let response = test.join().unwrap();
     assert_ne!(response.status, 200, "{}", response.body);
     let error = response.json()["error"]["message"]
         .as_str()
@@ -3549,6 +3567,575 @@ fn args_that_make_launch_metadata_too_large_are_refused_online_and_offline() {
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     let err = stderr(&out).to_lowercase();
     assert!(err.contains("metadata") && err.contains("limit"), "{err}");
+}
+
+#[test]
+fn reload_is_serialized_with_config_writers() {
+    let d = Daemon::new();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(d.world.config_dir().join(".config.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX,) },
+        0
+    );
+    let socket = d.world.admin_socket();
+    let reload = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/config/reload",
+            None,
+            Some(Duration::from_secs(20)),
+        )
+        .unwrap()
+        .status
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let finished_while_locked = reload.is_finished();
+    drop(lock);
+    assert_eq!(reload.join().unwrap(), 200);
+    assert!(
+        !finished_while_locked,
+        "reload read the config without the writers' lock"
+    );
+}
+
+#[test]
+fn confirming_another_exe_does_not_hide_shortcuts_that_share_one_executable() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Emu", "emu.exe");
+    make_game_dir(&d.world.home.join("Juegos"), "Emu", "other.exe");
+    let shortcut = |name: &'static str, rom: &'static str| ShortcutFixture {
+        name,
+        exe: dir.join("emu.exe"),
+        start: dir.clone(),
+        proton: None,
+        app_id: None,
+        launch_options: rom,
+    };
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[
+            shortcut("Zelda", "zelda.rom"),
+            shortcut("Mario", "mario.rom"),
+        ],
+    );
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "mine",
+        "--name",
+        "Mine",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "other.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let games = d.admin("POST", "/games/rescan", None).json();
+    let names: Vec<&str> = games["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|g| g["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"Zelda") && names.contains(&"Mario"),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn shortcut_identity_lists_distinct_options_and_dedups_account_copies() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Emu2", "emu.exe");
+    let fixture = |name: &'static str, options: &'static str| ShortcutFixture {
+        name,
+        exe: dir.join("emu.exe"),
+        start: dir.clone(),
+        proton: None,
+        app_id: None,
+        launch_options: options,
+    };
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[fixture("Zelda", "zelda.rom"), fixture("Mario", "mario.rom")],
+    );
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "2",
+        &[fixture("Zelda Renamed", "zelda.rom")],
+    );
+    let first = d.admin("POST", "/games/rescan", None).json();
+    let detected: Vec<(String, String)> = first["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["source"] == "local" && g["detected"] == true)
+        .map(|g| {
+            (
+                g["name"].as_str().unwrap().to_string(),
+                g["id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let names: Vec<&str> = detected.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(detected.len(), 2, "{detected:?}");
+    assert!(
+        names.contains(&"Zelda") && names.contains(&"Mario"),
+        "{names:?}"
+    );
+    assert_ne!(detected[0].1, detected[1].1, "{detected:?}");
+    let second = d.admin("POST", "/games/rescan", None).json();
+    let mut first_pairs = detected.clone();
+    first_pairs.sort();
+    let mut second_pairs: Vec<(String, String)> = second["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["source"] == "local" && g["detected"] == true)
+        .map(|g| {
+            (
+                g["name"].as_str().unwrap().to_string(),
+                g["id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    second_pairs.sort();
+    assert_eq!(first_pairs, second_pairs);
+}
+
+#[test]
+fn shortcut_identity_confirm_table_for_name_args_exe_and_folder_edits() {
+    // 1. Edited name with same exe/folder/options matches the exact identity.
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "EditName", "emu.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[ShortcutFixture {
+            name: "Zelda",
+            exe: dir.join("emu.exe"),
+            start: dir.clone(),
+            proton: None,
+            app_id: None,
+            launch_options: "zelda.rom",
+        }],
+    );
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "zelda-new-name",
+        "--name",
+        "Renamed Zelda",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "emu.exe",
+        "--arg",
+        "zelda.rom",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(fs::read_to_string(d.world.config_path())
+        .unwrap()
+        .contains("detected_shortcut"));
+    let games = d.admin("POST", "/games/rescan", None).json();
+    assert_eq!(games["games"].as_array().unwrap().len(), 1, "{games}");
+
+    // 2. Edited args with one candidate falls back to that unique candidate.
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "EditArgs1", "emu.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[ShortcutFixture {
+            name: "Zelda",
+            exe: dir.join("emu.exe"),
+            start: dir.clone(),
+            proton: None,
+            app_id: None,
+            launch_options: "zelda.rom",
+        }],
+    );
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "zelda-args",
+        "--name",
+        "Edited Args",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "emu.exe",
+        "--arg",
+        "different.rom",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(fs::read_to_string(d.world.config_path())
+        .unwrap()
+        .contains("detected_shortcut"));
+    assert_eq!(
+        d.admin("POST", "/games/rescan", None).json()["games"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. Edited args with two possible shortcuts links/hides nothing.
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "EditArgs2", "emu.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[
+            ShortcutFixture {
+                name: "Zelda",
+                exe: dir.join("emu.exe"),
+                start: dir.clone(),
+                proton: None,
+                app_id: None,
+                launch_options: "zelda.rom",
+            },
+            ShortcutFixture {
+                name: "Mario",
+                exe: dir.join("emu.exe"),
+                start: dir.clone(),
+                proton: None,
+                app_id: None,
+                launch_options: "mario.rom",
+            },
+        ],
+    );
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "ambiguous-args",
+        "--name",
+        "Ambiguous",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "emu.exe",
+        "--arg",
+        "other.rom",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = fs::read_to_string(d.world.config_path()).unwrap();
+    assert!(!config.contains("detected_shortcut"), "{config}");
+    let names: Vec<String> = d.admin("POST", "/games/rescan", None).json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|g| g["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        names.contains(&"Zelda".to_string()) && names.contains(&"Mario".to_string()),
+        "{names:?}"
+    );
+
+    // 4. Edited exe in a folder with one shortcut falls back and links it.
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "EditExe", "emu.exe");
+    make_game_dir(&d.world.home.join("Juegos"), "EditExe", "other.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[ShortcutFixture {
+            name: "Zelda",
+            exe: dir.join("emu.exe"),
+            start: dir.clone(),
+            proton: None,
+            app_id: None,
+            launch_options: "",
+        }],
+    );
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "edited-exe",
+        "--name",
+        "Edited Exe",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "other.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(fs::read_to_string(d.world.config_path())
+        .unwrap()
+        .contains("detected_shortcut"));
+    assert_eq!(
+        d.admin("POST", "/games/rescan", None).json()["games"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 5. Edited folder with one matching candidate falls back only when unique.
+    let d = Daemon::new();
+    let original = make_game_dir(&d.world.home.join("Juegos"), "EditFolderOld", "emu.exe");
+    let moved = make_game_dir(&d.world.home.join("Juegos"), "EditFolderNew", "emu.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[ShortcutFixture {
+            name: "Zelda",
+            exe: original.join("emu.exe"),
+            start: original.clone(),
+            proton: None,
+            app_id: None,
+            launch_options: "zelda.rom",
+        }],
+    );
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "edited-folder",
+        "--name",
+        "Zelda",
+        "--dir",
+        arg(&moved),
+        "--exe",
+        "emu.exe",
+        "--arg",
+        "zelda.rom",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(fs::read_to_string(d.world.config_path())
+        .unwrap()
+        .contains("detected_shortcut"));
+    assert_eq!(
+        d.admin("POST", "/games/rescan", None).json()["games"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 6. Confirming a different exe in a folder with two option variants is ambiguous.
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "SharedEmu", "emu.exe");
+    make_game_dir(&d.world.home.join("Juegos"), "SharedEmu", "other.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[
+            ShortcutFixture {
+                name: "Zelda",
+                exe: dir.join("emu.exe"),
+                start: dir.clone(),
+                proton: None,
+                app_id: None,
+                launch_options: "zelda.rom",
+            },
+            ShortcutFixture {
+                name: "Mario",
+                exe: dir.join("emu.exe"),
+                start: dir.clone(),
+                proton: None,
+                app_id: None,
+                launch_options: "mario.rom",
+            },
+        ],
+    );
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "shared-exe",
+        "--name",
+        "Shared",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "other.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = fs::read_to_string(d.world.config_path()).unwrap();
+    assert!(!config.contains("detected_shortcut"), "{config}");
+    let names: Vec<String> = d.admin("POST", "/games/rescan", None).json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|g| g["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        names.contains(&"Zelda".to_string()) && names.contains(&"Mario".to_string()),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn reload_and_test_results_never_leave_memory_different_from_file() {
+    let d = Daemon::new();
+    let mut games = Vec::new();
+    for i in 0..6 {
+        let id = format!("race-{i}");
+        let dir = make_game_dir(
+            &d.world.home.join("Juegos"),
+            &format!("Race {i}"),
+            "game.exe",
+        );
+        let out = d.cli(&[
+            "game",
+            "confirm",
+            &id,
+            "--name",
+            &format!("Race {i}"),
+            "--dir",
+            arg(&dir),
+            "--exe",
+            "game.exe",
+            "--proton",
+            "GE-Proton11-14",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        games.push((id, i % 2 == 0));
+    }
+    d.start_console(1);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut reloaders = Vec::new();
+    for _ in 0..3 {
+        let socket = d.world.admin_socket();
+        let stop = stop.clone();
+        reloaders.push(std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let response = raw_http(
+                    &socket,
+                    "POST",
+                    "/config/reload",
+                    None,
+                    Some(Duration::from_secs(10)),
+                )
+                .expect("reload request");
+                assert_eq!(response.status, 200, "{}", response.body);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }));
+    }
+    for (id, worked) in &games {
+        let out = d.cli(&["game", "test", id, "--console", "1", "--profile", "a"]);
+        assert_eq!(out.status.code(), Some(0), "test {id}: {}", stderr(&out));
+        let out = if *worked {
+            d.cli(&["game", "test-ok", id])
+        } else {
+            d.cli(&["game", "test-fail", id, "--reason", "race fail"])
+        };
+        assert_eq!(out.status.code(), Some(0), "result {id}: {}", stderr(&out));
+        let ended =
+            format!(r#"{{"source":"local","id":"{id}","state":"ended","reason":"exited"}}"#);
+        let report = d.slot(1, "POST", "/session/game-state", Some(&ended));
+        assert_eq!(report.status, 200, "{}", report.body);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for thread in reloaders {
+        thread.join().unwrap();
+    }
+    let config_text = fs::read_to_string(d.world.config_path()).unwrap();
+    let config: toml::Value = toml::from_str(&config_text).unwrap();
+    let admin = d.admin("GET", "/games", None).json();
+    for (id, worked) in &games {
+        let admin_game = admin["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["source"] == "local" && g["id"] == *id)
+            .unwrap_or_else(|| panic!("missing admin game {id}"));
+        let file_game = config["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["id"].as_str() == Some(id.as_str()))
+            .unwrap_or_else(|| panic!("missing file game {id}"));
+        let file_state = file_game
+            .get("state")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("ready");
+        assert_eq!(admin_game["state"], file_state, "game {id}: {config_text}");
+        if *worked {
+            assert_eq!(file_state, "ready", "game {id}: {config_text}");
+            assert!(admin_game["reason"].is_null(), "game {id}: {admin_game}");
+        } else {
+            assert_eq!(file_state, "pending", "game {id}: {config_text}");
+            assert_eq!(admin_game["reason"], "race fail", "game {id}: {admin_game}");
+            assert_eq!(
+                file_game.get("reason").and_then(toml::Value::as_str),
+                Some("race fail"),
+                "game {id}: {config_text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_console_stop_cancels_test_with_truthful_stop_failure() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Stop Fail", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "stop-fail",
+        "--name",
+        "Stop Fail",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    d.start_console(1);
+    d.fake.set("oc-profile.launch.gate", "1");
+    let socket = d.world.admin_socket();
+    let test = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/consoles/1/games/stop-fail/test",
+            Some(r#"{"profile":"a"}"#),
+            Some(Duration::from_secs(20)),
+        )
+        .unwrap()
+    });
+    wait_for_path(&d.fake.control.join("oc-profile.launch.started"));
+    d.fake.set("container-inspect.rc", "1");
+    let stop_socket = d.world.admin_socket();
+    let stop = std::thread::spawn(move || {
+        raw_http(
+            &stop_socket,
+            "POST",
+            "/consoles/1/stop",
+            None,
+            Some(Duration::from_secs(20)),
+        )
+        .unwrap()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    d.fake.clear("oc-profile.launch.gate");
+    let stopped = stop.join().unwrap();
+    assert_ne!(stopped.status, 200, "{}", stopped.body);
+    let response = test.join().unwrap();
+    assert_ne!(response.status, 200, "{}", response.body);
+    let error = response.json()["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase();
+    assert!(
+        error.contains("stop") && error.contains("fail"),
+        "{}",
+        response.body
+    );
 }
 
 // Minimal WebSocket text-frame client for event assertions.

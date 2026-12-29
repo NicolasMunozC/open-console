@@ -7,8 +7,9 @@ use crate::local_game::{
     steam_root_from_steamapps,
 };
 use crate::providers::GameSummary;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 /// Steam files whose metadata invalidates the cached games listing.
@@ -130,10 +131,42 @@ fn fnv1a_32(bytes: &[u8]) -> u32 {
     hash
 }
 
-fn unique_candidate_id(name: &str, exe_identity: &Path, used: &mut BTreeSet<String>) -> String {
+fn normalize_launch_options(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn shortcut_identity_key(exe: &Path, folder: &Path, options: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(b"steam-shortcut-identity-v2\0");
+    for part in [
+        exe.as_os_str().as_bytes(),
+        folder.as_os_str().as_bytes(),
+        options.as_bytes(),
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn candidate_base_id(name: &str, identity_key: &str) -> String {
     let slug = slugify(name);
-    let hash = fnv1a_32(exe_identity.to_string_lossy().as_bytes());
-    let base = format!("{slug}-{hash:08x}");
+    let hash = fnv1a_32(identity_key.as_bytes());
+    format!("{slug}-{hash:08x}")
+}
+
+fn id_matches_candidate(id: &str, base_id: &str) -> bool {
+    id == base_id
+        || id.strip_prefix(base_id).is_some_and(|suffix| {
+            suffix.strip_prefix('-').is_some_and(|number| {
+                !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit())
+            })
+        })
+}
+
+fn unique_candidate_id(name: &str, identity_key: &str, used: &mut BTreeSet<String>) -> String {
+    let base = candidate_base_id(name, identity_key);
     if used.insert(base.clone()) {
         return base;
     }
@@ -200,10 +233,10 @@ fn shortcut_proton_and_notes(
         _ => default,
     };
     if !shortcut.launch_options.trim().is_empty() {
-        notes.push(
-            "Steam launch options exist and are not imported as arguments; review them before playing"
-                .to_string(),
-        );
+        let options = crate::text::plain_text(shortcut.launch_options.trim(), 120);
+        notes.push(format!(
+            "Steam launch options '{options}' were not imported as arguments; fill them in before testing or playing"
+        ));
     }
     (proton, notes)
 }
@@ -219,6 +252,66 @@ fn bounded_notes_reason(notes: &[String]) -> Option<String> {
     Some(reason)
 }
 
+struct ResolvedShortcut {
+    name: String,
+    exe_identity: PathBuf,
+    canonical_dir: PathBuf,
+    rel_exe: String,
+    normalized_options: String,
+    identity_key: String,
+    proton: Option<String>,
+    notes: Vec<String>,
+}
+
+fn resolve_shortcut(
+    config: &Config,
+    library: &Path,
+    shortcut: &oc_steam::Shortcut,
+) -> Option<ResolvedShortcut> {
+    let name = sanitize_name(&shortcut.app_name)?;
+    let exe_path = normalize_shortcut_path(&shortcut.exe)?;
+    if !is_windows_exe_path(&exe_path) {
+        return None;
+    }
+    let exe_identity = executable_identity(&exe_path);
+    let start_dir = normalize_shortcut_path(&shortcut.start_dir);
+    let chosen_dir = shortcut_chosen_dir(start_dir, &exe_path);
+    let canonical_dir = fs::canonicalize(&chosen_dir).unwrap_or(chosen_dir.clone());
+    let canonical_exe = fs::canonicalize(&exe_path).ok();
+    let relative = canonical_exe
+        .as_deref()
+        .and_then(|exe| exe.strip_prefix(&canonical_dir).ok())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            exe_path
+                .strip_prefix(&chosen_dir)
+                .ok()
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| exe_path.file_name().map(PathBuf::from))?;
+    let rel_exe = relative_exe_string(&relative)?;
+    let normalized_options = normalize_launch_options(&shortcut.launch_options);
+    let identity_key = shortcut_identity_key(&exe_identity, &canonical_dir, &normalized_options);
+    let (proton, notes) = shortcut_proton_and_notes(config, library, shortcut);
+    Some(ResolvedShortcut {
+        name,
+        exe_identity,
+        canonical_dir,
+        rel_exe,
+        normalized_options,
+        identity_key,
+        proton,
+        notes,
+    })
+}
+
+fn configured_game_identity(game: &LocalGame) -> String {
+    let dir = fs::canonicalize(&game.dir).unwrap_or_else(|_| resolved_home(&game.dir));
+    let exe_identity = executable_identity(&dir.join(&game.exe));
+    let options = normalize_launch_options(&game.args.join(" "));
+    shortcut_identity_key(&exe_identity, &dir, &options)
+}
+
 /// Read-only scan of Steam shortcuts not already present in the config.
 pub fn detected_local_games(config: &Config) -> Vec<GameSummary> {
     let Ok(library) = config.steamapps_path() else {
@@ -231,6 +324,7 @@ pub fn detected_local_games(config: &Config) -> Vec<GameSummary> {
             .to_ascii_lowercase()
             .cmp(&b.app_name.to_ascii_lowercase())
             .then_with(|| a.exe.cmp(&b.exe))
+            .then_with(|| a.launch_options.cmp(&b.launch_options))
     });
     let mut used_ids: BTreeSet<String> = config
         .games
@@ -238,62 +332,33 @@ pub fn detected_local_games(config: &Config) -> Vec<GameSummary> {
         .map(|game| game.id.clone())
         .chain(config.invalid_games.iter().map(|game| game.id.clone()))
         .collect();
-    let mut seen_exes: BTreeSet<PathBuf> = config
+    let mut hidden_identities: BTreeSet<String> = config
         .games
         .iter()
-        .map(|game| executable_identity(&game.dir.join(&game.exe)))
+        .filter_map(|game| game.detected_shortcut.clone())
         .collect();
-    let linked_shortcut_exes: BTreeSet<PathBuf> = config
-        .games
-        .iter()
-        .filter_map(|game| game.detected_shortcut.as_deref())
-        .map(PathBuf::from)
-        .collect();
+    for game in &config.games {
+        hidden_identities.insert(configured_game_identity(game));
+    }
+    let mut seen_identities: BTreeSet<String> = BTreeSet::new();
     let mut detected = Vec::new();
     for shortcut in shortcuts {
-        let Some(name) = sanitize_name(&shortcut.app_name) else {
+        let Some(resolved) = resolve_shortcut(config, &library, &shortcut) else {
             continue;
         };
-        let Some(exe_path) = normalize_shortcut_path(&shortcut.exe) else {
-            continue;
-        };
-        if !is_windows_exe_path(&exe_path) {
+        if hidden_identities.contains(&resolved.identity_key)
+            || !seen_identities.insert(resolved.identity_key.clone())
+        {
             continue;
         }
-        let exe_identity = executable_identity(&exe_path);
-        if linked_shortcut_exes.contains(&exe_identity) || !seen_exes.insert(exe_identity.clone()) {
-            continue;
-        }
-        let start_dir = normalize_shortcut_path(&shortcut.start_dir);
-        let chosen_dir = shortcut_chosen_dir(start_dir, &exe_path);
-        let canonical_dir = fs::canonicalize(&chosen_dir).unwrap_or(chosen_dir.clone());
-        let canonical_exe = fs::canonicalize(&exe_path).ok();
-        let relative = canonical_exe
-            .as_deref()
-            .and_then(|exe| exe.strip_prefix(&canonical_dir).ok())
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                exe_path
-                    .strip_prefix(&chosen_dir)
-                    .ok()
-                    .map(Path::to_path_buf)
-            })
-            .or_else(|| exe_path.file_name().map(PathBuf::from));
-        let Some(relative) = relative else {
-            continue;
-        };
-        let Some(exe) = relative_exe_string(&relative) else {
-            continue;
-        };
-        let (proton, notes) = shortcut_proton_and_notes(config, &library, &shortcut);
-        let id = unique_candidate_id(&name, &exe_identity, &mut used_ids);
+        let id = unique_candidate_id(&resolved.name, &resolved.identity_key, &mut used_ids);
         let candidate = LocalGame {
             id: id.clone(),
-            name: name.clone(),
-            dir: canonical_dir.clone(),
-            exe: exe.clone(),
+            name: resolved.name.clone(),
+            dir: resolved.canonical_dir.clone(),
+            exe: resolved.rel_exe.clone(),
             args: Vec::new(),
-            proton: proton.clone(),
+            proton: resolved.proton.clone(),
             runner: "proton".to_string(),
             no_conhost: false,
             state: LocalGameState::Pending,
@@ -306,133 +371,136 @@ pub fn detected_local_games(config: &Config) -> Vec<GameSummary> {
         let (state, reason) = match availability {
             Some(availability) => {
                 let mut reason_parts = vec![availability];
-                reason_parts.extend(notes);
+                reason_parts.extend(resolved.notes);
                 ("unavailable", bounded_notes_reason(&reason_parts))
             }
-            None => ("pending", bounded_notes_reason(&notes)),
+            None => ("pending", bounded_notes_reason(&resolved.notes)),
         };
         detected.push(GameSummary {
             source: "local".to_string(),
             id,
-            name,
+            name: resolved.name,
             fully_installed: true,
             state: state.to_string(),
             reason,
-            dir: Some(canonical_dir),
-            exe: Some(exe),
-            proton,
+            dir: Some(resolved.canonical_dir),
+            exe: Some(resolved.rel_exe),
+            proton: resolved.proton,
             detected: true,
         });
     }
     detected
 }
 
+fn unique_unlinked<'a>(
+    matches: &[&'a ResolvedShortcut],
+    linked_elsewhere: &BTreeSet<String>,
+) -> Option<&'a ResolvedShortcut> {
+    let mut unique: BTreeMap<&str, &'a ResolvedShortcut> = BTreeMap::new();
+    for candidate in matches {
+        if !linked_elsewhere.contains(&candidate.identity_key) {
+            unique.insert(candidate.identity_key.as_str(), *candidate);
+        }
+    }
+    if unique.len() == 1 {
+        unique.into_values().next()
+    } else {
+        None
+    }
+}
+
 /// Match configured confirm/edit input to a detected Steam shortcut and
-/// return its resolved Proton (if any) plus the shortcut's canonical
-/// executable identity (used only to avoid listing it twice; no account id).
+/// return its resolved Proton (if any) plus its identity key (resolved exe +
+/// folder + normalized launch options). The key never contains an account id.
 pub fn detected_shortcut_for_input(
     config: &Config,
     id: &str,
     name: &str,
     dir: &Path,
     exe: &str,
+    args: &[String],
 ) -> Option<(Option<String>, String)> {
-    struct ShortcutMatch {
-        identity: String,
-        proton: Option<String>,
-        exe_matches: bool,
-        id_matches: bool,
-        folder_name_matches: bool,
-        folder_matches: bool,
-    }
     let library = config.steamapps_path().ok()?;
     let steam_root = steam_root_from_steamapps(&library);
     let input_dir = fs::canonicalize(dir).unwrap_or_else(|_| resolved_home(dir));
     let input_exe_identity = executable_identity(&input_dir.join(exe));
     let input_name = sanitize_name(name);
-    let mut matches = Vec::new();
+    let input_options = normalize_launch_options(&args.join(" "));
+    let input_identity_key = shortcut_identity_key(&input_exe_identity, &input_dir, &input_options);
+    let linked_elsewhere: BTreeSet<String> = config
+        .games
+        .iter()
+        .filter(|game| game.id != id)
+        .filter_map(|game| game.detected_shortcut.clone())
+        .collect();
+    let mut resolved = Vec::new();
     for shortcut in oc_steam::scan_shortcuts(&steam_root) {
-        let Some(shortcut_name) = sanitize_name(&shortcut.app_name) else {
-            continue;
-        };
-        let Some(exe_path) = normalize_shortcut_path(&shortcut.exe) else {
-            continue;
-        };
-        if !is_windows_exe_path(&exe_path) {
-            continue;
-        }
-        let shortcut_exe_identity = executable_identity(&exe_path);
-        let identity_text = shortcut_exe_identity.to_string_lossy().into_owned();
-        let base_id = format!(
-            "{}-{:08x}",
-            slugify(&shortcut_name),
-            fnv1a_32(identity_text.as_bytes())
-        );
-        let id_matches = id == base_id
-            || id.strip_prefix(&base_id).is_some_and(|suffix| {
-                suffix.strip_prefix('-').is_some_and(|number| {
-                    !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit())
-                })
-            });
-        let exe_matches = shortcut_exe_identity == input_exe_identity;
-        let start_dir = normalize_shortcut_path(&shortcut.start_dir);
-        let chosen_dir = shortcut_chosen_dir(start_dir, &exe_path);
-        let canonical_dir = fs::canonicalize(&chosen_dir).unwrap_or(chosen_dir);
-        let folder_matches = canonical_dir == input_dir;
-        let folder_name_matches =
-            folder_matches && input_name.as_deref() == Some(shortcut_name.as_str());
-        if !(exe_matches || id_matches || folder_matches) {
-            continue;
-        }
-        let (proton, _) = shortcut_proton_and_notes(config, &library, &shortcut);
-        matches.push(ShortcutMatch {
-            identity: identity_text,
-            proton,
-            exe_matches,
-            id_matches,
-            folder_name_matches,
-            folder_matches,
-        });
-    }
-    let mut by_exe = None;
-    let mut by_id = None;
-    let mut by_folder_name = None;
-    for found in &matches {
-        let candidate = (found.proton.clone(), found.identity.clone());
-        if found.exe_matches {
-            by_exe.get_or_insert(candidate.clone());
-        }
-        if found.id_matches {
-            by_id.get_or_insert(candidate.clone());
-        }
-        if found.folder_name_matches {
-            by_folder_name.get_or_insert(candidate);
+        if let Some(resolved_shortcut) = resolve_shortcut(config, &library, &shortcut) {
+            resolved.push(resolved_shortcut);
         }
     }
-    let folder_matches: Vec<&ShortcutMatch> = matches
+    resolved.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.identity_key.cmp(&b.identity_key))
+    });
+    if let Some(exact) = resolved
         .iter()
-        .filter(|found| found.folder_matches)
-        .collect();
-    // A shortcut's identity is its resolved executable plus the folder.
-    // Display names are not part of it: the same shortcut copied into several
-    // Steam accounts (or renamed) is still one physical game, while two
-    // different executables in the folder remain two distinct games.
-    let folder_identities: BTreeSet<&str> = folder_matches
-        .iter()
-        .map(|found| found.identity.as_str())
-        .collect();
-    let by_folder = if folder_identities.len() == 1 {
-        let only = folder_matches[0];
-        let linked_elsewhere = config.games.iter().any(|game| {
-            game.id != id && game.detected_shortcut.as_deref() == Some(only.identity.as_str())
-        });
-        if linked_elsewhere {
-            None
-        } else {
-            Some((only.proton.clone(), only.identity.clone()))
+        .find(|candidate| candidate.identity_key == input_identity_key)
+    {
+        if linked_elsewhere.contains(&input_identity_key) {
+            return None;
         }
-    } else {
-        None
-    };
-    by_exe.or(by_id).or(by_folder_name).or(by_folder)
+        return Some((exact.proton.clone(), exact.identity_key.clone()));
+    }
+    let id_matches: Vec<&ResolvedShortcut> = resolved
+        .iter()
+        .filter(|candidate| {
+            id_matches_candidate(
+                id,
+                &candidate_base_id(&candidate.name, &candidate.identity_key),
+            )
+        })
+        .collect();
+    if !id_matches.is_empty() {
+        return unique_unlinked(&id_matches, &linked_elsewhere)
+            .map(|candidate| (candidate.proton.clone(), candidate.identity_key.clone()));
+    }
+    let mut strong: BTreeMap<&str, &ResolvedShortcut> = BTreeMap::new();
+    let mut folder_candidates: BTreeMap<&str, &ResolvedShortcut> = BTreeMap::new();
+    for candidate in &resolved {
+        if linked_elsewhere.contains(&candidate.identity_key) {
+            continue;
+        }
+        let same_exe = candidate.exe_identity == input_exe_identity;
+        let same_folder = candidate.canonical_dir == input_dir;
+        let same_name = input_name.as_deref() == Some(candidate.name.as_str());
+        let same_rel_exe = candidate.rel_exe == exe;
+        let same_options = candidate.normalized_options == input_options;
+        if (same_exe && same_folder)
+            || (same_folder && same_name)
+            || (same_name && same_rel_exe && same_options)
+        {
+            strong.insert(candidate.identity_key.as_str(), candidate);
+        }
+        if same_folder {
+            folder_candidates.insert(candidate.identity_key.as_str(), candidate);
+        }
+    }
+    if strong.len() == 1 {
+        let candidate = strong.values().next().expect("one strong candidate");
+        return Some((candidate.proton.clone(), candidate.identity_key.clone()));
+    }
+    if !strong.is_empty() {
+        return None;
+    }
+    if folder_candidates.len() == 1 {
+        let candidate = folder_candidates
+            .values()
+            .next()
+            .expect("one folder candidate");
+        return Some((candidate.proton.clone(), candidate.identity_key.clone()));
+    }
+    None
 }

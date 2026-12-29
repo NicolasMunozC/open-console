@@ -11,6 +11,12 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// Hold the config lock around a config operation. The closure runs with the
 /// exclusive lock held and does not read or write the lock file itself.
+///
+/// Lock order: this cross-process config file lock is held around every
+/// config read that is applied to the daemon snapshot, and around real config
+/// writes and test bookkeeping writes. Daemon-level locks (`reload_lock`,
+/// attempt lock, orchestrator snapshot lock) may be held outside it; never
+/// acquire `reload_lock` or the attempt lock while holding this file lock.
 pub(crate) fn with_config_lock<T, E, F>(path: &Path, run: F) -> Result<T, E>
 where
     F: FnOnce() -> Result<T, E>,

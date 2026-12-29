@@ -88,16 +88,20 @@ without breaking old configs or slots.
    never run; one non-UTF-8 shortcut name is skipped without hiding the
    account's other shortcuts; Unicode direction overrides are stripped. Confirm
    without `--proton` keeps the detected shortcut's Proton, and a confirmed
-   game remembers only the canonical shortcut executable path (never an account
-   id), matched by executable, id, name or folder, so confirming with the
-   user's own id, a new name and an edited exe never lists both the game and
-   the shortcut it came from. The folder fallback applies only when the folder has exactly one
-   distinct detected shortcut identity (resolved executable plus folder; the
-   display name is not part of identity, so the same shortcut duplicated into
-   several Steam accounts or renamed counts once) and it is not already linked
-   to another configured game; otherwise no link is stored, nothing is hidden
-   and no Proton is taken from that shortcut. Two different executables in one
-   folder never get linked or hidden.
+   game remembers only the shortcut identity (never an account id): the
+   resolved executable plus folder plus normalized launch options, hashed.
+   Display names are not part of identity, so copies in several Steam accounts
+   (or renamed copies) count once, while shortcuts differing only in launch
+   options (for example emulator ROMs on one executable) are distinct
+   candidates with distinct stable candidate ids. Listing/dedup, candidate ids,
+   stored links, folder fallback and hide-after-confirm all use this one
+   identity. Linking prefers the exact identity; after an edit it falls back
+   only when exactly one distinct unlinked candidate is possible, otherwise it
+   links nothing and hides nothing. Two different executables or option
+   variants in one folder never get linked or hidden together. Launch options
+   are not imported as arguments, but are named in the candidate's reason with
+   an instruction to fill them in before testing or playing, so they are never
+   silently dropped.
 6. **Test launch and approval are strict.** A test launch checks everything
    (console running, game pending/available/mounted with its current
    definition, no open game, profile mounted and free or already active on that
@@ -113,10 +117,16 @@ without breaking old configs or slots.
    launch returns, cancellation) removes the attempt, and an older attempt's
    completion can never promote or remove a newer one. Only `launched` with the
    same definition can be approved; `starting` never can. Marker and reason writes are bookkeeping serialized with real config writes
-   by the config file lock, never gated or delayed by console operations; if the
-   write itself fails (disk error) the attempt is not approvable and the answer
-   says the game opened but the test could not be recorded, and a console stop
-   during the launch cancels the attempt with a truthful error. A daemon restart
+   by the config file lock, never gated or delayed by console operations; every
+   config read that becomes the daemon snapshot (start, reload, config tasks,
+   bookkeeping) happens under the same file lock as its apply. One lock order:
+   daemon `reload_lock` and the attempt lock may be held outside the config
+   file lock; they are never acquired while holding the file lock. A reload
+   therefore never leaves memory different from the file. If the write itself
+   fails (disk error) the attempt is not approvable and the answer says the
+   game opened but the test could not be recorded; a console stop during the
+   launch cancels the attempt with a truthful error, and a failed stop says the
+   stop failed instead of claiming the console is stopping. A daemon restart
    drops in-memory `starting` attempts; a persisted `launched` marker is
    reconciled: game gone (session idle) clears it and requires a new test, game
    still observed keeps it, and a normal close before approval stays

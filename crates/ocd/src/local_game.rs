@@ -1341,28 +1341,22 @@ pub fn confirm_local_game_in_config(
     input: &LocalGameInput,
 ) -> Result<LocalGame, OcdError> {
     let mut input = input.clone();
-    let existing_shortcut = config
-        .games
-        .iter()
-        .find(|entry| entry.id == input.id)
-        .and_then(|entry| entry.detected_shortcut.clone());
     let detected = crate::game_detect::detected_shortcut_for_input(
         config,
         &input.id,
         &input.name,
         Path::new(&input.dir),
         &input.exe,
+        &input.args,
     );
     if input.proton.is_none() {
         if let Some((Some(proton), _)) = &detected {
             input.proton = Some(proton.clone());
         }
     }
-    let shortcut_link = existing_shortcut.or_else(|| {
-        detected
-            .as_ref()
-            .map(|(_, shortcut_exe)| shortcut_exe.clone())
-    });
+    let shortcut_link = detected
+        .as_ref()
+        .map(|(_, shortcut_identity)| shortcut_identity.clone());
     let mut game = validate_local_game_for_config_inner(
         config,
         &input,
