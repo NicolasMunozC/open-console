@@ -146,6 +146,19 @@ const FAKE_GAMES = Object.freeze([
 
 const CONNECTIONS = ['connecting', 'ready', 'rebuilding', 'stopped'];
 
+function profileIdError(id, field) {
+  if (typeof id !== 'string') {
+    return { code: 'invalid_operation', message: `field '${field}' must be a string` };
+  }
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) {
+    return {
+      code: 'invalid_operation',
+      message: `invalid profile id '${id}': must be 1-32 characters of a-z, 0-9, '-' or '_', starting with a letter or digit`,
+    };
+  }
+  return null;
+}
+
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
@@ -368,16 +381,13 @@ export function createFakeBridge(options = {}) {
     }
     requests.push(clone(op));
     if (op.op === 'add_profile') {
-      const id = typeof op.id === 'string' ? op.id : '';
+      const idError = profileIdError(op.id, 'id');
+      if (idError) return Promise.reject(idError);
+      const id = op.id;
       const name = typeof op.name === 'string' ? op.name.trim() : '';
       const home = typeof op.home === 'string' ? op.home : '';
       const invalid = (message) =>
         Promise.reject({ code: 'invalid_config', message, status: 400 });
-      if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) {
-        return invalid(
-          `invalid profile id '${id}': must be 1-32 characters of a-z, 0-9, '-' or '_', starting with a letter or digit`,
-        );
-      }
       if (!name) return invalid(`profile '${id}' name must not be empty`);
       if (!home.startsWith('/')) {
         return invalid(`profile home must be an absolute path: '${home}'`);
@@ -399,12 +409,16 @@ export function createFakeBridge(options = {}) {
       return Promise.resolve({ profile: { id, name } });
     }
     if (op.op === 'profile_saves') {
+      const idError = profileIdError(op.profile, 'profile');
+      if (idError) return Promise.reject(idError);
       if (!profiles.some((profile) => profile.id === op.profile)) {
         return Promise.reject(importFailure('profile_not_found'));
       }
       return Promise.resolve({ profile: op.profile, games: clone(savesFor(op.profile)) });
     }
     if (op.op === 'import_saves') {
+      const idError = profileIdError(op.profile, 'profile');
+      if (idError) return Promise.reject(idError);
       const profile = profiles.find((entry) => entry.id === op.profile);
       if (!profile) return Promise.reject(importFailure('profile_not_found'));
       const games = savesFor(op.profile);
@@ -621,6 +635,10 @@ export function createFakeBridge(options = {}) {
       if (!item.running) return Promise.reject(stoppedError(index));
       devicesByConsole.set(index, []);
       return Promise.resolve({ console: index, unpaired: true });
+    }
+    if (op.op === 'pick_profile') {
+      const idError = profileIdError(op.profile, 'profile');
+      if (idError) return Promise.reject(idError);
     }
     if (op.op === 'start_console' || op.op === 'stop_console') {
       const index = Number(op.console);

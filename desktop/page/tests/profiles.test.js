@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { makeManualBridge, mountApp, ops, settle, text } from './helpers.js';
+import { importErrorMessage } from '../src/lib/profiles.js';
 
 let cleanup = [];
 
@@ -629,7 +630,7 @@ describe('saves import', () => {
     await settle(16);
     await settle(16);
     await h.sync(() => {});
-    expect(text(profilesSection(h.target))).toContain('El juego está abierto en el PC');
+    expect(text(profilesSection(h.target))).toContain('El prefijo del juego está en uso en el PC');
     expect(bridge.requests.filter((r) => r.op === 'import_saves')).toHaveLength(1);
     expect(bridge.requests.find((r) => r.op === 'import_saves').replace).toBe(true);
 
@@ -660,8 +661,8 @@ describe('saves import', () => {
     [
       'game_running_on_pc',
       409,
-      /El juego está abierto en el PC/,
-      /Cierra el juego en el PC/,
+      /El prefijo del juego está en uso en el PC/,
+      /Ciérralo o espera/,
     ],
     [
       'legacy_profile_layer',
@@ -684,8 +685,8 @@ describe('saves import', () => {
     [
       'profile_may_be_in_use',
       409,
-      /El perfil está en uso/,
-      /espera a que termine/,
+      /No se sabe si el perfil está en uso/,
+      /Espera a que la consola/,
     ],
   ])('explains %s with what to do and the code', async (code, status, title, body) => {
     const bridge = makeManualBridge();
@@ -781,7 +782,9 @@ describe('saves import', () => {
 
   it('keeps imports per profile, blocks duplicates and lets another profile import', async () => {
     const bridge = makeManualBridge();
-    bridge.setResponse('profiles', PROFILES);
+    bridge.setResponse('profiles', {
+      profiles: [PROFILES.profiles[0], { id: 'bea', name: 'Bea', state: 'free' }],
+    });
     const savesByProfile = {
       alex: SAVES.games,
       bea: [
@@ -971,5 +974,523 @@ describe('saves import', () => {
     expect(text(card)).not.toContain('Importando partidas');
     expect(text(card)).not.toContain('No se pudieron importar');
     expect(button(saveRow(h.target, 'Hollow Knight'), 'Importar del PC').disabled).toBe(false);
+  });
+});
+
+
+describe('T5 blockers', () => {
+  async function start() {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    setSaves(bridge, SAVES.games);
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    return { bridge, h };
+  }
+  const type = (h, el, v) => h.sync(() => { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); });
+  for (const state of ['stopped', 'rebuilding', 'connecting']) {
+    it(`closes the replace dialog on ${state}`, async () => {
+      const { bridge, h } = await start();
+      await click(h, button(saveRow(h.target, 'LEGO Worlds'), 'Importar del PC (reemplaza)'));
+      await h.sync(() => bridge.emitConnection(state));
+      await settle(16);
+      expect(h.target.querySelector('[role="dialog"]')).toBeFalsy();
+      await h.sync(() => bridge.emitConnection('ready'));
+      await settle(16);
+      expect(h.target.querySelector('[role="dialog"]')).toBeFalsy();
+      expect(bridge.requests.filter((r) => r.op === 'import_saves')).toHaveLength(0);
+    });
+  }
+  it('does not blame the profile for a PC folder without pfx', async () => {
+    const { bridge, h } = await start();
+    bridge.setFailure('import_saves', { code: 'invalid_saves_path', status: 409,
+      message: "unsafe saves path: local game prefix '/x' does not contain a Proton 'pfx' directory" });
+    const row = saveRow(h.target, 'Juego Local');
+    await type(h, row.querySelector('input'), '/x');
+    await click(h, button(row, 'Importar desde carpeta'));
+    await settle(16);
+    const alert = profilesSection(h.target).querySelector('[role="alert"]');
+    expect(text(alert)).toContain('pfx');
+    expect(text(alert)).not.toContain('crea uno nuevo');
+  });
+  it('explains an invalid profile id refused by the shell', async () => {
+    const { bridge, h } = await start();
+    bridge.setFailure('add_profile', { code: 'invalid_operation', message: "invalid game id 'Mi Perfil'" });
+    await click(h, button(profilesSection(h.target), '+ Nuevo perfil'));
+    for (const [id, v] of [['profile-name', 'Mi'], ['profile-id', 'Mi Perfil'], ['profile-home', '/tmp/x']]) {
+      await type(h, h.target.querySelector(`#${id}`), v);
+    }
+    await click(h, button(profilesSection(h.target), 'Crear perfil'));
+    await settle(16);
+    const panel = text(h.target.querySelector('.create-panel'));
+    expect(panel).not.toContain('game id');
+    expect(panel).toContain('El identificador no es válido');
+  });
+  it('does not offer to prepare saves while a console holds the profile', async () => {
+    const { h } = await start();
+    await click(h, profileCard(h.target, 'bea').querySelector('.phead'));
+    expect(text(profileCard(h.target, 'bea'))).not.toContain('Puedes preparar sus partidas');
+  });
+  it('does not point insufficient_space at the profile folder disk', () => {
+    expect(importErrorMessage({ code: 'insufficient_space' }).body).not.toContain('donde está el perfil');
+  });
+
+  it('closes the replace dialog when the daemon is no longer ready or on reconnect', async () => {
+    const { bridge, h } = await start();
+    await click(h, button(saveRow(h.target, 'LEGO Worlds'), 'Importar del PC (reemplaza)'));
+    expect(h.target.querySelector('[role="dialog"]')).toBeTruthy();
+    await h.sync(() =>
+      bridge.emitEvent({
+        type: 'state',
+        seq: 2,
+        snapshot: { ready: false, rebuild_error: 'rebuilding', profiles: PROFILES.profiles },
+      }),
+    );
+    await settle(16);
+    expect(h.target.querySelector('[role="dialog"]')).toBeFalsy();
+    await h.sync(() =>
+      bridge.emitEvent({
+        type: 'state',
+        seq: 3,
+        snapshot: { ready: true, rebuild_error: null, profiles: PROFILES.profiles },
+      }),
+    );
+    await settle(16);
+    expect(h.target.querySelector('[role="dialog"]')).toBeFalsy();
+    expect(bridge.requests.filter((r) => r.op === 'import_saves')).toHaveLength(0);
+  });
+
+  it('closes the replace dialog when the profile changes, is removed or is re-created', async () => {
+    const { bridge, h } = await start();
+    await click(h, button(saveRow(h.target, 'LEGO Worlds'), 'Importar del PC (reemplaza)'));
+    expect(h.target.querySelector('[role="dialog"]')).toBeTruthy();
+    await h.sync(() =>
+      bridge.emitEvent({
+        type: 'state',
+        seq: 2,
+        snapshot: {
+          ready: true,
+          rebuild_error: null,
+          profiles: [{ ...PROFILES.profiles[0], name: 'Alex Nuevo' }, PROFILES.profiles[1]],
+        },
+      }),
+    );
+    await settle(16);
+    expect(h.target.querySelector('[role="dialog"]')).toBeFalsy();
+
+    await h.sync(() =>
+      bridge.emitEvent({
+        type: 'state',
+        seq: 3,
+        snapshot: { ready: true, rebuild_error: null, profiles: PROFILES.profiles },
+      }),
+    );
+    await settle(16);
+    await click(h, button(saveRow(h.target, 'LEGO Worlds'), 'Importar del PC (reemplaza)'));
+    await h.sync(() =>
+      bridge.emitEvent({
+        type: 'state',
+        seq: 4,
+        snapshot: { ready: true, rebuild_error: null, profiles: [PROFILES.profiles[1]] },
+      }),
+    );
+    await settle(16);
+    expect(h.target.querySelector('[role="dialog"]')).toBeFalsy();
+    await h.sync(() =>
+      bridge.emitEvent({
+        type: 'state',
+        seq: 5,
+        snapshot: { ready: true, rebuild_error: null, profiles: PROFILES.profiles },
+      }),
+    );
+    await settle(16);
+    expect(h.target.querySelector('[role="dialog"]')).toBeFalsy();
+    expect(bridge.requests.filter((r) => r.op === 'import_saves')).toHaveLength(0);
+  });
+
+  it('closes the local replace dialog when the from path changes', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    const games = [
+      {
+        name: 'Juego Local',
+        source: 'local',
+        id: 'local-game',
+        size: 12,
+        in_profile: true,
+        pc_has_data: false,
+      },
+    ];
+    setSaves(bridge, games);
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    const row = saveRow(h.target, 'Juego Local');
+    const input = row.querySelector('input');
+    await type(h, input, '/pc/prefix/a');
+    await click(h, button(row, 'Importar desde carpeta (reemplaza)'));
+    expect(h.target.querySelector('[role="dialog"]')).toBeTruthy();
+    await type(h, input, '/pc/prefix/b');
+    await settle(16);
+    expect(h.target.querySelector('[role="dialog"]')).toBeFalsy();
+    expect(bridge.requests.filter((r) => r.op === 'import_saves')).toHaveLength(0);
+  });
+
+  it('validates every fact of the replace confirmation', async () => {
+    const mod = await import('../src/lib/profiles.js');
+    expect(typeof mod.replaceConfirmationValid).toBe('function');
+    const expected = {
+      profileId: 'alex',
+      profileEpoch: 2,
+      profileName: 'Alex',
+      profileState: 'free',
+      source: 'steam',
+      gameId: '332310',
+      gameName: 'LEGO Worlds',
+      inProfile: true,
+      pcHasData: true,
+      from: null,
+      connectionSession: 4,
+    };
+    const base = () => ({
+      connection: 'ready',
+      ready: true,
+      connectionSession: 4,
+      profileEpoch: 2,
+      profile: { id: 'alex', name: 'Alex', state: 'free' },
+      game: {
+        source: 'steam',
+        id: '332310',
+        name: 'LEGO Worlds',
+        in_profile: true,
+        pc_has_data: true,
+      },
+      from: null,
+    });
+    expect(mod.replaceConfirmationValid(expected, base())).toBe(true);
+    const changes = [
+      (c) => { c.connection = 'stopped'; },
+      (c) => { c.connection = 'rebuilding'; },
+      (c) => { c.connection = 'connecting'; },
+      (c) => { c.connection = 'ready'; c.ready = false; },
+      (c) => { c.connectionSession = 5; },
+      (c) => { c.profile = null; },
+      (c) => { c.profileEpoch = 3; },
+      (c) => { c.profile = { ...c.profile, name: 'Alex 2' }; },
+      (c) => { c.profile = { ...c.profile, state: 'in_use' }; },
+      (c) => { c.game = null; },
+      (c) => { c.game = { ...c.game, source: 'local' }; },
+      (c) => { c.game = { ...c.game, id: '400' }; },
+      (c) => { c.game = { ...c.game, name: 'Other' }; },
+      (c) => { c.game = { ...c.game, in_profile: false }; },
+      (c) => { c.game = { ...c.game, pc_has_data: false }; },
+      (c) => { c.from = '/pc/a'; },
+    ];
+    for (const change of changes) {
+      const current = base();
+      change(current);
+      expect(mod.replaceConfirmationValid(expected, current)).toBe(false);
+    }
+    const localExpected = {
+      ...expected,
+      source: 'local',
+      gameId: 'local-game',
+      gameName: 'Juego Local',
+      inProfile: true,
+      pcHasData: false,
+      from: '/pc/a',
+    };
+    const localCurrent = {
+      connection: 'ready',
+      ready: true,
+      connectionSession: 4,
+      profileEpoch: 2,
+      profile: { id: 'alex', name: 'Alex', state: 'free' },
+      game: {
+        source: 'local',
+        id: 'local-game',
+        name: 'Juego Local',
+        in_profile: true,
+        pc_has_data: false,
+      },
+      from: '/pc/a',
+    };
+    expect(mod.replaceConfirmationValid(localExpected, localCurrent)).toBe(true);
+    expect(
+      mod.replaceConfirmationValid(localExpected, { ...localCurrent, from: '/pc/b' }),
+    ).toBe(false);
+    expect(
+      mod.replaceConfirmationValid(localExpected, { ...localCurrent, from: null }),
+    ).toBe(false);
+  });
+
+  it('disables import with a visible reason while a console holds the profile and re-enables it when freed', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    bridge.setHandler('profile_saves', (op) =>
+      Promise.resolve({ profile: op.profile, games: SAVES.games }),
+    );
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    await click(h, profileCard(h.target, 'bea').querySelector('.phead'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const card = () => profileCard(h.target, 'bea');
+    expect(text(card())).toContain('No se pueden importar partidas');
+    expect(text(card())).not.toContain('Puedes preparar sus partidas');
+    const importButton = () => button(saveRow(h.target, 'Hollow Knight'), 'Importar del PC');
+    expect(importButton().disabled).toBe(true);
+    expect(saveRow(h.target, 'Juego Local').querySelector('input').disabled).toBe(true);
+    await click(h, importButton());
+    expect(bridge.requests.filter((r) => r.op === 'import_saves')).toHaveLength(0);
+
+    await h.sync(() =>
+      bridge.emitEvent({
+        type: 'state',
+        seq: 2,
+        snapshot: {
+          ready: true,
+          rebuild_error: null,
+          profiles: [
+            PROFILES.profiles[0],
+            { id: 'bea', name: 'Bea', state: 'free' },
+          ],
+        },
+      }),
+    );
+    await settle(16);
+    await h.sync(() => {});
+    expect(text(card())).not.toContain('No se pueden importar partidas');
+    expect(importButton().disabled).toBe(false);
+    expect(saveRow(h.target, 'Juego Local').querySelector('input').disabled).toBe(false);
+  });
+
+  it('does not claim the saves list was refreshed or that the drop happened during the copy', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    setSaves(bridge, SAVES.games);
+    const pending = deferred();
+    bridge.setHandler('import_saves', () => pending.promise);
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    await click(h, button(saveRow(h.target, 'Hollow Knight'), 'Importar del PC'));
+    await settle(16);
+    await h.sync(() => bridge.emitConnection('stopped'));
+    pending.reject({ code: 'daemon_stopped', message: 'the daemon is not running' });
+    await settle(16);
+    await h.sync(() => {});
+    const beforeReady = text(profilesSection(h.target));
+    expect(beforeReady).toContain('No se sabe si terminó la importación');
+    expect(beforeReady).toMatch(/no se sabe si/i);
+    expect(beforeReady).toContain('lista de partidas');
+    expect(beforeReady).not.toContain('durante la copia');
+    expect(beforeReady).not.toContain('Hemos actualizado');
+    expect(beforeReady).toContain('se actualizará');
+  });
+
+  it('shows an unknown creation result and refetches profiles after a dropped connection', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', { profiles: [PROFILES.profiles[0]] });
+    setSaves(bridge, []);
+    const pending = deferred();
+    bridge.setHandler('add_profile', () => pending.promise);
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    await click(h, button(profilesSection(h.target), '+ Nuevo perfil'));
+    for (const [id, v] of [['profile-name', 'Amigos'], ['profile-id', 'amigos'], ['profile-home', '/home/ana/Perfiles/amigos']]) {
+      await type(h, h.target.querySelector(`#${id}`), v);
+    }
+    await click(h, button(profilesSection(h.target), 'Crear perfil'));
+    await h.sync(() => bridge.emitConnection('stopped'));
+    pending.reject({ code: 'daemon_stopped', message: 'the daemon is not running' });
+    await settle(16);
+    await h.sync(() => {});
+    const beforeReady = bridge.requests.filter((r) => r.op === 'profiles').length;
+    await h.sync(() => bridge.emitConnection('ready'));
+    await settle(16);
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const panel = h.target.querySelector('.create-panel');
+    expect(panel).toBeTruthy();
+    expect(text(panel)).toContain('No se sabe si el perfil se creó');
+    expect(text(panel)).toContain('resultado es desconocido');
+    expect(bridge.requests.filter((r) => r.op === 'profiles').length).toBeGreaterThan(beforeReady);
+    expect(bridge.requests.filter((r) => r.op === 'add_profile')).toHaveLength(1);
+  });
+
+  it('does not allow opening or submitting another new profile form while creating', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', { profiles: [PROFILES.profiles[0]] });
+    setSaves(bridge, []);
+    const pending = deferred();
+    bridge.setHandler('add_profile', (op) => pending.promise.then(() => ({ profile: { id: op.id, name: op.name } })));
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    const newButton = () => button(profilesSection(h.target), '+ Nuevo perfil');
+    await click(h, newButton());
+    for (const [id, v] of [['profile-name', 'Amigos'], ['profile-id', 'amigos'], ['profile-home', '/home/ana/Perfiles/amigos']]) {
+      await type(h, h.target.querySelector(`#${id}`), v);
+    }
+    await click(h, button(profilesSection(h.target), 'Crear perfil'));
+    await settle(16);
+    expect(newButton().disabled).toBe(true);
+    expect(h.target.querySelector('.create-panel')).toBeTruthy();
+    await click(h, newButton());
+    expect(h.target.querySelector('.create-panel')).toBeTruthy();
+    expect(h.target.querySelectorAll('.create-panel')).toHaveLength(1);
+    expect(bridge.requests.filter((r) => r.op === 'add_profile')).toHaveLength(1);
+    bridge.setResponse('profiles', {
+      profiles: [...PROFILES.profiles, { id: 'amigos', name: 'Amigos', state: 'free' }],
+    });
+    pending.resolve();
+    await settle(16);
+    await settle(16);
+    await h.sync(() => {});
+    expect(profileCard(h.target, 'amigos')).toBeTruthy();
+    expect(button(profilesSection(h.target), '+ Nuevo perfil')).toBeTruthy();
+  });
+
+  it('lets a profile re-created during an import start a new import', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', PROFILES);
+    setSaves(bridge, SAVES.games);
+    const first = deferred();
+    const second = deferred();
+    let calls = 0;
+    bridge.setHandler('import_saves', () => {
+      calls += 1;
+      return calls === 1 ? first.promise : second.promise;
+    });
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    await click(h, button(saveRow(h.target, 'Hollow Knight'), 'Importar del PC'));
+    await settle(16);
+    expect(bridge.requests.filter((r) => r.op === 'import_saves')).toHaveLength(1);
+
+    await h.sync(() =>
+      bridge.emitEvent({
+        type: 'state',
+        seq: 2,
+        snapshot: { ready: true, rebuild_error: null, profiles: [PROFILES.profiles[1]] },
+      }),
+    );
+    await settle(16);
+    await h.sync(() => {});
+    await h.sync(() =>
+      bridge.emitEvent({
+        type: 'state',
+        seq: 3,
+        snapshot: { ready: true, rebuild_error: null, profiles: PROFILES.profiles },
+      }),
+    );
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    await click(h, profileCard(h.target, 'alex').querySelector('.phead'));
+    await settle(16);
+    await h.sync(() => {});
+    await settle(16);
+    const row = saveRow(h.target, 'Hollow Knight');
+    expect(row).toBeTruthy();
+    const retryButton = button(row, 'Importar del PC');
+    expect(retryButton).toBeTruthy();
+    expect(retryButton.disabled).toBe(false);
+    await click(h, retryButton);
+    await settle(16);
+    expect(bridge.requests.filter((r) => r.op === 'import_saves')).toHaveLength(2);
+
+    first.resolve({
+      profile: 'alex',
+      imported: { source: 'steam', id: '367520', bytes: 1, files: 1, symlinks: 0, skipped: [], replaced: false, backup: null },
+    });
+    await settle(16);
+    await h.sync(() => {});
+    expect(text(profilesSection(h.target))).toContain('Importando partidas de Hollow Knight…');
+    second.resolve({
+      profile: 'alex',
+      imported: { source: 'steam', id: '367520', bytes: 2, files: 1, symlinks: 0, skipped: [], replaced: false, backup: null },
+    });
+    await settle(16);
+    await h.sync(() => {});
+  });
+
+  it('keeps every mapped error truthful and includes the daemon detail', () => {
+    const invalidPath = importErrorMessage(
+      {
+        code: 'invalid_saves_path',
+        message: "unsafe saves path: local game prefix '/x' does not contain a Proton 'pfx' directory",
+      },
+      { from: '/x' },
+    );
+    expect(invalidPath.body).not.toContain('crea uno nuevo');
+    expect(invalidPath.detail).toContain('pfx');
+    expect(invalidPath.body).toContain('pfx');
+
+    const steamInvalid = importErrorMessage(
+      { code: 'invalid_saves_path', message: 'unsafe saves path: PC prefix is not a real directory' },
+      { from: null },
+    );
+    expect(steamInvalid.body).not.toContain('crea uno nuevo');
+    expect(steamInvalid.detail).toContain('PC prefix');
+
+    const running = importErrorMessage({
+      code: 'game_running_on_pc',
+      message: 'steam:332310 is running on the PC with that prefix; close it before importing',
+    });
+    expect(`${running.title} ${running.body}`).not.toContain('El juego está abierto');
+    expect(running.detail).toContain('close it');
+
+    const present = importErrorMessage({
+      code: 'saves_already_present',
+      message: 'profile a already has data',
+    });
+    expect(present.body).not.toContain('después de cargar la lista');
+
+    const mayBe = importErrorMessage({
+      code: 'profile_may_be_in_use',
+      message: 'profile a may be in use by console 1 (status unknown)',
+    });
+    expect(`${mayBe.title} ${mayBe.body}`).not.toContain('importación');
+
+    const space = importErrorMessage({
+      code: 'insufficient_space',
+      message: 'not enough free space for saves: need 10 bytes, 2 available',
+    });
+    expect(space.body).toContain('carpeta de datos');
+    expect(space.body).not.toContain('donde está el perfil');
+    expect(space.detail).toContain('not enough free space');
+
+    const missingSteam = importErrorMessage(
+      { code: 'saves_not_found', message: 'the PC has no Proton saves for steam:332310' },
+      { from: null },
+    );
+    expect(missingSteam.body).toContain('abierto en el PC');
+    const missingLocal = importErrorMessage(
+      { code: 'saves_not_found', message: 'the PC has no Proton saves for local:game' },
+      { from: '/pc/missing' },
+    );
+    expect(missingLocal.body).toContain('La carpeta indicada');
+  });
+});
+
+describe('T5 final error text corrections', () => {
+  const error = { code: 'invalid_saves_path', message: 'unsafe saves path: x' };
+  it('does not require pfx for a Steam import', () => {
+    expect(importErrorMessage(error).body).not.toContain('pfx');
+  });
+  it('does not blame the typed folder when the cause is unknown', () => {
+    const { body } = importErrorMessage(error, { from: '/x' });
+    expect(body).not.toContain('rechazó la ruta indicada');
+  });
+  it('does not claim the console state could not be read', () => {
+    const content = importErrorMessage({ code: 'profile_may_be_in_use', message: 'x' });
+    expect(content.body).not.toContain('no se pudo leer');
+  });
+  it('does not claim nothing was copied on insufficient_space', () => {
+    const content = importErrorMessage({ code: 'insufficient_space', message: 'x' });
+    expect(content.body).not.toContain('No se copió nada');
   });
 });

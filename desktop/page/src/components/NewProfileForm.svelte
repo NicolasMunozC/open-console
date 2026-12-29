@@ -8,11 +8,11 @@
   let home = $state('');
   let idTouched = $state(false);
   let busy = $state(false);
-  let error = $state(/** @type {{ field: string, title: string, body: string, code: string | null } | null} */ (null));
+  let error = $state(/** @type {{ field: string, title: string, body: string, detail?: string | null, code: string | null } | null} */ (null));
 
   /** @param {string} field @param {string} title @param {string} body */
   function clientError(field, title, body) {
-    return { field, title, body, code: null };
+    return { field, title, body, detail: null, code: null };
   }
 
   /** @param {Event} event */
@@ -107,6 +107,9 @@
           <span aria-hidden="true">!</span>
           <span>
             <strong>{error.title}.</strong> {error.body}
+            {#if error.detail}
+              <span class="error-detail">Detalle: {error.detail}</span>
+            {/if}
             {#if error.code}<span class="error-code">Código: {error.code}</span>{/if}
           </span>
         </div>
@@ -135,6 +138,9 @@
           <span aria-hidden="true">!</span>
           <span>
             <strong>{error.title}.</strong> {error.body}
+            {#if error.detail}
+              <span class="error-detail">Detalle: {error.detail}</span>
+            {/if}
             {#if error.code}<span class="error-code">Código: {error.code}</span>{/if}
           </span>
         </div>
@@ -164,6 +170,9 @@
           <span aria-hidden="true">!</span>
           <span>
             <strong>{error.title}.</strong> {error.body}
+            {#if error.detail}
+              <span class="error-detail">Detalle: {error.detail}</span>
+            {/if}
             {#if error.code}<span class="error-code">Código: {error.code}</span>{/if}
           </span>
         </div>
@@ -175,6 +184,9 @@
         <span aria-hidden="true">!</span>
         <span>
           <strong>{error.title}.</strong> {error.body}
+          {#if error.detail}
+            <span class="error-detail">Detalle: {error.detail}</span>
+          {/if}
           {#if error.code}<span class="error-code">Código: {error.code}</span>{/if}
         </span>
       </div>

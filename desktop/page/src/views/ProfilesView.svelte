@@ -6,9 +6,11 @@
   import { normalizeError } from '../lib/errors.js';
   import { shouldRestoreFocus } from '../lib/focus.js';
   import {
+    importBlockNotice,
     importErrorMessage,
     isConnectionLoss,
     profileStateLine,
+    replaceConfirmationValid,
   } from '../lib/profiles.js';
 
   let {
@@ -23,23 +25,28 @@
   /**
    * @typedef {{ code: string, message: string, status?: number }} ErrorShape
    * @typedef {{ loading: boolean, loaded: boolean, games: any[], error: ErrorShape | null, refetchPending: boolean }} SavesEntry
-   * @typedef {{ status: 'busy' | 'done' | 'error' | 'unknown', source: string, id: string, name: string, from: string | null, startedAt: number, error: ErrorShape | null, result: any }} ImportEntry
+   * @typedef {{ status: 'busy' | 'done' | 'error' | 'unknown', source: string, id: string, name: string, from: string | null, startedAt: number, error: ErrorShape | null, result: any, epoch?: number }} ImportEntry
    */
 
   let selectedProfileId = $state(/** @type {string | null} */ (null));
   let createOpen = $state(false);
+  let creating = $state(false);
   let saves = $state(/** @type {Record<string, SavesEntry>} */ ({}));
+  let localPaths = $state(/** @type {Record<string, string>} */ ({}));
   let imports = $state(/** @type {Record<string, ImportEntry>} */ ({}));
   let now = $state(Date.now());
   let alive = false;
   let lastReady = false;
+  let connectionSession = $state(0);
+  let lastConnectionReady = false;
+  let profileEpochsVersion = $state(0);
 
   /** @type {Map<string, number>} */
   const profileEpochs = new Map();
   /** @type {Set<string>} */
   const knownProfileIds = new Set();
-  /** @type {Set<string>} */
-  const importInFlight = new Set();
+  /** @type {Map<string, number>} */
+  const importInFlight = new Map();
   /** @type {Map<string, number>} */
   const savesInflight = new Map();
   /** @type {Map<string, number>} */
@@ -65,6 +72,16 @@
     return (viewState.profiles || []).some((profile) => profile && profile.id === id);
   }
 
+  /** @param {string} id */
+  function profileEpochFor(id) {
+    return profileEpochs.get(id) || 0;
+  }
+
+  /** @param {string} id */
+  function isImportInFlight(id) {
+    return importInFlight.get(id) === profileEpochFor(id);
+  }
+
   function profileFor(id) {
     return (viewState.profiles || []).find((profile) => profile && profile.id === id) ?? null;
   }
@@ -79,8 +96,14 @@
     return profileExists(id) && (profileEpochs.get(id) || 0) === epoch;
   }
 
-  function dropImport(id) {
-    if (!imports[id]) return;
+  /**
+   * @param {string} id
+   * @param {number | null} [epoch]
+   */
+  function dropImport(id, epoch = null) {
+    const current = imports[id];
+    if (!current) return;
+    if (epoch !== null && current.epoch !== epoch) return;
     const next = { ...imports };
     delete next[id];
     imports = next;
@@ -92,7 +115,9 @@
     for (const id of [...knownProfileIds]) {
       if (!ids.has(id)) {
         profileEpochs.set(id, (profileEpochs.get(id) || 0) + 1);
+        profileEpochsVersion += 1;
         knownProfileIds.delete(id);
+        importInFlight.delete(id);
       }
     }
     for (const id of ids) knownProfileIds.add(id);
@@ -132,6 +157,14 @@
       now = Date.now();
     }, 1000);
     return () => clearInterval(timer);
+  });
+
+  $effect(() => {
+    const ready = viewState.connection === 'ready' && viewState.ready === true;
+    if (ready !== lastConnectionReady) {
+      lastConnectionReady = ready;
+      connectionSession += 1;
+    }
   });
 
   $effect(() => {
@@ -243,6 +276,16 @@
    * @param {{ name: string, id: string, home: string }} payload
    */
   async function createProfile(payload) {
+    if (creating) {
+      return {
+        ok: false,
+        error: {
+          code: 'invalid_operation',
+          message: 'a profile creation is already in progress',
+        },
+      };
+    }
+    creating = true;
     try {
       const result = await bridge.request({
         op: 'add_profile',
@@ -267,11 +310,19 @@
       selectedProfileId = createdId;
       return { ok: true };
     } catch (err) {
-      return { ok: false, error: normalizeError(err) };
+      const error = normalizeError(err);
+      if (isConnectionLoss(error.code)) {
+        announce('Resultado desconocido al crear el perfil');
+        if (store && viewState.connection === 'ready') void store.refresh('profiles');
+      }
+      return { ok: false, error };
+    } finally {
+      creating = false;
     }
   }
 
   function toggleCreate() {
+    if (creating) return;
     createOpen = !createOpen;
   }
 
@@ -279,6 +330,11 @@
   function selectProfile(id) {
     selectedProfileId = id;
     createOpen = false;
+  }
+
+  /** @param {string} id @param {string} value */
+  function setLocalPath(id, value) {
+    localPaths = { ...localPaths, [id]: value };
   }
 
   /**
@@ -327,11 +383,12 @@
    */
   function requestImport(profile, game, from, trigger) {
     if (!profile || !game) return;
-    if (importInFlight.has(profile.id) || imports[profile.id]?.status === 'busy') return;
+    if (importBlockNotice(profile)) return;
+    if (isImportInFlight(profile.id) || imports[profile.id]?.status === 'busy') return;
     const fromPath = typeof from === 'string' && from.trim() ? from.trim() : null;
     if (game.source === 'local' && !fromPath) return;
     if (game.in_profile === true) {
-      askReplace(profile, game, fromPath, trigger);
+      askReplace(profile, game, fromPath, trigger, true);
       return;
     }
     void executeImport({
@@ -351,36 +408,50 @@
    * @param {string | null} from
    * @param {HTMLButtonElement | null} trigger
    */
-  function askReplace(profile, game, from, trigger) {
+  function askReplace(profile, game, from, trigger, fromInput = true) {
     const profileId = profile.id;
     const profileName = profile.name || profile.id;
     const source = game.source;
     const gameId = game.id;
     const gameName = game.name || 'este juego';
+    const fromPath = typeof from === 'string' && from.trim() ? from.trim() : null;
     const triggerEl = trigger && trigger.isConnected ? trigger : null;
+    const facts = {
+      profileId,
+      profileEpoch: profileEpochFor(profileId),
+      profileName,
+      profileState: profile.state,
+      source,
+      gameId,
+      gameName,
+      inProfile: game.in_profile === true,
+      pcHasData: game.pc_has_data === true,
+      from: fromPath,
+      connectionSession,
+      fromInput,
+    };
     openConfirm({
       kicker: 'Importar partidas',
       confirmLabel: 'Sí, reemplazar partidas',
       cancelLabel: 'Cancelar',
       danger: false,
-      title: (state) => {
-        const current = (state.profiles || []).find((entry) => entry && entry.id === profileId);
+      title: () => {
+        const current = profileFor(profileId);
         const name = current?.name || profileName;
         return `Ya hay partidas de ${gameName} en el perfil de ${name}`;
       },
-      body: (state) => {
-        const current = (state.profiles || []).find((entry) => entry && entry.id === profileId);
+      body: () => {
+        const current = profileFor(profileId);
         const name = current?.name || profileName;
         const sourceText =
-          source === 'local' && from
-            ? `la carpeta «${from}» del PC`
+          source === 'local' && fromPath
+            ? `la carpeta «${fromPath}» del PC`
             : 'las que están en el PC';
         return `Se reemplazarán las partidas de ${gameName} en el perfil de ${name} por ${sourceText}. La copia que ya hay en el perfil no se borra nunca: se guarda como copia de seguridad. El PC no se toca; el perfil queda reservado mientras dura la copia y no se puede usar en una consola.`;
       },
-      valid: (state) =>
-        (state.profiles || []).some((entry) => entry && entry.id === profileId),
+      valid: () => replaceStillValid(facts),
       onConfirm: () => {
-        acceptReplace(profileId, source, gameId, gameName, from);
+        acceptReplace(facts);
       },
       onCancel: () => {
         void restoreFocus(triggerEl);
@@ -389,24 +460,60 @@
   }
 
   /**
-   * @param {string} profileId
-   * @param {string} source
-   * @param {string} gameId
-   * @param {string} gameName
-   * @param {string | null} from
+   * @param {any} facts
    */
-  function acceptReplace(profileId, source, gameId, gameName, from) {
-    const profile = profileFor(profileId);
-    if (!profile) return;
-    if (importInFlight.has(profileId) || imports[profileId]?.status === 'busy') return;
-    const game = gameFor(profileId, source, gameId);
+  function currentConfirmationState(facts) {
+    const profile = profileFor(facts.profileId);
+    const entry = saves[facts.profileId];
+    const game =
+      entry && Array.isArray(entry.games)
+        ? entry.games.find(
+            (item) => item && item.source === facts.source && item.id === facts.gameId,
+          ) ?? null
+        : null;
+    let from = null;
+    if (facts.source === 'local') {
+      if (facts.fromInput) {
+        from = (localPaths[facts.gameId] || '').trim() || null;
+      } else {
+        const importEntry = imports[facts.profileId];
+        from =
+          importEntry && typeof importEntry.from === 'string' && importEntry.from.trim()
+            ? importEntry.from.trim()
+            : null;
+      }
+    }
+    return {
+      connection: viewState.connection,
+      ready: viewState.ready === true,
+      connectionSession,
+      profileEpoch: profileEpochFor(facts.profileId),
+      profile,
+      game,
+      from,
+    };
+  }
+
+  /** @param {any} facts */
+  function replaceStillValid(facts) {
+    void profileEpochsVersion;
+    return replaceConfirmationValid(facts, currentConfirmationState(facts));
+  }
+
+  /** @param {any} facts */
+  function acceptReplace(facts) {
+    if (!replaceStillValid(facts)) return;
+    const profile = profileFor(facts.profileId);
+    if (!profile || importBlockNotice(profile)) return;
+    if (isImportInFlight(facts.profileId) || imports[facts.profileId]?.status === 'busy') return;
+    const game = gameFor(facts.profileId, facts.source, facts.gameId);
     if (!game) return;
     void executeImport({
-      profileId,
-      source,
-      id: gameId,
-      name: game.name || gameName,
-      from,
+      profileId: facts.profileId,
+      source: facts.source,
+      id: facts.gameId,
+      name: game.name || facts.gameName,
+      from: facts.from,
       replace: true,
       trigger: null,
     });
@@ -420,7 +527,9 @@
     const entry = imports[profileId];
     const profile = profileFor(profileId);
     if (!profile || !entry || entry.status === 'busy') return;
-    if (importInFlight.has(profileId)) return;
+    if (importBlockNotice(profile)) return;
+    if (entry.epoch !== undefined && entry.epoch !== profileEpochFor(profileId)) return;
+    if (isImportInFlight(profileId)) return;
     const from = entry.from || null;
     const current = gameFor(profileId, entry.source, entry.id);
     const game =
@@ -433,7 +542,7 @@
       };
     if (game.source === 'local' && !from) return;
     if (game.in_profile === true) {
-      askReplace(profile, game, from, trigger);
+      askReplace(profile, game, from, trigger, false);
       return;
     }
     void executeImport({
@@ -454,9 +563,10 @@
     if (!alive) return;
     const profile = profileFor(profileId);
     if (!profile) return;
-    if (importInFlight.has(profileId) || imports[profileId]?.status === 'busy') return;
-    const epoch = profileEpochs.get(profileId) || 0;
-    importInFlight.add(profileId);
+    if (importBlockNotice(profile)) return;
+    if (isImportInFlight(profileId) || imports[profileId]?.status === 'busy') return;
+    const epoch = profileEpochFor(profileId);
+    importInFlight.set(profileId, epoch);
     const startedAt = Date.now();
     const fromPath = typeof from === 'string' && from ? from : null;
     const button = trigger && trigger.isConnected ? trigger : null;
@@ -472,6 +582,7 @@
         startedAt,
         error: null,
         result: null,
+        epoch,
       },
     };
     now = startedAt;
@@ -489,10 +600,10 @@
     try {
       result = await bridge.request(operation);
     } catch (err) {
-      importInFlight.delete(profileId);
+      if (importInFlight.get(profileId) === epoch) importInFlight.delete(profileId);
       if (!alive) return;
       if (!sameProfile(profileId, epoch)) {
-        dropImport(profileId);
+        dropImport(profileId, epoch);
         return;
       }
       const error = normalizeError(err);
@@ -508,6 +619,7 @@
             startedAt,
             error,
             result: null,
+            epoch,
           },
         };
         announce(`Resultado desconocido al importar ${name}`);
@@ -526,19 +638,20 @@
           startedAt,
           error,
           result: null,
+          epoch,
         },
       };
-      const content = importErrorMessage(error);
+      const content = importErrorMessage(error, { from: fromPath });
       announce(`${content.title}: ${content.body}`);
       if (error.code === 'profile_not_found' && store) void store.refresh('profiles');
       refreshSaves(profileId);
       await restoreActionFocus(button, hadFocus);
       return;
     }
-    importInFlight.delete(profileId);
+    if (importInFlight.get(profileId) === epoch) importInFlight.delete(profileId);
     if (!alive) return;
     if (!sameProfile(profileId, epoch)) {
-      dropImport(profileId);
+      dropImport(profileId, epoch);
       return;
     }
     const imported =
@@ -559,6 +672,7 @@
         startedAt,
         error: null,
         result: imported,
+        epoch,
       },
     };
     const profileName = profileFor(profileId)?.name || profile.name || profileId;
@@ -578,7 +692,14 @@
         importar las partidas que ya tienes en el PC.
       </p>
     </div>
-    <button type="button" class="btn primary" aria-expanded={createOpen} onclick={toggleCreate}>
+    <button
+      type="button"
+      class="btn primary"
+      aria-expanded={createOpen}
+      disabled={creating}
+      aria-busy={creating ? 'true' : undefined}
+      onclick={toggleCreate}
+    >
       + Nuevo perfil
     </button>
   </div>
@@ -616,6 +737,8 @@
             profile={row.profile}
             savesState={saves[row.profile.id] ?? null}
             importEntry={row.entry}
+            {localPaths}
+            onLocalPathChange={setLocalPath}
             {now}
             onImport={(game, from, button) => requestImport(row.profile, game, from, button)}
             onRetry={(button) => requestRetry(row.profile.id, button)}
