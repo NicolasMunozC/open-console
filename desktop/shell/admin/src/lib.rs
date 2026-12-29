@@ -20,7 +20,7 @@ pub use doctor::{
     validate_doctor_binary, DoctorError, DoctorRun, DOCTOR_BINARY_RELATIVE,
     DOCTOR_MAX_OUTPUT_BYTES, DOCTOR_MAX_STDERR_BYTES, DOCTOR_TIMEOUT,
 };
-pub use error::AdminError;
+pub use error::{AdminError, PairingOutcome, PairingOutcomeDevice};
 pub use feed::{AdminEvent, AdminFeed, FeedEvent};
 pub use firewall::{
     open_console_firewall, open_console_firewall_with, validate_console_number, FirewallError,

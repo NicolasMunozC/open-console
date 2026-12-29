@@ -19,6 +19,7 @@ const REQUEST_ONE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REQUEST_TWO: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const DEVICE_ONE: &str = "11111111-2222-3333-4444-555555555555";
 const DEVICE_TWO: &str = "22222222-2222-3333-4444-555555555555";
+const DEVICE_THREE: &str = "33333333-2222-3333-4444-555555555555";
 
 /// A new `AdminOperation` breaks the exhaustive match in `operation_name`;
 /// this list is also checked against the operations actually executed.
@@ -300,6 +301,38 @@ async fn desktop_contract_matches_the_real_app_and_daemon() {
     let unpaired_all = h.ok(json!({"op": "unpair_all", "console": 1})).await;
     shape(&unpaired_all, "console:n unpaired:b");
     assert!(flag(&unpaired_all, "unpaired"));
+
+    // A post-PIN failure keeps the error and carries the pairing outcome to
+    // the page in the same top-level shape as a successful pairing.
+    fixture.sunshine.set_pending(json!([{
+        "id": REQUEST_ONE, "name": "phone", "address": "192.168.1.50",
+        "expected_pin": "2468", "new_uuid": DEVICE_THREE, "client_cert_file": fixture.client_cert
+    }]));
+    let _ = fs::remove_file(fixture.sunshine.control.join("pin.started"));
+    fs::write(fixture.sunshine.control.join("list_fail_after_pin"), "1").unwrap();
+    let err = h
+        .request(json!({"op": "pairing_pin", "console": 1, "pin": "2468", "name": "phone", "request": REQUEST_ONE}))
+        .await
+        .expect_err("the unreadable device list after the PIN must fail");
+    assert_eq!(err.status(), Some(502));
+    assert_eq!(err.code(), "sunshine_unexpected_response");
+    assert!(err.message().contains("was accepted"), "{err}");
+    assert!(!err.message().contains("2468"), "{err}");
+    let serialized = serde_json::to_value(&err).unwrap();
+    assert_eq!(serialized["code"], json!("sunshine_unexpected_response"));
+    assert_eq!(serialized["status"], json!(502));
+    assert_eq!(serialized["confirmed"], json!(false));
+    assert!(serialized["paired"].is_null());
+    assert_eq!(serialized["previously_paired"], json!(false));
+    assert_eq!(serialized["replaced"], json!([]));
+    assert_eq!(serialized["remaining"], json!([]));
+    assert_eq!(serialized["unverified"], json!([]));
+    let serialized_text = serialized.to_string();
+    assert!(!serialized_text.contains("2468"), "{serialized_text}");
+    assert!(!format!("{err:?}").contains("2468"), "{err:?}");
+    let _ = fs::remove_file(fixture.sunshine.control.join("list_fail_after_pin"));
+    let _ = fs::remove_file(fixture.sunshine.control.join("pin.started"));
+    h.ok(json!({"op": "unpair_all", "console": 1})).await;
 
     let picked = h
         .ok(json!({"op": "pick_profile", "console": 1, "profile": "a"}))

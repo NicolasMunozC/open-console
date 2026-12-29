@@ -4,6 +4,61 @@ use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use std::fmt;
 
+/// Bounded pairing outcome fields carried beside a post-PIN daemon error.
+///
+/// Only the six documented names are represented, device entries keep only
+/// the device name and uuid, and the caller that parses the daemon body drops
+/// malformed fields and lists longer than its entry limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingOutcome {
+    pub confirmed: Option<bool>,
+    /// `Some(None)` is a present `paired:null`; `None` means the field was absent.
+    pub paired: Option<Option<PairingOutcomeDevice>>,
+    pub previously_paired: Option<bool>,
+    pub replaced: Option<Vec<PairingOutcomeDevice>>,
+    pub remaining: Option<Vec<PairingOutcomeDevice>>,
+    pub unverified: Option<Vec<PairingOutcomeDevice>>,
+}
+
+impl PairingOutcome {
+    pub fn has_fields(&self) -> bool {
+        self.confirmed.is_some()
+            || self.paired.is_some()
+            || self.previously_paired.is_some()
+            || self.replaced.is_some()
+            || self.remaining.is_some()
+            || self.unverified.is_some()
+    }
+
+    fn write_entries<S: SerializeMap>(&self, map: &mut S) -> Result<(), S::Error> {
+        if let Some(confirmed) = self.confirmed {
+            map.serialize_entry("confirmed", &confirmed)?;
+        }
+        if let Some(paired) = &self.paired {
+            map.serialize_entry("paired", paired)?;
+        }
+        if let Some(previously_paired) = self.previously_paired {
+            map.serialize_entry("previously_paired", &previously_paired)?;
+        }
+        if let Some(replaced) = &self.replaced {
+            map.serialize_entry("replaced", replaced)?;
+        }
+        if let Some(remaining) = &self.remaining {
+            map.serialize_entry("remaining", remaining)?;
+        }
+        if let Some(unverified) = &self.unverified {
+            map.serialize_entry("unverified", unverified)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PairingOutcomeDevice {
+    pub name: String,
+    pub uuid: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminError {
     NotRunning {
@@ -29,6 +84,12 @@ pub enum AdminError {
         code: String,
         message: String,
     },
+    ApiOutcome {
+        status: u16,
+        code: String,
+        message: String,
+        outcome: Box<PairingOutcome>,
+    },
 }
 
 impl AdminError {
@@ -40,7 +101,7 @@ impl AdminError {
             AdminError::TooLarge { .. } => "too_large",
             AdminError::Malformed { .. } => "malformed",
             AdminError::InvalidOperation { .. } => "invalid_operation",
-            AdminError::Api { code, .. } => code,
+            AdminError::Api { code, .. } | AdminError::ApiOutcome { code, .. } => code,
         }
     }
 
@@ -52,13 +113,14 @@ impl AdminError {
             | AdminError::TooLarge { message }
             | AdminError::Malformed { message }
             | AdminError::InvalidOperation { message }
-            | AdminError::Api { message, .. } => message,
+            | AdminError::Api { message, .. }
+            | AdminError::ApiOutcome { message, .. } => message,
         }
     }
 
     pub fn status(&self) -> Option<u16> {
         match self {
-            AdminError::Api { status, .. } => Some(*status),
+            AdminError::Api { status, .. } | AdminError::ApiOutcome { status, .. } => Some(*status),
             _ => None,
         }
     }
@@ -79,6 +141,9 @@ impl Serialize for AdminError {
         map.serialize_entry("message", self.message())?;
         if let Some(status) = self.status() {
             map.serialize_entry("status", &status)?;
+        }
+        if let AdminError::ApiOutcome { outcome, .. } = self {
+            outcome.write_entries(&mut map)?;
         }
         map.end()
     }

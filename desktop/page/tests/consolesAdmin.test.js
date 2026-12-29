@@ -841,6 +841,44 @@ describe('pairing', () => {
     expect(text(card(h.target, 2))).not.toContain('2468');
   });
 
+  it('shows a newly paired device and unverified old ones from a real-shaped error', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('pairing_requests', {
+      console: 2,
+      requests: [{ id: REQUEST_A, name: 'tablet', address: '192.168.1.50' }],
+    });
+    const h = await pairingReady(bridge);
+    await click(h, button(card(h.target, 2), 'Emparejar dispositivo en Sala'));
+    await settle(16);
+    await h.sync(() => {});
+    bridge.setFailure('pairing_pin', {
+      code: 'pairing_duplicate_cleanup_failed',
+      message:
+        'device tablet was paired, but the device list could not be read to verify removal of phone; check ocd console devices 2',
+      status: 502,
+      confirmed: true,
+      paired: { name: 'tablet', uuid: 'new-uuid' },
+      previously_paired: true,
+      replaced: [],
+      remaining: [],
+      unverified: [{ name: 'phone', uuid: 'old-uuid' }],
+    });
+    const input = card(h.target, 2).querySelector('input[name="pin"]');
+    await h.sync(() => {
+      input.value = '2468';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click(h, button(card(h.target, 2), 'Emparejar'));
+    await settle(24);
+    await h.sync(() => {});
+    const view = text(card(h.target, 2));
+    expect(view).toContain('tablet quedó emparejado');
+    expect(view).toContain('No se pudo confirmar si se quitaron: phone');
+    expect(view).toContain('Revisa la lista de dispositivos');
+    expect(view).toContain('pairing_duplicate_cleanup_failed');
+    expect(view).not.toContain('2468');
+  });
+
   it('guides a new console from firewall to turning it on, checking devices, and only then pairing', async () => {
     const bridge = makeManualBridge();
     bridge.setResponse('consoles', { consoles: [] });

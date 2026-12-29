@@ -7,7 +7,7 @@
 //! allowed, with bounded headers/bodies, a timeout on every request and the
 //! daemon error `code`/`message` preserved.
 
-use crate::error::AdminError;
+use crate::error::{AdminError, PairingOutcome, PairingOutcomeDevice};
 use crate::operations::{parse_operation, AdminOperation, RequestSpec, TimeoutClass};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -23,6 +23,10 @@ const MAX_JSON_BODY: usize = 4 * 1024 * 1024;
 const MAX_CHUNKED_OVERHEAD: usize = 64 * 1024;
 /// Same bound and code as the daemon's request parser (`MAX_BODY_BYTES`).
 pub const MAX_REQUEST_BODY: usize = 64 * 1024;
+/// Upper bound for each pairing outcome device list accepted from the daemon.
+const MAX_PAIRING_OUTCOME_DEVICES: usize = 16;
+const MAX_OUTCOME_DEVICE_NAME_BYTES: usize = 128;
+const MAX_OUTCOME_DEVICE_UUID_BYTES: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct ClientTimeouts {
@@ -437,6 +441,15 @@ fn api_error(status: u16, body: &[u8]) -> AdminError {
                 error.get("code").and_then(Value::as_str),
                 error.get("message").and_then(Value::as_str),
             ) {
+                let outcome = parse_pairing_outcome(&value);
+                if outcome.has_fields() {
+                    return AdminError::ApiOutcome {
+                        status,
+                        code: code.to_string(),
+                        message: message.to_string(),
+                        outcome: Box::new(outcome),
+                    };
+                }
                 return AdminError::Api {
                     status,
                     code: code.to_string(),
@@ -461,6 +474,65 @@ fn api_error(status: u16, body: &[u8]) -> AdminError {
         code: "http_error".to_string(),
         message,
     }
+}
+
+/// Reads only the six documented pairing outcome fields from a daemon error
+/// body. Unknown names, wrong types, malformed device entries and lists over
+/// the entry limit are ignored field by field so the error itself survives.
+fn parse_pairing_outcome(body: &Value) -> PairingOutcome {
+    let Some(object) = body.as_object() else {
+        return PairingOutcome {
+            confirmed: None,
+            paired: None,
+            previously_paired: None,
+            replaced: None,
+            remaining: None,
+            unverified: None,
+        };
+    };
+    PairingOutcome {
+        confirmed: object.get("confirmed").and_then(Value::as_bool),
+        paired: match object.get("paired") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(value) => parse_outcome_device(value).map(Some),
+        },
+        previously_paired: object.get("previously_paired").and_then(Value::as_bool),
+        replaced: parse_outcome_devices(object.get("replaced")),
+        remaining: parse_outcome_devices(object.get("remaining")),
+        unverified: parse_outcome_devices(object.get("unverified")),
+    }
+}
+
+fn parse_outcome_devices(value: Option<&Value>) -> Option<Vec<PairingOutcomeDevice>> {
+    let items = value?.as_array()?;
+    if items.len() > MAX_PAIRING_OUTCOME_DEVICES {
+        return None;
+    }
+    let mut devices = Vec::with_capacity(items.len());
+    for item in items {
+        devices.push(parse_outcome_device(item)?);
+    }
+    Some(devices)
+}
+
+fn parse_outcome_device(value: &Value) -> Option<PairingOutcomeDevice> {
+    let object = value.as_object()?;
+    let name = object.get("name")?.as_str()?;
+    let uuid = object.get("uuid")?.as_str()?;
+    if name.len() > MAX_OUTCOME_DEVICE_NAME_BYTES
+        || uuid.is_empty()
+        || uuid.len() > MAX_OUTCOME_DEVICE_UUID_BYTES
+    {
+        return None;
+    }
+    if name.chars().any(char::is_control) || uuid.chars().any(char::is_control) {
+        return None;
+    }
+    Some(PairingOutcomeDevice {
+        name: name.to_string(),
+        uuid: uuid.to_string(),
+    })
 }
 
 fn parse_chunked(buf: &[u8], max_body: usize) -> Result<Option<Vec<u8>>, AdminError> {
