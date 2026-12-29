@@ -201,7 +201,10 @@ fn desktop_unit_and_ocd_unit_verify_in_a_temp_dir_without_host_systemd() {
         .output();
     let output = match verify {
         Ok(output) => output,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipped systemd-analyze --user verify: systemd-analyze not found");
+            return;
+        }
         Err(err) => panic!("run systemd-analyze: {err}"),
     };
     assert!(
@@ -284,7 +287,10 @@ fn desktop_entry_validates_in_a_temp_dir() {
     let output = Command::new("desktop-file-validate").arg(&copy).output();
     let output = match output {
         Ok(output) => output,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipped desktop-file-validate: desktop-file-validate not found");
+            return;
+        }
         Err(err) => panic!("run desktop-file-validate: {err}"),
     };
     assert!(
@@ -303,6 +309,23 @@ fn desktop_entry_validates_in_a_temp_dir() {
         "",
         "desktop-file-validate warnings should be fixed"
     );
+}
+
+#[test]
+fn first_run_app_commands_work_on_a_real_session() {
+    let text = read_repo_file("docs/FIRST-RUN.md");
+    // Blocker 1: process names are cut at 15 characters.
+    assert!(!text.contains("pgrep -a open-console-desktop"));
+    // Blocker 2: ordering cycle with ocd.service (After=default.target).
+    assert!(!text.contains("add-wants default.target open-console-desktop.service"));
+    // Blocker 3: graphical-session.target has RefuseManualStart=yes.
+    assert!(!text.contains("systemctl --user start graphical-session.target"));
+    // Blocker 4: a menu-started app is outside the unit.
+    let update = text
+        .split("### Update, rollback and uninstall")
+        .nth(1)
+        .expect("update section");
+    assert!(update.contains("pkill -x open-console-de"));
 }
 
 #[test]

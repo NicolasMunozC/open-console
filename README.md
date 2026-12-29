@@ -23,6 +23,11 @@ cargo run -p ocd -- --version
 
 Tested on CachyOS with an NVIDIA RTX 4060.
 
+To update an existing install of this version, in order: install the new `ocd`
+binary, run `systemctl --user restart ocd.service`, install the app (close any
+running app window first) and install the menu entry. Full steps and rollback
+are in `docs/FIRST-RUN.md` step g.
+
 ## `ocd` commands
 
 Configuration lives in `$XDG_CONFIG_HOME/open-console/config.toml` (default `~/.config/open-console/config.toml`); see `docs/CONFIG.md` for the format, validation rules and port allocation. The daemon listens on `$XDG_RUNTIME_DIR/open-console/ocd.sock` and exposes per-console slot sockets under `$XDG_RUNTIME_DIR/open-console/consoles/<n>/ocd.sock`; see `docs/API.md` for the full API, error codes and events.
@@ -34,7 +39,9 @@ ocd status
 
 # Read-only check of the PC and install (works with the daemon stopped; never
 # changes anything or asks for a password; exits 1 on any fail line).
+# --json prints the same checks as one versioned JSON document (docs/CONFIG.md).
 ocd doctor
+ocd doctor --json
 
 # Register an existing directory in place as a profile.
 ocd profile add <id> --name <name> --home <abs dir>
@@ -63,7 +70,7 @@ ocd games
 
 ### Doctor
 
-`ocd doctor` is a read-only diagnosis of the PC and the install, safe to run at any time (including with the daemon stopped): it never changes anything, never asks for a password, never starts Steam or a console and never touches a running console. It prints one tab-separated line per check, `<ok|warn|fail|skip>\t<check>\t<found>[\t<fix or check>]`, with stable check names, and exits `0` when there is no `fail` (warnings allowed) or `1` with one `ocd: ...` stderr line otherwise. It checks config and profiles, library path, console image contract (telling a missing image from missing/broken/hung Podman), NVIDIA driver vs the effective CDI spec and 32-bit libraries (a real missing pacman package vs other pacman failures, and pacman-listed but missing files reported by name), CDI specs (JSON or YAML via serde into `serde_json::Value`, host paths only, precedence and same-directory conflicts for `nvidia.com/gpu=all`, invalid/unreadable/non-CDI other files as warnings when a valid spec remains, other vendors ignored), host groups/subgid (the user is resolved once per run), real read/write access to `/dev/uhid` (with login/reboot advice when the shipped rule is already installed), the udev rule, firewall helper/policy and readable port state with a bounded timeout, discovery (Avahi/LAN), NVENC library presence (the line reports the library is present for the loaded driver and that real encoding is not tested by doctor), disk space and the user service (including system unit directories, XDG fallback and reporting an unreachable user bus as cannot check). Output fields are sanitized to one line with tab-separated fields, broken stdout pipes do not panic, and each `fail`, `warn` and `skip` line carries the fix or the command to check it. See `docs/CONFIG.md` for the exact output and debug overrides.
+`ocd doctor` is a read-only diagnosis of the PC and the install, safe to run at any time (including with the daemon stopped): it never changes anything, never asks for a password, never starts Steam or a console and never touches a running console. It prints one tab-separated line per check, `<ok|warn|fail|skip>\t<check>\t<found>[\t<fix or check>]`, with stable check names, and exits `0` when there is no `fail` (warnings allowed) or `1` with one `ocd: ...` stderr line otherwise. It checks config and profiles, library path, console image contract (telling a missing image from missing/broken/hung Podman), NVIDIA driver vs the effective CDI spec and 32-bit libraries (a real missing pacman package vs other pacman failures, and pacman-listed but missing files reported by name), CDI specs (JSON or YAML via serde into `serde_json::Value`, host paths only, precedence and same-directory conflicts for `nvidia.com/gpu=all`, invalid/unreadable/non-CDI other files as warnings when a valid spec remains, other vendors ignored), host groups/subgid (the user is resolved once per run), real read/write access to `/dev/uhid` (with login/reboot advice when the shipped rule is already installed), the udev rule, firewall helper/policy and readable port state with a bounded timeout, discovery (Avahi/LAN), NVENC library presence (the line reports the library is present for the loaded driver and that real encoding is not tested by doctor), disk space and the user service (including system unit directories, XDG fallback and reporting an unreachable user bus as cannot check). Output fields are sanitized to one line with tab-separated fields, broken stdout pipes do not panic, and each `fail`, `warn` and `skip` line carries the fix or the command to check it. `ocd doctor --json` exists and prints the same checks in the same order as one versioned JSON document (`{"version": 1, "checks": [...]}` with `id`, `status`, `found`, `fix` and `commands`); the desktop app's doctor button uses it. See `docs/CONFIG.md` for the exact output, JSON contract and debug overrides.
 
 ### Firewall helper
 

@@ -437,7 +437,8 @@ bash and fish. Exit code and stderr are exactly the same as `ocd doctor`. The
 desktop app's doctor button uses `ocd doctor --json` and copies one of these
 exact commands; it never guesses commands from the human text. An older `ocd`
 without `--json` is reported as too old for the button, with the instruction to
-run `ocd doctor` in a terminal. Check names are
+run `ocd doctor` in a terminal. The full `ocd doctor --json` contract is in
+`docs/CONFIG.md`. Check names are
 `config`, `profiles`, `library`, `image`, `nvidia_driver`, `cdi`, `stale_cdi`,
 `lib32`, `gamepad_groups`, `gamepad_subgid`, `uhid`, `udev_rule`,
 `firewall_helper`, `firewall_policy`, `firewall_ports`, `discovery`, `nvenc`,
@@ -999,6 +1000,10 @@ options put the service in a user namespace that maps only the user's uid
 refuses to run). «Abrir el firewall» runs `pkexec`, so those options must stay
 out.
 
+Prerequisites for this step (same as `desktop/README.md`): Node `^22.12` (or
+`>=24`), `npm`, Rust, and the WebKitGTK 2.54 / GTK 3 development packages for
+the Tauri shell.
+
 Build the page first (the release binary embeds `desktop/page/dist`; there is
 no `devUrl`, so the app never looks for a Vite dev server), then build the
 release shell:
@@ -1030,15 +1035,20 @@ Check the first start:
 systemctl --user is-active open-console-desktop.service
 systemctl --user is-active ocd.service
 ~/.local/bin/ocd status
-pgrep -a open-console-desktop
+pgrep -ax open-console-de
 ```
 
 Expected: both units `active`, `ocd status` says `ready	yes`, one app process
-and the Open Console window open. Starting the app again (from the menu or with
-`~/.local/bin/open-console-desktop`) must return immediately and focus the
-existing window, not open a second one. If `ocd` is not ready yet when the app
-starts, the window shows «El servicio está parado» (with the doctor button) and
-connects by itself as soon as `ocd` answers; no manual restart is needed.
+and the Open Console window open. The kernel cuts process names at 15
+characters, so the app's name is `open-console-de`; `pgrep -ax` matches that
+exact name and never matches the shell, `pgrep` itself or an editor that has
+the path in its arguments. Starting the app again (from the menu or with
+`~/.local/bin/open-console-desktop`) must return immediately and not open a
+second window; under Hyprland the existing window may only be marked urgent
+depending on `misc:focus_on_activate`. If `ocd` is not ready yet when the app
+starts, the window shows «El servicio está parado» (with the doctor button,
+which uses `ocd doctor --json`) and connects by itself as soon as `ocd` answers;
+no manual restart is needed.
 
 Closing the window must leave `ocd` and any running console alive; check:
 
@@ -1060,22 +1070,47 @@ grep -E '^(Protect|Private|Restrict|Lock|SystemCall|MemoryDeny|NoNewPrivileges|D
 systemd-run --user --wait --pipe --collect -p ProtectSystem=full /bin/sh -c 'cat /proc/self/uid_map'
 ```
 
-On desktops that do not activate `graphical-session.target` the unit is never
-pulled in. For Hyprland on Wayland, add this line to the Hyprland config so the
-session starts the target:
+On this PC Hyprland runs under uwsm, which activates
+`graphical-session.target`; this is the supported way and the unit is pulled
+in automatically. Do not start `graphical-session.target` by hand: the target
+has `RefuseManualStart=yes` and systemd refuses the command.
 
-```text
-exec-once = systemctl --user start graphical-session.target
-```
-
-Alternatively, in a terminal start the unit from `default.target` instead:
+For Hyprland without uwsm, or any other session that does not activate
+`graphical-session.target`, the unit is never pulled in. Do not enable it;
+start the app from the session's own autostart instead and disable the unit so
+it does not start twice if the target ever appears:
 
 ```sh
-systemctl --user add-wants default.target open-console-desktop.service
-systemctl --user start open-console-desktop.service
+systemctl --user disable --now open-console-desktop.service
 ```
 
+For Hyprland, add this line to the Hyprland config (the app must be started
+with its full path; adjust the user name if it is not `nicolas`):
+
+```text
+exec-once = /home/nicolas/.local/bin/open-console-desktop
+```
+
+For other sessions, install the menu entry as an XDG autostart entry:
+
+```sh
+install -Dm644 packaging/applications/io.github.nicolasmunozc.open-console.desktop ~/.config/autostart/io.github.nicolasmunozc.open-console.desktop
+```
+
+The difference: with the unit enabled under `graphical-session.target`, systemd
+starts the app when the target activates, orders it after `ocd.service`,
+restarts it on a crash (`Restart=on-failure` with the start limit) and
+`systemctl --user status open-console-desktop.service` tracks it. Started from
+the session's own autostart, the app runs outside systemd: the unit stays
+`inactive`, systemd does not restart it on a crash or pull in `ocd.service`
+through `Wants=` (though `ocd.service` is already enabled with
+`default.target` from step b), and closing the window simply exits the app.
+
 ### Update, rollback and uninstall
+
+In short, for this version the update order is: install the new `ocd` binary,
+run `systemctl --user restart ocd.service`, install the app, install the menu
+entry.
 
 When updating more than the app, update `ocd` and the console image first,
 following "Updating an existing install" in step b: stop each running console
@@ -1084,14 +1119,23 @@ restart `ocd.service` and start the consoles again. Running consoles keep the
 old image until they are stopped and started. Then update the app here; the
 app restart never stops `ocd` or a console.
 
-`install` replaces `~/.local/bin/open-console-desktop` even while the app is
-running (the running process keeps the old file until it exits), so the app
-must be restarted after installing the new binary to run the new build. From
-the repository root:
+An app opened from the menu runs outside the unit, so `systemctl --user
+restart open-console-desktop.service` would start a second copy that only shows
+the old window and exits, leaving the old binary running. Close the running app
+first, install the new files, then start the unit. The kernel cuts process
+names at 15 characters, so the process is `open-console-de`; `pkill -x
+open-console-de` matches that exact name (never an editor or the shell) and
+closes both a copy started by the unit and one opened from the menu. `install`
+replaces `~/.local/bin/open-console-desktop` (the old process keeps the old
+file until it exits), so the old app must be gone before starting the new
+build. From the repository root:
 
 ```sh
 cp ~/.local/bin/open-console-desktop ~/.local/bin/open-console-desktop.prev
+systemctl --user stop open-console-desktop.service
+pkill -x open-console-de
 cd desktop/page
+npm ci
 npm run build
 cd ../..
 cargo build --release --manifest-path desktop/shell/Cargo.toml --locked
@@ -1100,13 +1144,14 @@ install -Dm644 packaging/systemd/open-console-desktop.service ~/.config/systemd/
 install -Dm644 packaging/applications/io.github.nicolasmunozc.open-console.desktop ~/.local/share/applications/io.github.nicolasmunozc.open-console.desktop
 install -Dm644 desktop/shell/icons/io.github.nicolasmunozc.open-console.svg ~/.local/share/icons/hicolor/scalable/apps/io.github.nicolasmunozc.open-console.svg
 systemctl --user daemon-reload
-systemctl --user restart open-console-desktop.service
+systemctl --user start open-console-desktop.service
 ```
 
 Roll back to the previous binary:
 
 ```sh
 systemctl --user stop open-console-desktop.service
+pkill -x open-console-de
 install -Dm755 ~/.local/bin/open-console-desktop.prev ~/.local/bin/open-console-desktop
 systemctl --user start open-console-desktop.service
 ```
@@ -1115,13 +1160,18 @@ Uninstall the app only (the `ocd` service and running consoles stay):
 
 ```sh
 systemctl --user disable --now open-console-desktop.service
+pkill -x open-console-de
 rm ~/.config/systemd/user/open-console-desktop.service
+rm -f ~/.config/autostart/io.github.nicolasmunozc.open-console.desktop
 rm ~/.local/share/applications/io.github.nicolasmunozc.open-console.desktop
 rm ~/.local/share/icons/hicolor/scalable/apps/io.github.nicolasmunozc.open-console.svg
 rm ~/.local/bin/open-console-desktop
 rm -f ~/.local/bin/open-console-desktop.prev
 systemctl --user daemon-reload
 ```
+
+If you used the Hyprland `exec-once` alternative instead of the unit, also
+remove that line from the Hyprland config.
 
 ### Check after a reboot or relogin
 
@@ -1132,7 +1182,7 @@ systemctl --user is-active graphical-session.target
 systemctl --user is-active open-console-desktop.service
 systemctl --user is-active ocd.service
 ~/.local/bin/ocd status
-pgrep -a open-console-desktop
+pgrep -ax open-console-de
 ```
 
 Expected: the graphical session target is `active`, the app unit and

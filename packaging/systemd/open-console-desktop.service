@@ -6,9 +6,11 @@
 
 [Unit]
 Description=Open Console desktop app
-# Start with the graphical session. Hyprland on Wayland activates
-# graphical-session.target; on a desktop that does not activate it, see
-# docs/FIRST-RUN.md for the alternative activation.
+# Start with the graphical session. On this PC Hyprland runs under uwsm, which
+# activates graphical-session.target; Hyprland alone does not activate it. For
+# Hyprland without uwsm or other sessions that do not activate the target,
+# start the app from the session's own autostart instead of enabling this unit
+# (docs/FIRST-RUN.md). Do not start the target by hand: RefuseManualStart=yes.
 After=graphical-session.target ocd.service
 PartOf=graphical-session.target
 # S5: the app brings the network service (ocd) up with it. Wants= and not
