@@ -2,7 +2,7 @@
 
 First version of the desktop app: an admin view for consoles and their power, one console per device with PIN pairing, profiles and importing saves, manual non-Steam games, and the doctor.
 Built with Tauri 2 + Svelte or React, learning from `launcher/page` and `launcher/shell`; it talks to the daemon only over the admin socket.
-Design: `design/<slug>/` (gentle-design); the screens for this first version are designed there and linked here when chosen.
+Design: [design/desktop-app/02-consolas-primero.html](design/desktop-app/02-consolas-primero.html) (gentle-design); the screens for this first version are designed there.
 
 ## Specs
 
@@ -21,12 +21,12 @@ Design: `design/<slug>/` (gentle-design); the screens for this first version are
 
 | ID | Specs | Route | Human needed | Risk | Status | Commit |
 | --- | --- | --- | --- | --- | --- | --- |
-| T1 | S1, S4, S6 | worker (design) + human | choose the design | none | in progress | |
-| T2 | S1, S4 | worker | none | item 3 (contracts others consume) | in progress | |
+| T1 | S1, S4, S6 | worker (design) + human | choose the design | none | done | 15ddc9b, 59a9c80 |
+| T2 | S1, S4 | worker | none | item 3 (contracts others consume) | in progress (built; recheck of the fixes running) | a5d33c1, 461b4ad, d8b4579, 543ffe4, 91814da |
 | T3 | S1, S2, S3, S6 | worker | none | none | pending | |
 | T4 | S1, S2, S3, S7 | worker | none | item 2 (security) | pending | |
 | T5 | S1, S2, S8 | worker | none | items 1, 4 (data/irreversible, concurrency) | pending | |
-| T6 | S9 | worker | none | items 1, 3 (data/irreversible, contracts others consume) | in progress | |
+| T6 | S9 | worker | none | items 1, 3 (data/irreversible, contracts others consume) | in progress (built; fixing five verification blockers) | 8673ea2, 8fcfc92 on feat/pending-games |
 | T7 | S1, S2, S9 | worker | none | none | pending | |
 | T8 | S1, S2, S10 | worker | none | item 2 (security) | pending | |
 | T9 | S5 | worker + human | install autostart; reboot/relogin check | item 5 (delivery/environment) | pending | |
@@ -48,3 +48,6 @@ Design: `design/<slug>/` (gentle-design); the screens for this first version are
 - L1 (owner request, 2026-12-27, L128): «Y la app de escritorio para cuando? Creo que es parte importante del producto como tal» and his «Si» to moving the first version right after phase 1 (2026-12-27, L128).
 - L2 (owner idea, 2026-12-28): the console launcher games menu in the style of his podstage menu (game card with cover, name and a short description or playtime, blurred horizontal game image behind, glassy button bar below, profile left and clock right kept with a glassy touch; not a priority). Future feature, not part of phase 2 and not for the desktop app; recorded in `plan.md`, «Futuras features».
 - L3 (parent decisions, 2026-12-28): the desktop app is written in Svelte, like `launcher/page` (one UI stack in the repository); it lives in `desktop/` (page and shell); T2 (scaffold and admin client) and T6 (pending manual games in the daemon) do not depend on the look, so they run in parallel with the design T1.
+- L4 (owner decision, 2026-12-28): of the three directions in `design/desktop-app/` (`01-lista-y-detalle`, `02-consolas-primero`, `03-guia`) the owner chose «2. Consolas primero»: consoles as large cards with power, who plays and device together; profiles, games and doctor in tabs above. The other two stay as alternatives. Copy to correct while implementing: a console is for any device with Moonlight (TV, phone, tablet), not only «un TV o monitor».
+- L5 (T2 verification, 2026-12-28): the first round failed: refetches lost when an event arrived during a fetch, and the PIN in Debug output; also error handling, backoff, timeouts and chunked decoding. Fixed in 91814da; recheck running. External review: the client (461b4ad) approved with advisories; the shell and page review waits for its correction.
+- L6 (T6 verification, 2026-12-28): failed with five blockers: signed shortcut appid against unsigned CompatToolMapping keys; Proton's internal name against its folder; a test launch closed a running game; a failed launch could be approved; a game listed twice after editing its exe. Being fixed. Parent decisions: a test is refused while a game is open or another profile is in use; a folder strictly inside steamapps/common that belongs to no installed Steam game is allowed if it proves safe.
