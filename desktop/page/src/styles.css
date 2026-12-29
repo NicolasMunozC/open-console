@@ -892,6 +892,140 @@ button {
   margin-top: 18px;
 }
 
+.card-soft {
+  background: var(--surface-2);
+  border: var(--bw) solid var(--edge);
+  border-radius: var(--r-notice);
+  padding: 12px 14px;
+}
+
+.fix-label {
+  margin-top: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.cmd {
+  display: block;
+  margin-top: 4px;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: var(--bw) solid var(--edge);
+  border-radius: var(--r-item);
+  color: var(--desc);
+  overflow-wrap: anywhere;
+}
+
+code,
+.cmd {
+  font-family: ui-monospace, "DejaVu Sans Mono", "Liberation Mono", monospace;
+  font-size: 12.5px;
+}
+
+.firewall-actions {
+  margin-top: 10px;
+}
+
+.steps-ol {
+  counter-reset: st;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  list-style: none;
+  padding: 0;
+}
+
+.steps-ol li {
+  display: flex;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--desc);
+  line-height: 1.4;
+}
+
+.steps-ol li::before {
+  counter-increment: st;
+  content: counter(st);
+  width: 20px;
+  height: 20px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--surface-3);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1px;
+}
+
+.pair-panel {
+  gap: 12px;
+}
+
+.pair-request {
+  font-size: 14px;
+}
+
+.pair-wait {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--muted);
+}
+
+.pair-hint {
+  margin-top: 6px;
+}
+
+.pair-form {
+  margin-top: 0;
+}
+
+.pin {
+  max-width: 148px;
+  letter-spacing: 0.38em;
+  font-weight: 800;
+  font-size: 18px;
+  font-family: ui-monospace, "DejaVu Sans Mono", "Liberation Mono", monospace;
+}
+
+.pair-requests,
+.device-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.device-name {
+  font-size: 15px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.device-actions {
+  margin-top: 10px;
+}
+
+.device-note {
+  margin-top: 8px;
+}
+
+.pair-error {
+  margin-top: 4px;
+}
+
 @media (max-width: 1080px) {
   .cards {
     grid-template-columns: 1fr;

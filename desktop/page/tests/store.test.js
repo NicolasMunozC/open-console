@@ -625,6 +625,44 @@ describe('admin store refresh with events mid-fetch (regression)', () => {
   });
 });
 
+describe('admin store rebuild status polling', () => {
+  it('retries status at a low bounded rate while connected but the daemon is not ready', async () => {
+    vi.useFakeTimers();
+    try {
+      const bridge = makeManualBridge();
+      let ready = false;
+      bridge.setResponse('status', () => ({
+        ready,
+        rebuild_error: ready ? null : 'podman is not answering',
+        version: '0.1.0',
+      }));
+      const store = makeStore(bridge);
+      bridge.emitConnection('ready');
+      await settle();
+      expect(store.getState().ready).toBe(false);
+      bridge.clearRequests();
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(ops(bridge.requests).filter((op) => op === 'status')).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(4000);
+      await settle();
+      expect(ops(bridge.requests).filter((op) => op === 'status')).toHaveLength(1);
+      expect(store.getState().ready).toBe(false);
+
+      ready = true;
+      await vi.advanceTimersByTimeAsync(5000);
+      await settle();
+      expect(store.getState().ready).toBe(true);
+      const count = ops(bridge.requests).filter((op) => op === 'status').length;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await settle();
+      expect(ops(bridge.requests).filter((op) => op === 'status')).toHaveLength(count);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('admin store retry of transient refresh failures', () => {
   it('retries with bounded backoff while the daemon is ready and stops after success', async () => {
     vi.useFakeTimers();

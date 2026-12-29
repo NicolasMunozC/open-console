@@ -7,6 +7,7 @@
     openConfirm,
     announce,
     dialogOpen,
+    active = true,
   } = $props();
 </script>
 
@@ -17,4 +18,5 @@
   {openConfirm}
   {announce}
   {dialogOpen}
+  {active}
 />

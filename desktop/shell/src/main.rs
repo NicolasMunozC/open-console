@@ -9,6 +9,7 @@
 
 use oc_admin::{
     parse_operation, AdminClient, AdminError, AdminEvent, AdminFeed, ConnectionState, FeedEvent,
+    FirewallError,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -106,6 +107,22 @@ async fn admin_request(
     client.execute(parsed).await
 }
 
+#[tauri::command]
+async fn open_console_firewall(console: u32) -> Result<(), FirewallError> {
+    // The page only supplies the console number; everything else (program
+    // paths, helper path and verb) is fixed here and validated before spawn.
+    oc_admin::validate_console_number(console)?;
+    log(&format!("firewall: open console {console}"));
+    match tauri::async_runtime::spawn_blocking(move || oc_admin::open_console_firewall(console))
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => Err(FirewallError::failed(format!(
+            "firewall task failed: {err}"
+        ))),
+    }
+}
+
 fn operation_name(operation: &oc_admin::AdminOperation) -> &'static str {
     match operation {
         oc_admin::AdminOperation::Status => "status",
@@ -190,7 +207,11 @@ fn main() {
 
     let result = tauri::Builder::default()
         .manage(shared)
-        .invoke_handler(tauri::generate_handler![admin_ready, admin_request])
+        .invoke_handler(tauri::generate_handler![
+            admin_ready,
+            admin_request,
+            open_console_firewall
+        ])
         .on_permission_request(|_webview, _kind| PermissionResponse::Deny)
         .setup(move |app| {
             let window_config = app
@@ -345,5 +366,23 @@ mod tests {
         state.replay(|n, v| record(&log, n, v))?;
         assert_eq!(out(), "c:ready;c:ready;");
         Ok(())
+    }
+    #[test]
+    fn request_logging_uses_only_operation_names_without_the_pin() {
+        let pin = "4821";
+        let operation = parse_operation(&serde_json::json!({
+            "op": "pairing_pin",
+            "console": 2,
+            "pin": pin,
+            "name": "deck",
+            "request": "0123456789abcdef0123456789abcdef"
+        }))
+        .expect("valid pairing operation");
+        let name = operation_name(&operation);
+        assert_eq!(name, "pairing_pin");
+        let logged = format!("request: {name}");
+        assert!(!logged.contains(pin));
+        assert!(!format!("{operation:?}").contains(pin));
+        assert!(!format!("{:?}", operation.spec()).contains(pin));
     }
 }

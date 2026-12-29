@@ -105,6 +105,8 @@ fn unknown_or_malformed_operations_are_refused_without_a_path_or_method() {
         json!({"op": "remove_game", "id": "a/b"}),
         json!({"op": "pairing_pin", "console": 1, "pin": "12"}),
         json!({"op": "pairing_pin", "console": 1, "pin": "1234", "request": "short"}),
+        json!({"op": "pairing_pin", "console": 1, "pin": "1234", "replace": true}),
+        json!({"op": "pairing_pin", "console": 1, "pin": "1234", "replace": false}),
         json!({"op": "unpair_device", "console": 1, "uuid": "../x"}),
         json!({"op": "games", "extra": true}),
         json!("status"),

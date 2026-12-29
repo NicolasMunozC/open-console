@@ -72,6 +72,29 @@ describe('Tauri admin bridge adapter', () => {
     await expect(failing.request({ op: 'start_console', console: 1 })).rejects.toEqual(error);
   });
 
+  it('opens the console firewall through the narrow validated command only', async () => {
+    const m = mocks();
+    const b = createTauriBridge(m);
+    await b.openFirewall(2);
+    expect(m.invoked).toContainEqual(['open_console_firewall', { console: 2 }]);
+    const before = m.invoked.length;
+    await expect(b.openFirewall(0)).rejects.toMatchObject({ code: 'invalid_console' });
+    await expect(b.openFirewall(9)).rejects.toMatchObject({ code: 'invalid_console' });
+    await expect(b.openFirewall('2')).rejects.toMatchObject({ code: 'invalid_console' });
+    expect(m.invoked).toHaveLength(before);
+
+    const failing = createTauriBridge({
+      invoke: vi.fn(async () => {
+        throw { code: 'firewall_cancelled', message: 'authorization cancelled' };
+      }),
+      listen: vi.fn(async () => () => {}),
+    });
+    await expect(failing.openFirewall(1)).rejects.toEqual({
+      code: 'firewall_cancelled',
+      message: 'authorization cancelled',
+    });
+  });
+
   it('unsubscribes callbacks and tolerates a missing Tauri host', async () => {
     const m = mocks();
     const b = createTauriBridge(m);

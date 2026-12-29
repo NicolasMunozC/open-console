@@ -12,6 +12,8 @@ import { listen as realListen } from '@tauri-apps/api/event';
  *     current connection state and the last snapshot/state event
  *   - `admin_request`: { operation } — a host allow-listed operation object,
  *     never a free path or HTTP method
+ *   - `open_console_firewall`: { console } — validated console number only; the
+ *     host runs the installed helper through pkexec with fixed paths and args
  */
 
 function normalizeError(err) {
@@ -162,7 +164,23 @@ export function createTauriBridge({ invoke = realInvoke, listen = realListen } =
     }
   }
 
-  return { onConnection, onEvent, request };
+  function openFirewall(console) {
+    if (!Number.isInteger(console) || console < 1 || console > 8) {
+      return Promise.reject({
+        code: 'invalid_console',
+        message: 'console number must be between 1 and 8',
+      });
+    }
+    try {
+      return Promise.resolve(invoke('open_console_firewall', { console })).catch((err) =>
+        Promise.reject(normalizeError(err)),
+      );
+    } catch (err) {
+      return Promise.reject(normalizeError(err));
+    }
+  }
+
+  return { onConnection, onEvent, request, openFirewall };
 }
 
 const defaultBridge = createTauriBridge();
@@ -170,3 +188,4 @@ const defaultBridge = createTauriBridge();
 export const onConnection = (cb) => defaultBridge.onConnection(cb);
 export const onEvent = (cb) => defaultBridge.onEvent(cb);
 export const request = (op) => defaultBridge.request(op);
+export const openFirewall = (console) => defaultBridge.openFirewall(console);

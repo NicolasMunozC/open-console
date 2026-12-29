@@ -22,6 +22,8 @@ export function makeManualBridge() {
   const responses = new Map();
   const failures = new Map();
   const handlers = new Map();
+  const firewallCalls = [];
+  let firewallHandler = null;
 
   function responseFor(op) {
     const key = op.op;
@@ -78,6 +80,18 @@ export function makeManualBridge() {
         return Promise.reject(typeof error === 'function' ? error(op) : error);
       }
       return Promise.resolve(responseFor(op));
+    },
+    firewallCalls,
+    setFirewallHandler(handler) {
+      firewallHandler = handler;
+    },
+    clearFirewallCalls() {
+      firewallCalls.length = 0;
+    },
+    openFirewall(console) {
+      firewallCalls.push(console);
+      if (firewallHandler) return Promise.resolve().then(() => firewallHandler(console));
+      return Promise.resolve(null);
     },
     clearRequests() {
       requests.length = 0;

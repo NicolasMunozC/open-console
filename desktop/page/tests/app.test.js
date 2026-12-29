@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import { vi } from 'vitest';
 import { makeManualBridge, mountApp, settle, text } from './helpers.js';
 
 let cleanup = [];
@@ -44,5 +45,30 @@ describe('desktop shell page', () => {
     expect(text(h.target)).toContain('Servicio en marcha');
     expect(text(h.target)).toContain('TV comedor');
     expect(h.target.querySelector('main')?.getAttribute('data-connection')).toBe('ready');
+  });
+
+  it('leaves the preparing screen when the daemon becomes ready without a new connection event', async () => {
+    vi.useFakeTimers();
+    try {
+      const bridge = makeManualBridge();
+      bridge.setResponse('status', {
+        ready: false,
+        rebuild_error: 'podman is not answering',
+        version: '0.1.0',
+      });
+      const h = await boot(bridge);
+      bridge.emitConnection('ready');
+      await settle(16);
+      expect(text(h.target)).toContain('Preparando el servicio');
+
+      bridge.setResponse('status', { ready: true, rebuild_error: null, version: '0.1.0' });
+      await vi.advanceTimersByTimeAsync(5000);
+      await settle(16);
+      await h.sync(() => {});
+      expect(text(h.target)).toContain('Servicio en marcha');
+      expect(text(h.target)).toContain('TV comedor');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

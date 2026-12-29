@@ -1,4 +1,6 @@
 <script>
+  import DeviceSection from './DeviceSection.svelte';
+  import FirewallPanel from './FirewallPanel.svelte';
   import {
     actionErrorTitle,
     affectedProfiles,
@@ -22,7 +24,26 @@
     transition,
     red,
     profiles = [],
+    devices = null,
+    pairingOpen = false,
+    pairingState = null,
+    firewall = null,
+    notice = null,
+    hostName = '',
+    starting = false,
+    unpairEntry = null,
     onPower = () => {},
+    onFirewallOpen = () => {},
+    onFirewallSkip = () => {},
+    onOpenPair = () => {},
+    onUnpair = () => {},
+    onUnpairAll = () => {},
+    onRetryDevices = () => {},
+    onSelectRequest = () => {},
+    onSubmitPin = async () => {},
+    onClosePair = () => {},
+    onStartForPair = () => {},
+    onDismissNotice = () => {},
   } = $props();
 
   /** @param {MouseEvent} event */
@@ -35,6 +56,7 @@
 <article
   class={`ccard${item.running ? ' active' : ''}`}
   data-console-index={item.index}
+  tabindex="-1"
   aria-labelledby={`console-title-${item.index}`}
 >
   <div class="ccard-head">
@@ -52,8 +74,8 @@
       type="button"
       class={`btn large${item.running ? '' : ' primary'}`}
       data-power-index={item.index}
-      disabled={entry.busy !== null || transition}
-      aria-busy={entry.busy ? 'true' : undefined}
+      disabled={entry.busy !== null || entry.syncing || transition}
+      aria-busy={entry.busy || entry.syncing ? 'true' : undefined}
       aria-label={item.running ? `Apagar consola ${item.name}` : `Encender consola ${item.name}`}
       onclick={handlePower}
     >
@@ -82,6 +104,33 @@
               <li>{warning}</li>
             {/each}
           </ul>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if firewall}
+    <FirewallPanel
+      {item}
+      entry={firewall}
+      onOpen={(button) => onFirewallOpen(button)}
+      onSkip={() => onFirewallSkip()}
+    />
+  {/if}
+
+  {#if notice}
+    <div class={`notice card-notice${notice.kind === 'err' ? ' err' : notice.kind === 'ok' ? ' ok' : ''}`}
+      role={notice.kind === 'err' ? 'alert' : 'status'}>
+      <div>
+        <div class="n-title">{notice.title}</div>
+        <div class="n-body">{notice.body}</div>
+        {#if notice.code}
+          <div class="detail-line">Código: {notice.code}</div>
+        {/if}
+        <div class="btn-row firewall-actions">
+          <button type="button" class="btn small" onclick={() => onDismissNotice()}>
+            Entendido
+          </button>
         </div>
       </div>
     </div>
@@ -117,6 +166,27 @@
     {#if session && Array.isArray(session.profiles) && session.profiles.length > 0}
       <p class="small muted">Perfiles afectados: {affectedProfiles(session.profiles, profiles)}</p>
     {/if}
+  </section>
+
+  <section class="c-sec">
+    <h3>Dispositivo</h3>
+    <DeviceSection
+      {item}
+      devicesEntry={devices}
+      {pairingOpen}
+      {pairingState}
+      {hostName}
+      {starting}
+      {unpairEntry}
+      {onOpenPair}
+      {onUnpair}
+      {onUnpairAll}
+      {onRetryDevices}
+      {onSelectRequest}
+      {onSubmitPin}
+      {onClosePair}
+      {onStartForPair}
+    />
   </section>
 
   {#if red}

@@ -21,13 +21,14 @@
  * @property {Record<string, boolean>} stale
  * @property {Record<string, AdminErrorShape>} errors
  * @property {AdminErrorShape | null} error
- * @typedef {{ getState: () => StoreState, subscribe: (cb: (state: StoreState) => void) => () => void, refresh: (resource: string) => Promise<boolean>, invalidate: (resource: string) => void, invalidateAll: () => void, dispose: () => void }} AdminStore
+ * @typedef {{ getState: () => StoreState, subscribe: (cb: (state: StoreState) => void) => () => void, refresh: (resource: string) => Promise<boolean>, refreshFresh: (resource: string) => Promise<boolean>, invalidate: (resource: string) => void, invalidateAll: () => void, dispose: () => void }} AdminStore
  */
 
 /** @type {readonly string[]} */
 const RESOURCES = ['status', 'profiles', 'consoles', 'games'];
 const RETRY_BASE_MS = 250;
 const RETRY_MAX_MS = 30_000;
+const REBUILD_POLL_MS = 5_000;
 
 /** @type {Record<string, AdminOperation>} */
 const OPERATIONS = {
@@ -74,6 +75,8 @@ export function createAdminStore({ bridge }) {
   const retryTimers = new Map();
   /** @type {Map<string, number>} */
   const retryDelays = new Map();
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let rebuildTimer = null;
   /** @type {string | null} */
   let lastErrorResource = null;
   let disposed = false;
@@ -166,6 +169,26 @@ export function createAdminStore({ bridge }) {
     for (const timer of retryTimers.values()) clearTimeout(timer);
     retryTimers.clear();
     retryDelays.clear();
+  }
+
+  function clearRebuildTimer() {
+    if (rebuildTimer !== null) {
+      clearTimeout(rebuildTimer);
+      rebuildTimer = null;
+    }
+  }
+
+  function scheduleRebuildPoll() {
+    if (disposed || state.connection !== 'ready' || state.ready) {
+      clearRebuildTimer();
+      return;
+    }
+    if (rebuildTimer !== null) return;
+    rebuildTimer = setTimeout(() => {
+      rebuildTimer = null;
+      if (disposed || state.connection !== 'ready' || state.ready) return;
+      void refresh('status');
+    }, REBUILD_POLL_MS);
   }
 
   function retryLive() {
@@ -281,6 +304,10 @@ export function createAdminStore({ bridge }) {
         const current = generations.get(resource) || 0;
         notify();
         const live = state.connection === 'ready' || state.connection === 'rebuilding';
+        if (resource === 'status') {
+          if (state.ready) clearRebuildTimer();
+          else if (result !== 'failed') scheduleRebuildPoll();
+        }
         if (live && state.stale[resource] && current !== generation) {
           void refresh(resource);
         } else if (result === 'failed') {
@@ -290,6 +317,21 @@ export function createAdminStore({ bridge }) {
       });
     inflight.set(resource, promise);
     return promise;
+  }
+
+  /**
+   * Fetches a resource only after any in-flight fetch finishes, so the answer
+   * is guaranteed to have started after the caller asked. Used after an action
+   * answer replaces the local view of a resource.
+   * @param {string} resource
+   * @returns {Promise<boolean>}
+   */
+  async function refreshFresh(resource) {
+    if (!RESOURCES.includes(resource)) return false;
+    markStale(resource);
+    const running = inflight.get(resource);
+    if (running) await running;
+    return refresh(resource);
   }
 
   function refreshAll() {
@@ -305,6 +347,7 @@ export function createAdminStore({ bridge }) {
     if (connection === state.connection) return;
     state.connection = connection;
     clearAllRetries();
+    clearRebuildTimer();
     if (connection === 'ready') {
       state.ready = true;
       invalidateAll();
@@ -334,8 +377,10 @@ export function createAdminStore({ bridge }) {
       if (snapshot.ready === false) {
         state.ready = false;
         clearAllRetries();
+        scheduleRebuildPoll();
       } else if (connection === 'ready') {
         state.ready = true;
+        clearRebuildTimer();
       }
     }
     if (Object.hasOwn(snapshot, 'rebuild_error')) {
@@ -452,11 +497,13 @@ export function createAdminStore({ bridge }) {
     getState,
     subscribe,
     refresh,
+    refreshFresh,
     invalidate,
     invalidateAll,
     dispose() {
       disposed = true;
       clearAllRetries();
+      clearRebuildTimer();
       try {
         if (typeof offConnection === 'function') offConnection();
       } catch {

@@ -166,6 +166,7 @@
               {openConfirm}
               {announce}
               dialogOpen={activeDialog !== null}
+              active={activeSectionId === section.id}
             />
           </div>
         {/each}

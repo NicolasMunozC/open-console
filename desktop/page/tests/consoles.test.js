@@ -163,7 +163,7 @@ describe('consoles view', () => {
     expect(view).toContain('Todavía no hay consolas');
     expect(view).toContain('TV, teléfono o tableta');
     expect(view).not.toContain('TV o monitor');
-    expect(view).not.toContain('Crear mi primera consola');
+    expect(view).toContain('Crear mi primera consola');
     const navButtons = [...h.target.querySelectorAll('nav button')];
     expect(navButtons.map((el) => text(el))).toEqual(['Consolas', 'Perfiles']);
     expect(navButtons[0].getAttribute('aria-current')).toBe('page');
@@ -171,7 +171,7 @@ describe('consoles view', () => {
       h.target.querySelectorAll(
         '[data-section="consoles"] button, [data-section="consoles"] [role="button"]',
       ),
-    ).toHaveLength(0);
+    ).toHaveLength(1);
     expect(h.target.querySelector('nav')?.textContent).toContain('Consolas');
   });
 

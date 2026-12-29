@@ -4,8 +4,9 @@ The desktop admin app: a Tauri 2 shell (`desktop/shell`) around a Svelte 5
 page (`desktop/page`). It talks to `ocd` only over the admin Unix socket
 `$XDG_RUNTIME_DIR/open-console/ocd.sock` and the WebSocket `/events`; it never
 opens TCP and never connects to a console slot socket. The current page has the
-consoles view (T3) and the profiles and saves view (T5) inside the scaffold
-from T2: admin client, bridge, connection state, event invalidation and tests.
+consoles view (T3/T4: power, create console, firewall, devices and PIN
+pairing) and the profiles and saves view (T5) inside the scaffold from T2:
+admin client, bridge, connection state, event invalidation and tests.
 
 ## Layout
 
@@ -18,9 +19,11 @@ desktop/
     src/store.js        JSDoc-typed store: connection state + event invalidation
     src/App.svelte      frame: header, daemon state, section list + confirm dialog host
     src/views/          section views (ConsolesView for T3, ProfilesView for T5)
-    src/components/     ConsoleCard, ProfileCard, ProfileSaves, NewProfileForm,
+    src/components/     ConsoleCard, CreateConsoleForm, FirewallPanel, DeviceSection,
+                        PairingPanel, ProfileCard, ProfileSaves, NewProfileForm,
                         SectionHost and ConfirmDialog components
-    src/lib/            plain .js text/state/focus/inert helpers (incl. profiles.js)
+    src/lib/            plain .js text/state/focus/inert helpers (incl. profiles.js,
+                        pairing.js and consoleAdmin.js)
     src/styles.css      shared admin UI tokens and common component styles
     tests/              Vitest (jsdom) store, bridge, app, view and build checks
   shell/                Tauri 2 host, own Cargo workspace and Cargo.lock
@@ -94,6 +97,18 @@ Tauri commands (page -> host):
   connection state and the last snapshot/state event.
 - `admin_request({ operation })`: execute one allow-listed admin operation,
   returning JSON or a structured `{ code, message, status? }` error.
+- `open_console_firewall({ console })`: validates `1..=8` in Rust and runs the
+  installed `/usr/lib/open-console/oc-firewall` helper through `/usr/bin/pkexec`
+  with the fixed arguments `open <console>`, no shell and no other page input.
+  The daemon stays unprivileged and the app never asks for or handles the
+  system password; pkexec shows its own prompt. Failures return `{ code, message }`
+  with distinct codes (`firewall_cancelled`, `firewall_not_authorized`,
+  `firewall_helper_missing`, `firewall_unknown_firewall`, `firewall_partial`,
+  `firewall_conflict`, `firewall_root_required`, `firewall_failed`). This
+  reuses the CLI's exact program paths and arguments instead of the installed
+  `ocd` binary because the app already has the daemon-validated console number
+  and must keep fixed absolute paths and a fake-helper test seam; the CLI's
+  extra config-file read and English output are not needed here.
 
 Events (host -> page):
 
@@ -111,11 +126,22 @@ only on the PC, one with no PC data and one local game), mutates consoles on
 data on `import_saves`, and supports `?connection=connecting|ready|rebuilding|stopped`
 (default: connecting then ready after 250 ms), `?consoles=empty`,
 `?profiles=empty`, `?saves=empty`, `?import=slow` (8 s copy),
-`?import=drop` (transport error after 1.2 s) and
+`?import=drop` (transport error after 1.2 s),
 `?import_error=<code>` (for example `game_running_on_pc`,
 `legacy_profile_layer`, `insufficient_space`, `saves_already_present`,
-`profile_in_use`). Tests can also inject connection changes, events and request
-failures.
+`profile_in_use`), `?pairing=several` (two waiting Moonlight requests),
+`?pairing=none` (no waiting request), `?pairing=timeout` (PIN submit returns
+`pairing_timeout`), `?pairing=has_device` (PIN submit returns
+`console_has_device`), `?pairing=expired` (the waiting request disappears on the
+next poll and the PIN returns `pairing_request_not_found`) and
+`?firewall=cancel|missing|fail` (fake firewall open rejects with
+`firewall_cancelled`, `firewall_helper_missing` or `firewall_failed`). By
+default the fake bridge adds consoles at the first free index with port
+`28989 + 100*(n-1)`, gives console 1 one paired device, gives a running empty
+console one waiting request (PIN `0000` is rejected with `pin_rejected`, any
+other 4-digit PIN pairs and adds the device), and supports
+`devices`/`unpair_device`/`unpair_all` plus `openFirewall`. Tests can also
+inject connection changes, events and request failures.
 
 `src/store.js` is typed by JSDoc: it tracks the connection state, applies
 snapshot/state events, updates `ready`/`rebuild_error` and the `status`
@@ -135,8 +161,13 @@ resource, no overlap); retries stop when the connection is not ready or the
 store is disposed. A replayed snapshot while the connection is `stopped` or
 `connecting` is ignored and cannot mark the daemon ready or old data fresh;
 `main.rs` also clears its replay buffer whenever the connection is not `ready`.
-The Tauri bridge cancels and unlistens a pending `start()` when the last
-subscriber leaves, so later subscriptions never duplicate listeners. If
+`refreshFresh(resource)` waits for any in-flight fetch and then starts one
+that began after the call, so an action answer can keep a confirmed state until
+a fetch started after it lands. While the connection is `ready` but the daemon
+reports `ready: false`, the store retries `status` at a fixed low rate (5 s)
+instead of leaving the page on «Preparando el servicio…» forever. The Tauri
+bridge cancels and unlistens a pending `start()` when the last subscriber
+leaves, so later subscriptions never duplicate listeners. If
 eventing is healthy but `admin_ready` fails, the bridge keeps its listeners and
 retries `admin_ready` with capped exponential backoff (250 ms doubling to 30 s,
 stopped when the last subscriber leaves); a failure to listen at all is treated
@@ -195,10 +226,73 @@ in `design/system.md`, in Spanish, using only what the admin API returns.
   disables transitions. The layout collapses to one column and wraps the top
   bar in narrow windows.
 
-Device names are not invented: `GET /consoles` does not include the paired
-Moonlight device, so the card has no device line. `POST /consoles/{n}/start`
-warnings are only available in that response and are shown until the next
-action.
+`POST /consoles/{n}/start` warnings are only available in that response and
+are shown until the next action. The T3 external-review advisories (L8) are
+fixed here: start/stop answers keep the card consistent with the answer's
+`running` and the power button disabled until a consoles fetch started after
+the answer lands (and `status`/discovery is refreshed after start/stop); actions
+and pairing/unpairing are tied to a per-console instance epoch so a console
+removed and re-added with the same number cannot inherit busy state, errors or
+results; the stop confirmation is refused and closed while the session is
+already starting/stopping; a confirmed stop restores focus to that console's
+power control (or the nearest console's power control if it disappeared); and
+`status` is polled at a low bounded rate while the daemon says it is not ready.
+
+## Create console, firewall, devices and pairing (T4)
+
+The consoles view implements S1, S2, S3 and S7 without a replace flow:
+
+- **Create console**: `+ Nueva consola` (or `Crear mi primera consola` in the
+  empty state) asks only for the name and sends `add_console` (`POST
+  /config/consoles`); the daemon chooses the first free index and port, and the
+  card shows the created console's index, name and port. Double submits are
+  guarded.
+- **Firewall**: right after creating a console the card explains before any
+  system prompt appears why the password is asked ("Te pedirá la contraseña de
+  tu usuario en la ventana del sistema; solo se abren los puertos de esta
+  consola. La aplicación nunca pide ni guarda tu contraseña") and offers
+  `Abrir el firewall` / `Ahora no`. Opening calls the narrow
+  `open_console_firewall` Tauri command described above. If the person skips,
+  cancels the pkexec prompt (126), has no authorization agent (127), misses the
+  installed helper or the helper fails, the console stays created and the card
+  stays in a closed state showing the exact remedy command
+  `ocd console firewall <n> open`, the Spanish reason and the error code, with a
+  retry button. The page never renders a password field, never receives or logs
+  the system password, and the daemon gains no firewall endpoint or privileges.
+- **Devices**: `GET /consoles/{n}/devices` is fetched for each running console
+  (`devices` operation) and every paired device from the API is listed, with
+  `Deshabilitado` when `enabled` is false; consoles that already have several
+  devices list them all. Consoles without devices offer `Emparejar
+  dispositivo`; consoles with a device never offer pairing (S7). Unpairing a
+  device asks for confirmation naming the device and console in
+  `ConfirmDialog` (`unpair_device`, `DELETE /consoles/{n}/devices/{uuid}`), and
+  multiple devices add `Desemparejar todos` (`unpair_all`) with the same
+  confirmation style; failures show Spanish messages plus the code. Stopped
+  consoles do not query Sunshine, explain that they need to be on, and disable
+  unpairing.
+- **Pairing**: pairing is offered only on an empty console; if that console is
+  off (for example just created) the panel explains the Moonlight steps and
+  offers `Encender consola` before polling. The panel explains in short steps
+  what to do in Moonlight, names the console (the discovery announced name when
+  the API provides it) and the console port for adding the PC by hand when
+  discovery does not list it, and only uses data the API gives. Waiting requests
+  are polled every 1.5 s only while the panel is open, the consoles section is
+  visible, the page is visible and the console is running; polling stops on
+  close, switching section, console stop or disconnect and success, and errors
+  map to clear Spanish messages (`pin_rejected`, `no_pairing_request`,
+  `pairing_request_not_found`, `pairing_timeout`/`timeout`,
+  `console_not_running`, `pairing_busy`, `sunshine_*`,
+  `pairing_not_confirmed`, etc.). Several waiting requests are listed by device
+  name and address and one must be chosen; the PIN submission sends the chosen
+  `request` id and the device `name` with the 4-digit PIN and never sends
+  `replace`. The PIN field is numeric (`inputmode="numeric"`), keeps leading
+  zeros and pasted digits, and lives only in the field: it is cleared after use
+  and when the panel closes, never stored, announced or included in errors.
+  `console_has_device` (someone paired meanwhile) closes the panel, refreshes
+  devices and explains truthfully to unpair first or create a new console; no
+  replace UI exists. On success the panel closes, devices are refreshed, the
+  card shows the device and a notice says the console is ready, with no dead
+  ends.
 
 ## Profiles and saves view (T5)
 
@@ -301,6 +395,9 @@ cargo test --manifest-path desktop/shell/Cargo.toml --workspace --locked
 #                ?import=slow     (8 s import, shows busy/elapsed)
 #                ?import=drop     (connection drop during import)
 #                ?import_error=game_running_on_pc (or another import error code)
+#                ?pairing=several|none|timeout|has_device|expired
+#                ?firewall=cancel|missing|fail
+#                ?consoles=empty (then create one and see the firewall step)
 # For example: http://localhost:5173/?connection=stopped
 #              http://localhost:5173/?consoles=empty
 #              http://localhost:5173/?profiles=empty
@@ -324,10 +421,16 @@ socket, and the page tests use the fake/manual bridges.
   connect-src ipc: http://ipc.localhost`. No remote content, fonts, images or
   URLs; the production build bundles no fake bridge.
 - Minimal capabilities: only `core:event:allow-listen` and
-  `core:event:allow-unlisten`; all custom commands are allow-listed admin
-  operations.
+  `core:event:allow-unlisten`; the page capability list stays unchanged. Custom
+  commands are allow-listed admin operations plus the narrow firewall command
+  that accepts only a validated console number.
 - The window disables devtools and drag-and-drop, denies permission requests,
   blocks navigation outside the local page, new windows and downloads.
-- The page never gets a free path, method or socket name from the host; the
-  admin socket path is resolved in Rust and validated profile/game/device
-  identifiers are inserted into fixed routes only.
+- The page never gets a free path, method, program or socket name from the
+  host; the admin socket path is resolved in Rust, validated profile/game/device
+  identifiers are inserted into fixed routes only, and the firewall command
+  uses fixed absolute program paths (`/usr/bin/pkexec`,
+  `/usr/lib/open-console/oc-firewall`), fixed arguments and the validated
+  console number, with no shell and no environment or command supplied by the
+  page. Pairing PINs are redacted from Rust `Debug` output, parse errors and
+  logs, and the page never logs or announces them.

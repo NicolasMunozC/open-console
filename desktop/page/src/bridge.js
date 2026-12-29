@@ -5,4 +5,4 @@
  *   - development and tests -> ./bridge.fake.js
  *   - production build      -> ./bridge.tauri.js
  */
-export { onConnection, onEvent, request } from '#bridge-impl';
+export { onConnection, onEvent, request, openFirewall } from '#bridge-impl';

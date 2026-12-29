@@ -7,7 +7,7 @@ use crate::error::AdminError;
 use serde_json::{json, Map, Value};
 use std::fmt;
 
-const MAX_CONSOLE_INDEX: u32 = 8;
+pub(crate) const MAX_CONSOLE_INDEX: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeoutClass {

@@ -8,6 +8,7 @@
 mod client;
 mod error;
 mod feed;
+mod firewall;
 mod operations;
 
 pub use client::{
@@ -15,6 +16,10 @@ pub use client::{
 };
 pub use error::AdminError;
 pub use feed::{AdminEvent, AdminFeed, FeedEvent};
+pub use firewall::{
+    open_console_firewall, open_console_firewall_with, validate_console_number, FirewallError,
+    CONSOLE_FIREWALL_HELPER_PATH, CONSOLE_FIREWALL_PKEXEC_PATH,
+};
 pub use operations::{parse_operation, AdminOperation, RequestSpec, TimeoutClass};
 
 /// Connection state exposed to the page.

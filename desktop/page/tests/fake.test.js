@@ -216,6 +216,122 @@ describe('fake admin bridge', () => {
     drop.dispose();
   });
 
+  it('creates consoles at the first free index and opens the firewall with scenarios', async () => {
+    const empty = make('?connection=ready&consoles=empty', { autoConnect: false });
+    const events = [];
+    empty.onEvent((event) => events.push(event));
+    const created = await empty.request({ op: 'add_console', name: 'Sala' });
+    expect(created.console).toEqual({ index: 1, name: 'Sala', port: 28989 });
+    const after = await empty.request({ op: 'consoles' });
+    expect(after.consoles.map((item) => item.index)).toEqual([1]);
+    expect(events.some((event) => event.type === 'state')).toBe(true);
+    const second = await empty.request({ op: 'add_console', name: '' });
+    expect(second.console).toEqual({ index: 2, name: 'Open Console 2', port: 29089 });
+    await expect(empty.openFirewall(1)).resolves.toBeNull();
+    await expect(empty.openFirewall(0)).rejects.toMatchObject({ code: 'invalid_console' });
+    empty.dispose();
+
+    for (const [scenario, code] of [
+      ['cancel', 'firewall_cancelled'],
+      ['missing', 'firewall_helper_missing'],
+      ['fail', 'firewall_failed'],
+    ]) {
+      const bridge = make(`?connection=ready&firewall=${scenario}`, { autoConnect: false });
+      await expect(bridge.openFirewall(1)).rejects.toMatchObject({ code });
+      bridge.dispose();
+    }
+  });
+
+  it('pairs a waiting Moonlight request, keeps one device per console and supports pairing scenarios', async () => {
+    const bridge = make('?connection=ready', { autoConnect: false });
+    await bridge.request({ op: 'start_console', console: 2 });
+    const devices = await bridge.request({ op: 'devices', console: 2 });
+    expect(devices.devices).toEqual([]);
+    const one = await bridge.request({ op: 'devices', console: 1 });
+    expect(one.devices.length).toBeGreaterThan(0);
+    await expect(bridge.request({ op: 'pairing_requests', console: 1 })).resolves.toBeTruthy();
+    await expect(bridge.request({ op: 'pairing_requests', console: 2 })).resolves.toMatchObject({
+      requests: [expect.objectContaining({ name: expect.any(String) })],
+    });
+    const waiting = (await bridge.request({ op: 'pairing_requests', console: 2 })).requests[0];
+    await expect(
+      bridge.request({ op: 'pairing_pin', console: 2, pin: '0000', request: waiting.id }),
+    ).rejects.toMatchObject({ code: 'pin_rejected' });
+    await expect(
+      bridge.request({ op: 'pairing_pin', console: 2, pin: '12', request: waiting.id }),
+    ).rejects.toMatchObject({ code: 'invalid_pin' });
+    await expect(
+      bridge.request({ op: 'pairing_pin', console: 2, pin: '1234', request: 'f'.repeat(32) }),
+    ).rejects.toMatchObject({ code: 'pairing_request_not_found' });
+    const paired = await bridge.request({
+      op: 'pairing_pin',
+      console: 2,
+      pin: '0123',
+      name: 'deck',
+      request: waiting.id,
+    });
+    expect(paired.paired).toMatchObject({ name: 'deck', enabled: true });
+    const afterPair = await bridge.request({ op: 'devices', console: 2 });
+    expect(afterPair.devices.map((device) => device.name)).toEqual(['deck']);
+    await expect(
+      bridge.request({ op: 'pairing_pin', console: 2, pin: '1234', name: 'other' }),
+    ).rejects.toMatchObject({ code: 'console_has_device' });
+    const removed = await bridge.request({
+      op: 'unpair_device',
+      console: 2,
+      uuid: afterPair.devices[0].uuid,
+    });
+    expect(removed.removed).toBe(true);
+    await expect(
+      bridge.request({ op: 'unpair_device', console: 2, uuid: 'missing' }),
+    ).rejects.toMatchObject({ code: 'device_not_found' });
+
+    await bridge.request({ op: 'stop_console', console: 2 });
+    await expect(bridge.request({ op: 'devices', console: 2 })).rejects.toMatchObject({
+      code: 'console_not_running',
+    });
+    await expect(bridge.request({ op: 'pairing_requests', console: 2 })).rejects.toMatchObject({
+      code: 'console_not_running',
+    });
+    bridge.dispose();
+
+    const several = make('?connection=ready&pairing=several', { autoConnect: false });
+    await several.request({ op: 'start_console', console: 2 });
+    expect((await several.request({ op: 'pairing_requests', console: 2 })).requests).toHaveLength(2);
+    several.dispose();
+
+    const none = make('?connection=ready&pairing=none', { autoConnect: false });
+    await none.request({ op: 'start_console', console: 2 });
+    expect((await none.request({ op: 'pairing_requests', console: 2 })).requests).toEqual([]);
+    none.dispose();
+
+    const timeout = make('?connection=ready&pairing=timeout', { autoConnect: false });
+    await timeout.request({ op: 'start_console', console: 2 });
+    const asked = (await timeout.request({ op: 'pairing_requests', console: 2 })).requests[0];
+    await expect(
+      timeout.request({ op: 'pairing_pin', console: 2, pin: '1234', request: asked.id }),
+    ).rejects.toMatchObject({ code: 'pairing_timeout' });
+    timeout.dispose();
+
+    const hasDevice = make('?connection=ready&pairing=has_device', { autoConnect: false });
+    await hasDevice.request({ op: 'start_console', console: 2 });
+    const req = (await hasDevice.request({ op: 'pairing_requests', console: 2 })).requests[0];
+    await expect(
+      hasDevice.request({ op: 'pairing_pin', console: 2, pin: '1234', request: req.id }),
+    ).rejects.toMatchObject({ code: 'console_has_device' });
+    hasDevice.dispose();
+
+    const expired = make('?connection=ready&pairing=expired', { autoConnect: false });
+    await expired.request({ op: 'start_console', console: 2 });
+    const expiring = (await expired.request({ op: 'pairing_requests', console: 2 })).requests[0];
+    expect(expiring).toBeTruthy();
+    expect((await expired.request({ op: 'pairing_requests', console: 2 })).requests).toEqual([]);
+    await expect(
+      expired.request({ op: 'pairing_pin', console: 2, pin: '1234', request: expiring.id }),
+    ).rejects.toMatchObject({ code: 'pairing_request_not_found' });
+    expired.dispose();
+  });
+
   it('stops timers and callbacks on dispose', () => {
     const bridge = make();
     const connections = [];

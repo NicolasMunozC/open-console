@@ -43,7 +43,7 @@
     const trimmedId = (idTouched ? id : id || slugifyProfileId(name)).trim();
     const trimmedHome = home.trim();
     if (!trimmedName) {
-      error = clientError('name', 'Escribe un nombre para el perfil', 'Se verá en la pantalla de perfiles del televisor.');
+      error = clientError('name', 'Escribe un nombre para el perfil', 'Se verá en la pantalla de perfiles de la consola.');
       return;
     }
     if (!trimmedId) {
@@ -100,7 +100,7 @@
         disabled={busy}
       />
       <div class="hint" id="profile-name-hint">
-        Se verá en la pantalla de perfiles del televisor.
+        Se verá en la pantalla de perfiles de la consola.
       </div>
       {#if error?.field === 'name'}
         <div class="field-error" role="alert">

@@ -172,11 +172,18 @@ export function createFakeBridge(options = {}) {
   const params = new URLSearchParams(query || '');
   const importScenario = params.get('import') || '';
   const importError = params.get('import_error') || '';
+  const pairingScenario = params.get('pairing') || '';
+  const firewallScenario = params.get('firewall') || '';
   const savesEmpty = params.get('saves') === 'empty';
   let connection = initialConnection(query);
   let consoles = params.get('consoles') === 'empty' ? [] : clone(FAKE_CONSOLES);
   let profiles = params.get('profiles') === 'empty' ? [] : clone(FAKE_PROFILES);
   const savesByProfile = new Map();
+  const devicesByConsole = new Map([[1, [{ name: 'Tablet del salón', uuid: 'tablet-salon', enabled: true }]], [2, []]]);
+  const waitingByConsole = new Map();
+  const expiredSeen = new Set();
+  const REQUEST_DEFAULT = '11111111111111111111111111111111';
+  const REQUEST_SECOND = '22222222222222222222222222222222';
   const connectionCallbacks = new Set();
   const eventCallbacks = new Set();
   const requests = [];
@@ -236,6 +243,69 @@ export function createFakeBridge(options = {}) {
       timer = null;
       if (!disposed && connection === 'connecting') setConnection('ready');
     }, FAKE_CONNECT_MS);
+  }
+
+  function consoleByIndex(index) {
+    return consoles.find((entry) => entry.index === Number(index)) ?? null;
+  }
+
+  function devicesFor(index) {
+    if (!devicesByConsole.has(index)) devicesByConsole.set(index, []);
+    return devicesByConsole.get(index);
+  }
+
+  function requestsFor(index) {
+    if (waitingByConsole.has(index)) return waitingByConsole.get(index);
+    let list;
+    if (pairingScenario === 'none') {
+      list = [];
+    } else if (pairingScenario === 'several') {
+      list = [
+        { id: REQUEST_DEFAULT, name: 'Tablet del salón', address: '192.168.1.50' },
+        { id: REQUEST_SECOND, name: 'Teléfono de Ana', address: '192.168.1.51' },
+      ];
+    } else {
+      list = [{ id: REQUEST_DEFAULT, name: 'Teléfono de Ana', address: '192.168.1.56' }];
+    }
+    waitingByConsole.set(index, list);
+    return list;
+  }
+
+  function stoppedError(index) {
+    return {
+      code: 'console_not_running',
+      message: `console ${index} is not running`,
+      status: 409,
+    };
+  }
+
+  async function openFirewall(console) {
+    if (!Number.isInteger(console) || console < 1 || console > 8) {
+      return Promise.reject({
+        code: 'invalid_console',
+        message: 'console number must be between 1 and 8',
+      });
+    }
+    requests.push({ op: 'open_console_firewall', console });
+    if (firewallScenario === 'cancel') {
+      return Promise.reject({
+        code: 'firewall_cancelled',
+        message: 'authorization cancelled (pkexec exit 126)',
+      });
+    }
+    if (firewallScenario === 'missing') {
+      return Promise.reject({
+        code: 'firewall_helper_missing',
+        message: 'firewall helper is not installed (/usr/lib/open-console/oc-firewall)',
+      });
+    }
+    if (firewallScenario === 'fail') {
+      return Promise.reject({
+        code: 'firewall_failed',
+        message: 'helper failed (helper exit 1)',
+      });
+    }
+    return Promise.resolve(null);
   }
 
   function responseFor(op) {
@@ -388,6 +458,170 @@ export function createFakeBridge(options = {}) {
       }
       return Promise.resolve(finish());
     }
+    if (op.op === 'add_console') {
+      if (op.name !== undefined && op.name !== null && typeof op.name !== 'string') {
+        return Promise.reject({ code: 'invalid_config', message: 'invalid console name', status: 400 });
+      }
+      let index = 1;
+      while (consoles.some((item) => item.index === index)) index += 1;
+      if (index > 8) {
+        return Promise.reject({ code: 'config_in_use', message: 'no free console index', status: 409 });
+      }
+      const rawName = typeof op.name === 'string' ? op.name.trim() : '';
+      const name = rawName || `Open Console ${index}`;
+      const port = 28989 + (index - 1) * 100;
+      consoles = [...consoles, { index, name, port, running: false, session: { state: 'idle' } }];
+      devicesByConsole.set(index, []);
+      waitingByConsole.delete(index);
+      emitEvent({ type: 'state', seq: ++seq, snapshot: { ready: true, rebuild_error: null, profiles: clone(profiles), consoles: clone(consoles) } });
+      return Promise.resolve({ console: { index, name, port }, skipped: [] });
+    }
+    if (op.op === 'devices') {
+      const index = Number(op.console);
+      const item = consoleByIndex(index);
+      if (!item) {
+        return Promise.reject({ code: 'console_not_found', message: `console ${index} not found`, status: 404 });
+      }
+      if (!item.running) return Promise.reject(stoppedError(index));
+      return Promise.resolve({ console: index, devices: clone(devicesFor(index)) });
+    }
+    if (op.op === 'pairing_requests') {
+      const index = Number(op.console);
+      const item = consoleByIndex(index);
+      if (!item) {
+        return Promise.reject({ code: 'console_not_found', message: `console ${index} not found`, status: 404 });
+      }
+      if (!item.running) return Promise.reject(stoppedError(index));
+      if (pairingScenario === 'expired') {
+        if (expiredSeen.has(index)) {
+          waitingByConsole.set(index, []);
+          return Promise.resolve({ console: index, requests: [] });
+        }
+        expiredSeen.add(index);
+        const list = [{ id: REQUEST_DEFAULT, name: 'Teléfono de Ana', address: '192.168.1.56' }];
+        waitingByConsole.set(index, list);
+        return Promise.resolve({ console: index, requests: clone(list) });
+      }
+      return Promise.resolve({ console: index, requests: clone(requestsFor(index)) });
+    }
+    if (op.op === 'pairing_pin') {
+      const index = Number(op.console);
+      const item = consoleByIndex(index);
+      if (!item) {
+        return Promise.reject({ code: 'console_not_found', message: `console ${index} not found`, status: 404 });
+      }
+      if (typeof op.pin !== 'string' || !/^\d{4}$/.test(op.pin)) {
+        return Promise.reject({ code: 'invalid_pin', message: 'PIN must contain exactly 4 numeric digits', status: 400 });
+      }
+      if (op.name !== undefined && op.name !== null) {
+        if (typeof op.name !== 'string' || op.name.length < 1 || op.name.length > 128) {
+          return Promise.reject({ code: 'invalid_client_name', message: 'invalid client name', status: 400 });
+        }
+      }
+      if (op.request !== undefined && op.request !== null) {
+        if (typeof op.request !== 'string' || !/^[0-9a-fA-F]{32}$/.test(op.request)) {
+          return Promise.reject({ code: 'invalid_pairing_request', message: 'invalid pairing request', status: 400 });
+        }
+      }
+      if (!item.running) return Promise.reject(stoppedError(index));
+      if (pairingScenario === 'has_device') {
+        if (devicesFor(index).length === 0) {
+          devicesByConsole.set(index, [{ name: 'Otro dispositivo', uuid: 'otro-1', enabled: true }]);
+        }
+        return Promise.reject({
+          code: 'console_has_device',
+          message: `console ${index} already has paired devices; pass replace to replace them`,
+          status: 409,
+        });
+      }
+      if (devicesFor(index).length > 0 && op.replace !== true) {
+        return Promise.reject({
+          code: 'console_has_device',
+          message: `console ${index} already has paired devices; pass replace to replace them`,
+          status: 409,
+        });
+      }
+      if (pairingScenario === 'timeout') {
+        return Promise.reject({ code: 'pairing_timeout', message: 'pairing timed out', status: 504 });
+      }
+      if (op.pin === '0000') {
+        return Promise.reject({ code: 'pin_rejected', message: 'PIN was rejected', status: 409 });
+      }
+      const list = requestsFor(index);
+      const waiting = op.request
+        ? list.find((entry) => entry.id === op.request)
+        : list.length === 1
+          ? list[0]
+          : null;
+      if (!waiting) {
+        if (!op.request && list.length === 0) {
+          return Promise.reject({
+            code: 'no_pairing_request',
+            message: 'there is no waiting pairing request',
+            status: 409,
+          });
+        }
+        if (!op.request && list.length > 1) {
+          return Promise.reject({
+            code: 'multiple_pairing_requests',
+            message: 'there are several waiting pairing requests; choose one',
+            status: 409,
+          });
+        }
+        return Promise.reject({
+          code: 'pairing_request_not_found',
+          message: 'the pairing request is no longer waiting',
+          status: 404,
+        });
+      }
+      const name = (typeof op.name === 'string' && op.name.trim()) || waiting.name || 'Moonlight';
+      const uuid = `device-${devicesFor(index).length + 1}`;
+      const paired = { name, uuid, enabled: true };
+      devicesByConsole.set(index, [...devicesFor(index), paired]);
+      waitingByConsole.set(
+        index,
+        list.filter((entry) => entry.id !== waiting.id),
+      );
+      return Promise.resolve({
+        console: index,
+        paired: clone(paired),
+        previously_paired: false,
+        replaced: [],
+        remaining: [],
+      });
+    }
+    if (op.op === 'unpair_device') {
+      const index = Number(op.console);
+      const item = consoleByIndex(index);
+      if (!item) {
+        return Promise.reject({ code: 'console_not_found', message: `console ${index} not found`, status: 404 });
+      }
+      if (!item.running) return Promise.reject(stoppedError(index));
+      const uuid = typeof op.uuid === 'string' ? op.uuid : '';
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(uuid)) {
+        return Promise.reject({ code: 'invalid_device_id', message: 'invalid device id', status: 400 });
+      }
+      const list = devicesFor(index);
+      if (!list.some((device) => device.uuid === uuid)) {
+        return Promise.reject({
+          code: 'device_not_found',
+          message: `console ${index} has no paired device '${uuid}'`,
+          status: 404,
+        });
+      }
+      devicesByConsole.set(index, list.filter((device) => device.uuid !== uuid));
+      return Promise.resolve({ console: index, uuid, removed: true });
+    }
+    if (op.op === 'unpair_all') {
+      const index = Number(op.console);
+      const item = consoleByIndex(index);
+      if (!item) {
+        return Promise.reject({ code: 'console_not_found', message: `console ${index} not found`, status: 404 });
+      }
+      if (!item.running) return Promise.reject(stoppedError(index));
+      devicesByConsole.set(index, []);
+      return Promise.resolve({ console: index, unpaired: true });
+    }
     if (op.op === 'start_console' || op.op === 'stop_console') {
       const index = Number(op.console);
       const item = consoles.find((entry) => entry.index === index);
@@ -436,6 +670,7 @@ export function createFakeBridge(options = {}) {
       return () => eventCallbacks.delete(cb);
     },
     request,
+    openFirewall,
     debugEmitEvent(event) {
       emitEvent(event);
     },
@@ -461,3 +696,4 @@ const defaultFake = createFakeBridge();
 export const onConnection = (cb) => defaultFake.onConnection(cb);
 export const onEvent = (cb) => defaultFake.onEvent(cb);
 export const request = (op) => defaultFake.request(op);
+export const openFirewall = (console) => defaultFake.openFirewall(console);

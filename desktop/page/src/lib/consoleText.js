@@ -172,7 +172,7 @@ export function consoleBadge(item, entry) {
     : { label: 'Apagada', tone: 'off' };
 }
 
-/** @param {any} item @param {{ busy?: string | null }} entry */
+/** @param {any} item @param {{ busy?: string | null, syncing?: boolean }} entry */
 export function powerLabel(item, entry) {
   const session = sessionOf(item);
   if (entry.busy === 'start' || session?.state === 'starting') return 'Encendiendo…';
@@ -180,9 +180,12 @@ export function powerLabel(item, entry) {
   return item.running ? 'Apagar consola' : 'Encender consola';
 }
 
-/** @param {any} item @param {{ busy?: string | null }} entry */
+/** @param {any} item @param {{ busy?: string | null, syncing?: boolean }} entry */
 export function powerHint(item, entry) {
   const session = sessionOf(item);
+  if (entry.syncing) {
+    return 'Actualizando el estado de la consola…';
+  }
   if (entry.busy === 'start' || session?.state === 'starting') {
     return 'Puede tardar hasta medio minuto; no hace falta hacer nada.';
   }
@@ -315,7 +318,7 @@ export function confirmTitle(state, index) {
 /** @param {any} state @param {number} index */
 export function canConfirmStop(state, index) {
   const item = (state?.consoles || []).find((entry) => entry.index === index);
-  return Boolean(item && item.running && hasOpenSession(item));
+  return Boolean(item && item.running && hasOpenSession(item) && !isTransitional(item));
 }
 
 /** @param {any} state @param {number} index */
