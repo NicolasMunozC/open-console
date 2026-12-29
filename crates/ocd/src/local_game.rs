@@ -219,14 +219,25 @@ pub fn validate_local_game_against_host(
     )
 }
 
-/// Read `installdir` values from every readable appmanifest in one library.
-/// Manifests are bounded and parsed read-only; malformed ones are skipped.
-fn steam_manifest_installdirs(library: &Path) -> Vec<String> {
+/// Read `installdir` values from every appmanifest in one library.
+/// Manifests are bounded and parsed read-only; any manifest that cannot be
+/// read or parsed fails the whole check so an installed game's folder is never
+/// mistaken for an unowned one.
+fn steam_manifest_installdirs(library: &Path) -> Result<Vec<String>, String> {
     let mut dirs = Vec::new();
-    let Ok(entries) = fs::read_dir(library) else {
-        return dirs;
-    };
-    for entry in entries.flatten() {
+    let entries = fs::read_dir(library).map_err(|err| {
+        format!(
+            "cannot read Steam library '{}' to verify its app manifests: {err}",
+            library.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            format!(
+                "cannot read an entry of Steam library '{}' to verify its app manifests: {err}",
+                library.display()
+            )
+        })?;
         let path = entry.path();
         let Some(name) = path.file_name().and_then(OsStr::to_str) else {
             continue;
@@ -234,30 +245,41 @@ fn steam_manifest_installdirs(library: &Path) -> Vec<String> {
         if !name.starts_with("appmanifest_") || !name.ends_with(".acf") {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
+        let invalid = |reason: String| {
+            format!(
+                "app manifest '{}' in Steam library '{}' is unreadable or invalid: {reason}",
+                path.display(),
+                library.display()
+            )
         };
-        if meta.file_type().is_symlink()
-            || !meta.is_file()
-            || meta.len() > oc_steam::MAX_STEAM_CONFIG_BYTES
-        {
-            continue;
+        let meta = fs::symlink_metadata(&path).map_err(|err| invalid(err.to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(invalid("it is a symlink".to_string()));
         }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
+        if !meta.is_file() {
+            return Err(invalid("it is not a regular file".to_string()));
+        }
+        if meta.len() > oc_steam::MAX_STEAM_CONFIG_BYTES {
+            return Err(invalid(format!(
+                "it is larger than {} bytes",
+                oc_steam::MAX_STEAM_CONFIG_BYTES
+            )));
+        }
+        let bytes = fs::read(&path).map_err(|err| invalid(err.to_string()))?;
         if bytes.len() as u64 > oc_steam::MAX_STEAM_CONFIG_BYTES {
-            continue;
+            return Err(invalid(format!(
+                "it is larger than {} bytes",
+                oc_steam::MAX_STEAM_CONFIG_BYTES
+            )));
         }
         let text = String::from_utf8_lossy(&bytes);
-        let Ok(doc) = oc_steam::parse_vdf(&text) else {
-            continue;
-        };
-        let Some(app) = doc.get_block("AppState") else {
-            continue;
-        };
+        let doc = oc_steam::parse_vdf(&text)
+            .map_err(|err| invalid(format!("it cannot be parsed: {err}")))?;
+        let app = doc
+            .get_block("AppState")
+            .ok_or_else(|| invalid("it has no AppState block".to_string()))?;
         let Some(installdir) = app.get_str("installdir").map(str::trim) else {
-            continue;
+            return Err(invalid("it has no installdir".to_string()));
         };
         if installdir.is_empty()
             || installdir == "."
@@ -266,11 +288,11 @@ fn steam_manifest_installdirs(library: &Path) -> Vec<String> {
             || installdir.contains('\\')
             || installdir.contains('\0')
         {
-            continue;
+            return Err(invalid(format!("its installdir '{installdir}' is invalid")));
         }
         dirs.push(installdir.to_string());
     }
-    dirs
+    Ok(dirs)
 }
 
 fn steam_tool_marker_between(dir: &Path, common: &Path) -> bool {
@@ -325,7 +347,14 @@ fn validate_game_dir_against_steam_library(
             library.display()
         ));
     }
-    for installdir in steam_manifest_installdirs(library) {
+    let installdirs = steam_manifest_installdirs(library).map_err(|reason| {
+        format!(
+            "game '{id}' dir '{}' cannot be checked against the Steam library '{}': {reason}; refusing folders inside its common directory",
+            resolved.display(),
+            library.display()
+        )
+    })?;
+    for installdir in installdirs {
         let game_dir = resolved_home(&common.join(installdir));
         if paths_overlap(resolved, &game_dir) {
             return Err(format!(
@@ -667,9 +696,10 @@ fn match_proton_version(
 /// name the PC actually has. Internal names come from each tool's own
 /// `compatibilitytool.vdf`/`toolmanifest.vdf`; Steam's own names
 /// (`proton_experimental`, `proton-stable`/`proton_stable`,
-/// `proton_hotfix`/`proton_hotfix`, `proton_<version>`) are matched only to an
-/// installed tool. Returns `None` when it cannot be resolved instead of
-/// guessing a nonexistent tool name.
+/// `proton_hotfix`/`proton-hotfix`, `proton_<version>`) are matched only to an
+/// installed tool. `proton_hotfix` resolves only to an installed
+/// `Proton Hotfix`, never to another Proton. Returns `None` when it cannot be
+/// resolved instead of guessing a nonexistent or different tool name.
 pub fn resolve_compat_mapping_tool(library: &Path, raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -700,11 +730,12 @@ pub fn resolve_compat_mapping_tool(library: &Path, raw: &str) -> Option<String> 
             None
         };
     }
-    if lower == "proton_stable"
-        || lower == "proton-stable"
-        || lower == "proton_hotfix"
-        || lower == "proton-hotfix"
-    {
+    if lower == "proton_hotfix" || lower == "proton-hotfix" {
+        return tools
+            .contains_key("Proton Hotfix")
+            .then(|| "Proton Hotfix".to_string());
+    }
+    if lower == "proton_stable" || lower == "proton-stable" {
         return highest_stable_proton(&tools);
     }
     if let Some(version) = lower
@@ -1013,25 +1044,39 @@ pub fn local_game_definition_fingerprint(game: &LocalGame) -> String {
 }
 
 /// Read the `definition` field from a console's local-game launch metadata
-/// file written at console start (read-only, regular file, bounded).
-pub fn local_game_metadata_matches(metadata_path: &Path, game: &LocalGame) -> bool {
-    let expected = local_game_definition_fingerprint(game);
-    let Ok(meta) = fs::symlink_metadata(metadata_path) else {
-        return false;
-    };
+/// file written at console start (read-only, regular file, bounded). Returns
+/// `None` when there is no usable metadata file or it has no definition field
+/// (console started by an older daemon).
+fn local_game_metadata_definition(metadata_path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(metadata_path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
-        return false;
+        return None;
     }
-    let Ok(bytes) = fs::read(metadata_path) else {
-        return false;
-    };
+    let bytes = fs::read(metadata_path).ok()?;
     let mut fields = bytes.split(|byte| *byte == 0);
     while let (Some(key), Some(value)) = (fields.next(), fields.next()) {
         if key == b"definition" {
-            return value == expected.as_bytes();
+            return Some(String::from_utf8_lossy(value).into_owned());
         }
     }
-    false
+    None
+}
+
+/// Strict check used for test launches: the metadata must carry the current
+/// definition fingerprint.
+pub fn local_game_metadata_matches(metadata_path: &Path, game: &LocalGame) -> bool {
+    let expected = local_game_definition_fingerprint(game);
+    local_game_metadata_definition(metadata_path).is_some_and(|value| value == expected)
+}
+
+/// Ready-game launch check: when the metadata carries a definition it must
+/// match; metadata written by an older daemon without that field still lets a
+/// ready game launch as before.
+pub fn local_game_ready_launch_allowed(metadata_path: &Path, game: &LocalGame) -> bool {
+    match local_game_metadata_definition(metadata_path) {
+        Some(value) => value == local_game_definition_fingerprint(game),
+        None => true,
+    }
 }
 
 /// Validate a new hand-added game against the filesystem and candidate
@@ -1299,8 +1344,18 @@ pub fn mark_local_game_test_launched_in_config(
     let definition = local_game_definition_fingerprint(&config.games[index]);
     config.games[index].test_launched = true;
     config.games[index].test_definition = Some(definition);
-    config.games[index].reason = None;
     Ok(config.games[index].clone())
+}
+
+/// Clear a pending game's previous failed-test reason once a test launch
+/// request has actually been accepted.
+pub fn clear_local_game_test_reason_in_config(config: &mut Config, id: &str) -> bool {
+    let Some(game) = config.games.iter_mut().find(|game| {
+        game.id == id && game.state == crate::config::LocalGameState::Pending && game.test_launched
+    }) else {
+        return false;
+    };
+    game.reason.take().is_some()
 }
 
 fn validate_test_failure_reason(id: &str, raw: &str) -> Result<String, OcdError> {

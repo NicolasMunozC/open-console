@@ -14,7 +14,7 @@ use crate::details::{details_language, details_online};
 use crate::error::OcdError;
 use crate::images::{resolve_image, ResolvedImage};
 use crate::local_game::{
-    add_local_game_in_config, confirm_local_game_in_config,
+    add_local_game_in_config, clear_local_game_test_reason_in_config, confirm_local_game_in_config,
     mark_local_game_test_launched_in_config, record_local_game_test_result_in_config,
     remove_local_game_from_config, validate_game_id, LocalGameInput,
 };
@@ -1636,9 +1636,44 @@ async fn admin_test_launch(
             ),
         ));
     }
+    let id_for_precheck = id.clone();
+    let profile_for_precheck = profile.clone();
+    run_orchestrator(
+        &ctx.daemon,
+        console,
+        false,
+        RequestPriority::User,
+        move |orch| {
+            orch.prepare_test_launch(console, &id_for_precheck, &profile_for_precheck)
+                .map(|_| ())
+        },
+    )
+    .await?;
+    // Record the attempt before launch so a failed/ended report arriving while
+    // the launch request is still in flight can clear it.
+    let id_for_mark = id.clone();
+    run_config_task(&ctx.daemon, move |daemon| {
+        let path = daemon.config_path.clone();
+        let orchestrator = daemon.orchestrator.clone();
+        with_config_lock(&path, || -> Result<((), Config), ApiError> {
+            let mut config = load_config(&path).map_err(ApiError::from)?;
+            mark_local_game_test_launched_in_config(&mut config, &id_for_mark)
+                .map_err(config_validation_error)?;
+            let persist_path = path.clone();
+            let applied = orchestrator
+                .persist_and_reload_config(config, move |cfg| {
+                    write_config_atomic(&persist_path, cfg)?;
+                    crate::daemon::maybe_pause_after_config_write();
+                    Ok(())
+                })
+                .map_err(ApiError::from)?;
+            Ok(((), applied))
+        })
+    })
+    .await?;
     let id_for_orch = id.clone();
     let profile_for_orch = profile.clone();
-    run_orchestrator(
+    let launch_result = run_orchestrator(
         &ctx.daemon,
         console,
         false,
@@ -1655,14 +1690,26 @@ async fn admin_test_launch(
             orch.launch_for_test(console, &id_for_orch)
         },
     )
-    .await?;
-    let value = run_config_task(&ctx.daemon, move |daemon| {
+    .await;
+    if let Err(err) = launch_result {
+        if matches!(
+            crate::local_game::clear_local_game_test_launch(&ctx.daemon.config_path, &id),
+            Ok(true)
+        ) {
+            ctx.daemon.orchestrator.clear_test_launch_in_memory(&id);
+            ctx.daemon.publish_games_changed("local", &id);
+        }
+        return Err(err);
+    }
+    let id_for_reason = id_for_task.clone();
+    run_config_task(&ctx.daemon, move |daemon| {
         let path = daemon.config_path.clone();
         let orchestrator = daemon.orchestrator.clone();
-        with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
+        with_config_lock(&path, || -> Result<((), Config), ApiError> {
             let mut config = load_config(&path).map_err(ApiError::from)?;
-            let game = mark_local_game_test_launched_in_config(&mut config, &id_for_task)
-                .map_err(config_validation_error)?;
+            if !clear_local_game_test_reason_in_config(&mut config, &id_for_reason) {
+                return Ok(((), config));
+            }
             let persist_path = path.clone();
             let applied = orchestrator
                 .persist_and_reload_config(config, move |cfg| {
@@ -1671,18 +1718,15 @@ async fn admin_test_launch(
                     Ok(())
                 })
                 .map_err(ApiError::from)?;
-            Ok((
-                json!({
-                    "console": console_for_task,
-                    "test_launch": {"source": "local", "id": game.id, "profile": profile_for_task},
-                }),
-                applied,
-            ))
+            Ok(((), applied))
         })
     })
     .await?;
     ctx.daemon.publish_games_changed("local", &id);
-    Ok(Json(value))
+    Ok(Json(json!({
+        "console": console_for_task,
+        "test_launch": {"source": "local", "id": id_for_task, "profile": profile_for_task},
+    })))
 }
 
 async fn config_remove_game(

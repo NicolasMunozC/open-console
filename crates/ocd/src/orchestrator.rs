@@ -697,6 +697,14 @@ impl Orchestrator {
         self.lock_state().games.get(&console).cloned()
     }
 
+    /// True when any console currently tracks a game with this source and id.
+    pub fn tracks_game(&self, source: &str, id: &str) -> bool {
+        self.lock_state()
+            .games
+            .values()
+            .any(|game| game.source == source && game.id == id)
+    }
+
     /// A launch while a running game is closing is refused with game_running
     /// even while the close operation still holds the console gate.
     pub fn closing_game_error(&self, console: u32) -> Option<OrchestratorError> {
@@ -1779,18 +1787,30 @@ impl Orchestrator {
         self.launch_inner(console, source, id, false)
     }
 
+    fn mounted_game_metadata_path(&self, console: u32, game_id: &str) -> PathBuf {
+        self.data_dir()
+            .join("consoles")
+            .join(console.to_string())
+            .join("local-games-meta")
+            .join(game_id)
+    }
+
     fn mounted_game_definition_matches(
         &self,
         console: u32,
         game: &crate::config::LocalGame,
     ) -> bool {
-        let path = self
-            .data_dir()
-            .join("consoles")
-            .join(console.to_string())
-            .join("local-games-meta")
-            .join(&game.id);
+        let path = self.mounted_game_metadata_path(console, &game.id);
         crate::local_game::local_game_metadata_matches(&path, game)
+    }
+
+    fn mounted_game_ready_launch_allowed(
+        &self,
+        console: u32,
+        game: &crate::config::LocalGame,
+    ) -> bool {
+        let path = self.mounted_game_metadata_path(console, &game.id);
+        crate::local_game::local_game_ready_launch_allowed(&path, game)
     }
 
     /// Clear a pending game's persisted test marker in the in-memory config
@@ -2038,7 +2058,12 @@ impl Orchestrator {
                     game: id.to_string(),
                 });
             }
-            if !self.mounted_game_definition_matches(console, configured) {
+            let definition_ok = if test_launch {
+                self.mounted_game_definition_matches(console, configured)
+            } else {
+                self.mounted_game_ready_launch_allowed(console, configured)
+            };
+            if !definition_ok {
                 return Err(OrchestratorError::GameNotAvailable {
                     console,
                     game: id.to_string(),

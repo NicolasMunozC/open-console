@@ -54,11 +54,13 @@ without breaking old configs or slots.
    reports whether it worked. Worked requires a prior test launch and a valid
    game, then clears pending fields; failed keeps it pending with the reason
    and requires a new test before approval. The test-launch marker is persisted
-   in the config so a daemon restart in the middle of a test keeps the pending
-   state and allows the result step. State-only changes (pending↔ready,
-   reason, test marker) do not remount a running console; changing the folder,
-   executable, arguments or Proton of a mounted game still requires stopping
-   the console.
+   in the config and written before the launch request starts, so failed reports
+   arriving while launch is in flight always find it; a daemon restart keeps it
+   only while the launched game is still observed, and clears it when the game
+   is gone (session idle) because the outcome is unknown and a new test is
+   required. State-only changes (pending↔ready, reason, test marker) do not
+   remount a running console; changing the folder, executable, arguments or
+   Proton of a mounted game still requires stopping the console.
 4. **Slots and events.** Slot `/games`, slot details and slot launches only
    accept `ready` games; non-ready local games are refused with a clear
    `game_not_ready` error and never expose host paths on slot sockets. Admin
@@ -71,29 +73,46 @@ without breaking old configs or slots.
    converted from Steam's signed int32 to unsigned keys so the chosen
    `CompatToolMapping` entry matches; internal tool names resolve through each
    tool's `compatibilitytool.vdf`/`toolmanifest.vdf` and Steam's own names map
-   only to installed tools, falling back to the PC default Proton with a clear
-   reason instead of guessing a nonexistent tool; `LaunchOptions` are named in
-   the reason and never run; one non-UTF-8 shortcut name is skipped without
-   hiding the account's other shortcuts; Unicode direction overrides are
-   stripped. Confirm without `--proton` keeps the detected shortcut's Proton,
-   and a confirmed game remembers only the canonical shortcut executable path
-   (never an account id) so editing its exe does not list the shortcut twice.
+   only to installed tools: `proton_hotfix` resolves only to an installed
+   `Proton Hotfix`, never silently to another Proton, and unhandled aliases
+   such as `proton_next`/`proton_beta` are not guessed; unresolved names fall
+   back to the PC default Proton with a clear reason instead of guessing a
+   nonexistent or different tool; `LaunchOptions` are named in the reason and
+   never run; one non-UTF-8 shortcut name is skipped without hiding the
+   account's other shortcuts; Unicode direction overrides are stripped. Confirm
+   without `--proton` keeps the detected shortcut's Proton, and a confirmed
+   game remembers only the canonical shortcut executable path (never an account
+   id), matched by executable, id, name or folder, so confirming with the
+   user's own id, a new name and an edited exe never lists both the game and
+   the shortcut it came from.
 6. **Test launch and approval are strict.** A test launch checks everything
    (console running, game pending/available/mounted with its current
    definition, no open game, profile mounted and free or already active on that
    console) before changing anything: another active profile or any open game
    is refused with 409 and the running game/profile stay; concurrent test
    launches for the same game are refused with `test_in_progress`. The
-   `test_launched` marker is tied to a definition fingerprint, a failed launch
-   or one ending before running clears it, and an approval must belong to the
-   current definition. Console launch metadata carries the same definition
+   `test_launched` marker is written before the launch request starts so a
+   failed/ended report arriving while launch is still in flight clears it, and
+   approval requires a test attempt known to have launched and not known to
+   have failed, whatever the order of launch return and reports. A launch
+   error/timeout, failed launch, one ending before running, or a daemon restart
+   with the game gone (session idle) clears the marker and requires a new test;
+   a normal success or a normal close before approval keeps it approvable. The
+   marker is tied to a definition fingerprint and an approval must belong to
+   the current definition. Console launch metadata carries the same definition
    fingerprint, so confirming with the daemon stopped while a console runs
-   cannot test the old definition: the console must be restarted.
+   cannot test the old definition: the console must be restarted. Metadata
+   written by the previous daemon without a `definition` field is still
+   accepted for normal ready-game launches as before; test launches require
+   the field.
 7. **Unowned folders inside Steam's `common/`.** A local game folder strictly
    inside the configured `steamapps/common/` is allowed only when no
-   appmanifest `installdir` overlaps it and it is not a Steam tool folder; it
-   is mounted read-only exactly like any other local game (writes still go to
-   the profile's own layer). The library itself, `common` itself, tool folders
+   appmanifest `installdir` overlaps it and it is not a Steam tool folder; if
+   any appmanifest in the library is truncated, unreadable or malformed the
+   check fails closed and refuses folders inside `common/` with a clear reason
+   (folders outside the library are unaffected). Such a folder is mounted
+   read-only exactly like any other local game (writes still go to the
+   profile's own layer). The library itself, `common` itself, tool folders
    and folders of installed Steam games remain refused. This refines ADR 0005
    after the owner's real shortcuts showed two Windows games installed there;
    Steam files are never modified.

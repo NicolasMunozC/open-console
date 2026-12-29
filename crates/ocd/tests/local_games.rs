@@ -1838,6 +1838,60 @@ fn unowned_folder_inside_steam_common_is_allowed_and_mounted_read_only() {
 }
 
 #[test]
+fn truncated_steam_manifest_refuses_folders_inside_common_but_not_outside() {
+    let env = TestEnv::new();
+    let library = add_steam_library(&env);
+    let common = library.join("common");
+    let game_dir = common.join("Unowned After Truncated Manifest");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join("game.exe"), b"exe\n").unwrap();
+    fs::write(
+        library.join("appmanifest_999.acf"),
+        "\"AppState\"\n{\n  \"appid\" \"999\"\n",
+    )
+    .unwrap();
+    let before = fs::read(env.config_path()).ok();
+    let out = env.ocd(&[
+        "game",
+        "add",
+        "unowned",
+        "--name",
+        "Unowned",
+        "--dir",
+        arg(&game_dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    let err = stderr(&out).to_lowercase();
+    assert!(err.contains("manifest"), "{err}");
+    assert!(
+        err.contains("steam") || err.contains("library") || err.contains("common"),
+        "{err}"
+    );
+    assert_eq!(fs::read(env.config_path()).ok(), before);
+
+    let outside = make_game_dir(&env.home.join("Juegos"), "outside.exe");
+    let out = env.ocd(&[
+        "game",
+        "add",
+        "outside",
+        "--name",
+        "Outside",
+        "--dir",
+        arg(&outside),
+        "--exe",
+        "outside.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
 fn steam_library_common_tools_and_installed_games_stay_refused_for_local_games() {
     let env = TestEnv::new();
     let library = add_steam_library(&env);

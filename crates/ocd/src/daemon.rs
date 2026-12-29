@@ -1615,6 +1615,33 @@ async fn serve_async(
     Ok(())
 }
 
+/// After a restart, a pending game's persisted test marker is only kept when
+/// the test game is still observed on a console. If the game is gone (for
+/// example the session is idle), the outcome is unknown, so the marker is
+/// cleared and approval requires a new test.
+fn clear_orphan_test_markers(state: &Arc<DaemonState>) {
+    let config = state.orchestrator.config_snapshot();
+    let mut cleared = Vec::new();
+    for game in &config.games {
+        if game.state != crate::config::LocalGameState::Pending
+            || (!game.test_launched && game.test_definition.is_none())
+            || state.orchestrator.tracks_game("local", &game.id)
+        {
+            continue;
+        }
+        if matches!(
+            crate::local_game::clear_local_game_test_launch(&state.config_path, &game.id),
+            Ok(true)
+        ) {
+            state.orchestrator.clear_test_launch_in_memory(&game.id);
+            cleared.push(game.id.clone());
+        }
+    }
+    for id in cleared {
+        state.publish_games_changed("local", &id);
+    }
+}
+
 async fn rebuild_loop(state: Arc<DaemonState>, mut shutdown: watch::Receiver<bool>) {
     let mut backoff = rebuild_backoff();
     loop {
@@ -1629,6 +1656,7 @@ async fn rebuild_loop(state: Arc<DaemonState>, mut shutdown: watch::Receiver<boo
             ));
         match result {
             Ok(_) => {
+                clear_orphan_test_markers(&state);
                 state.mark_ready(Ok(()));
                 return;
             }

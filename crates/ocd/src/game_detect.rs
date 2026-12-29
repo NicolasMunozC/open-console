@@ -345,6 +345,7 @@ pub fn detected_shortcut_for_input(
     let mut by_exe = None;
     let mut by_id = None;
     let mut by_folder_name = None;
+    let mut by_folder = None;
     for shortcut in oc_steam::scan_shortcuts(&steam_root) {
         let Some(shortcut_name) = sanitize_name(&shortcut.app_name) else {
             continue;
@@ -372,9 +373,10 @@ pub fn detected_shortcut_for_input(
         let start_dir = normalize_shortcut_path(&shortcut.start_dir);
         let chosen_dir = shortcut_chosen_dir(start_dir, &exe_path);
         let canonical_dir = fs::canonicalize(&chosen_dir).unwrap_or(chosen_dir);
+        let folder_matches = canonical_dir == input_dir;
         let folder_name_matches =
-            canonical_dir == input_dir && input_name.as_deref() == Some(shortcut_name.as_str());
-        if !(exe_matches || id_matches || folder_name_matches) {
+            folder_matches && input_name.as_deref() == Some(shortcut_name.as_str());
+        if !(exe_matches || id_matches || folder_matches) {
             continue;
         }
         let (proton, _) = shortcut_proton_and_notes(config, &library, &shortcut);
@@ -386,8 +388,11 @@ pub fn detected_shortcut_for_input(
             by_id.get_or_insert(candidate.clone());
         }
         if folder_name_matches {
-            by_folder_name.get_or_insert(candidate);
+            by_folder_name.get_or_insert(candidate.clone());
+        }
+        if folder_matches {
+            by_folder.get_or_insert(candidate);
         }
     }
-    by_exe.or(by_id).or(by_folder_name)
+    by_exe.or(by_id).or(by_folder_name).or(by_folder)
 }
