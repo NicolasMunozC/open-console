@@ -118,11 +118,16 @@ fn run(args: &[String]) -> Result<(), OcdError> {
             }
             cli_status()
         }
-        Some("doctor") => match args.len() {
-            1 => crate::doctor::run_doctor(false),
-            2 if args[1] == "--json" => crate::doctor::run_doctor(true),
-            _ => Err(OcdError::usage("doctor takes no arguments")),
-        },
+        Some("doctor") => {
+            // crates/ocd/src/doctor.rs: `pub fn run_doctor(json: bool)`.
+            const HUMAN_OUTPUT: bool = false;
+            const JSON_OUTPUT: bool = true;
+            match args.len() {
+                1 => crate::doctor::run_doctor(HUMAN_OUTPUT),
+                2 if args[1] == "--json" => crate::doctor::run_doctor(JSON_OUTPUT),
+                _ => Err(OcdError::usage("doctor takes no arguments")),
+            }
+        }
         Some("games") => {
             if args.len() != 1 {
                 return Err(OcdError::usage("games takes no arguments"));
@@ -1125,20 +1130,41 @@ fn console_pair(args: &[String]) -> Result<(), OcdError> {
         &format!("/consoles/{index}/pairing/pin"),
         Some(&body.to_string()),
     )?;
-    let value = parse_admin_body(&response)?;
     let success = is_success(&response);
-    if !success {
-        return Err(OcdError::failure(error_message(&response)));
-    }
+    let original_error = if success {
+        None
+    } else {
+        Some(error_message(&response))
+    };
+    let value = match parse_admin_body(&response) {
+        Ok(value) => value,
+        Err(err) => {
+            return Err(match original_error {
+                Some(message) => OcdError::failure(message),
+                None => err,
+            });
+        }
+    };
     let confirmed = value
         .get("confirmed")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(true);
     let paired = value.get("paired").cloned().unwrap_or(Value::Null);
     let name = paired.get("name").and_then(Value::as_str).unwrap_or("");
     let replaced = pairing_device_summaries(value.get("replaced"));
     let remaining = pairing_device_summaries(value.get("remaining"));
     let unverified = pairing_device_summaries(value.get("unverified"));
+    if let Some(original) = original_error {
+        let message = if pairing_has_outcome_fields(&value) {
+            format!(
+                "{original}; {}",
+                pairing_outcome_details(index, confirmed, name, &replaced, &remaining, &unverified)
+            )
+        } else {
+            original
+        };
+        return Err(OcdError::failure(message));
+    }
     if confirmed && remaining.is_empty() && unverified.is_empty() {
         println!("paired device '{name}' with console {index}");
         if !replaced.is_empty() {
@@ -1175,6 +1201,52 @@ fn console_pair(args: &[String]) -> Result<(), OcdError> {
         ));
     }
     Err(OcdError::failure(message))
+}
+
+fn pairing_has_outcome_fields(value: &Value) -> bool {
+    value.is_object()
+        && ["confirmed", "paired", "replaced", "remaining", "unverified"]
+            .iter()
+            .any(|field| value.get(*field).is_some())
+}
+
+fn pairing_outcome_details(
+    index: u32,
+    confirmed: bool,
+    name: &str,
+    replaced: &[(String, String)],
+    remaining: &[(String, String)],
+    unverified: &[(String, String)],
+) -> String {
+    let mut message = if confirmed {
+        format!("paired device '{name}' with console {index}")
+    } else {
+        format!("pairing for console {index} was not confirmed")
+    };
+    if !replaced.is_empty() {
+        message.push_str(&format!(
+            "; replaced {}",
+            describe_pairing_devices(replaced)
+        ));
+    }
+    if !remaining.is_empty() {
+        let label = if confirmed {
+            "still paired"
+        } else {
+            "previous devices remain paired"
+        };
+        message.push_str(&format!(
+            "; {label} {}",
+            describe_pairing_devices(remaining)
+        ));
+    }
+    if !unverified.is_empty() {
+        message.push_str(&format!(
+            "; unverified whether removed {}; check with ocd console devices {index}",
+            describe_pairing_devices(unverified)
+        ));
+    }
+    message
 }
 
 fn pairing_device_summaries(value: Option<&Value>) -> Vec<(String, String)> {

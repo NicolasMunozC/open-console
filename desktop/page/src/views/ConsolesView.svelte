@@ -33,7 +33,7 @@
 
   /**
    * @typedef {{ code: string, message: string, status?: number, outcome?: any }} ErrorShape
-   * @typedef {{ epoch: number, token: number, busy: 'start' | 'stop' | null, lastAction: 'start' | 'stop' | null, error: ErrorShape | null, warnings: string[], syncing: boolean, confirmedRunning: boolean | null }} Feedback
+   * @typedef {{ epoch: number, token: number, busy: 'start' | 'stop' | null, lastAction: 'start' | 'stop' | null, error: ErrorShape | null, warnings: string[], syncing: boolean, confirmedRunning: boolean | null, confirmedRevision?: number | null }} Feedback
    * @typedef {{ epoch: number, connectionSession: number, runningPeriod: number, attemptSeq: number, status: 'loading' | 'known' | 'unknown', devices: any[], error: ErrorShape | null }} DevicesEntry
    * @typedef {{ epoch: number, token: number, status: 'pending' | 'opening' | 'open' | 'needs', error: ErrorShape | null, setupComplete?: boolean }} FirewallEntry
    * @typedef {{ epoch: number, notice: { kind: 'ok' | 'err' | 'info', title: string, body: string, code?: string | null, pairingSuccess?: boolean } }} NoticeEntry
@@ -55,6 +55,7 @@
   let unknownCreate = $state.raw(/** @type {UnknownCreate | null} */ (null));
   let pageVisible = $state(true);
   let instanceTick = $state(0);
+  let consolesRevision = $state(0);
   let linkSession = $state(0);
   let alive = false;
   let linkKey = null;
@@ -146,6 +147,7 @@
     };
     document.addEventListener('visibilitychange', onVisibility);
     let lastStoreConnection = null;
+    let lastStoreConsoles = null;
     const offStore =
       store && typeof store.subscribe === 'function'
         ? store.subscribe((next) => {
@@ -155,6 +157,12 @@
             }
             lastStoreConnection = next.connection;
             const consoles = next.consoles || [];
+            if (lastStoreConsoles === null) {
+              lastStoreConsoles = consoles;
+            } else if (consoles !== lastStoreConsoles) {
+              lastStoreConsoles = consoles;
+              consolesRevision += 1;
+            }
             trackConsoleInstances(consoles);
             observeRunningConsoles(consoles);
           })
@@ -327,6 +335,14 @@
     }
     for (const [index, rp] of [...runningPeriods.entries()]) {
       if (!seen.has(index) || rp.epoch !== epochOf(index)) runningPeriods.delete(index);
+    }
+  });
+
+  $effect(() => {
+    const revision = consolesRevision;
+    for (const [indexText, entry] of Object.entries(feedback)) {
+      if (entry.confirmedRunning === null || entry.confirmedRevision === revision) continue;
+      updateFeedback(Number(indexText), entry.epoch, entry.token, { confirmedRunning: null });
     }
   });
 
@@ -847,13 +863,14 @@
         warnings,
         syncing: running !== null,
         confirmedRunning: running,
+        confirmedRevision: running === null ? null : consolesRevision,
       });
       if (action === 'start') invalidateDevices(index, epoch);
       if (action === 'stop') clearPairingSuccessNotice(index);
       announce(action === 'start' ? `${current.name} encendida` : `${current.name} apagada`);
       let refreshed = true;
       if (store && (viewState.connection === 'ready' || viewState.connection === 'rebuilding')) {
-        void store.refreshFresh('status');
+        void store.refreshFresh('status').catch(() => {});
         const consolesRefresh = store.refreshFresh('consoles');
         refreshed = await waitBounded(consolesRefresh, POWER_SYNC_TIMEOUT_MS);
         if (!refreshed) {
@@ -898,8 +915,8 @@
           : `${action === 'start' ? 'No se pudo encender' : 'No se pudo apagar'} ${current.name}: ${error.message}`,
       );
       if (store && (viewState.connection === 'ready' || viewState.connection === 'rebuilding')) {
-        void store.refreshFresh('status');
-        void store.refreshFresh('consoles');
+        void store.refreshFresh('status').catch(() => {});
+        void store.refreshFresh('consoles').catch(() => {});
       }
       await restorePowerFocus(index, epoch, button, hadFocus, focusAfter);
     }
