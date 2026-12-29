@@ -594,6 +594,7 @@ pub fn detected_local_games(config: &Config) -> Vec<GameSummary> {
             detected: true,
             launch_options: entry.launch_options,
             args: entry.args,
+            no_conhost: None,
         });
     }
     detected

@@ -5578,3 +5578,950 @@ fn the_game_observer_clears_a_test_marker_without_blocking_an_async_worker() {
             .is_ok_and(|config| !config.contains("test_launched = true"))
     });
 }
+
+#[test]
+fn admin_listing_contract_exposes_args_and_no_conhost_for_configured_games() {
+    let d = Daemon::new();
+    let dir_one = make_game_dir(&d.world.home.join("Juegos"), "List One", "one.exe");
+    let dir_two = make_game_dir(&d.world.home.join("Juegos"), "List Two", "two.exe");
+    let out = d.cli(&[
+        "game",
+        "add",
+        "list-one",
+        "--name",
+        "List One",
+        "--dir",
+        arg(&dir_one),
+        "--exe",
+        "one.exe",
+        "--proton",
+        "GE-Proton11-14",
+        "--arg",
+        "--windowed",
+        "--no-conhost",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = d.cli(&[
+        "game",
+        "add",
+        "list-two",
+        "--name",
+        "List Two",
+        "--dir",
+        arg(&dir_two),
+        "--exe",
+        "two.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    for response in [
+        d.admin("GET", "/games", None),
+        d.admin("POST", "/games/rescan", None),
+    ] {
+        assert_eq!(response.status, 200, "{}", response.body);
+        let body = response.json();
+        let one = body["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|game| game["source"] == "local" && game["id"] == "list-one")
+            .expect("list-one listed");
+        assert_eq!(one["args"], json!(["--windowed"]), "{one}");
+        assert_eq!(one["no_conhost"], json!(true), "{one}");
+        assert_eq!(
+            one["dir"],
+            json!(fs::canonicalize(&dir_one).unwrap().display().to_string())
+        );
+        assert_eq!(one["exe"], "one.exe", "{one}");
+        assert_eq!(one["proton"], "GE-Proton11-14", "{one}");
+        let two = body["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|game| game["source"] == "local" && game["id"] == "list-two")
+            .expect("list-two listed");
+        assert_eq!(two["args"], json!([]), "{two}");
+        assert_eq!(two["no_conhost"], json!(false), "{two}");
+    }
+
+    let slot = d.slot(1, "GET", "/games", None);
+    assert_eq!(slot.status, 200, "{}", slot.body);
+    let listed = slot.json();
+    for id in ["list-one", "list-two"] {
+        let game = listed["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|game| game["source"] == "local" && game["id"] == id)
+            .unwrap_or_else(|| panic!("{id} missing from slot listing: {}", slot.body));
+        assert!(game.get("args").is_none(), "{game}");
+        assert!(game.get("no_conhost").is_none(), "{game}");
+    }
+
+    let out = d.cli(&["game", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let expected = format!(
+        "list-one\tList One\t{}\tone.exe\tGE-Proton11-14\nlist-two\tList Two\t{}\ttwo.exe\tGE-Proton11-14\n",
+        fs::canonicalize(&dir_one).unwrap().display(),
+        fs::canonicalize(&dir_two).unwrap().display()
+    );
+    assert_eq!(stdout(&out), expected);
+}
+
+#[test]
+fn edit_contract_cli_and_api_merge_absent_fields_and_replace_explicit_values() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Edit Me", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "add",
+        "edit-me",
+        "--name",
+        "Edit Me",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+        "--arg",
+        "--old",
+        "--no-conhost",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Edit from the CLI: absent args/proton/no_conhost keep the current ones,
+    // the game becomes pending and the definition is replaced.
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "edit-me",
+        "--edit",
+        "--name",
+        "Edited Name",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("pending"), "{}", stdout(&out));
+    let game = d.admin_local_game("edit-me").unwrap();
+    assert_eq!(game["name"], "Edited Name");
+    assert_eq!(game["state"], "pending");
+    assert_eq!(game["args"], json!(["--old"]));
+    assert_eq!(game["no_conhost"], json!(true));
+    assert_eq!(game["proton"], "GE-Proton11-14");
+
+    // Explicit values, including an empty args array and false, replace them.
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "edit-me",
+                "name": "Edited Again",
+                "dir": dir,
+                "exe": "game.exe",
+                "edit": true,
+                "args": [],
+                "no_conhost": false,
+                "proton": "Proton 11.0"
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let game = d.admin_local_game("edit-me").unwrap();
+    assert_eq!(game["state"], "pending");
+    assert_eq!(game["args"], json!([]));
+    assert_eq!(game["no_conhost"], json!(false));
+    assert_eq!(game["proton"], "Proton 11.0");
+
+    // Absent fields on another edit keep those new current values.
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "edit-me",
+                "name": "Edited Third",
+                "dir": dir,
+                "exe": "game.exe",
+                "edit": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let game = d.admin_local_game("edit-me").unwrap();
+    assert_eq!(game["name"], "Edited Third");
+    assert_eq!(game["state"], "pending");
+    assert_eq!(game["args"], json!([]));
+    assert_eq!(game["no_conhost"], json!(false));
+    assert_eq!(game["proton"], "Proton 11.0");
+}
+
+#[test]
+fn edit_contract_unchanged_ready_game_stays_ready_and_says_unchanged() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Same Ready", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "add",
+        "same-ready",
+        "--name",
+        "Same Ready",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+        "--arg",
+        "--keep",
+        "--no-conhost",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let before = fs::read(d.world.config_path()).unwrap();
+
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "same-ready",
+        "--edit",
+        "--name",
+        "Same Ready",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stdout(&out).to_lowercase().contains("unchanged"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+    let game = d.admin_local_game("same-ready").unwrap();
+    assert_eq!(game["state"], "ready");
+    assert_eq!(game["args"], json!(["--keep"]));
+    assert_eq!(game["no_conhost"], json!(true));
+
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "same-ready",
+                "name": "Same Ready",
+                "dir": dir,
+                "exe": "game.exe",
+                "edit": true,
+                "args": ["--keep"],
+                "no_conhost": true,
+                "proton": "GE-Proton11-14"
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.json()["unchanged"],
+        json!(true),
+        "{}",
+        response.body
+    );
+    assert_eq!(
+        response.json()["game"]["state"],
+        "ready",
+        "{}",
+        response.body
+    );
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+}
+
+#[test]
+fn edit_contract_pending_clears_reason_and_markers_and_unknown_is_404() {
+    let mut d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Pending Edit", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "pending-edit",
+        "--name",
+        "Pending Edit",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    d.start_console(1);
+    let out = d.cli(&[
+        "game",
+        "test",
+        "pending-edit",
+        "--console",
+        "1",
+        "--profile",
+        "a",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = d.cli(&[
+        "game",
+        "test-fail",
+        "pending-edit",
+        "--reason",
+        "black screen",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = fs::read_to_string(d.world.config_path()).unwrap();
+    assert!(config.contains("reason = \"black screen\""), "{config}");
+    let ended = d.slot(
+        1,
+        "POST",
+        "/session/game-state",
+        Some(r#"{"source":"local","id":"pending-edit","state":"ended","reason":"exited"}"#),
+    );
+    assert_eq!(ended.status, 200, "{}", ended.body);
+
+    // Editing a pending game clears the failed reason and test marker.
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "pending-edit",
+        "--edit",
+        "--name",
+        "Pending Edited",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = fs::read_to_string(d.world.config_path()).unwrap();
+    assert!(config.contains("state = \"pending\""), "{config}");
+    assert!(!config.contains("reason ="), "{config}");
+    assert!(!config.contains("test_launched"), "{config}");
+    assert!(!config.contains("test_definition"), "{config}");
+
+    // Unknown id edit is 404 and leaves the config byte-identical.
+    let before = fs::read(d.world.config_path()).unwrap();
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "missing-game",
+                "name": "Missing",
+                "dir": dir,
+                "exe": "game.exe",
+                "edit": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 404, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "game_not_found");
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "missing-game",
+        "--edit",
+        "--name",
+        "Missing",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+
+    // The console still mounts the old definition: it refuses a test launch
+    // asking for a restart, and the pending game is hidden from slots.
+    assert!(!d.slot_has_local_game(1, "pending-edit"));
+    let out = d.cli(&[
+        "game",
+        "test",
+        "pending-edit",
+        "--console",
+        "1",
+        "--profile",
+        "a",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("restart the console"),
+        "{}",
+        stderr(&out)
+    );
+    let stopped = d.admin("POST", "/consoles/1/stop", None);
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    d.start_console(1);
+
+    // Launch a test (persists the marker), stop the daemon, then edit offline:
+    // the marker is dropped and the game stays pending.
+    let out = d.cli(&[
+        "game",
+        "test",
+        "pending-edit",
+        "--console",
+        "1",
+        "--profile",
+        "a",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = fs::read_to_string(d.world.config_path()).unwrap();
+    assert!(config.contains("test_launched = true"), "{config}");
+    d.child.kill_wait();
+    wait_until("old daemon gone", || {
+        raw_http(
+            &d.world.admin_socket(),
+            "GET",
+            "/status",
+            None,
+            Some(Duration::from_millis(200)),
+        )
+        .is_err()
+    });
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "pending-edit",
+        "--edit",
+        "--name",
+        "Pending Offline Edited",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = fs::read_to_string(d.world.config_path()).unwrap();
+    assert!(config.contains("state = \"pending\""), "{config}");
+    assert!(!config.contains("test_launched"), "{config}");
+    assert!(!config.contains("test_definition"), "{config}");
+    assert!(config.contains("Pending Offline Edited"), "{config}");
+}
+
+#[test]
+fn edit_contract_unavailable_game_can_be_fixed() {
+    let d = Daemon::new();
+    let old_dir = make_game_dir(&d.world.home.join("Juegos"), "Gone Game", "game.exe");
+    let new_dir = make_game_dir(&d.world.home.join("Juegos"), "Fixed Game", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "add",
+        "fixable",
+        "--name",
+        "Fixable",
+        "--dir",
+        arg(&old_dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    fs::rename(&old_dir, d.world.home.join("Juegos/Gone Game Moved")).unwrap();
+    let before_edit = d.admin_local_game("fixable").unwrap();
+    assert_eq!(before_edit["state"], "unavailable", "{before_edit}");
+    assert!(before_edit["reason"]
+        .as_str()
+        .unwrap()
+        .contains("does not exist"));
+
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "fixable",
+                "name": "Fixed",
+                "dir": new_dir,
+                "exe": "game.exe",
+                "edit": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["game"]["state"], "pending");
+    let game = d.admin_local_game("fixable").unwrap();
+    assert_eq!(game["state"], "pending", "{game}");
+    assert_eq!(game["name"], "Fixed", "{game}");
+    assert_eq!(
+        game["dir"],
+        json!(fs::canonicalize(&new_dir).unwrap().display().to_string())
+    );
+    assert_eq!(game["proton"], "GE-Proton11-14", "{game}");
+
+    // An edit of an unknown id is refused as 404 game_not_found.
+    let before = fs::read(d.world.config_path()).unwrap();
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "never-added",
+                "name": "Never",
+                "dir": old_dir,
+                "exe": "game.exe",
+                "edit": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 404, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "game_not_found");
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+}
+
+#[test]
+fn edit_contract_refuses_while_game_open_or_console_busy() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Busy Edit", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "add",
+        "busy-edit",
+        "--name",
+        "Busy Edit",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    // Console operation in flight: config_in_use and byte-identical config.
+    let before = fs::read(d.world.config_path()).unwrap();
+    d.fake.set("run.gate", "1");
+    let socket = d.world.admin_socket();
+    let start = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/consoles/2/start",
+            None,
+            Some(Duration::from_secs(20)),
+        )
+        .unwrap()
+    });
+    wait_for_path(&d.fake.control.join("run.started"));
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "busy-edit",
+                "name": "Changed While Busy",
+                "dir": dir,
+                "exe": "game.exe",
+                "edit": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "config_in_use");
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+    d.fake.clear("run.gate");
+    let started = start.join().unwrap();
+    assert_eq!(started.status, 200, "{}", started.body);
+
+    // Game open on a running console: game_running and byte-identical config.
+    d.start_console(1);
+    let pick = d.admin("POST", "/consoles/1/profile", Some(r#"{"profile":"a"}"#));
+    assert_eq!(pick.status, 200, "{}", pick.body);
+    let launch = d.admin(
+        "POST",
+        "/consoles/1/launch",
+        Some(r#"{"source":"local","id":"busy-edit"}"#),
+    );
+    assert_eq!(launch.status, 200, "{}", launch.body);
+    let before = fs::read(d.world.config_path()).unwrap();
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "busy-edit",
+                "name": "Changed While Open",
+                "dir": dir,
+                "exe": "game.exe",
+                "edit": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "game_running");
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "busy-edit",
+        "--edit",
+        "--name",
+        "Changed While Open CLI",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+}
+
+#[test]
+fn edit_contract_refuses_while_game_is_being_tested() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Testing Edit", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "testing-edit",
+        "--name",
+        "Testing Edit",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    d.start_console(1);
+    d.fake.set("oc-profile.pick.gate", "1");
+    let socket = d.world.admin_socket();
+    let test = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/consoles/1/games/testing-edit/test",
+            Some(r#"{"profile":"a"}"#),
+            Some(Duration::from_secs(20)),
+        )
+        .unwrap()
+    });
+    wait_for_path(&d.fake.control.join("oc-profile.pick.started"));
+    let before = fs::read(d.world.config_path()).unwrap();
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "testing-edit",
+                "name": "Edited During Test",
+                "dir": dir,
+                "exe": "game.exe",
+                "edit": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(response.json()["error"]["code"], "test_in_progress");
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+    d.fake.clear("oc-profile.pick.gate");
+    let tested = test.join().unwrap();
+    assert_eq!(tested.status, 200, "{}", tested.body);
+}
+
+#[test]
+fn edit_contract_link_rules_and_from_with_edit() {
+    let d = Daemon::new();
+    let dir_a = make_game_dir(&d.world.home.join("Juegos"), "Link A", "a.exe");
+    let dir_b = make_game_dir(&d.world.home.join("Juegos"), "Link B", "b.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[
+            ShortcutFixture {
+                name: "Alpha",
+                exe: dir_a.join("a.exe"),
+                start: dir_a.clone(),
+                proton: None,
+                app_id: None,
+                launch_options: "",
+            },
+            ShortcutFixture {
+                name: "Beta",
+                exe: dir_b.join("b.exe"),
+                start: dir_b.clone(),
+                proton: None,
+                app_id: None,
+                launch_options: "",
+            },
+        ],
+    );
+    let games = d.admin("POST", "/games/rescan", None).json();
+    let detected_id = |name: &str| {
+        games["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["detected"] == true && g["name"] == name)
+            .and_then(|g| g["id"].as_str())
+            .unwrap()
+            .to_string()
+    };
+    let alpha_id = detected_id("Alpha");
+    let beta_id = detected_id("Beta");
+    let out = d.cli(&[
+        "game",
+        "add",
+        "owner",
+        "--name",
+        "Owner",
+        "--dir",
+        arg(&dir_a),
+        "--exe",
+        "a.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "owner",
+        "--edit",
+        "--name",
+        "Owner Linked",
+        "--dir",
+        arg(&dir_a),
+        "--exe",
+        "a.exe",
+        "--from",
+        &alpha_id,
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = fs::read_to_string(d.world.config_path()).unwrap();
+    let link_line = config
+        .lines()
+        .find(|line| line.starts_with("detected_shortcut = "))
+        .expect("link stored")
+        .to_string();
+    let rescan = d.admin("POST", "/games/rescan", None).json();
+    assert!(
+        !rescan["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["detected"] == true && g["name"] == "Alpha"),
+        "{rescan}"
+    );
+
+    // Spelled-out edit without from keeps the link (existing rule).
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "owner",
+        "--edit",
+        "--name",
+        "Owner Renamed",
+        "--dir",
+        arg(&dir_a),
+        "--exe",
+        "a.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = fs::read_to_string(d.world.config_path()).unwrap();
+    assert!(config.contains(&link_line), "{config}");
+
+    // Unknown from and a from already linked to this game's owner are refused.
+    let before = fs::read(d.world.config_path()).unwrap();
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "owner",
+                "name": "Owner Unknown From",
+                "dir": dir_a,
+                "exe": "a.exe",
+                "edit": true,
+                "from": "missing-detected-id"
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(
+        response.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not found"),
+        "{}",
+        response.body
+    );
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+
+    // Switching the link to another unlinked shortcut is allowed.
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "owner",
+        "--edit",
+        "--name",
+        "Owner Beta",
+        "--dir",
+        arg(&dir_b),
+        "--exe",
+        "b.exe",
+        "--from",
+        &beta_id,
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let rescan = d.admin("POST", "/games/rescan", None).json();
+    let names: Vec<&str> = rescan["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["detected"] == true)
+        .filter_map(|g| g["name"].as_str())
+        .collect();
+    assert!(names.contains(&"Alpha"), "{names:?}");
+    assert!(!names.contains(&"Beta"), "{names:?}");
+}
+
+#[test]
+fn edit_contract_keeps_profile_layers_and_refuses_dir_change_over_overlay() {
+    let d = Daemon::new();
+    let dir_one = make_game_dir(&d.world.home.join("Juegos"), "Layer One", "game.exe");
+    let dir_two = make_game_dir(&d.world.home.join("Juegos"), "Layer Two", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "add",
+        "layered",
+        "--name",
+        "Layered",
+        "--dir",
+        arg(&dir_one),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let layer = d
+        .world
+        .xdg_data_home
+        .join("open-console/profiles/a/lib-upper/local/layered");
+    let overlay_file = layer.join("game/old-save.dat");
+    let prefix_file = layer.join("compatdata/pfx/save.dat");
+    fs::create_dir_all(overlay_file.parent().unwrap()).unwrap();
+    fs::create_dir_all(prefix_file.parent().unwrap()).unwrap();
+    fs::write(&overlay_file, b"old overlay data\n").unwrap();
+    fs::write(&prefix_file, b"prefix save\n").unwrap();
+
+    // Editing the same folder never touches the profile layers.
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "layered",
+                "name": "Layered Renamed",
+                "dir": dir_one,
+                "exe": "game.exe",
+                "edit": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(fs::read(&overlay_file).unwrap(), b"old overlay data\n");
+    assert_eq!(fs::read(&prefix_file).unwrap(), b"prefix save\n");
+
+    // Changing dir while the old game-folder overlay holds files would mix
+    // files of two folders: refused, config byte-identical, layers untouched.
+    let before = fs::read(d.world.config_path()).unwrap();
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "layered",
+                "name": "Layered Moved",
+                "dir": dir_two,
+                "exe": "game.exe",
+                "edit": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 400, "{}", response.body);
+    let message = response.json()["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase();
+    assert!(
+        message.contains("dir") && message.contains("layer"),
+        "{}",
+        response.body
+    );
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+    assert_eq!(fs::read(&overlay_file).unwrap(), b"old overlay data\n");
+    assert_eq!(fs::read(&prefix_file).unwrap(), b"prefix save\n");
+
+    // A profile with only a prefix (no game-folder overlay files) can change
+    // folder; its prefix data stays untouched under the same id.
+    let dir_three = make_game_dir(&d.world.home.join("Juegos"), "Layer Three", "game.exe");
+    let dir_four = make_game_dir(&d.world.home.join("Juegos"), "Layer Four", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "add",
+        "prefix-only",
+        "--name",
+        "Prefix Only",
+        "--dir",
+        arg(&dir_three),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let prefix = d
+        .world
+        .xdg_data_home
+        .join("open-console/profiles/a/lib-upper/local/prefix-only/compatdata/pfx/save.dat");
+    fs::create_dir_all(prefix.parent().unwrap()).unwrap();
+    fs::write(&prefix, b"local prefix save\n").unwrap();
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "prefix-only",
+                "name": "Prefix Only Moved",
+                "dir": dir_four,
+                "exe": "game.exe",
+                "edit": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["game"]["state"], "pending");
+    assert_eq!(fs::read(&prefix).unwrap(), b"local prefix save\n");
+    let game = d.admin_local_game("prefix-only").unwrap();
+    assert_eq!(
+        game["dir"],
+        json!(fs::canonicalize(&dir_four).unwrap().display().to_string())
+    );
+}

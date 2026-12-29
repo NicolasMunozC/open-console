@@ -26,7 +26,8 @@ pub fn local_game_summaries(config: &Config) -> Vec<GameSummary> {
                 proton: game.proton.clone(),
                 detected: false,
                 launch_options: None,
-                args: None,
+                args: Some(game.args.clone()),
+                no_conhost: Some(game.no_conhost),
             }
         })
         .collect();
@@ -44,6 +45,7 @@ pub fn local_game_summaries(config: &Config) -> Vec<GameSummary> {
             detected: false,
             launch_options: None,
             args: None,
+            no_conhost: None,
         });
     }
     games.extend(crate::game_detect::detected_local_games(config));

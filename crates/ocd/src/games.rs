@@ -142,6 +142,9 @@ fn scan_games(registry: &ProviderRegistry, config: &Config) -> Result<ScanOutput
             if let Some(args) = &game.args {
                 object.insert("args".into(), json!(args));
             }
+            if let Some(no_conhost) = game.no_conhost {
+                object.insert("no_conhost".into(), json!(no_conhost));
+            }
             Value::Object(object)
         })
         .collect();

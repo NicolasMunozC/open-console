@@ -987,7 +987,7 @@ impl Orchestrator {
     /// changing a profile/console in use (or the library while any console
     /// uses it) is refused and leaves the current configuration untouched.
     pub fn reload_config(&self, candidate: Config) -> Result<Config, OrchestratorError> {
-        self.reload_config_inner(candidate, None)
+        self.reload_config_inner(candidate, None, None)
     }
 
     /// Like [`reload_config`](Self::reload_config), but writes the candidate
@@ -1002,13 +1002,31 @@ impl Orchestrator {
     where
         F: FnOnce(&Config) -> Result<(), OcdError> + Send + 'static,
     {
-        self.reload_config_inner(candidate, Some(Box::new(persist)))
+        self.reload_config_inner(candidate, Some(Box::new(persist)), None)
+    }
+
+    /// Like [`persist_and_reload_config`](Self::persist_and_reload_config),
+    /// allowing the definition of the named game to change while a running
+    /// console still holds its old mount. The caller must have checked that
+    /// the game is not open or being tested; launching it on that old console
+    /// is refused later by the mounted-definition check until a restart.
+    pub fn persist_and_reload_config_editing_game<F>(
+        &self,
+        candidate: Config,
+        game_id: &str,
+        persist: F,
+    ) -> Result<Config, OrchestratorError>
+    where
+        F: FnOnce(&Config) -> Result<(), OcdError> + Send + 'static,
+    {
+        self.reload_config_inner(candidate, Some(Box::new(persist)), Some(game_id))
     }
 
     fn reload_config_inner(
         &self,
         candidate: Config,
         persist: Option<ConfigPersist>,
+        editing_game: Option<&str>,
     ) -> Result<Config, OrchestratorError> {
         candidate
             .validate()
@@ -1110,6 +1128,11 @@ impl Orchestrator {
                 .iter()
                 .any(|new| same_game_definition(old, new));
             if same_definition {
+                continue;
+            }
+            if editing_game == Some(old.id.as_str())
+                && candidate.games.iter().any(|new| new.id == old.id)
+            {
                 continue;
             }
             let mounted = running

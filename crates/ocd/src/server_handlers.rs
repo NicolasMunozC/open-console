@@ -1328,6 +1328,15 @@ async fn game_detail(
             if let Some(proton) = &summary.proton {
                 object.insert("proton".to_string(), Value::String(proton.clone()));
             }
+            if let Some(args) = &summary.args {
+                object.insert(
+                    "args".to_string(),
+                    Value::Array(args.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if let Some(no_conhost) = summary.no_conhost {
+                object.insert("no_conhost".to_string(), Value::Bool(no_conhost));
+            }
             if summary.detected {
                 object.insert("detected".to_string(), Value::Bool(true));
             }
@@ -1576,9 +1585,11 @@ struct AddGameRequest {
     #[serde(default)]
     proton: Option<String>,
     #[serde(default)]
-    no_conhost: bool,
+    no_conhost: Option<bool>,
     #[serde(default)]
     from: Option<String>,
+    #[serde(default)]
+    edit: bool,
 }
 
 async fn config_add_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, ApiError> {
@@ -1588,6 +1599,11 @@ async fn config_add_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Val
             "from is only valid when confirming a detected game",
         ));
     }
+    if request.edit {
+        return Err(ApiError::bad_request(
+            "edit is only valid when confirming a game",
+        ));
+    }
     let input = LocalGameInput {
         id: request.id.clone(),
         name: request.name.clone(),
@@ -1595,8 +1611,9 @@ async fn config_add_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Val
         exe: request.exe.clone(),
         args: Some(request.args.clone().unwrap_or_default()),
         proton: request.proton.clone(),
-        no_conhost: request.no_conhost,
+        no_conhost: Some(request.no_conhost.unwrap_or(false)),
         from: None,
+        edit: false,
     };
     let value = run_config_task(&ctx.daemon, move |daemon| {
         let path = daemon.config_path.clone();
@@ -1627,6 +1644,8 @@ async fn config_add_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Val
 async fn config_confirm_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>, ApiError> {
     let request: AddGameRequest = parse_json(&body)?;
     let id = request.id.clone();
+    let id_task = id.clone();
+    let edit = request.edit;
     let input = LocalGameInput {
         id: request.id.clone(),
         name: request.name.clone(),
@@ -1636,31 +1655,65 @@ async fn config_confirm_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json
         proton: request.proton.clone(),
         no_conhost: request.no_conhost,
         from: request.from.clone(),
+        edit,
     };
     let value = run_config_task(&ctx.daemon, move |daemon| {
+        if edit {
+            let testing = daemon
+                .test_attempts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&id_task)
+                .is_some();
+            if testing {
+                return Err(test_in_progress(&id_task));
+            }
+            if daemon.orchestrator.tracks_game("local", &id_task) {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "game_running",
+                    format!("game '{id_task}' is already running; close it first"),
+                ));
+            }
+        }
         let path = daemon.config_path.clone();
         let orchestrator = daemon.orchestrator.clone();
         with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
             let mut config = load_config(&path).map_err(ApiError::from)?;
             let outcome = confirm_local_game_in_config(&mut config, &input)
                 .map_err(config_validation_error)?;
+            let unchanged = outcome.unchanged;
             let hint = outcome.hint_message();
             let hinted = outcome.hints.clone();
             let linked_shortcut = outcome.linked_shortcut.clone();
             let warning = outcome.warning.clone();
             let game = outcome.game;
-            let persist_path = path.clone();
-            let applied = orchestrator
-                .persist_and_reload_config(config, move |cfg| {
+            let applied = if unchanged {
+                config
+            } else {
+                let persist_path = path.clone();
+                let persist = move |cfg: &Config| {
                     write_config_atomic(&persist_path, cfg)?;
                     crate::daemon::maybe_pause_after_config_write();
                     Ok(())
-                })
-                .map_err(ApiError::from)?;
+                };
+                if edit {
+                    orchestrator
+                        .persist_and_reload_config_editing_game(config, &game.id, persist)
+                        .map_err(ApiError::from)?
+                } else {
+                    orchestrator
+                        .persist_and_reload_config(config, persist)
+                        .map_err(ApiError::from)?
+                }
+            };
             let mut response = json!({
                 "game": {"id": game.id, "name": game.name, "state": game.state.as_str()},
                 "linked_shortcut": linked_shortcut,
             });
+            if edit {
+                response["unchanged"] = json!(unchanged);
+            }
             if let Some(hint) = hint {
                 response["hint"] = json!(hint);
                 response["link_hint"] = json!({
@@ -1675,7 +1728,9 @@ async fn config_confirm_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json
         })
     })
     .await?;
-    ctx.daemon.publish_games_changed("local", &id);
+    if value.get("unchanged").and_then(Value::as_bool) != Some(true) {
+        ctx.daemon.publish_games_changed("local", &id);
+    }
     Ok(Json(value))
 }
 
