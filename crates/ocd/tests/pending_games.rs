@@ -5783,6 +5783,160 @@ fn the_game_observer_clears_a_test_marker_without_blocking_an_async_worker() {
 }
 
 #[test]
+fn deferred_old_attempt_cleanup_keeps_a_retry_marker_approvable() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Retry Race", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "retry-race",
+        "--name",
+        "Retry Race",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    d.start_console(1);
+    let out = d.cli(&[
+        "game",
+        "test",
+        "retry-race",
+        "--console",
+        "1",
+        "--profile",
+        "a",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(d.world.config_dir().join(".config.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) },
+        0
+    );
+    let failed = r#"{"source":"local","id":"retry-race","state":"ended","reason":"failed","message":"boom"}"#;
+    let report = d.slot(1, "POST", "/session/game-state", Some(failed));
+    assert_eq!(report.status, 200, "{}", report.body);
+    let socket = d.world.admin_socket();
+    let retry = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/consoles/1/games/retry-race/test",
+            Some(r#"{"profile":"a"}"#),
+            Some(Duration::from_secs(20)),
+        )
+        .unwrap()
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    drop(lock);
+    let response = retry.join().expect("retry thread");
+    assert_eq!(response.status, 200, "{}", response.body);
+    let config = fs::read_to_string(d.world.config_path()).unwrap();
+    assert!(config.contains("test_launched = true"), "{config}");
+    let out = d.cli(&["game", "test-ok", "retry-race"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+fn slot_stale_ended_report_offloads_marker_cleanup_from_the_async_worker() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Stale Slot", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "stale-slot",
+        "--name",
+        "Stale Slot",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = fs::read_to_string(d.world.config_path()).unwrap();
+    let config = config.replace(
+        "state = \"pending\"",
+        "state = \"pending\"\ntest_launched = true",
+    );
+    fs::write(d.world.config_path(), config).unwrap();
+    let reload = d.admin("POST", "/config/reload", None);
+    assert_eq!(reload.status, 200, "{}", reload.body);
+    assert!(fs::read_to_string(d.world.config_path())
+        .unwrap()
+        .contains("test_launched = true"));
+    d.start_console(1);
+    d.fake.set("oc-profile.pick.gate", "1");
+    let socket = d.world.admin_socket();
+    let launch = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/consoles/1/games/stale-slot/test",
+            Some(r#"{"profile":"a"}"#),
+            Some(Duration::from_secs(20)),
+        )
+        .unwrap()
+    });
+    wait_for_path(&d.fake.control.join("oc-profile.pick.started"));
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(d.world.config_dir().join(".config.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) },
+        0
+    );
+    let report_socket = d.world.slot_socket(1);
+    let report = std::thread::spawn(move || {
+        raw_http(
+            &report_socket,
+            "POST",
+            "/session/game-state",
+            Some(r#"{"source":"local","id":"stale-slot","state":"ended","reason":"failed","message":"boom"}"#),
+            Some(Duration::from_secs(20)),
+        )
+        .unwrap()
+    });
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(2) && !report.is_finished() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        report.is_finished(),
+        "game-state report blocked the async worker on the config lock"
+    );
+    let response = report.join().unwrap();
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(fs::read_to_string(d.world.config_path())
+        .unwrap()
+        .contains("test_launched = true"));
+    drop(lock);
+    wait_until(
+        "stale test marker cleared after config lock release",
+        || {
+            fs::read_to_string(d.world.config_path())
+                .is_ok_and(|config| !config.contains("test_launched = true"))
+        },
+    );
+    d.fake.clear("oc-profile.pick.gate");
+    let _ = launch.join();
+}
+
+#[test]
 fn admin_listing_contract_exposes_args_and_no_conhost_for_configured_games() {
     let d = Daemon::new();
     let dir_one = make_game_dir(&d.world.home.join("Juegos"), "List One", "one.exe");
