@@ -11,7 +11,7 @@ use oc_admin::{
     parse_operation, AdminClient, AdminError, AdminEvent, AdminFeed, ConnectionState, FeedEvent,
 };
 use serde_json::Value;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 use tauri::webview::{NewWindowResponse, PermissionResponse};
 use tauri::{AppHandle, Emitter, State, WebviewWindowBuilder};
@@ -28,33 +28,61 @@ fn log(message: &str) {
 struct Shared {
     client: Option<AdminClient>,
     startup_error: Option<AdminError>,
-    connection: Mutex<ConnectionState>,
-    last_event: Mutex<Option<Value>>,
+    state: BridgeState,
 }
 
+type Emit = Result<(), String>;
+type Conn = ConnectionState;
+struct BridgeState {
+    inner: Mutex<BridgeData>,
+}
+struct BridgeData {
+    connection: Conn,
+    last_event: Option<Value>,
+}
+impl BridgeState {
+    fn new(connection: Conn) -> Self {
+        Self {
+            inner: Mutex::new(BridgeData {
+                connection,
+                last_event: None,
+            }),
+        }
+    }
+    fn lock(&self) -> MutexGuard<'_, BridgeData> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn connection(&self, next: Conn, emit: impl FnOnce(Conn) -> Emit) -> Emit {
+        let mut data = self.lock();
+        data.connection = next;
+        if next != ConnectionState::Ready {
+            data.last_event = None;
+        }
+        emit(next)
+    }
+    fn event(&self, val: Value, keep: bool, emit: impl FnOnce(Value) -> Emit) -> Emit {
+        let mut data = self.lock();
+        if keep {
+            data.last_event = Some(val.clone());
+        }
+        emit(val)
+    }
+    fn replay(&self, mut emit: impl FnMut(&'static str, Value) -> Emit) -> Emit {
+        let data = self.lock();
+        let conn = Value::String(data.connection.as_str().into());
+        emit("admin:connection", conn)?;
+        if let (ConnectionState::Ready, Some(event)) = (data.connection, &data.last_event) {
+            emit("admin:event", event.clone())?;
+        }
+        Ok(())
+    }
+}
 #[tauri::command]
 fn admin_ready(app: AppHandle, shared: State<'_, Arc<Shared>>) -> Result<(), String> {
     log("page: ready");
-    let connection = *shared
-        .connection
-        .lock()
-        .map_err(|_| "connection state is poisoned")?;
-    app.emit("admin:connection", connection.as_str())
-        .map_err(|err| err.to_string())?;
-    // Only a live, ready daemon may replay its last snapshot/state: a stopped
-    // or rebuilding daemon must not resurrect old ready/fresh data.
-    if connection == ConnectionState::Ready {
-        let last = shared
-            .last_event
-            .lock()
-            .map_err(|_| "last event is poisoned")?
-            .clone();
-        if let Some(event) = last {
-            app.emit("admin:event", event)
-                .map_err(|err| err.to_string())?;
-        }
-    }
-    Ok(())
+    shared
+        .state
+        .replay(|event, payload| app.emit(event, payload).map_err(|err| err.to_string()))
 }
 
 #[tauri::command]
@@ -114,30 +142,24 @@ fn spawn_feed(client: AdminClient, app: AppHandle, shared: Arc<Shared>) {
         loop {
             match feed.next().await {
                 FeedEvent::Connection(state) => {
-                    if let Ok(mut guard) = shared.connection.lock() {
-                        *guard = state;
-                    }
-                    if state != ConnectionState::Ready {
-                        if let Ok(mut last) = shared.last_event.lock() {
-                            *last = None;
-                        }
-                    }
-                    log(&format!("connection: {state}"));
-                    let _ = app.emit("admin:connection", state.as_str());
+                    let _ = shared.state.connection(state, |next| {
+                        log(&format!("connection: {next}"));
+                        let _ = app.emit("admin:connection", next.as_str());
+                        Ok(())
+                    });
                 }
                 FeedEvent::Event(event) => {
                     let value = event.to_json();
                     let kind = event.kind().to_string();
-                    if matches!(
+                    let replayable = matches!(
                         event,
                         AdminEvent::Snapshot { .. } | AdminEvent::State { .. }
-                    ) {
-                        if let Ok(mut guard) = shared.last_event.lock() {
-                            *guard = Some(value.clone());
-                        }
-                    }
-                    log(&format!("event: {kind}"));
-                    let _ = app.emit("admin:event", value);
+                    );
+                    let _ = shared.state.event(value, replayable, |value| {
+                        log(&format!("event: {kind}"));
+                        let _ = app.emit("admin:event", value);
+                        Ok(())
+                    });
                 }
             }
         }
@@ -162,8 +184,7 @@ fn main() {
     let shared = Arc::new(Shared {
         client,
         startup_error,
-        connection: Mutex::new(initial_connection),
-        last_event: Mutex::new(None),
+        state: BridgeState::new(initial_connection),
     });
     let shared_for_setup = shared.clone();
 
@@ -251,5 +272,78 @@ fn main() {
             eprintln!("[desktop] failed to start: {err}");
             std::process::exit(1);
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ConnectionState::{Connecting, Ready, Rebuilding};
+    fn conn(s: Conn) -> Value {
+        Value::String(s.as_str().into())
+    }
+    fn snap() -> Value {
+        serde_json::json!({"type": "snapshot"})
+    }
+    fn record(log: &Mutex<String>, name: &str, v: Value) -> Emit {
+        let mut out = log.lock().unwrap();
+        let s = v.as_str().unwrap_or("snapshot");
+        out.push_str(&format!("{}:{s};", name.as_bytes()[6] as char));
+        Ok(())
+    }
+    #[test]
+    fn replay_and_feed_updates_are_serialized_under_one_lock() {
+        let state = BridgeState::new(Connecting);
+        let log: Mutex<String> = Mutex::new(String::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (state_ref, log_ref) = (&state, &log);
+        std::thread::scope(|scope| {
+            let replay = scope.spawn(move || {
+                state_ref.replay(|n, v| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    record(log_ref, n, v)
+                })
+            });
+            entered_rx.recv().unwrap();
+            let serialized = state.inner.try_lock().is_err();
+            let mut feed = Some(scope.spawn(|| -> Emit {
+                state.connection(Ready, |s| record(&log, "admin:connection", conn(s)))?;
+                state.event(snap(), true, |v| record(&log, "admin:event", v))
+            }));
+            if !serialized {
+                feed.take().unwrap().join().unwrap().unwrap();
+            }
+            release_tx.send(()).unwrap();
+            replay.join().unwrap().unwrap();
+            let _ = feed.map(|f| f.join().unwrap().unwrap());
+        });
+        let out = log.into_inner().unwrap();
+        assert_eq!(out, "c:connecting;c:ready;e:snapshot;");
+        assert_eq!(state.lock().connection, Ready);
+        assert_eq!(state.lock().last_event, Some(snap()));
+    }
+    #[test]
+    fn replay_rules_and_poison_recovery() -> Emit {
+        let state = BridgeState::new(Ready);
+        let log: Mutex<String> = Mutex::new(String::new());
+        let out = || std::mem::take(&mut *log.lock().unwrap());
+        state.event(snap(), true, |v| record(&log, "admin:event", v))?;
+        state.replay(|n, v| record(&log, n, v))?;
+        assert_eq!(out(), "e:snapshot;c:ready;e:snapshot;");
+        state.connection(Rebuilding, |s| record(&log, "admin:connection", conn(s)))?;
+        state.replay(|n, v| record(&log, n, v))?;
+        state.connection(Ready, |s| record(&log, "admin:connection", conn(s)))?;
+        state.replay(|n, v| record(&log, n, v))?;
+        assert_eq!(out(), "c:rebuilding;c:rebuilding;c:ready;c:ready;");
+        let err = state.replay(|n, _| Err(n.into()));
+        assert_eq!(err, Err("admin:connection".into()));
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let _ = catch_unwind(AssertUnwindSafe(|| panic!("{:?}", state.lock().connection)));
+        assert!(state.inner.is_poisoned());
+        state.connection(Ready, |s| record(&log, "admin:connection", conn(s)))?;
+        state.replay(|n, v| record(&log, n, v))?;
+        assert_eq!(out(), "c:ready;c:ready;");
+        Ok(())
     }
 }
