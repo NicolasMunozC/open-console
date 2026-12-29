@@ -322,7 +322,7 @@ describe('firewall first-time setup notice (T8 fixes)', () => {
     await click(h, button(card(), 'Abrir el firewall'));
     await settle(16);
     await h.sync(() => {});
-    expect(text(card())).toContain('Ya solo faltan encender la consola y emparejar el dispositivo.');
+    expect(text(card())).toContain('Ya solo falta encender la consola.');
 
     bridge.setResponse('consoles', {
       consoles: [{ index: 1, name: 'Sala', port: 28989, running: true, session: { state: 'idle' } }],
@@ -383,11 +383,9 @@ describe('firewall first-time setup notice (T8 fixes)', () => {
           entry: { epoch: 0, status: 'open', error: null, token: 1 },
           devices: {
             epoch: 0,
-            loading: false,
-            loaded,
+            status: loaded ? 'unknown' : 'loading',
             devices: [],
             error: { code: 'daemon_unavailable', message: 'cannot reach daemon', status: 503 },
-            dirty: false,
           },
         },
       });
@@ -400,7 +398,7 @@ describe('firewall first-time setup notice (T8 fixes)', () => {
       const view = text(target);
       expect(view).toContain('Firewall abierto para Sala');
       expect(view).not.toContain('Ya solo falta');
-      expect(view).toContain('No se pudo cargar la lista de dispositivos');
+      expect(view).toContain('Falta comprobar si la consola ya tiene un dispositivo emparejado.');
     }
   });
 });

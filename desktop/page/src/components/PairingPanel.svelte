@@ -20,6 +20,11 @@
   let lastSelected = $state(/** @type {any} */ (null));
 
   const requests = $derived(Array.isArray(pairingState?.requests) ? pairingState.requests : []);
+  const unreadableRequests = $derived(
+    Number.isInteger(pairingState?.unreadableRequests) && pairingState.unreadableRequests > 0
+      ? pairingState.unreadableRequests
+      : 0,
+  );
   const selected = $derived(
     requests.find((request) => request && request.id === pairingState?.selectedId) ?? null,
   );
@@ -91,6 +96,21 @@
       </li>
     </ol>
   </div>
+
+  {#if unreadableRequests > 0}
+    <div class="field-error pair-error" role="alert">
+      <span aria-hidden="true">!</span>
+      <span>
+        <strong>
+          {unreadableRequests === 1
+            ? 'Hay 1 solicitud de PIN que no se puede leer'
+            : `Hay ${unreadableRequests} solicitudes de PIN que no se pueden leer`}.
+        </strong>
+        La aplicación no pudo leer esa solicitud y no puede usarla. Pide un PIN nuevo en el
+        dispositivo o cierra el panel y vuelve a intentarlo.
+      </span>
+    </div>
+  {/if}
 
   {#if !item.running}
     <div class="notice" role="status">

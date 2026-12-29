@@ -52,7 +52,7 @@ const FIREWALL_ERRORS = {
   ],
   firewall_timeout: [
     'No se sabe si el firewall quedó abierto',
-    'La petición del firewall no terminó a tiempo. No se sabe si los puertos quedaron abiertos; vuelve a intentarlo o revisa el firewall del PC con el comando indicado.',
+    'La petición del firewall no terminó a tiempo. Puede que se haya detenido pkexec pero el ayudante con permisos siga ejecutándose, así que no se sabe si los puertos quedaron abiertos o si cambiarán. Revisa el firewall del PC o vuelve a intentarlo con el comando indicado.',
   ],
   firewall_pending: [
     'Ya hay una petición del firewall en marcha',
@@ -206,6 +206,16 @@ export function createConsoleError(error) {
     'No se pudo crear la consola',
     'El servicio rechazó la creación de la consola. Revisa el detalle del servicio y vuelve a intentarlo.',
   );
+}
+
+export function createUnreadableConsoleError() {
+  return {
+    field: 'form',
+    title: 'No se sabe si la consola se creó',
+    body: 'El servicio respondió, pero no se pudo leer el número o el puerto de la consola. Se actualizará la lista de consolas antes de permitir otro intento.',
+    code: null,
+    unknownOutcome: true,
+  };
 }
 
 /** @param {unknown} response */

@@ -19,7 +19,7 @@
   import { normalizeError } from '../lib/errors.js';
   import { shouldRestoreFocus } from '../lib/focus.js';
   import { PAIRING_POLL_MS, normalizeDevices, normalizePairingRequests, pairingErrorMessage, unpairErrorMessage } from '../lib/pairing.js';
-  import { createConsoleError, parseCreatedConsole, parsePairingOutcome } from '../lib/consoleAdmin.js';
+  import { createConsoleError, createUnreadableConsoleError, parseCreatedConsole, parsePairingOutcome } from '../lib/consoleAdmin.js';
 
   let {
     viewState,
@@ -37,9 +37,10 @@
    * @typedef {{ epoch: number, connectionSession: number, runningPeriod: number, attemptSeq: number, status: 'loading' | 'known' | 'unknown', devices: any[], error: ErrorShape | null }} DevicesEntry
    * @typedef {{ epoch: number, token: number, status: 'pending' | 'opening' | 'open' | 'needs', error: ErrorShape | null, setupComplete?: boolean }} FirewallEntry
    * @typedef {{ epoch: number, notice: { kind: 'ok' | 'err' | 'info', title: string, body: string, code?: string | null } }} NoticeEntry
-   * @typedef {{ epoch: number, token: number, busyUuid: string | null, error: ErrorShape | null }} UnpairEntry
-   * @typedef {{ index: number, epoch: number, token: number, requests: any[], selectedId: string | null, submitting: boolean, error: ErrorShape | null, startedRunning: boolean }} PairingEntry
+   * @typedef {{ epoch: number, token: number, busyUuid: string | null, error: ErrorShape | null, errorTarget?: string | null }} UnpairEntry
+   * @typedef {{ index: number, epoch: number, token: number, requests: any[], unreadableRequests: number, selectedId: string | null, submitting: boolean, error: ErrorShape | null, startedRunning: boolean }} PairingEntry
    * @typedef {{ index: number, name: string, port: number, token: number }} CreatedPending
+   * @typedef {{ token: number, before: Set<number>, connectionKey: string }} UnknownCreate
    */
 
   let feedback = $state(/** @type {Record<string, Feedback>} */ ({}));
@@ -50,6 +51,8 @@
   let pairing = $state(/** @type {PairingEntry | null} */ (null));
   let createOpen = $state(false);
   let createdPending = $state(/** @type {CreatedPending | null} */ (null));
+  let createOutcomePending = $state(false);
+  let unknownCreate = $state.raw(/** @type {UnknownCreate | null} */ (null));
   let pageVisible = $state(true);
   let instanceTick = $state(0);
   let linkSession = $state(0);
@@ -77,6 +80,8 @@
   let unpairSeq = 0;
   let createSeq = 0;
   let createInFlight = false;
+  let unknownChecking = false;
+  const POWER_SYNC_TIMEOUT_MS = 3000;
   /** @type {ReturnType<typeof setTimeout> | null} */
   let pollTimer = null;
   let pollInFlight = 0;
@@ -392,6 +397,28 @@
     notices = next;
   }
 
+  /** @param {number} index */
+  function dismissUnpairError(index) {
+    const epoch = epochOf(index);
+    const entry = entryFor(unpairs, index, epoch);
+    if (!entry || !entry.error) return;
+    setUnpair(index, epoch, { error: null, errorTarget: null });
+  }
+
+  /** @param {number} index @param {number} epoch @param {any[]} freshDevices */
+  function clearMootUnpairError(index, epoch, freshDevices) {
+    const entry = entryFor(unpairs, index, epoch);
+    if (!entry || !entry.error || entry.busyUuid) return;
+    const target = entry.errorTarget;
+    const moot =
+      target === '*'
+        ? freshDevices.length === 0
+        : typeof target === 'string' && target
+          ? !freshDevices.some((device) => device.uuid === target)
+          : false;
+    if (moot) setUnpair(index, epoch, { error: null, errorTarget: null });
+  }
+
   /** @param {number} index @param {number} epoch */
   function effectiveRunningFor(index, epoch) {
     const item = (viewState.consoles || []).find((entry) => entry.index === index);
@@ -550,18 +577,32 @@
       };
       if (!devicesContextValid(context, index, epoch)) return;
       if (!effectiveRunningFor(index, epoch)) return;
+      const normalized = normalizeDevices(result);
+      if (normalized.unreadable > 0) {
+        devices = {
+          ...devices,
+          [index]: {
+            ...context,
+            status: 'unknown',
+            devices: normalized.devices,
+            error: {
+              code: 'unreadable_device_list',
+              message: `${normalized.unreadable} unreadable device record(s)`,
+            },
+          },
+        };
+        return;
+      }
       devices = {
         ...devices,
         [index]: {
-          epoch,
-          connectionSession: session,
-          runningPeriod: period,
-          attemptSeq,
+          ...context,
           status: 'known',
-          devices: normalizeDevices(result),
+          devices: normalized.devices,
           error: null,
         },
       };
+      clearMootUnpairError(index, epoch, normalized.devices);
     } catch (err) {
       if (!alive || epochOf(index) !== epoch || deviceTokens.get(index) !== token) return;
       const context = {
@@ -706,6 +747,28 @@
   }
 
   /**
+   * @param {Promise<unknown>} promise
+   * @param {number} ms
+   * @returns {Promise<boolean>} true when the promise settled before the bound
+   */
+  function waitBounded(promise, ms) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(false), ms);
+      Promise.resolve(promise).then(
+        () => finish(true),
+        () => finish(true),
+      );
+    });
+  }
+
+  /**
    * @param {any} item
    * @param {'start' | 'stop'} action
    * @param {HTMLButtonElement | null} button
@@ -763,13 +826,28 @@
       });
       if (action === 'start') invalidateDevices(index, epoch);
       announce(action === 'start' ? `${current.name} encendida` : `${current.name} apagada`);
+      let refreshed = true;
       if (store && (viewState.connection === 'ready' || viewState.connection === 'rebuilding')) {
         void store.refreshFresh('status');
-        await store.refreshFresh('consoles');
+        const consolesRefresh = store.refreshFresh('consoles');
+        refreshed = await waitBounded(consolesRefresh, POWER_SYNC_TIMEOUT_MS);
+        if (!refreshed) {
+          void consolesRefresh.then(
+            () => {
+              if (!alive || !sameInstance(index, epoch)) return;
+              if (feedbackFor(index).token !== token) return;
+              updateFeedback(index, epoch, token, { confirmedRunning: null });
+            },
+            () => {},
+          );
+        }
       }
       if (!alive || !sameInstance(index, epoch)) return;
       if (feedbackFor(index).token !== token) return;
-      updateFeedback(index, epoch, token, { syncing: false, confirmedRunning: null });
+      updateFeedback(index, epoch, token, {
+        syncing: false,
+        ...(refreshed ? { confirmedRunning: null } : {}),
+      });
       await restorePowerFocus(index, epoch, button, hadFocus, focusAfter);
     } catch (err) {
       if (!alive) return;
@@ -845,8 +923,20 @@
   async function createConsole(payload) {
     if (!alive) return { ok: true };
     if (createInFlight) return { ok: true };
+    if (createOutcomePending) {
+      return {
+        ok: false,
+        error: {
+          field: 'form',
+          title: 'Comprobando la lista de consolas',
+          body: 'Espera a que se actualice la lista de consolas antes de crear otra.',
+          code: null,
+        },
+      };
+    }
     createInFlight = true;
     const token = ++createSeq;
+    const before = new Set((viewState.consoles || []).map((item) => item.index));
     try {
       const result = await bridge.request({
         op: 'add_console',
@@ -855,15 +945,8 @@
       if (!alive || token !== createSeq) return { ok: true };
       const created = parseCreatedConsole(result);
       if (!created) {
-        return {
-          ok: false,
-          error: {
-            field: 'form',
-            title: 'No se pudo leer la consola creada',
-            body: 'El servicio no devolvió el número o el puerto de la consola. Actualiza la lista antes de volver a intentarlo.',
-            code: null,
-          },
-        };
+        startUnknownCreate(token, before);
+        return { ok: false, error: createUnreadableConsoleError() };
       }
       createOpen = false;
       announce(`Consola ${created.name || created.index} creada en el puerto ${created.port}`);
@@ -881,20 +964,93 @@
     } catch (err) {
       if (!alive) return { ok: true };
       const error = createConsoleError(normalizeError(err));
-      if (error.unknownOutcome) refreshConsolesAfterUnknownCreate();
+      if (error.unknownOutcome) startUnknownCreate(token, before);
       return { ok: false, error };
     } finally {
       createInFlight = false;
     }
   }
 
-  function refreshConsolesAfterUnknownCreate() {
-    if (!store) return;
-    store.invalidate('consoles');
+  function currentConnectionKey() {
+    return `${viewState.connection}:${viewState.ready ? '1' : '0'}`;
+  }
+
+  /** @param {number} token @param {Set<number>} before */
+  function startUnknownCreate(token, before) {
+    const pending = { token, before, connectionKey: currentConnectionKey() };
+    unknownCreate = pending;
+    createOutcomePending = true;
+    if (!store) {
+      createOutcomePending = false;
+      unknownCreate = null;
+      return;
+    }
     if (viewState.connection === 'ready' || viewState.connection === 'rebuilding') {
-      void store.refreshFresh('consoles');
+      void checkUnknownCreate(pending);
     }
   }
+
+  /** @param {UnknownCreate} pending */
+  async function checkUnknownCreate(pending) {
+    if (!store || unknownCreate !== pending || unknownChecking) return;
+    if (viewState.connection !== 'ready' && viewState.connection !== 'rebuilding') return;
+    unknownChecking = true;
+    try {
+      store.invalidate('consoles');
+      const applied = await store.refreshFresh('consoles');
+      if (!alive || unknownCreate !== pending) return;
+      const found = (viewState.consoles || []).find((item) => !pending.before.has(item.index));
+      if (found) {
+        finishUnknownCreate(pending, found);
+        return;
+      }
+      if (applied) {
+        unknownCreate = null;
+        createOutcomePending = false;
+      }
+    } finally {
+      unknownChecking = false;
+    }
+  }
+
+  /** @param {UnknownCreate} pending @param {any} item */
+  function finishUnknownCreate(pending, item) {
+    if (unknownCreate !== pending) return;
+    unknownCreate = null;
+    createOutcomePending = false;
+    createOpen = false;
+    announce(`Consola ${item.name || item.index} creada en el puerto ${item.port}`);
+    setupCreatedConsole({
+      index: item.index,
+      name: typeof item.name === 'string' ? item.name : '',
+      port: item.port,
+    });
+  }
+
+  function refreshUnknownCreate() {
+    const pending = unknownCreate;
+    if (!pending) {
+      retryCreatedList();
+      return;
+    }
+    void checkUnknownCreate(pending);
+  }
+
+  $effect(() => {
+    const pending = unknownCreate;
+    if (!pending) return;
+    const found = (viewState.consoles || []).find((item) => !pending.before.has(item.index));
+    if (found) {
+      finishUnknownCreate(pending, found);
+      return;
+    }
+    const key = currentConnectionKey();
+    if (key === pending.connectionKey) return;
+    pending.connectionKey = key;
+    if (viewState.connection === 'ready' && viewState.ready === true) {
+      void checkUnknownCreate(pending);
+    }
+  });
 
   /** @param {{ index: number, name: string, port: number }} created */
   function setupCreatedConsole(created) {
@@ -929,7 +1085,7 @@
     if (dialogOpen) return;
     const epoch = epochOf(index);
     const entry = entryFor(firewalls, index, epoch);
-    if (!entry || entry.status === 'opening' || entry.status === 'open') return;
+    if (entry && entry.status === 'opening') return;
     void openFirewall(index, epoch, button);
   }
 
@@ -937,10 +1093,10 @@
   async function openFirewall(index, epoch, button) {
     if (!alive || !sameInstance(index, epoch)) return;
     const entry = entryFor(firewalls, index, epoch);
-    if (!entry || entry.status === 'opening' || entry.status === 'open') return;
+    if (entry && entry.status === 'opening') return;
     const token = ++firewallSeq;
     const item = (viewState.consoles || []).find((current) => current.index === index);
-    const setupComplete = entry.setupComplete === true;
+    const setupComplete = entry?.setupComplete === true;
     firewalls = {
       ...firewalls,
       [index]: { epoch, status: 'opening', error: null, token, setupComplete },
@@ -1137,13 +1293,13 @@
       await bridge.request({ op: 'unpair_device', console: index, uuid });
       if (!alive || !sameInstance(index, epoch)) return;
       if (unpairFor(index).token !== token) return;
-      setUnpair(index, epoch, { busyUuid: null, error: null, token });
+      setUnpair(index, epoch, { busyUuid: null, error: null, errorTarget: null, token });
       announce(`${deviceName} se desemparejó de ${consoleName}`);
     } catch (err) {
       if (!alive || !sameInstance(index, epoch)) return;
       if (unpairFor(index).token !== token) return;
       const error = normalizeError(err);
-      setUnpair(index, epoch, { busyUuid: null, error, token });
+      setUnpair(index, epoch, { busyUuid: null, error, errorTarget: uuid, token });
       const content = unpairErrorMessage(error);
       announce(`${content.title}: ${content.body}`);
     } finally {
@@ -1169,13 +1325,13 @@
       await bridge.request({ op: 'unpair_all', console: index });
       if (!alive || !sameInstance(index, epoch)) return;
       if (unpairFor(index).token !== token) return;
-      setUnpair(index, epoch, { busyUuid: null, error: null, token });
+      setUnpair(index, epoch, { busyUuid: null, error: null, errorTarget: null, token });
       announce(`${names} se desemparejaron de ${consoleName}`);
     } catch (err) {
       if (!alive || !sameInstance(index, epoch)) return;
       if (unpairFor(index).token !== token) return;
       const error = normalizeError(err);
-      setUnpair(index, epoch, { busyUuid: null, error, token });
+      setUnpair(index, epoch, { busyUuid: null, error, errorTarget: '*', token });
       const content = unpairErrorMessage(error);
       announce(`${content.title}: ${content.body}`);
     } finally {
@@ -1206,6 +1362,7 @@
       epoch,
       token,
       requests: [],
+      unreadableRequests: 0,
       selectedId: null,
       submitting: false,
       error: null,
@@ -1234,6 +1391,19 @@
         body: 'No se sabe si el emparejamiento terminó. Cuando vuelva el servicio, revisa la lista de dispositivos antes de volver a intentarlo.',
         code: null,
       });
+    } else if (reason === 'gone') {
+      const exists = (viewState.consoles || []).some((item) => item.index === current.index);
+      const code = exists ? 'console_changed' : 'console_not_found';
+      const content = pairingErrorMessage({ code });
+      if (exists) {
+        setNotice(current.index, epochOf(current.index), {
+          kind: 'err',
+          title: content.title,
+          body: content.body,
+          code,
+        });
+      }
+      announce(`${content.title}: ${content.body}`);
     }
   }
 
@@ -1285,7 +1455,8 @@
       const epoch = entry.epoch;
       const result = await bridge.request({ op: 'pairing_requests', console: index });
       if (!alive || !pairing || pairing.token !== token || epochOf(index) !== epoch) return;
-      applyPolledRequests(token, normalizePairingRequests(result));
+      const normalized = normalizePairingRequests(result);
+      applyPolledRequests(token, normalized.requests, normalized.unreadable);
     } catch (err) {
       if (!alive || !pairing || pairing.token !== token) return;
       const item = (viewState.consoles || []).find((entry) => entry.index === pairing.index);
@@ -1314,12 +1485,12 @@
     }
   }
 
-  /** @param {number} token @param {any[]} requests */
-  function applyPolledRequests(token, requests) {
+  /** @param {number} token @param {any[]} requests @param {number} unreadable */
+  function applyPolledRequests(token, requests, unreadable = 0) {
     const entry = pairing;
     if (!entry || entry.token !== token) return;
     if (entry.submitting) {
-      pairing = { ...entry, requests };
+      pairing = { ...entry, requests, unreadableRequests: unreadable };
       return;
     }
     let selectedId =
@@ -1336,7 +1507,7 @@
     if (!selectedId && requests.length === 1) {
       selectedId = requests[0].id;
     }
-    pairing = { ...entry, requests, selectedId, error };
+    pairing = { ...entry, requests, unreadableRequests: unreadable, selectedId, error };
   }
 
   $effect(() => {
@@ -1418,13 +1589,61 @@
     const current = pairing;
     if (current.submitting) return;
     const { index, epoch, token } = current;
-    if (!sameInstance(index, epoch)) return;
+    /** @param {string} code */
+    const failAndClose = (code) => {
+      const error = { code, message: code };
+      const content = pairingErrorMessage(error);
+      clearPollTimer();
+      if (pairing && pairing.token === token) pairing = null;
+      if ((viewState.consoles || []).some((entry) => entry.index === index)) {
+        setNotice(index, epochOf(index), {
+          kind: 'err',
+          title: content.title,
+          body: content.body,
+          code,
+        });
+      }
+      announce(`${content.title}: ${content.body}`);
+    };
+    /** @param {{ code: string, message: string }} error */
+    const failInPanel = (error) => {
+      if (pairing && pairing.token === token) {
+        pairing = { ...pairing, submitting: false, error };
+      }
+      const content = pairingErrorMessage(error);
+      announce(`${content.title}: ${content.body}`);
+    };
+    if (!sameInstance(index, epoch)) {
+      failAndClose('console_changed');
+      return;
+    }
     const item = (viewState.consoles || []).find((entry) => entry.index === index);
-    if (!item || !item.running) return;
+    if (!item) {
+      failAndClose('console_not_found');
+      return;
+    }
+    if (!item.running) {
+      failAndClose('console_not_running');
+      return;
+    }
     const dev = visibleDeviceEntry(index, epoch);
-    if (!dev || dev.status !== 'known' || dev.devices.length > 0) return;
+    if (!dev || dev.status !== 'known') {
+      failInPanel({ code: 'devices_unknown', message: 'device list is not known' });
+      return;
+    }
+    if (dev.devices.length > 0) {
+      failAndClose('console_has_device');
+      return;
+    }
     const selected = current.requests.find((request) => request.id === current.selectedId);
-    if (!selected) return;
+    if (!selected) {
+      failInPanel({
+        code: 'pairing_request_not_found',
+        message: 'pairing request expired or cancelled',
+      });
+      if (canPollToken(token)) void runPoll(token);
+      return;
+    }
     pairing = { ...current, submitting: true, error: null };
     announce(`Emparejando ${selected.name} con ${item.name}…`);
     /** @type {{ op: string, console: number, pin: string, name?: string, request: string }} */
@@ -1634,6 +1853,8 @@
     <CreateConsoleForm
       onCreate={createConsole}
       onCancel={() => (createOpen = false)}
+      onRefresh={refreshUnknownCreate}
+      outcomePending={createOutcomePending}
     />
   {/if}
 
@@ -1688,6 +1909,7 @@
           onUnpair={(device, button) => requestUnpair(row.item.index, device, button)}
           onUnpairAll={(button) => requestUnpairAll(row.item.index, row.devices?.status === 'known' ? row.devices.devices : [], button)}
           onRetryDevices={() => retryDevices(row.item.index)}
+          onDismissUnpair={() => dismissUnpairError(row.item.index)}
           onSelectRequest={selectPairingRequest}
           onSubmitPin={submitPin}
           onClosePair={() => closePairing('manual')}

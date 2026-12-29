@@ -1,5 +1,10 @@
 <script>
-  let { onCreate = async () => ({ ok: true }), onCancel = () => {} } = $props();
+  let {
+    onCreate = async () => ({ ok: true }),
+    onCancel = () => {},
+    onRefresh = () => {},
+    outcomePending = false,
+  } = $props();
 
   let name = $state('');
   let busy = $state(false);
@@ -78,15 +83,24 @@
       </div>
     {/if}
 
+    {#if outcomePending}
+      <div class="hint" role="status">Comprobando la lista de consolas…</div>
+    {/if}
+
     <div class="btn-row">
       <button
         type="submit"
         class="btn primary"
-        disabled={busy}
-        aria-busy={busy ? 'true' : undefined}
+        disabled={busy || outcomePending}
+        aria-busy={busy || outcomePending ? 'true' : undefined}
       >
-        {busy ? 'Creando consola…' : 'Crear consola'}
+        {outcomePending ? 'Comprobando la lista…' : busy ? 'Creando consola…' : 'Crear consola'}
       </button>
+      {#if error?.unknownOutcome}
+        <button type="button" class="btn" disabled={busy} onclick={() => onRefresh()}>
+          Actualizar lista
+        </button>
+      {/if}
       <button type="button" class="btn" disabled={busy} onclick={() => onCancel()}>Cancelar</button>
     </div>
   </form>

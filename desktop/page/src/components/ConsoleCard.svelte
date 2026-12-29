@@ -40,6 +40,7 @@
     onUnpair = () => {},
     onUnpairAll = () => {},
     onRetryDevices = () => {},
+    onDismissUnpair = () => {},
     onSelectRequest = () => {},
     onSubmitPin = async () => {},
     onClosePair = () => {},
@@ -80,7 +81,7 @@
       aria-label={item.running ? `Apagar consola ${item.name}` : `Encender consola ${item.name}`}
       onclick={handlePower}
     >
-      {powerLabel(item, entry)}
+      {entry.syncing ? 'Actualizando…' : powerLabel(item, entry)}
     </button>
     <span class="small muted">{powerHint(item, entry)}</span>
   </div>
@@ -185,6 +186,7 @@
       {onUnpair}
       {onUnpairAll}
       {onRetryDevices}
+      {onDismissUnpair}
       {onSelectRequest}
       {onSubmitPin}
       {onClosePair}
@@ -192,12 +194,24 @@
     />
   </section>
 
-  {#if red}
-    <section class="c-sec">
-      <h3>Red</h3>
+  <section class="c-sec">
+    <h3>Red</h3>
+    {#if red}
       <p class={discoveryIsWarning(red) ? 'small warning-text' : 'small'}>
         {discoveryConsoleText(red)}
       </p>
-    </section>
-  {/if}
+    {/if}
+    <div class="btn-row firewall-actions">
+      <button
+        type="button"
+        class="btn small"
+        data-firewall-network
+        aria-busy={firewall?.status === 'opening' ? 'true' : undefined}
+        disabled={firewall?.status === 'opening'}
+        onclick={(event) => onFirewallOpen(event.currentTarget)}
+      >
+        Si Moonlight no la encuentra, abre el firewall de esta consola
+      </button>
+    </div>
+  </section>
 </article>

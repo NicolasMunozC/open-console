@@ -15,6 +15,7 @@
     onUnpair = () => {},
     onUnpairAll = () => {},
     onRetryDevices = () => {},
+    onDismissUnpair = () => {},
     onSelectRequest = () => {},
     onSubmitPin = async () => {},
     onClosePair = () => {},
@@ -24,7 +25,9 @@
   const devices = $derived(Array.isArray(devicesEntry?.devices) ? devicesEntry.devices : []);
   const known = $derived(devicesEntry?.status === 'known');
   const loading = $derived(devicesEntry?.status === 'loading');
-  const listError = $derived(devicesEntry?.error ? devicesErrorMessage(devicesEntry.error) : null);
+  const listError = $derived(
+    devicesEntry?.error ? devicesErrorMessage(devicesEntry.error, item.index) : null,
+  );
   const unpairError = $derived(unpairEntry?.error ? unpairErrorMessage(unpairEntry.error) : null);
   const busy = $derived(
     unpairEntry?.busyUuid === '*' || typeof unpairEntry?.busyUuid === 'string',
@@ -163,6 +166,11 @@
       <div class="n-title">{unpairError.title}</div>
       <div class="n-body">{unpairError.body}</div>
       <div class="detail-line">Código: {unpairError.code}</div>
+      <div class="btn-row firewall-actions">
+        <button type="button" class="btn small" onclick={() => onDismissUnpair()}>
+          Entendido
+        </button>
+      </div>
     </div>
   </div>
 {/if}

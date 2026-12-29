@@ -13,7 +13,7 @@ use std::fmt;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ pub const CONSOLE_FIREWALL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_READ_BYTES: usize = 64 * 1024;
 const MAX_DETAIL_CHARS: usize = 4000;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const READER_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(unix)]
 unsafe extern "C" {
@@ -85,7 +86,7 @@ impl FirewallError {
         Self::new(
             "firewall_timeout",
             format!(
-                "pkexec/helper did not finish within {} seconds; {stop}; outcome unknown",
+                "pkexec/helper did not finish within {} seconds; {stop}",
                 timeout.as_secs()
             ),
         )
@@ -240,39 +241,92 @@ fn release_console(console: u32, pid: Option<u32>) {
     }
 }
 
-fn read_bounded<R: Read>(mut reader: Option<R>) -> Vec<u8> {
-    let mut captured = Vec::new();
-    if let Some(reader) = reader.as_mut() {
+fn spawn_reader<R: Read + Send + 'static>(reader: Option<R>) -> Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let Some(mut reader) = reader else {
+            return;
+        };
+        let mut sent = 0usize;
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if captured.len() < MAX_READ_BYTES {
-                        let take = n.min(MAX_READ_BYTES - captured.len());
-                        captured.extend_from_slice(&buf[..take]);
+                    if sent < MAX_READ_BYTES {
+                        let take = n.min(MAX_READ_BYTES - sent);
+                        sent += take;
+                        // The receiver may already be gone after a timeout; keep
+                        // draining so the child is never blocked on a full pipe.
+                        let _ = tx.send(buf[..take].to_vec());
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
-    }
-    captured
-}
-
-fn spawn_reader<R: Read + Send + 'static>(reader: Option<R>) -> Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let captured = read_bounded(reader);
-        let _ = tx.send(captured);
     });
     rx
 }
 
-fn collect_bounded(rx: Receiver<Vec<u8>>) -> Vec<u8> {
-    rx.recv_timeout(Duration::from_millis(500))
-        .unwrap_or_default()
+fn drain_receiver(rx: &Receiver<Vec<u8>>, into: &mut Vec<u8>, open: &mut bool) {
+    while *open {
+        match rx.try_recv() {
+            Ok(chunk) => {
+                if into.len() < MAX_READ_BYTES {
+                    let take = chunk.len().min(MAX_READ_BYTES - into.len());
+                    into.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                *open = false;
+                break;
+            }
+        }
+    }
+}
+
+fn collect_streams(stdout: Receiver<Vec<u8>>, stderr: Receiver<Vec<u8>>) -> (Vec<u8>, Vec<u8>) {
+    let deadline = Instant::now() + READER_WAIT;
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut out_open = true;
+    let mut err_open = true;
+    while (out_open || err_open) && Instant::now() < deadline {
+        let before = (out.len(), err.len(), out_open, err_open);
+        drain_receiver(&stdout, &mut out, &mut out_open);
+        drain_receiver(&stderr, &mut err, &mut err_open);
+        if !out_open && !err_open {
+            break;
+        }
+        if before == (out.len(), err.len(), out_open, err_open) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    (out, err)
+}
+
+fn process_group_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: plain libc kill(2) with signal 0 only probes the group.
+        let result = unsafe { kill(-(pid as i32), 0) };
+        if result == 0 {
+            return true;
+        }
+        // EPERM (1): the group exists but belongs to another user (for example
+        // the root helper started by pkexec).
+        io::Error::last_os_error().raw_os_error() == Some(1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 fn kill_process_group(pid: u32) -> io::Result<()> {
@@ -303,6 +357,11 @@ fn detach_reaper(console: u32, mut child: Child) {
     let pid = child.id();
     std::thread::spawn(move || {
         let _ = child.wait();
+        // Killing pkexec may leave the privileged helper running in the same
+        // process group, so keep the console reserved until the group is gone.
+        while process_group_alive(pid) {
+            std::thread::sleep(POLL_INTERVAL);
+        }
         release_console(console, Some(pid));
     });
 }
@@ -314,10 +373,10 @@ fn stop_and_detach(
 ) -> String {
     let pid = child.id();
     let stopped = match kill_action(pid) {
-        Ok(()) => "stop signal sent and the process will be reaped when it exits".to_string(),
-        Err(err) => {
-            format!("could not stop the process ({err}) and it will be reaped when it exits")
-        }
+        Ok(()) => "stop signal sent to the process group; pkexec will be reaped when it exits, but the privileged helper may still be running and change the firewall; outcome unknown".to_string(),
+        Err(err) => format!(
+            "could not stop the process ({err}); pkexec will be reaped when it exits, but the privileged helper may still be running and change the firewall; outcome unknown"
+        ),
     };
     detach_reaper(console, child);
     stopped
@@ -436,8 +495,7 @@ fn open_console_firewall_with_kill(
             )));
         }
     };
-    let out_bytes = collect_bounded(stdout);
-    let err_bytes = collect_bounded(stderr);
+    let (out_bytes, err_bytes) = collect_streams(stdout, stderr);
     if status.success() {
         Ok(())
     } else {
@@ -551,8 +609,83 @@ mod tests {
             .expect_err("must time out");
         assert_eq!(err.code, "firewall_timeout");
         assert!(err.message.contains("unknown"));
+        assert!(err
+            .message
+            .contains("privileged helper may still be running"));
         assert!(!err.message.contains("killed"));
         assert!(started.elapsed() < Duration::from_secs(5));
+
+        let quick = script(scratch.path(), "pkexec-quick", "exit 0");
+        let retried = open_timeout_for_test(7, &quick, &helper, Duration::from_millis(500));
+        assert!(
+            retried.is_ok(),
+            "retry right after a successful stop must work: {retried:?}"
+        );
+    }
+
+    #[test]
+    fn reservation_stays_until_the_whole_process_group_is_gone() {
+        let scratch = Scratch::new("group-lingers");
+        let helper = script(scratch.path(), "helper", "exit 0");
+        let slow = script(scratch.path(), "pkexec-slow", "sleep 0.8 &\nsleep 0.2");
+        let refuse = |_pid: u32| Err(io::Error::from_raw_os_error(1));
+        let err =
+            open_console_firewall_with_kill(6, &slow, &helper, Duration::from_millis(100), &refuse)
+                .expect_err("must time out");
+        assert_eq!(err.code, "firewall_timeout");
+        std::thread::sleep(Duration::from_millis(250));
+        let quick = script(scratch.path(), "pkexec-quick", "exit 0");
+        let allow = |_pid: u32| Ok(());
+        let while_group_alive =
+            open_console_firewall_with_kill(6, &quick, &helper, Duration::from_millis(500), &allow)
+                .expect_err("reservation must wait for the background member");
+        assert_eq!(while_group_alive.code, "firewall_pending");
+        let mut retried = false;
+        for _ in 0..100 {
+            match open_console_firewall_with_kill(
+                6,
+                &quick,
+                &helper,
+                Duration::from_millis(500),
+                &allow,
+            ) {
+                Ok(()) => {
+                    retried = true;
+                    break;
+                }
+                Err(err) if err.code == "firewall_pending" => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) if script_busy(&err) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("unexpected retry error: {err:?}"),
+            }
+        }
+        assert!(retried, "reservation must be released after the group ends");
+    }
+
+    #[test]
+    fn waits_after_child_exit_for_the_no_agent_marker() {
+        let scratch = Scratch::new("late-marker");
+        let helper = script(scratch.path(), "helper", "exit 0");
+        let pkexec = script(
+            scratch.path(),
+            "pkexec",
+            "( sleep 0.8; printf 'Error executing command as another user: No authentication agent found.\\n' >&2 ) &\nexit 127",
+        );
+        let started = Instant::now();
+        let err = open_with_retry(
+            8,
+            &pkexec,
+            &helper,
+            Duration::from_secs(5),
+            &|_| Ok(()),
+            false,
+        )
+        .expect_err("exit 127 must fail");
+        assert_eq!(err.code, "firewall_no_agent", "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 
     #[test]

@@ -179,3 +179,174 @@ describe('T4 F1', () => {
     expect(text(card(h, 1))).not.toContain('emparejar el dispositivo');
   });
 });
+
+describe('T4 external review fixes', () => {
+  it('always offers a quiet firewall action in the network section and shows the same panel, remedy and result', async () => {
+    const b = bridge([con(1, true)], () => []);
+    const h = await boot(b);
+    let view = text(card(h, 1));
+    expect(view).not.toContain('Firewall abierto');
+    expect(view).not.toContain('firewall sigue cerrado');
+    const quiet = [...card(h, 1).querySelectorAll('button')].find((el) =>
+      text(el).includes('Si Moonlight no la encuentra, abre el firewall de esta consola'),
+    );
+    expect(quiet).toBeTruthy();
+    b.setFirewallHandler(() => Promise.reject({ code: 'firewall_failed', message: 'helper failed (helper exit 1): conflict' }));
+    await click(h, quiet);
+    view = text(card(h, 1));
+    expect(b.firewallCalls).toEqual([1]);
+    expect(view).toContain('La consola está creada, pero el firewall sigue cerrado');
+    expect(view).toContain('ocd console firewall 1 open');
+    expect(btn(card(h, 1), 'Reintentar abrir el firewall')).toBeTruthy();
+    b.setFirewallHandler(() => Promise.resolve(null));
+    await click(h, btn(card(h, 1), 'Reintentar abrir el firewall'));
+    expect(text(card(h, 1))).toContain('Firewall abierto para C1');
+  });
+
+  it('treats an unreadable device record as unknown, offers no pairing and names the unpair-all command', async () => {
+    const b = makeManualBridge();
+    b.setResponse('consoles', { consoles: [con(1, true)] });
+    b.setResponse('devices', { console: 1, devices: [{ name: 'sin uuid' }, dev('u1')] });
+    const h = await boot(b);
+    const view = text(card(h, 1));
+    expect(view).not.toContain(EMPTY);
+    expect(btn(card(h, 1), 'Emparejar dispositivo en C1')).toBeFalsy();
+    expect(view).toContain('ocd console unpair 1 --all');
+  });
+
+  it('counts unreadable pairing requests instead of waiting silently and deduplicates request ids', async () => {
+    const b = makeManualBridge();
+    b.setResponse('consoles', { consoles: [con(1, true)] });
+    b.setResponse('devices', { devices: [] });
+    b.setResponse('pairing_requests', {
+      requests: [
+        { id: 'not-a-request-id', name: 'roto', address: '' },
+        { id: R, name: 'deck', address: '' },
+        { id: R, name: 'duplicado', address: '' },
+      ],
+    });
+    const h = await boot(b);
+    await click(h, btn(card(h, 1), 'Emparejar dispositivo en C1'));
+    const view = text(card(h, 1));
+    expect(view).toMatch(/1 solicitud/i);
+    expect(view).toMatch(/no se (puede|pudo) leer/i);
+    expect(view).toContain('deck');
+    expect(view).not.toContain('duplicado');
+    expect(view).not.toContain('Hay varias solicitudes');
+  });
+
+  it('treats an unreadable create success as unknown, refetches and closes the form when the new console appears', async () => {
+    const b = makeManualBridge();
+    let listCalls = 0;
+    let release;
+    b.setHandler('consoles', () => {
+      listCalls += 1;
+      if (listCalls === 1) return { consoles: [] };
+      return new Promise((resolve) => { release = resolve; });
+    });
+    b.setHandler('add_console', () => ({ console: { index: 'uno', port: null } }));
+    const h = await boot(b);
+    await click(h, btn(h.target, 'Crear mi primera consola'));
+    const form = h.target;
+    const submit = btn(form, 'Crear consola');
+    await h.sync(() => submit.click());
+    await flush(h);
+    expect(text(form)).toContain('No se sabe si la consola se creó');
+    expect(listCalls).toBeGreaterThan(1);
+    const stillSubmit = btn(form, 'Crear consola');
+    if (stillSubmit) expect(stillSubmit.disabled).toBe(true);
+    expect(form.querySelector('#console-name')).toBeTruthy();
+    release?.({ consoles: [con(1, false)] });
+    await flush(h);
+    expect(h.target.querySelector('#console-name')).toBeFalsy();
+    expect(card(h, 1)).toBeTruthy();
+  });
+
+  it('closes the create form when a timed-out create later appears in the refetched list', async () => {
+    const b = makeManualBridge();
+    let listCalls = 0;
+    let release;
+    b.setHandler('consoles', () => {
+      listCalls += 1;
+      if (listCalls === 1) return { consoles: [] };
+      return new Promise((resolve) => { release = resolve; });
+    });
+    b.setHandler('add_console', () => { throw { code: 'timeout', message: 'request timed out' }; });
+    const h = await boot(b);
+    await click(h, btn(h.target, 'Crear mi primera consola'));
+    await h.sync(() => btn(h.target, 'Crear consola').click());
+    await flush(h);
+    expect(text(h.target)).toContain('No se sabe si la consola se creó');
+    release?.({ consoles: [con(1, false)] });
+    await flush(h);
+    expect(h.target.querySelector('#console-name')).toBeFalsy();
+    expect(card(h, 1)).toBeTruthy();
+  });
+
+  it('lets an unpair error notice be dismissed and clears it when a newer device list makes it moot', async () => {
+    const b = bridge([con(1, true)], () => [dev('u1')]);
+    b.setFailure('unpair_device', { code: 'sunshine_unavailable', message: 'no answer' });
+    const h = await boot(b);
+    await click(h, btn(card(h, 1), 'Desemparejar u1 de C1'));
+    await click(h, btn(dialog(h), 'Sí, desemparejar'));
+    expect(text(card(h, 1))).toContain('Sunshine no responde');
+    const dismiss = btn(card(h, 1), 'Entendido');
+    expect(dismiss).toBeTruthy();
+    await click(h, dismiss);
+    expect(text(card(h, 1))).not.toContain('Sunshine no responde');
+
+    await click(h, btn(card(h, 1), 'Desemparejar u1 de C1'));
+    await click(h, btn(dialog(h), 'Sí, desemparejar'));
+    expect(text(card(h, 1))).toContain('Sunshine no responde');
+    b.setResponse('devices', { devices: [] });
+    await event(h, b, state([con(1, false)]));
+    await event(h, b, state([con(1, true)]));
+    expect(text(card(h, 1))).not.toContain('Sunshine no responde');
+    expect(text(card(h, 1))).toContain(EMPTY);
+  });
+
+  it('says why a locally refused PIN submit was not sent instead of vanishing silently', async () => {
+    const b = bridge([con(1, true)], () => []);
+    const h = await boot(b);
+    await click(h, btn(card(h, 1), 'Emparejar dispositivo en C1'));
+    const input = card(h, 1).querySelector('input[name="pin"]');
+    input.value = '1234';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const submit = btn(card(h, 1), 'Emparejar');
+    const renamed = { ...con(1, true), name: 'C1 nueva', port: 29089 };
+    await h.sync(() => {
+      b.emitEvent(state([renamed]));
+      submit.click();
+    });
+    await flush(h);
+    const view = text(card(h, 1));
+    expect(view).toContain('La consola cambió');
+    expect(view).not.toContain('1234');
+  });
+
+  it('bounds the syncing wait around power refreshes and labels the wait', async () => {
+    const b = makeManualBridge();
+    b.setResponse('consoles', { consoles: [con(1, false)] });
+    const h = await boot(b);
+    let releaseConsoles;
+    b.setHandler('start_console', () => ({ console: 1, running: true, warnings: [] }));
+    b.setHandler('consoles', () => new Promise((resolve) => { releaseConsoles = resolve; }));
+    vi.useFakeTimers();
+    try {
+      const power = h.target.querySelector('[aria-label="Encender consola C1"]');
+      await h.sync(() => power.click());
+      await flush(h);
+      const busy = h.target.querySelector('[data-power-index="1"]');
+      expect(busy.disabled).toBe(true);
+      expect(text(busy)).toContain('Actualizando');
+      await vi.advanceTimersByTimeAsync(10000);
+      await flush(h);
+      const ready = h.target.querySelector('[data-power-index="1"]');
+      expect(ready.disabled).toBe(false);
+      expect(text(ready)).not.toContain('Actualizando');
+      releaseConsoles?.({ consoles: [con(1, true)] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

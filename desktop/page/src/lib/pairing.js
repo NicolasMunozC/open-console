@@ -26,35 +26,63 @@ function validRequestId(value) {
 /** @param {unknown} response */
 export function normalizePairingRequests(response) {
   const shaped = response && typeof response === 'object' ? /** @type {Record<string, unknown>} */ (response) : {};
-  const list = Array.isArray(shaped.requests) ? shaped.requests : [];
+  let list = [];
+  let unreadable = 0;
+  if (Array.isArray(shaped.requests)) {
+    list = shaped.requests;
+  } else if (Object.hasOwn(shaped, 'requests') && shaped.requests !== undefined) {
+    unreadable += 1;
+  }
   const out = [];
+  const seen = new Set();
   for (const item of list) {
-    if (!item || typeof item !== 'object') continue;
-    if (!validRequestId(item.id)) continue;
+    if (!item || typeof item !== 'object') {
+      unreadable += 1;
+      continue;
+    }
+    if (!validRequestId(item.id)) {
+      unreadable += 1;
+      continue;
+    }
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
     const name =
       typeof item.name === 'string' && item.name.trim() ? item.name.trim() : 'Dispositivo Moonlight';
     const address = typeof item.address === 'string' ? item.address : '';
     out.push({ id: item.id, name, address });
   }
-  return out;
+  return { requests: out, unreadable };
 }
 
 /** @param {unknown} response */
 export function normalizeDevices(response) {
   const shaped = response && typeof response === 'object' ? /** @type {Record<string, unknown>} */ (response) : {};
-  const list = Array.isArray(shaped.devices) ? shaped.devices : [];
+  let list = [];
+  let unreadable = 0;
+  if (Array.isArray(shaped.devices)) {
+    list = shaped.devices;
+  } else if (Object.hasOwn(shaped, 'devices') && shaped.devices !== undefined) {
+    unreadable += 1;
+  }
   const out = [];
   const seen = new Set();
   for (const item of list) {
-    if (!item || typeof item !== 'object') continue;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      unreadable += 1;
+      continue;
+    }
     const uuid = typeof item.uuid === 'string' ? item.uuid : '';
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(uuid) || seen.has(uuid)) continue;
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(uuid)) {
+      unreadable += 1;
+      continue;
+    }
+    if (seen.has(uuid)) continue;
     seen.add(uuid);
     const name =
       typeof item.name === 'string' && item.name.trim() ? item.name.trim() : 'Dispositivo';
     out.push({ name, uuid, enabled: item.enabled !== false });
   }
-  return out;
+  return { devices: out, unreadable };
 }
 
 const PAIRING_ERRORS = {
@@ -134,6 +162,18 @@ const PAIRING_ERRORS = {
   pairing_not_confirmed: [
     'Moonlight no completó el emparejamiento',
     'El PIN se envió, pero el dispositivo no apareció a tiempo como emparejado. Puede aparecer más tarde; revisa la lista de dispositivos antes de volver a intentarlo.',
+  ],
+  console_changed: [
+    'La consola cambió',
+    'La consola cambió mientras escribías el PIN, así que no se envió. Revisa la lista de consolas y vuelve a intentarlo.',
+  ],
+  devices_unknown: [
+    'No se pudo comprobar la lista de dispositivos',
+    'No se sabe si la consola ya tiene un dispositivo emparejado, así que no se envió el PIN. Espera a que termine la consulta y vuelve a intentarlo.',
+  ],
+  unreadable_device_list: [
+    'No se pudo leer la lista de dispositivos',
+    'La consola tiene un registro de dispositivo que la aplicación no puede leer, así que no se sabe si está vacía. Para borrar todos los dispositivos de la consola usa este comando en una terminal.',
   ],
   pairing_duplicate_cleanup_failed: [
     'No se pudo limpiar un emparejamiento anterior',
@@ -329,10 +369,23 @@ const DEVICES_ERRORS = {
   ],
 };
 
-/** @param {unknown} error */
-export function devicesErrorMessage(error) {
+/** @param {unknown} error @param {number | null} [consoleIndex] */
+export function devicesErrorMessage(error, consoleIndex = null) {
   const shaped = error && typeof error === 'object' ? /** @type {Record<string, unknown>} */ (error) : {};
   const code = typeof shaped.code === 'string' && shaped.code ? shaped.code : 'error';
+  const message = typeof shaped.message === 'string' ? shaped.message : '';
+  const unreadableRecord =
+    code === 'unreadable_device_list' ||
+    (code === 'sunshine_bad_response' && /device record|can't read|unpair/i.test(message));
+  if (unreadableRecord) {
+    const n = Number.isInteger(consoleIndex) ? String(consoleIndex) : '<n>';
+    const title = 'No se pudo leer la lista de dispositivos';
+    return {
+      title,
+      body: `La consola tiene un dispositivo registrado que la aplicación no puede leer, así que no se sabe si está vacía y no se ofrecen el emparejamiento ni el PIN. Para borrar todos los dispositivos de la consola ${n} usa este comando en una terminal: ocd console unpair ${n} --all`,
+      code,
+    };
+  }
   const mapped = DEVICES_ERRORS[code];
   if (mapped) return { title: mapped[0], body: mapped[1], code };
   return {
