@@ -37,14 +37,16 @@ commands:\n\
 \x20 profile saves <profile>\n\
 \x20             list profile lib-upper save data and PC import availability\n\
 \x20 game add <id> --name <name> --dir <dir> --exe <relative path>\n\
-\x20             [--proton <tool>] [--arg <a>]... [--no-conhost]\n\
+\x20             [--proton <tool>] [--arg <a>]... [--no-args] [--no-conhost]\n\
 \x20             add a non-Steam game from a folder on the PC (ready now)\n\
 \x20 game confirm <id> --name <name> --dir <dir> --exe <relative path>\n\
-\x20             [--proton <tool>] [--arg <a>]... [--no-conhost] [--from <detected-id>]\n\
+\x20             [--proton <tool>] [--arg <a>]... [--no-args] [--no-conhost]\n\
+\x20             [--from <detected-id>]\n\
 \x20             confirm a detected game as pending until a test works\n\
 \x20 game list\n\
 \x20 game rescan\n\
-\x20             rescan Steam non-Steam shortcuts (read-only)\n\
+\x20             rescan Steam non-Steam shortcuts (read-only); detected\n\
+\x20             entries also print their launch options and --arg values\n\
 \x20 game test <id> --console <n> --profile <profile>\n\
 \x20             test launch a pending game on a running console\n\
 \x20 game test-ok <id>\n\
@@ -439,6 +441,8 @@ struct LocalGameRow<'a> {
     state: &'a str,
     reason: Option<&'a str>,
     detected: bool,
+    launch_options: Option<&'a str>,
+    args: Option<&'a [String]>,
 }
 
 fn print_local_row(row: LocalGameRow<'_>) {
@@ -458,6 +462,21 @@ fn print_local_row(row: LocalGameRow<'_>) {
         line.push_str("\tdetected");
     }
     println!("{line}");
+    if let Some(options) = row.launch_options {
+        if !options.is_empty() {
+            println!("  launch_options: {options}");
+        }
+    }
+    if let Some(args) = row.args {
+        if !args.is_empty() {
+            let rendered = args
+                .iter()
+                .map(|arg| format!("--arg {}", crate::game_detect::shell_quote(arg)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!("  args: {rendered}");
+        }
+    }
 }
 
 fn print_local_summary(game: &crate::providers::GameSummary) {
@@ -477,6 +496,8 @@ fn print_local_summary(game: &crate::providers::GameSummary) {
         state: &game.state,
         reason: game.reason.as_deref(),
         detected: game.detected,
+        launch_options: game.launch_options.as_deref(),
+        args: game.args.as_deref(),
     });
 }
 
@@ -492,6 +513,14 @@ fn print_local_value(game: &Value) {
         .get("detected")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let launch_options = game.get("launch_options").and_then(Value::as_str);
+    let args: Option<Vec<String>> = game.get("args").and_then(Value::as_array).map(|values| {
+        values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    });
     print_local_row(LocalGameRow {
         id,
         name,
@@ -501,6 +530,8 @@ fn print_local_value(game: &Value) {
         state,
         reason,
         detected,
+        launch_options,
+        args: args.as_deref(),
     });
 }
 
@@ -510,7 +541,8 @@ fn parse_local_game_input(args: &[String]) -> Result<LocalGameInput, OcdError> {
     let mut dir: Option<String> = None;
     let mut exe: Option<String> = None;
     let mut proton: Option<String> = None;
-    let mut game_args: Vec<String> = Vec::new();
+    let mut game_args: Option<Vec<String>> = None;
+    let mut no_args = false;
     let mut no_conhost = false;
     let mut from: Option<String> = None;
     let mut i = 0;
@@ -552,9 +584,27 @@ fn parse_local_game_input(args: &[String]) -> Result<LocalGameInput, OcdError> {
                 i += 2;
             }
             "--arg" => {
+                if no_args {
+                    return Err(OcdError::usage(
+                        "option '--arg' cannot be combined with '--no-args'",
+                    ));
+                }
                 let value = take_value("--arg")?;
-                game_args.push(value);
+                game_args.get_or_insert_with(Vec::new).push(value);
                 i += 2;
+            }
+            "--no-args" => {
+                if no_args {
+                    return Err(OcdError::usage("option '--no-args' given twice"));
+                }
+                if game_args.is_some() {
+                    return Err(OcdError::usage(
+                        "option '--no-args' cannot be combined with '--arg'",
+                    ));
+                }
+                no_args = true;
+                game_args = Some(Vec::new());
+                i += 1;
             }
             "--from" => {
                 let value = take_value("--from")?;
@@ -610,16 +660,18 @@ fn game_add(args: &[String]) -> Result<(), OcdError> {
         ));
     }
     let id = input.id.clone();
-    let body = json!({
+    let mut body = json!({
         "id": input.id,
         "name": input.name,
         "dir": input.dir,
         "exe": input.exe,
-        "args": input.args,
         "proton": input.proton,
         "no_conhost": input.no_conhost,
-    })
-    .to_string();
+    });
+    if let Some(args) = &input.args {
+        body["args"] = json!(args);
+    }
+    let body = body.to_string();
     if admin_call_if_running("POST", "/config/games", Some(&body))?.is_some() {
         println!("added game '{id}'");
         return Ok(());
@@ -633,19 +685,24 @@ fn game_add(args: &[String]) -> Result<(), OcdError> {
 fn game_confirm(args: &[String]) -> Result<(), OcdError> {
     let input = parse_local_game_input(args)?;
     let id = input.id.clone();
-    let body = json!({
+    let mut body = json!({
         "id": input.id,
         "name": input.name,
         "dir": input.dir,
         "exe": input.exe,
-        "args": input.args,
         "proton": input.proton,
         "no_conhost": input.no_conhost,
         "from": input.from,
-    })
-    .to_string();
+    });
+    if let Some(args) = &input.args {
+        body["args"] = json!(args);
+    }
+    let body = body.to_string();
     if let Some(value) = admin_call_if_running("POST", "/config/games/confirm", Some(&body))? {
         println!("confirmed game '{id}' (pending test)");
+        if let Some(warning) = value.get("warning").and_then(Value::as_str) {
+            println!("warning: {warning}");
+        }
         if let Some(hint) = value.get("hint").and_then(Value::as_str) {
             println!("hint: {hint}");
         }
@@ -654,7 +711,10 @@ fn game_confirm(args: &[String]) -> Result<(), OcdError> {
     let path = config_path_from_env()?;
     let outcome = confirm_local_game(&path, input)?;
     println!("confirmed game '{}' (pending test)", outcome.game.id);
-    if let Some(hint) = outcome.hint_message(&outcome.game.id) {
+    if let Some(warning) = &outcome.warning {
+        println!("warning: {warning}");
+    }
+    if let Some(hint) = outcome.hint_message() {
         println!("hint: {hint}");
     }
     Ok(())

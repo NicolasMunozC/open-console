@@ -1572,7 +1572,7 @@ struct AddGameRequest {
     dir: String,
     exe: String,
     #[serde(default)]
-    args: Vec<String>,
+    args: Option<Vec<String>>,
     #[serde(default)]
     proton: Option<String>,
     #[serde(default)]
@@ -1593,7 +1593,7 @@ async fn config_add_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Val
         name: request.name.clone(),
         dir: request.dir.clone(),
         exe: request.exe.clone(),
-        args: request.args.clone(),
+        args: Some(request.args.clone().unwrap_or_default()),
         proton: request.proton.clone(),
         no_conhost: request.no_conhost,
         from: None,
@@ -1644,9 +1644,10 @@ async fn config_confirm_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json
             let mut config = load_config(&path).map_err(ApiError::from)?;
             let outcome = confirm_local_game_in_config(&mut config, &input)
                 .map_err(config_validation_error)?;
-            let hint = outcome.hint_message(&outcome.game.id);
+            let hint = outcome.hint_message();
             let hinted = outcome.hints.clone();
             let linked_shortcut = outcome.linked_shortcut.clone();
+            let warning = outcome.warning.clone();
             let game = outcome.game;
             let persist_path = path.clone();
             let applied = orchestrator
@@ -1666,6 +1667,9 @@ async fn config_confirm_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json
                     "shortcuts": hinted.iter().map(|hint| json!({"id": hint.id, "name": hint.name})).collect::<Vec<_>>(),
                     "message": hint,
                 });
+            }
+            if let Some(warning) = warning {
+                response["warning"] = json!(warning);
             }
             Ok((response, applied))
         })

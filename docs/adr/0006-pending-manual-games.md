@@ -101,15 +101,26 @@ without breaking old configs or slots.
    names it, it already had a link (kept across any edits until removal or
    another `from`), or one exact identity match compares resolved exe, folder
    and parsed launch options to the args. Unknown or already-linked `from` is
-   refused; there is no fallback by name, folder, relative exe or unique folder
+   refused (naming the owning game when it is already linked by its own detected
+   id too); there is no fallback by name, folder, relative exe or unique folder
    candidate. Without a link both entries stay listed and confirm returns a
-   same-folder `--from` hint. Launch options are carried complete and exact in
-   `launch_options` (no truncation or text rewrite, bounded at 16 KiB with a
-   clear refusal reason) and parsed as Windows-style plain arguments into
-   `args` when representable, so confirming as detected carries them into the
-   game; `%command%`, environment assignments, unbalanced quotes or
-   unrepresentable sizes omit `args` and say in the reason to fill them in by
-   hand, never silently dropping them.
+   same-folder hint with complete `--from` confirm commands. Launch options are
+   carried complete and exact in `launch_options` (no truncation or text
+   rewrite, bounded at 16 KiB with a clear refusal reason) and parsed as
+   Windows-style plain arguments into `args` when representable (plain
+   `key=value` arguments after the first token such as `+set k=v`, `-ResX=1920`
+   or `ResX=1920` are ordinary arguments; only leading `NAME=value` before
+   `%command%` are environment assignments). Confirming a detected entry by its
+   own detected id or `--from` without `args`/`--arg` stores the parsed `args`;
+   an explicit empty list/`--no-args` stores none; when the options could not be
+   parsed and none were given, confirm still works without arguments and says
+   the launch options were not carried. Editing an already confirmed game
+   without `args` keeps the previous behaviour and clears its arguments. CLI
+   `game list`/`game rescan` keep their tab-separated row and print the complete
+   options and shell-quoted ready-made `--arg` values on additional indented
+   lines after it. Options containing `%command%`, unbalanced quotes or
+   unrepresentable sizes omit `args` and say in the reason they will not be
+   carried and to fill them in by hand, never silently dropping them.
 6. **Test launch and approval are strict.** A test launch checks everything
    (console running, game pending/available/mounted with its current
    definition, no open game, profile mounted and free or already active on that

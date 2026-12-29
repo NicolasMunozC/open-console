@@ -146,10 +146,18 @@ pub struct LinkedShortcut {
     pub proton: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DetectedTarget {
+    pub args: Option<Vec<String>>,
+    pub args_error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LinkResolution {
     pub linked: Option<LinkedShortcut>,
     pub hints: Vec<LinkHint>,
+    /// The detected entry named by `from` or by the confirmed id, when any.
+    pub detected_target: Option<DetectedTarget>,
 }
 
 #[derive(Debug, Clone)]
@@ -163,21 +171,10 @@ struct DetectedShortcut {
     rel_exe: String,
     launch_options: Option<String>,
     args: Option<Vec<String>>,
+    args_error: Option<String>,
     notes: Vec<String>,
     unavailable: Option<String>,
     hidden: bool,
-}
-
-fn is_env_assignment(token: &str) -> bool {
-    let Some((name, _)) = token.split_once('=') else {
-        return false;
-    };
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 fn parse_windows_command_line(raw: &str) -> Option<Vec<String>> {
@@ -249,25 +246,21 @@ fn parse_launch_options(raw: &str) -> Result<Vec<String>, String> {
     let trimmed = raw.trim();
     if trimmed.to_ascii_lowercase().contains("%command%") {
         return Err(
-            "Steam launch options use %command% and cannot be imported as plain arguments; fill them in by hand"
+            "Steam launch options use %command% and cannot be imported as plain arguments; confirming without --arg will not carry them; fill them in by hand"
                 .to_string(),
         );
     }
     let Some(args) = parse_windows_command_line(trimmed) else {
         return Err(
-            "Steam launch options have unbalanced quotes and cannot be imported as plain arguments; fill them in by hand"
+            "Steam launch options have unbalanced quotes and cannot be imported as plain arguments; confirming without --arg will not carry them; fill them in by hand"
                 .to_string(),
         );
     };
-    if args.iter().any(|arg| is_env_assignment(arg)) {
-        return Err(
-            "Steam launch options contain environment variable assignments and cannot be imported as plain arguments; fill them in by hand"
-                .to_string(),
-        );
-    }
+    // Without %command% the whole string is appended after the game program,
+    // so tokens such as +set k=v, -ResX=1920 or ResX=1920 are plain arguments.
     if args.len() > 64 {
         return Err(
-            "Steam launch options have more than 64 arguments and cannot be imported; fill them in by hand"
+            "Steam launch options have more than 64 arguments and cannot be imported; confirming without --arg will not carry them; fill them in by hand"
                 .to_string(),
         );
     }
@@ -276,7 +269,7 @@ fn parse_launch_options(raw: &str) -> Result<Vec<String>, String> {
         .any(|arg| arg.len() > 4096 || arg.contains('\0'))
     {
         return Err(
-            "Steam launch options contain an argument that is too long or contains NUL and cannot be imported; fill them in by hand"
+            "Steam launch options contain an argument that is too long or contains NUL and cannot be imported; confirming without --arg will not carry them; fill them in by hand"
                 .to_string(),
         );
     }
@@ -395,6 +388,7 @@ struct ResolvedShortcut {
     identity_key: String,
     proton: Option<String>,
     args: Option<Vec<String>>,
+    args_error: Option<String>,
     notes: Vec<String>,
     unavailable: Option<String>,
 }
@@ -430,12 +424,15 @@ fn resolve_shortcut(
     let identity_key = shortcut_identity_key(&exe_identity, &canonical_dir, &raw_options);
     let (proton, mut notes) = shortcut_proton_and_notes(config, library, shortcut);
     let mut unavailable = None;
+    let mut args_error = None;
     let args = if raw_options.len() > MAX_DETECTED_LAUNCH_OPTIONS_BYTES {
-        unavailable = Some(format!(
+        let reason = format!(
             "Steam launch options are too long ({} bytes; maximum {}); refusing to import them",
             raw_options.len(),
             MAX_DETECTED_LAUNCH_OPTIONS_BYTES
-        ));
+        );
+        args_error = Some(reason.clone());
+        unavailable = Some(reason);
         None
     } else if raw_options.trim().is_empty() {
         Some(Vec::new())
@@ -443,13 +440,14 @@ fn resolve_shortcut(
         match parse_launch_options(&raw_options) {
             Ok(parsed) => {
                 notes.push(
-                    "Steam launch options are imported as game arguments; review them before playing"
+                    "Steam launch options are imported as game arguments when confirming without --arg; use --no-args to keep none; review them before playing"
                         .to_string(),
                 );
                 Some(parsed)
             }
             Err(reason) => {
-                notes.push(reason);
+                notes.push(reason.clone());
+                args_error = Some(reason);
                 None
             }
         }
@@ -468,6 +466,7 @@ fn resolve_shortcut(
         identity_key,
         proton,
         args,
+        args_error,
         notes,
         unavailable,
     })
@@ -539,6 +538,7 @@ fn detected_entries(config: &Config) -> Vec<DetectedShortcut> {
                 Some(resolved.raw_options)
             },
             args: resolved.args,
+            args_error: resolved.args_error,
             notes: resolved.notes,
             unavailable: resolved.unavailable,
             hidden: link_owner.is_some() || configured_duplicate,
@@ -625,6 +625,10 @@ pub fn resolve_confirm_link(
     from: Option<&str>,
 ) -> Result<LinkResolution, String> {
     let entries = detected_entries(config);
+    let target = |entry: &DetectedShortcut| DetectedTarget {
+        args: entry.args.clone(),
+        args_error: entry.args_error.clone(),
+    };
     let existing_link = config
         .games
         .iter()
@@ -632,7 +636,15 @@ pub fn resolve_confirm_link(
         .and_then(|game| game.detected_shortcut.clone());
     if let Some(from) = from {
         let from = from.trim();
-        let Some(entry) = entries.iter().find(|entry| entry.id == from) else {
+        let found = entries.iter().find(|entry| entry.id == from).or_else(|| {
+            config
+                .games
+                .iter()
+                .find(|game| game.id == from)
+                .and_then(|game| game.detected_shortcut.as_deref())
+                .and_then(|identity| entries.iter().find(|entry| entry.identity_key == identity))
+        });
+        let Some(entry) = found else {
             return Err(format!(
                 "detected shortcut '{from}' was not found; use an id from the detected list"
             ));
@@ -649,6 +661,7 @@ pub fn resolve_confirm_link(
                 proton: entry.proton.clone(),
             }),
             hints: Vec::new(),
+            detected_target: Some(target(entry)),
         });
     }
     if let Some(link) = existing_link {
@@ -660,6 +673,7 @@ pub fn resolve_confirm_link(
                 proton: entry.and_then(|entry| entry.proton.clone()),
             }),
             hints: Vec::new(),
+            detected_target: None,
         });
     }
     if let Some(entry) = entries.iter().find(|entry| entry.id == id) {
@@ -671,6 +685,7 @@ pub fn resolve_confirm_link(
                     proton: entry.proton.clone(),
                 }),
                 hints: Vec::new(),
+                detected_target: Some(target(entry)),
             });
         }
     }
@@ -697,6 +712,7 @@ pub fn resolve_confirm_link(
                 proton: entry.proton.clone(),
             }),
             hints: Vec::new(),
+            detected_target: None,
         });
     }
     let hints = entries
@@ -710,12 +726,31 @@ pub fn resolve_confirm_link(
     Ok(LinkResolution {
         linked: None,
         hints,
+        detected_target: None,
     })
 }
 
+/// Quote a value for bash and fish with single quotes.
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Quote only when the value is not safe to paste unquoted in bash and fish.
+pub fn shell_quote_if_needed(value: &str) -> String {
+    let safe = !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_@%+=:,./-".contains(ch));
+    if safe {
+        value.to_string()
+    } else {
+        shell_quote(value)
+    }
+}
+
 /// Hint for a confirmation that did not link: names detected shortcuts in the
-/// same folder and how to link one with --from.
-pub fn link_hint_message(confirmed_id: &str, hints: &[LinkHint]) -> Option<String> {
+/// same folder and gives complete confirm commands that work with --from.
+pub fn link_hint_message(game: &LocalGame, hints: &[LinkHint]) -> Option<String> {
     if hints.is_empty() {
         return None;
     }
@@ -729,7 +764,20 @@ pub fn link_hint_message(confirmed_id: &str, hints: &[LinkHint]) -> Option<Strin
     } else {
         "detected shortcuts"
     };
+    let prefix = format!(
+        "ocd game confirm {} --name {} --dir {} --exe {}{}",
+        shell_quote_if_needed(&game.id),
+        shell_quote_if_needed(&game.name),
+        shell_quote_if_needed(&game.dir.display().to_string()),
+        shell_quote_if_needed(&game.exe),
+        if game.no_conhost { " --no-conhost" } else { "" }
+    );
+    let commands = hints
+        .iter()
+        .map(|hint| format!("{prefix} --from {}", shell_quote_if_needed(&hint.id)))
+        .collect::<Vec<_>>()
+        .join(" or ");
     Some(format!(
-        "{label} {list} in the same folder; link one with: ocd game confirm {confirmed_id} --from <detected-id>"
+        "{label} {list} in the same folder; link one with: {commands}"
     ))
 }

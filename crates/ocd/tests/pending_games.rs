@@ -5007,3 +5007,574 @@ fn read_matching_event(ws: &mut WsClient, mut matches: impl FnMut(&Value) -> boo
     }
     panic!("timed out waiting for matching event");
 }
+
+#[test]
+fn a_terminal_user_can_see_the_launch_options_of_a_detected_game() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Emu", "emu.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[ShortcutFixture {
+            name: "Zelda",
+            exe: dir.join("emu.exe"),
+            start: dir.clone(),
+            proton: None,
+            app_id: None,
+            launch_options: "-f \"D:\\roms\\zelda.iso\"",
+        }],
+    );
+    let out = d.cli(&["game", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let listed = stdout(&out);
+    assert!(listed.contains("zelda.iso"), "{listed}");
+    assert!(
+        listed.contains("-f \"D:\\roms\\zelda.iso\""),
+        "full launch options missing: {listed}"
+    );
+    assert!(
+        listed.contains("--arg '-f' --arg 'D:\\roms\\zelda.iso'"),
+        "ready-made --arg values missing: {listed}"
+    );
+    let out = d.cli(&["game", "rescan"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let rescanned = stdout(&out);
+    assert!(rescanned.contains("zelda.iso"), "{rescanned}");
+    assert!(
+        rescanned.contains("--arg '-f' --arg 'D:\\roms\\zelda.iso'"),
+        "{rescanned}"
+    );
+}
+
+#[test]
+fn confirm_carries_detected_launch_options_by_default_and_explicit_empty_means_none() {
+    // Detected id without --arg carries the parsed options.
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Emu", "emu.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[ShortcutFixture {
+            name: "Zelda",
+            exe: dir.join("emu.exe"),
+            start: dir.clone(),
+            proton: None,
+            app_id: None,
+            launch_options: "-f \"D:\\roms\\zelda.iso\"",
+        }],
+    );
+    let detected_id = d.admin("GET", "/games", None).json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["detected"] == true)
+        .and_then(|g| g["id"].as_str())
+        .unwrap()
+        .to_string();
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        &detected_id,
+        "--name",
+        "Zelda",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "emu.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config =
+        toml::from_str::<toml::Value>(&fs::read_to_string(d.world.config_path()).unwrap()).unwrap();
+    let saved = config["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"].as_str() == Some(detected_id.as_str()))
+        .unwrap();
+    assert_eq!(
+        saved["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["-f", "D:\\roms\\zelda.iso"],
+        "{saved}"
+    );
+
+    // Explicit empty list from the CLI means no arguments.
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Emu", "emu.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[ShortcutFixture {
+            name: "Zelda",
+            exe: dir.join("emu.exe"),
+            start: dir.clone(),
+            proton: None,
+            app_id: None,
+            launch_options: "-f \"D:\\roms\\zelda.iso\"",
+        }],
+    );
+    let detected_id = d.admin("GET", "/games", None).json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["detected"] == true)
+        .and_then(|g| g["id"].as_str())
+        .unwrap()
+        .to_string();
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        &detected_id,
+        "--name",
+        "Zelda",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "emu.exe",
+        "--no-args",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config =
+        toml::from_str::<toml::Value>(&fs::read_to_string(d.world.config_path()).unwrap()).unwrap();
+    let saved = config["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"].as_str() == Some(detected_id.as_str()))
+        .unwrap();
+    assert!(
+        saved.get("args").is_none() || saved["args"].as_array().is_some_and(|args| args.is_empty()),
+        "{saved}"
+    );
+
+    // Explicit empty list from the API means no arguments.
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Emu", "emu.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[ShortcutFixture {
+            name: "Zelda",
+            exe: dir.join("emu.exe"),
+            start: dir.clone(),
+            proton: None,
+            app_id: None,
+            launch_options: "-f \"D:\\roms\\zelda.iso\"",
+        }],
+    );
+    let detected_id = d.admin("GET", "/games", None).json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["detected"] == true)
+        .and_then(|g| g["id"].as_str())
+        .unwrap()
+        .to_string();
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": detected_id,
+                "name": "Zelda",
+                "dir": arg(&dir),
+                "exe": "emu.exe",
+                "args": []
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let config =
+        toml::from_str::<toml::Value>(&fs::read_to_string(d.world.config_path()).unwrap()).unwrap();
+    let saved = config["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"].as_str() == Some(detected_id.as_str()))
+        .unwrap();
+    assert!(
+        saved.get("args").is_none() || saved["args"].as_array().is_some_and(|args| args.is_empty()),
+        "{saved}"
+    );
+}
+
+#[test]
+fn confirm_of_unparseable_launch_options_works_and_says_they_were_not_carried() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Special", "emu.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[ShortcutFixture {
+            name: "Special",
+            exe: dir.join("emu.exe"),
+            start: dir.clone(),
+            proton: None,
+            app_id: None,
+            launch_options: "VK_ICD_FILENAMES=x.json %command%",
+        }],
+    );
+    let detected = d.admin("GET", "/games", None).json();
+    let game = detected["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["detected"] == true)
+        .unwrap();
+    let detected_id = game["id"].as_str().unwrap().to_string();
+    let note = game["reason"].as_str().unwrap_or("").to_lowercase();
+    assert!(
+        note.contains("launch options") && note.contains("not carry"),
+        "entry note must say the launch options will not be carried: {game}"
+    );
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        &detected_id,
+        "--name",
+        "Special",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "emu.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out).to_lowercase();
+    assert!(
+        text.contains("launch options") && text.contains("not carried"),
+        "confirm must say the launch options were not carried: {}",
+        stdout(&out)
+    );
+    let config =
+        toml::from_str::<toml::Value>(&fs::read_to_string(d.world.config_path()).unwrap()).unwrap();
+    let saved = config["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"].as_str() == Some(detected_id.as_str()))
+        .unwrap();
+    assert!(
+        saved.get("args").is_none() || saved["args"].as_array().is_some_and(|args| args.is_empty()),
+        "{saved}"
+    );
+
+    // The API also reports the warning additively.
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Special", "emu.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[ShortcutFixture {
+            name: "Special",
+            exe: dir.join("emu.exe"),
+            start: dir.clone(),
+            proton: None,
+            app_id: None,
+            launch_options: "VK_ICD_FILENAMES=x.json %command%",
+        }],
+    );
+    let detected_id = d.admin("GET", "/games", None).json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["detected"] == true)
+        .and_then(|g| g["id"].as_str())
+        .unwrap()
+        .to_string();
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": detected_id,
+                "name": "Special",
+                "dir": arg(&dir),
+                "exe": "emu.exe"
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let warning = response.json()["warning"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase();
+    assert!(
+        warning.contains("launch options") && warning.contains("not carried"),
+        "{}",
+        response.body
+    );
+}
+
+#[test]
+fn editing_a_confirmed_game_without_args_clears_them_as_before() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Manual", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "manual",
+        "--name",
+        "Manual",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+        "--arg",
+        "--windowed",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config =
+        toml::from_str::<toml::Value>(&fs::read_to_string(d.world.config_path()).unwrap()).unwrap();
+    assert_eq!(config["games"][0]["args"].as_array().unwrap().len(), 1);
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "manual",
+        "--name",
+        "Manual",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config =
+        toml::from_str::<toml::Value>(&fs::read_to_string(d.world.config_path()).unwrap()).unwrap();
+    let saved = &config["games"][0];
+    assert!(
+        saved.get("args").is_none() || saved["args"].as_array().is_some_and(|args| args.is_empty()),
+        "{saved}"
+    );
+}
+
+#[test]
+fn from_naming_a_shortcut_linked_by_its_detected_id_says_already_linked() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Linked", "a.exe");
+    d.game_shortcut("1", "Alpha", &dir, "a.exe", None);
+    let detected_id = d.admin("GET", "/games", None).json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["detected"] == true)
+        .and_then(|g| g["id"].as_str())
+        .unwrap()
+        .to_string();
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        &detected_id,
+        "--name",
+        "Alpha",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "a.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let before = fs::read(d.world.config_path()).unwrap();
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "other",
+        "--name",
+        "Other",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "a.exe",
+        "--from",
+        &detected_id,
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("already linked") && err.contains(&detected_id),
+        "{err}"
+    );
+    assert!(!err.contains("not found"), "{err}");
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+}
+
+#[test]
+fn confirm_link_hint_is_a_complete_command() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "SkyrimModded", "skyrim.exe");
+    fs::write(dir.join("SkyrimSE.exe"), b"original exe\n").unwrap();
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[ShortcutFixture {
+            name: "Skyrim",
+            exe: dir.join("SkyrimSE.exe"),
+            start: dir.clone(),
+            proton: None,
+            app_id: None,
+            launch_options: "",
+        }],
+    );
+    let detected_id = d.admin("GET", "/games", None).json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["detected"] == true)
+        .and_then(|g| g["id"].as_str())
+        .unwrap()
+        .to_string();
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "modded",
+        "--name",
+        "Skyrim",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "skyrim.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    let hint = text
+        .lines()
+        .find_map(|line| line.strip_prefix("hint: "))
+        .unwrap_or_else(|| panic!("missing hint in {text}"));
+    assert!(
+        hint.contains("ocd game confirm modded")
+            && hint.contains("--name Skyrim")
+            && hint.contains("--dir")
+            && hint.contains("--exe skyrim.exe")
+            && hint.contains("--from")
+            && hint.contains(&detected_id),
+        "hint is not a working command: {hint}"
+    );
+    assert!(!hint.contains("<detected-id>"), "{hint}");
+}
+
+#[test]
+fn key_value_launch_options_after_the_first_token_are_plain_arguments() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "KeyValue", "emu.exe");
+    write_steam_shortcuts(
+        &d.steam_root(),
+        "1",
+        &[
+            ShortcutFixture {
+                name: "KeyValue Args",
+                exe: dir.join("emu.exe"),
+                start: dir.clone(),
+                proton: None,
+                app_id: None,
+                launch_options: "+set k=v -ResX=1920 ResX=1920",
+            },
+            ShortcutFixture {
+                name: "Leading KeyValue",
+                exe: dir.join("emu.exe"),
+                start: dir.clone(),
+                proton: None,
+                app_id: None,
+                launch_options: "ResX=1920",
+            },
+        ],
+    );
+    let games = d.admin("POST", "/games/rescan", None).json();
+    for (name, expected) in [
+        (
+            "KeyValue Args",
+            vec!["+set", "k=v", "-ResX=1920", "ResX=1920"],
+        ),
+        ("Leading KeyValue", vec!["ResX=1920"]),
+    ] {
+        let game = games["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}: {games}"));
+        assert_eq!(game["state"], "pending", "{game}");
+        assert_eq!(
+            game["args"]
+                .as_array()
+                .map(|args| args.iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>()),
+            Some(expected),
+            "{game}"
+        );
+    }
+}
+
+#[test]
+fn the_game_observer_clears_a_test_marker_without_blocking_an_async_worker() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Observer", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "observer",
+        "--name",
+        "Observer",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    d.start_console(1);
+    let out = d.cli(&[
+        "game",
+        "test",
+        "observer",
+        "--console",
+        "1",
+        "--profile",
+        "a",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(fs::read_to_string(d.world.config_path())
+        .unwrap()
+        .contains("test_launched = true"));
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(d.world.config_dir().join(".config.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) },
+        0
+    );
+    let started = Instant::now();
+    let report = d.slot(
+        1,
+        "POST",
+        "/session/game-state",
+        Some(
+            r#"{"source":"local","id":"observer","state":"ended","reason":"failed","message":"boom"}"#,
+        ),
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "game-state report blocked on the config lock: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(report.status, 200, "{}", report.body);
+    assert!(fs::read_to_string(d.world.config_path())
+        .unwrap()
+        .contains("test_launched = true"));
+    drop(lock);
+    wait_until("test marker cleared after config lock release", || {
+        fs::read_to_string(d.world.config_path())
+            .is_ok_and(|config| !config.contains("test_launched = true"))
+    });
+}

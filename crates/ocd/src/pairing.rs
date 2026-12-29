@@ -1842,7 +1842,13 @@ pub fn pair_device(
                 message,
             });
         } else {
-            match client.device_listing().map(|listing| listing.devices) {
+            let final_listing = client.ensure_live().and_then(|()| client.device_listing());
+            let cleanup = match final_listing {
+                Ok(listing) if !listing.unreadable => Ok(listing.devices),
+                Ok(_) => Err(PairingError::MalformedDeviceList { console }),
+                Err(error) => Err(error),
+            };
+            match cleanup {
                 Ok(after_cleanup) => {
                     for (old, _) in &statuses {
                         let still_present =
