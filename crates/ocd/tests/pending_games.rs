@@ -7512,3 +7512,144 @@ fn raw_unreadable_args_are_refused_on_edit_without_explicit_args() {
     assert_eq!(game["state"], "pending", "{game}");
     assert_eq!(game["args"], json!([]), "{game}");
 }
+
+#[test]
+fn plain_confirm_cannot_move_a_pending_game_over_profile_overlay_files() {
+    let d = Daemon::new();
+    let dir_one = make_game_dir(&d.world.home.join("Juegos"), "Plain One", "game.exe");
+    let dir_two = make_game_dir(&d.world.home.join("Juegos"), "Plain Two", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "add",
+        "plainmove",
+        "--name",
+        "Plain Move",
+        "--dir",
+        arg(&dir_one),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let overlay_file = d
+        .world
+        .xdg_data_home
+        .join("open-console/profiles/a/lib-upper/local/plainmove/game/old-save.dat");
+    fs::create_dir_all(overlay_file.parent().unwrap()).unwrap();
+    fs::write(&overlay_file, b"old overlay data\n").unwrap();
+
+    // Editing the same folder with new arguments leaves the game pending.
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "plainmove",
+        "--edit",
+        "--name",
+        "Plain Move",
+        "--dir",
+        arg(&dir_one),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+        "--arg",
+        "new-arg",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(d.admin_local_game("plainmove").unwrap()["state"], "pending");
+    let before = fs::read(d.world.config_path()).unwrap();
+
+    // A plain confirm must not move it to another folder over the overlay.
+    let response = d.admin(
+        "POST",
+        "/config/games/confirm",
+        Some(
+            &json!({
+                "id": "plainmove",
+                "name": "Plain Move",
+                "dir": dir_two,
+                "exe": "game.exe",
+                "proton": "GE-Proton11-14",
+                "args": ["new-arg"]
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(response.status, 400, "{}", response.body);
+    let message = response.json()["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase();
+    assert!(
+        message.contains("dir") && message.contains("layer"),
+        "{}",
+        response.body
+    );
+    assert_eq!(fs::read(d.world.config_path()).unwrap(), before);
+    assert_eq!(fs::read(&overlay_file).unwrap(), b"old overlay data\n");
+}
+
+#[test]
+fn plain_confirm_of_a_raw_invalid_id_replaces_the_stale_entry() {
+    let mut d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Raw Plain", "game.exe");
+    let mut config = fs::read_to_string(d.world.config_path()).unwrap();
+    config.push_str(&format!(
+        "\n[[games]]\nid = \"raw-plain\"\nname = \"Raw Plain\"\ndir = \"{}\"\nexe = \"game.exe\"\nproton = \"GE-Proton11-14\"\nstate = \"Pending\"\n",
+        fs::canonicalize(&dir).unwrap().display()
+    ));
+    fs::write(d.world.config_path(), config).unwrap();
+    d.restart();
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "raw-plain",
+        "--name",
+        "Raw Plain",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let response = d.admin("GET", "/games", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let matching = response.json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|game| game["source"] == "local" && game["id"] == "raw-plain")
+        .count();
+    assert_eq!(matching, 1, "{}", response.body);
+}
+
+#[test]
+fn stable_proton_tool_compares_the_whole_numeric_version() {
+    let daemon = Daemon::new();
+    let library = daemon.world.home.join(".local/share/Steam/steamapps");
+    fs::remove_dir_all(library.join("common/Proton 11.0")).unwrap();
+    install_library_proton(&library, "Proton 9.0-4");
+    install_library_proton(&library, "Proton 9.0-10");
+    let dir = make_game_dir(&daemon.world.home.join("Juegos"), "Stable Ver", "game.exe");
+    daemon.game_shortcut(
+        "76561198000000613",
+        "Stable Ver",
+        &dir,
+        "game.exe",
+        Some("proton-stable"),
+    );
+    let response = daemon.admin("POST", "/games/rescan", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let games = response.json();
+    let game = games["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|game| game["source"] == "local" && game["name"] == "Stable Ver")
+        .cloned()
+        .unwrap_or_else(|| panic!("missing Stable Ver in {games}"));
+    assert_eq!(game["proton"], "Proton 9.0-10", "{game}");
+}
