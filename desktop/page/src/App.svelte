@@ -3,6 +3,8 @@
   import * as defaultBridge from './bridge.js';
   import { createAdminStore } from './store.js';
   import ConsolesView from './views/ConsolesView.svelte';
+  import ProfilesView from './views/ProfilesView.svelte';
+  import SectionHost from './components/SectionHost.svelte';
   import ConfirmDialog from './components/ConfirmDialog.svelte';
   import { inertWhen } from './lib/inert.js';
   import './styles.css';
@@ -13,7 +15,10 @@
    * @typedef {{ kicker?: string, confirmLabel?: string, cancelLabel?: string, danger?: boolean, title: (state: any) => string, body: (state: any) => string, valid: (state: any) => boolean, onConfirm?: () => void, onCancel?: () => void }} ConfirmRequest
    */
 
-  const SECTIONS = [{ id: 'consoles', label: 'Consolas', component: ConsolesView }];
+  const SECTIONS = [
+    { id: 'consoles', label: 'Consolas', component: ConsolesView },
+    { id: 'profiles', label: 'Perfiles', component: ProfilesView },
+  ];
 
   /** @type {import('./store.js').StoreState} */
   const INITIAL_STATE = {
@@ -37,10 +42,6 @@
   let announcement = $state('');
   let alive = false;
 
-  const activeSection = $derived(
-    SECTIONS.find((section) => section.id === activeSectionId) ?? SECTIONS[0],
-  );
-  const ActiveSection = $derived(activeSection.component);
   const activeDialog = $derived.by(() => {
     if (!dialogRequest) return null;
     return dialogRequest.valid(viewState) ? dialogRequest : null;
@@ -124,6 +125,7 @@
           <button
             type="button"
             class="tab"
+            aria-controls={`section-${section.id}`}
             aria-current={activeSectionId === section.id ? 'page' : undefined}
             onclick={() => (activeSectionId = section.id)}
           >
@@ -147,18 +149,29 @@
     data-connection={viewState.connection}
     {@attach inertWhen(activeDialog !== null)}
   >
-    {#if viewMode === 'ready'}
-      {#if adminStore}
-        <ActiveSection
-          {viewState}
-          {bridge}
-          store={adminStore}
-          {openConfirm}
-          {announce}
-          dialogOpen={activeDialog !== null}
-        />
-      {/if}
-    {:else if viewMode === 'stopped'}
+    {#if adminStore}
+      <div class="sections" hidden={viewMode !== 'ready'}>
+        {#each SECTIONS as section (section.id)}
+          <div
+            class="section"
+            id={`section-${section.id}`}
+            data-section={section.id}
+            hidden={viewMode !== 'ready' || activeSectionId !== section.id}
+          >
+            <SectionHost
+              component={section.component}
+              {viewState}
+              {bridge}
+              store={adminStore}
+              {openConfirm}
+              {announce}
+              dialogOpen={activeDialog !== null}
+            />
+          </div>
+        {/each}
+      </div>
+    {/if}
+    {#if viewMode === 'stopped'}
       <div class="down">
         <div class="down-card">
           <div class="kicker danger">Servicio</div>
@@ -185,7 +198,7 @@
           {/if}
         </div>
       </div>
-    {:else}
+    {:else if viewMode === 'connecting'}
       <div class="down">
         <div class="down-card">
           <div class="kicker">Servicio</div>

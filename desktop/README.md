@@ -4,8 +4,8 @@ The desktop admin app: a Tauri 2 shell (`desktop/shell`) around a Svelte 5
 page (`desktop/page`). It talks to `ocd` only over the admin Unix socket
 `$XDG_RUNTIME_DIR/open-console/ocd.sock` and the WebSocket `/events`; it never
 opens TCP and never connects to a console slot socket. The current page has the
-consoles view (T3) inside the scaffold from T2: admin client, bridge,
-connection state, event invalidation and tests.
+consoles view (T3) and the profiles and saves view (T5) inside the scaffold
+from T2: admin client, bridge, connection state, event invalidation and tests.
 
 ## Layout
 
@@ -17,9 +17,10 @@ desktop/
     src/bridge.fake.js  in-memory fake bridge for browser development and tests
     src/store.js        JSDoc-typed store: connection state + event invalidation
     src/App.svelte      frame: header, daemon state, section list + confirm dialog host
-    src/views/          section views (ConsolesView for T3)
-    src/components/     reusable ConsoleCard and ConfirmDialog components
-    src/lib/            plain .js text/state/focus/inert helpers
+    src/views/          section views (ConsolesView for T3, ProfilesView for T5)
+    src/components/     ConsoleCard, ProfileCard, ProfileSaves, NewProfileForm,
+                        SectionHost and ConfirmDialog components
+    src/lib/            plain .js text/state/focus/inert helpers (incl. profiles.js)
     src/styles.css      shared admin UI tokens and common component styles
     tests/              Vitest (jsdom) store, bridge, app, view and build checks
   shell/                Tauri 2 host, own Cargo workspace and Cargo.lock
@@ -103,10 +104,18 @@ Events (host -> page):
 The page bridge (`src/bridge.js`) resolves to `bridge.fake.js` in development
 and tests and `bridge.tauri.js` in production builds, as `launcher/page` does.
 The fake bridge uses in-memory sample data (two consoles, one running with a
-session/game and one stopped), mutates consoles on `start_console` /
-`stop_console`, supports `?connection=connecting|ready|rebuilding|stopped`
-(default: connecting then ready after 250 ms) and `?consoles=empty`, and lets
-tests inject connection changes, events and request failures.
+session/game and one stopped; two profiles, Alex free and Bea in use on TV
+comedor; sample saves including one already in the profile and on the PC, one
+only on the PC, one with no PC data and one local game), mutates consoles on
+`start_console` / `stop_console`, profiles on `add_profile` and saves/profile
+data on `import_saves`, and supports `?connection=connecting|ready|rebuilding|stopped`
+(default: connecting then ready after 250 ms), `?consoles=empty`,
+`?profiles=empty`, `?saves=empty`, `?import=slow` (8 s copy),
+`?import=drop` (transport error after 1.2 s) and
+`?import_error=<code>` (for example `game_running_on_pc`,
+`legacy_profile_layer`, `insufficient_space`, `saves_already_present`,
+`profile_in_use`). Tests can also inject connection changes, events and request
+failures.
 
 `src/store.js` is typed by JSDoc: it tracks the connection state, applies
 snapshot/state events, updates `ready`/`rebuild_error` and the `status`
@@ -174,10 +183,11 @@ in `design/system.md`, in Spanish, using only what the admin API returns.
   created once in `App.svelte` and passed to the active section so later views
   can reuse them.
 - Empty state when there are no configured consoles, with no create button or
-  dead tabs/buttons. `App.svelte` carries a small data-driven section list
-  rendered as the same single `Consolas` tab while there is one section; adding
-  sections later gets navigation buttons. Creating consoles, pairing, profiles,
-  games and doctor are T4-T8.
+  dead tabs/buttons. `App.svelte` carries a small data-driven section list now
+  with `Consolas` and `Perfiles` buttons (`aria-current="page"`, keyboard
+  native); views stay mounted and hidden when inactive so other sections and
+  running work survive navigation. Creating consoles, pairing, games and doctor
+  are T4, T7 and T8.
 - Keyboard and mouse accessible: visible `:focus-visible` rings, labelled
   buttons and dialogs (`role="dialog"`, `aria-modal`, focus on cancel, Tab trap
   and focus containment), live regions for daemon state and action
@@ -189,6 +199,76 @@ Device names are not invented: `GET /consoles` does not include the paired
 Moonlight device, so the card has no device line. `POST /consoles/{n}/start`
 warnings are only available in that response and are shown until the next
 action.
+
+## Profiles and saves view (T5)
+
+`Perfiles` lists every profile from the shared store with its use state, naming
+the console when `GET /profiles` reports one (`En uso en <console>`, `Libre`,
+conflict/unknown and the importing reservation). The empty state says there are
+no profiles yet and offers the create form; the list refreshes after creating.
+
+Creating a profile asks for the visible name, the id (derived from the name
+until edited) and the home folder, and sends `add_profile` (`POST
+/config/profiles`). The home must be an existing directory typed by the person:
+the current daemon validates and registers it in place and neither creates a
+directory nor exposes a default profile-home base or the `$HOME` path, so this
+view does not invent a "new default home" nor add a file-picker dependency; a
+daemon API change would be needed to offer that option. The submit button disables and guards against
+double clicks while the request runs; the daemon's `invalid_config` validation
+errors are translated to Spanish and shown next to the name, id or home field
+(the home field covers not existing, not a directory, relative, overlapping or
+duplicated homes, and a duplicate id gets its own field error), with the code
+(`Código: invalid_config`); `config_in_use` and unknown failures stay on the
+form with the daemon message and code.
+
+Opening a profile fetches `GET /profiles/{id}/saves` (`profile_saves`) and
+shows each game's name, source, whether it is in the profile (with its size when
+present) and whether the PC has data to import (`pc_has_data`; local games
+always report `false` and let the person type the explicit PC prefix folder
+required by `from`). Empty and load-error states are separate:
+`legacy_profile_layer`, `invalid_saves_path` and `profile_not_found` have clear
+Spanish explanations, and other failures fall back to the daemon message and
+code. Steam appids and other identifiers are only sent in requests, never
+displayed or logged.
+
+Importing one game shows what is copied from where to where (PC Steam Proton
+prefix to the profile, or the typed PC folder for a local game; the PC copy is
+never changed). When the game already exists in the profile, `ConfirmDialog`
+asks for confirmation naming the exact profile and game, saying the save will
+be replaced and the previous copy is kept as a backup and never deleted; the
+`replace: true` flag is only sent after accepting that confirmation for that
+exact profile and game. Cancel/Escape sends nothing, and retrying after a
+failure always asks again instead of sending `replace: true` automatically.
+`import_saves` has no client deadline: each profile has its own busy state with
+no fake progress bar or percentage, shows elapsed time (updated every second)
+and says the copy can take several minutes; double clicks and a second import
+of the same profile are guarded locally as well as by the daemon reservation,
+while other profiles, sections and consoles stay usable. The view stays mounted
+across section switches, so a running import and its elapsed time survive
+switching to `Consolas` and back.
+
+Completed imports show the returned file/symlink/byte counts, any skipped
+entries (`path` + `kind`) and the backup location when the API returns one. A
+dropped daemon connection (`daemon_stopped`, `transport`, `malformed`,
+`host_unavailable`, `timeout`) marks the result as unknown instead of claiming
+success or failure and refetches the profile's saves (when the connection
+returns, too). Error codes `saves_already_present`, `game_running_on_pc`,
+`legacy_profile_layer`, `insufficient_space`, `profile_in_use` /
+`profile_may_be_in_use`, `saves_not_found`, `profile_not_found` and
+`game_not_found` get clear Spanish messages with what to do plus
+`Código: <code>`; other codes show the daemon message and code. If a profile
+disappears (event snapshot) its selection/saves/import feedback is dropped
+without ghost errors, and its in-flight answer is ignored.
+
+To reach each state with the fake bridge in the browser: default data shows the
+existing replace confirmation on `LEGO Worlds`, a direct import on `Hollow
+Knight`, no PC data on `Sin Datos` and a local explicit-folder import on
+`Example local game`; `?profiles=empty` and `?saves=empty` show the empty
+states; `?import=slow` keeps a copy busy long enough to see elapsed time and
+switch to `Consolas`; `?import=drop` shows the unknown result after a dropped
+connection; `?import_error=<code>` shows each mapped error (for example
+`game_running_on_pc`, `legacy_profile_layer`, `insufficient_space`,
+`saves_already_present`, `profile_in_use` or any unknown code for the fallback).
 
 ## Build, run and test
 
@@ -216,8 +296,15 @@ cargo test --manifest-path desktop/shell/Cargo.toml --workspace --locked
 # Development in a normal browser with the fake bridge (no daemon/socket used)
 # Query options: ?connection=connecting|ready|rebuilding|stopped
 #                ?consoles=empty (no configured consoles)
+#                ?profiles=empty  (no configured profiles)
+#                ?saves=empty     (profiles list no saves)
+#                ?import=slow     (8 s import, shows busy/elapsed)
+#                ?import=drop     (connection drop during import)
+#                ?import_error=game_running_on_pc (or another import error code)
 # For example: http://localhost:5173/?connection=stopped
 #              http://localhost:5173/?consoles=empty
+#              http://localhost:5173/?profiles=empty
+#              http://localhost:5173/?import=slow
 cd desktop/page && npm run dev
 
 # Build the page and run the Tauri shell (needs a graphical session; not run

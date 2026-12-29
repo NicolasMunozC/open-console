@@ -99,6 +99,123 @@ describe('fake admin bridge', () => {
     empty.dispose();
   });
 
+  it('has sample profiles and saves, validates profile creation and imports saves', async () => {
+    const bridge = make('?connection=ready', { autoConnect: false });
+    const profiles = await bridge.request({ op: 'profiles' });
+    expect(profiles.profiles.some((p) => p.state === 'in_use')).toBe(true);
+    expect(profiles.profiles.some((p) => p.state === 'free')).toBe(true);
+    const saves = await bridge.request({ op: 'profile_saves', profile: 'alex' });
+    expect(saves.games.some((g) => g.in_profile && g.pc_has_data)).toBe(true);
+    const fresh = saves.games.find((g) => !g.in_profile && g.pc_has_data);
+    expect(fresh).toBeTruthy();
+
+    const imported = await bridge.request({
+      op: 'import_saves',
+      profile: 'alex',
+      source: fresh.source,
+      id: fresh.id,
+      replace: false,
+    });
+    expect(imported.imported.bytes).toBeGreaterThan(0);
+    expect(imported.imported.files).toBeGreaterThan(0);
+    expect(imported.imported.replaced).toBe(false);
+    await expect(
+      bridge.request({
+        op: 'import_saves',
+        profile: 'alex',
+        source: fresh.source,
+        id: fresh.id,
+        replace: false,
+      }),
+    ).rejects.toMatchObject({ code: 'saves_already_present' });
+    const replaced = await bridge.request({
+      op: 'import_saves',
+      profile: 'alex',
+      source: fresh.source,
+      id: fresh.id,
+      replace: true,
+    });
+    expect(replaced.imported.replaced).toBe(true);
+    expect(typeof replaced.imported.backup).toBe('string');
+
+    await expect(
+      bridge.request({
+        op: 'add_profile',
+        id: 'alex',
+        name: 'Alex',
+        home: '/home/example/profiles/alex',
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_config' });
+    await expect(
+      bridge.request({
+        op: 'add_profile',
+        id: '../x',
+        name: 'Mal',
+        home: '/home/example/profiles/x',
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_config' });
+    const added = await bridge.request({
+      op: 'add_profile',
+      id: 'carla',
+      name: 'Carla',
+      home: '/home/example/profiles/carla',
+    });
+    expect(added.profile).toEqual({ id: 'carla', name: 'Carla' });
+    const after = await bridge.request({ op: 'profiles' });
+    expect(after.profiles.some((p) => p.id === 'carla')).toBe(true);
+    bridge.dispose();
+  });
+
+  it('supports empty and import scenario query options', async () => {
+    const emptyProfiles = make('?connection=ready&profiles=empty', { autoConnect: false });
+    expect((await emptyProfiles.request({ op: 'profiles' })).profiles).toEqual([]);
+    emptyProfiles.dispose();
+
+    const emptySaves = make('?connection=ready&saves=empty', { autoConnect: false });
+    expect((await emptySaves.request({ op: 'profile_saves', profile: 'alex' })).games).toEqual(
+      [],
+    );
+    emptySaves.dispose();
+
+    const failing = make('?connection=ready&import_error=insufficient_space', {
+      autoConnect: false,
+    });
+    await expect(
+      failing.request({
+        op: 'import_saves',
+        profile: 'alex',
+        source: 'steam',
+        id: '367520',
+        replace: false,
+      }),
+    ).rejects.toMatchObject({ code: 'insufficient_space', status: 507 });
+    failing.dispose();
+
+    const slow = make('?connection=ready&import=slow', { autoConnect: false });
+    const pending = slow.request({
+      op: 'import_saves',
+      profile: 'alex',
+      source: 'steam',
+      id: '367520',
+      replace: false,
+    });
+    vi.advanceTimersByTime(10_000);
+    await expect(pending).resolves.toMatchObject({ profile: 'alex' });
+    slow.dispose();
+
+    const drop = make('?connection=ready&import=drop', { autoConnect: false });
+    const dropped = drop.request({
+      op: 'import_saves',
+      profile: 'alex',
+      source: 'steam',
+      id: '367520',
+      replace: false,
+    });
+    vi.advanceTimersByTime(3_000);
+    await expect(dropped).rejects.toMatchObject({ code: 'transport' });
+    drop.dispose();
+  });
+
   it('stops timers and callbacks on dispose', () => {
     const bridge = make();
     const connections = [];

@@ -155,17 +155,23 @@ describe('consoles view', () => {
     expect(h.target.querySelector('[aria-live="polite"]')).toBeTruthy();
   });
 
-  it('shows the empty state and no dead tabs or buttons', async () => {
+  it('shows the empty state and no dead action buttons while keeping section navigation', async () => {
     const bridge = makeManualBridge();
     bridge.setResponse('consoles', { consoles: [] });
     const h = await bootReady(bridge);
-    const view = text(h.target);
+    const view = text(h.target.querySelector('[data-section="consoles"]'));
     expect(view).toContain('Todavía no hay consolas');
     expect(view).toContain('TV, teléfono o tableta');
     expect(view).not.toContain('TV o monitor');
     expect(view).not.toContain('Crear mi primera consola');
-    expect(h.target.querySelectorAll('nav button')).toHaveLength(0);
-    expect(h.target.querySelectorAll('button')).toHaveLength(0);
+    const navButtons = [...h.target.querySelectorAll('nav button')];
+    expect(navButtons.map((el) => text(el))).toEqual(['Consolas', 'Perfiles']);
+    expect(navButtons[0].getAttribute('aria-current')).toBe('page');
+    expect(
+      h.target.querySelectorAll(
+        '[data-section="consoles"] button, [data-section="consoles"] [role="button"]',
+      ),
+    ).toHaveLength(0);
     expect(h.target.querySelector('nav')?.textContent).toContain('Consolas');
   });
 
@@ -175,7 +181,8 @@ describe('consoles view', () => {
     await h.sync(() => bridge.emitConnection('stopped'));
     expect(text(h.target)).toContain('Servicio parado');
     expect(text(h.target)).toContain('El servicio está parado');
-    expect(h.target.querySelectorAll('button')).toHaveLength(0);
+    expect(h.target.querySelector('[data-section="consoles"]')?.hasAttribute('hidden')).toBe(true);
+    expect(h.target.querySelector('.down')?.querySelectorAll('button')).toHaveLength(0);
 
     bridge.setResponse('status', {
       ready: false,

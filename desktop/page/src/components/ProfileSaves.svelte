@@ -1,0 +1,294 @@
+<script>
+  import {
+    formatElapsed,
+    importErrorMessage,
+    importResultContent,
+    importTargetText,
+    saveMeta,
+    saveSourceLabel,
+    savesListErrorMessage,
+  } from '../lib/profiles.js';
+
+  let {
+    profile,
+    savesState = null,
+    importEntry = null,
+    now = Date.now(),
+    onImport = () => {},
+    onRetry = () => {},
+    onDismiss = () => {},
+    onReload = () => {},
+  } = $props();
+
+  let localPaths = $state(/** @type {Record<string, string>} */ ({}));
+  let localErrors = $state(/** @type {Record<string, string>} */ ({}));
+
+  const busy = $derived(importEntry?.status === 'busy');
+  const importContent = $derived(
+    importEntry?.status === 'error' ? importErrorMessage(importEntry.error) : null,
+  );
+  const resultContent = $derived(
+    importEntry?.status === 'done' ? importResultContent(importEntry.result) : null,
+  );
+  const listError = $derived(
+    savesState?.error ? savesListErrorMessage(savesState.error) : null,
+  );
+  const saveRows = $derived(
+    (savesState?.games || []).map((game) => ({
+      game,
+      gameBusy: busy && importEntry?.source === game.source && importEntry?.id === game.id,
+    })),
+  );
+
+  /** @param {any} game @param {HTMLButtonElement | null} button */
+  function importSteam(game, button) {
+    localErrors = {};
+    onImport(game, null, button);
+  }
+
+  /** @param {any} game @param {HTMLButtonElement | null} button */
+  function importLocal(game, button) {
+    const value = (localPaths[game.id] || '').trim();
+    if (!value) {
+      localErrors = {
+        ...localErrors,
+        [game.id]: 'Escribe la carpeta del PC que contiene pfx.',
+      };
+      return;
+    }
+    localErrors = {};
+    onImport(game, value, button);
+  }
+
+  /** @param {string} id @param {string} value */
+  function setLocalPath(id, value) {
+    localPaths = { ...localPaths, [id]: value };
+    if (localErrors[id]) {
+      const next = { ...localErrors };
+      delete next[id];
+      localErrors = next;
+    }
+  }
+</script>
+
+{#if profile.state === 'in_use' && profile.message !== 'importing saves' && !busy}
+  <div class="notice card-notice profile-use-notice" role="status">
+    <div>
+      <div class="n-title">
+        {profile.name} está en uso en {profile.console_name || 'una consola'}
+      </div>
+      <div class="n-body">
+        Puedes preparar sus partidas, pero no abrirlo en otra consola hasta que se cierre la
+        sesión del televisor.
+      </div>
+    </div>
+  </div>
+{:else if profile.state === 'in_use' && profile.message === 'importing saves' && !busy}
+  <div class="notice card-notice" role="status">
+    <div>
+      <div class="n-title">El perfil está reservado por una importación</div>
+      <div class="n-body">Espera a que termine la importación en curso antes de lanzar otra.</div>
+    </div>
+  </div>
+{/if}
+
+{#if busy}
+  <div class="notice ok card-notice import-busy" role="status" aria-live="polite">
+    <div>
+      <div class="n-title">Importando partidas de {importEntry.name}…</div>
+      <div class="n-body">
+        {importTargetText(profile, { source: importEntry.source, name: importEntry.name }, importEntry.from)}
+      </div>
+      <div class="n-body">
+        Puede tardar varios minutos; puedes cambiar de sección o usar las consolas mientras tanto.
+        La copia no se corta al cambiar de pantalla.
+      </div>
+      <div class="detail-line">
+        Tiempo transcurrido: {formatElapsed(now - importEntry.startedAt)}
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if importEntry?.status === 'done' && resultContent}
+  <div class="notice ok card-notice" role="status">
+    <div>
+      <div class="n-title">
+        Partidas de {importEntry.name} importadas al perfil de {profile.name}
+      </div>
+      <div class="n-body">
+        {resultContent.summary}
+        {#if resultContent.backupText}
+          {resultContent.backupText}
+        {/if}
+      </div>
+      {#if resultContent.skipped.length > 0}
+        <div class="detail-line">Entradas omitidas (no se copiaron):</div>
+        <ul class="warn-list small">
+          {#each resultContent.skipped as item}
+            <li>{item.path} ({item.kind})</li>
+          {/each}
+        </ul>
+      {/if}
+      <div class="btn-row import-actions">
+        <button type="button" class="btn small" onclick={() => onDismiss()}>Entendido</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if importEntry?.status === 'error' && importContent}
+  <div class="notice err card-notice" role="alert">
+    <div>
+      <div class="n-title">{importContent.title}</div>
+      <div class="n-body">{importContent.body}</div>
+      <div class="detail-line">Código: {importContent.code}</div>
+      <div class="btn-row import-actions">
+        <button
+          type="button"
+          class="btn small primary"
+          onclick={(event) => onRetry(event.currentTarget)}
+        >
+          Volver a intentar
+        </button>
+        <button type="button" class="btn small" onclick={() => onDismiss()}>Cerrar</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if importEntry?.status === 'unknown'}
+  <div class="notice card-notice" role="alert">
+    <div>
+      <div class="n-title">
+        No se sabe si terminó la importación de {importEntry.name}
+      </div>
+      <div class="n-body">
+        Se perdió la conexión con el servicio durante la copia. El resultado es desconocido: no se
+        sabe si las partidas se copiaron. Hemos actualizado la lista de partidas del perfil para ver
+        qué hay ahora.
+      </div>
+      {#if importEntry.error?.code}
+        <div class="detail-line">Código: {importEntry.error.code}</div>
+      {/if}
+      <div class="btn-row import-actions">
+        <button
+          type="button"
+          class="btn small primary"
+          onclick={(event) => onRetry(event.currentTarget)}
+        >
+          Volver a intentar
+        </button>
+        <button type="button" class="btn small" onclick={() => onDismiss()}>Cerrar</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if listError}
+  <div class="notice err card-notice" role="alert">
+    <div>
+      <div class="n-title">{listError.title}</div>
+      <div class="n-body">{listError.body}</div>
+      <div class="detail-line">Código: {listError.code}</div>
+      <div class="btn-row import-actions">
+        <button type="button" class="btn small" onclick={() => onReload()}>Reintentar</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if !savesState || (savesState.loading && !savesState.loaded)}
+  <p class="small muted saves-loading" role="status">Cargando partidas…</p>
+{:else}
+  {#if savesState.loaded && !savesState.error && savesState.games.length === 0}
+    <div class="empty-saves">
+      <div class="small muted">No hay partidas para este perfil.</div>
+      <p class="small quiet">
+        Cuando haya juegos instalados en Steam o juegos locales configurados, aparecerán aquí.
+      </p>
+    </div>
+  {/if}
+
+  {#if savesState.games.length > 0}
+    <div class="small muted saves-heading">Partidas de este perfil</div>
+    <ul class="save-list">
+      {#each saveRows as row (row.game.source + ':' + row.game.id)}
+        <li class="save-row">
+          <div class="save-main">
+            <div class="save-name">
+              {row.game.name}
+              <span class="src small quiet">{saveSourceLabel(row.game.source)}</span>
+            </div>
+            <div class="save-meta">{saveMeta(row.game)}</div>
+          </div>
+          <div class="save-action">
+            {#if row.game.source === 'steam'}
+              {#if row.game.pc_has_data === true}
+                <button
+                  type="button"
+                  class="btn small primary"
+                  disabled={busy}
+                  aria-busy={row.gameBusy ? 'true' : undefined}
+                  onclick={(event) => importSteam(row.game, event.currentTarget)}
+                >
+                  {row.gameBusy
+                    ? 'Importando…'
+                    : row.game.in_profile
+                      ? 'Importar del PC (reemplaza)'
+                      : 'Importar del PC'}
+                </button>
+              {:else}
+                <span class="small quiet">Nada que importar del PC</span>
+              {/if}
+            {:else}
+              <div class="local-import">
+                <label class="sr-only" for={`local-from-${row.game.id}`}>
+                  Carpeta del prefijo en el PC para {row.game.name}
+                </label>
+                <input
+                  class="input input-small"
+                  id={`local-from-${row.game.id}`}
+                  type="text"
+                  value={localPaths[row.game.id] || ''}
+                  oninput={(event) => setLocalPath(row.game.id, event.currentTarget.value)}
+                  placeholder="/ruta/al/prefijo/en/el/PC"
+                  disabled={busy}
+                  aria-invalid={localErrors[row.game.id] ? 'true' : undefined}
+                />
+                <button
+                  type="button"
+                  class="btn small primary"
+                  disabled={busy}
+                  aria-busy={row.gameBusy ? 'true' : undefined}
+                  onclick={(event) => importLocal(row.game, event.currentTarget)}
+                >
+                  {row.gameBusy
+                    ? 'Importando…'
+                    : row.game.in_profile
+                      ? 'Importar desde carpeta (reemplaza)'
+                      : 'Importar desde carpeta'}
+                </button>
+                {#if localErrors[row.game.id]}
+                  <div class="field-error" role="alert">{localErrors[row.game.id]}</div>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        </li>
+      {/each}
+    </ul>
+  {/if}
+{/if}
+
+{#if busy}
+  <p class="small quiet profile-note">
+    Espera a que termine la importación para lanzar otra en este perfil: queda reservado mientras
+    copia. Otras secciones y consolas siguen disponibles.
+  </p>
+{/if}
+<p class="small quiet profile-note">
+  Se copian las partidas de Steam del PC (la carpeta Proton del juego) a este perfil. Si el juego
+  está abierto en el PC, la copia se rechaza hasta que lo cierres. La copia del PC no se modifica
+  nunca.
+</p>
