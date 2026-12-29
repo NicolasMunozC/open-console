@@ -166,12 +166,14 @@ pub(crate) struct TestAttempt {
     pub id: u64,
     pub definition: String,
     pub phase: TestAttemptPhase,
+    pub console: Option<u32>,
 }
 
 #[derive(Default)]
 pub(crate) struct TestAttemptRegistry {
     next_id: u64,
     attempts: HashMap<String, TestAttempt>,
+    cancellations: HashMap<u64, String>,
 }
 
 impl TestAttemptRegistry {
@@ -179,7 +181,7 @@ impl TestAttemptRegistry {
         self.attempts.get(id)
     }
 
-    pub(crate) fn begin(&mut self, id: &str, definition: String) -> Result<u64, ()> {
+    pub(crate) fn begin(&mut self, id: &str, definition: String, console: u32) -> Result<u64, ()> {
         if self.attempts.contains_key(id) {
             return Err(());
         }
@@ -191,6 +193,7 @@ impl TestAttemptRegistry {
                 id: attempt_id,
                 definition,
                 phase: TestAttemptPhase::Starting,
+                console: Some(console),
             },
         );
         Ok(attempt_id)
@@ -205,9 +208,34 @@ impl TestAttemptRegistry {
                 id: attempt_id,
                 definition,
                 phase: TestAttemptPhase::Launched,
+                console: None,
             },
         );
         attempt_id
+    }
+
+    pub(crate) fn cancel_starting_for_console(
+        &mut self,
+        console: u32,
+        reason: &str,
+    ) -> Vec<String> {
+        let doomed: Vec<(String, u64)> = self
+            .attempts
+            .iter()
+            .filter(|(_, attempt)| {
+                attempt.phase == TestAttemptPhase::Starting && attempt.console == Some(console)
+            })
+            .map(|(id, attempt)| (id.clone(), attempt.id))
+            .collect();
+        for (id, attempt_id) in &doomed {
+            self.attempts.remove(id);
+            self.cancellations.insert(*attempt_id, reason.to_string());
+        }
+        doomed.into_iter().map(|(id, _)| id).collect()
+    }
+
+    pub(crate) fn take_cancellation(&mut self, attempt_id: u64) -> Option<String> {
+        self.cancellations.remove(&attempt_id)
     }
 
     pub(crate) fn promote(&mut self, id: &str, attempt_id: u64, definition: &str) -> bool {
@@ -235,6 +263,7 @@ impl TestAttemptRegistry {
 
     pub(crate) fn clear(&mut self) {
         self.attempts.clear();
+        self.cancellations.clear();
     }
 
     fn keep_matching_config(&mut self, games: &[crate::config::LocalGame]) {
@@ -368,14 +397,31 @@ impl DaemonState {
     }
 
     /// Drop attempts whose pending game was removed, replaced or whose
-    /// definition no longer matches the persisted config.
+    /// definition no longer matches the persisted config. Takes the attempt
+    /// lock first, then reads the config snapshot, matching the order used by
+    /// bookkeeping writes.
     pub(crate) fn sync_test_attempts_with_config(&self) {
-        let config = self.orchestrator.config_snapshot();
         let mut attempts = self
             .test_attempts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config = self.orchestrator.config_snapshot();
         attempts.keep_matching_config(&config.games);
+    }
+
+    pub(crate) fn cancel_starting_test_attempts_for_console(&self, console: u32, reason: &str) {
+        let mut attempts = self
+            .test_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        attempts.cancel_starting_for_console(console, reason);
+    }
+
+    pub(crate) fn take_test_attempt_cancellation(&self, attempt_id: u64) -> Option<String> {
+        self.test_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_cancellation(attempt_id)
     }
 
     pub fn rebuild_error(&self) -> Option<String> {
@@ -1735,6 +1781,49 @@ async fn serve_async(
     Ok(())
 }
 
+/// Mutate one local game's test bookkeeping (marker, definition fingerprint
+/// or reason) under the cross-process config lock, write the file atomically
+/// and mirror the updated fields into the daemon config snapshot. This is
+/// bookkeeping, not a configuration change: it never takes the console
+/// operation gate and is serialized with real config writes by the same file
+/// lock. The caller must hold the attempt lock when the change depends on the
+/// current attempt.
+pub(crate) fn mutate_test_bookkeeping<F, E>(
+    daemon: &DaemonState,
+    id: &str,
+    mutate: F,
+) -> Result<(bool, Option<crate::config::LocalGame>), E>
+where
+    F: FnOnce(&mut crate::config::Config) -> Result<bool, E>,
+    E: From<OcdError>,
+{
+    crate::store::with_config_lock(
+        &daemon.config_path,
+        || -> Result<(bool, Option<crate::config::LocalGame>), E> {
+            let mut config = crate::config::load_config(&daemon.config_path)?;
+            let changed = mutate(&mut config)?;
+            let updated = config.games.iter().find(|game| game.id == id).cloned();
+            if !changed {
+                return Ok((false, updated));
+            }
+            config
+                .validate()
+                .map_err(|message| {
+                    OcdError::failure(format!(
+                        "invalid config {}: {message}",
+                        daemon.config_path.display()
+                    ))
+                })
+                .map_err(E::from)?;
+            crate::store::write_config_atomic(&daemon.config_path, &config)?;
+            if let Some(game) = &updated {
+                daemon.orchestrator.apply_local_game_bookkeeping(game);
+            }
+            Ok((true, updated))
+        },
+    )
+}
+
 /// Remove an in-memory test attempt (matching `attempt_id` when given) and
 /// any persisted launched marker for the same game. Returns whether an
 /// attempt was removed and whether the config marker was cleared.
@@ -1766,14 +1855,14 @@ pub(crate) fn drop_test_attempt(
                 && (game.test_launched || game.test_definition.is_some())
         });
     let mut marker_cleared = false;
-    if had_marker
-        && matches!(
-            crate::local_game::clear_local_game_test_launch(&daemon.config_path, id),
-            Ok(true)
-        )
-    {
-        daemon.orchestrator.clear_test_launch_in_memory(id);
-        marker_cleared = true;
+    if had_marker {
+        if let Ok((true, _)) = mutate_test_bookkeeping::<_, OcdError>(daemon, id, |config| {
+            Ok(crate::local_game::clear_local_game_test_launch_in_config(
+                config, id,
+            ))
+        }) {
+            marker_cleared = true;
+        }
     }
     (removed, marker_cleared)
 }
@@ -1811,14 +1900,17 @@ fn reconcile_test_attempts_on_start(state: &Arc<DaemonState>) {
         for (id, definition) in kept {
             attempts.insert_launched(&id, definition);
         }
-    }
-    for id in cleared {
-        if matches!(
-            crate::local_game::clear_local_game_test_launch(&state.config_path, &id),
-            Ok(true)
-        ) {
-            state.orchestrator.clear_test_launch_in_memory(&id);
-            state.publish_games_changed("local", &id);
+        for id in &cleared {
+            if matches!(
+                mutate_test_bookkeeping::<_, OcdError>(state, id, |config| {
+                    Ok(crate::local_game::clear_local_game_test_launch_in_config(
+                        config, id,
+                    ))
+                }),
+                Ok((true, _))
+            ) {
+                state.publish_games_changed("local", id);
+            }
         }
     }
 }

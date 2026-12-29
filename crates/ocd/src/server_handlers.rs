@@ -7,8 +7,9 @@ use crate::console::{
     remove_console_from_config,
 };
 use crate::daemon::{
-    background_command_timeout, console_name, drop_test_attempt, read_timeout, DaemonState,
-    EventScope, EventSubscription, RequestPriority, TestAttemptPhase, MAX_BODY_BYTES,
+    background_command_timeout, console_name, drop_test_attempt, mutate_test_bookkeeping,
+    read_timeout, DaemonState, EventScope, EventSubscription, RequestPriority, TestAttemptPhase,
+    MAX_BODY_BYTES,
 };
 use crate::details::{details_language, details_online};
 use crate::error::OcdError;
@@ -643,6 +644,10 @@ async fn admin_stop(
 ) -> Result<Json<Value>, ApiError> {
     ensure_ready(&ctx)?;
     let console = parse_console(&n)?;
+    ctx.daemon.cancel_starting_test_attempts_for_console(
+        console,
+        &format!("console {console} is stopping during the test launch"),
+    );
     run_orchestrator(
         &ctx.daemon,
         console,
@@ -1415,6 +1420,7 @@ where
                     )
                 })?;
             let (value, applied) = joined?;
+            daemon.sync_test_attempts_with_config();
             daemon.sync_listeners(&applied).await?;
             daemon.publish_state();
             Ok(value)
@@ -1557,7 +1563,6 @@ async fn config_confirm_game(State(ctx): State<Ctx>, body: Bytes) -> Result<Json
         })
     })
     .await?;
-    ctx.daemon.sync_test_attempts_with_config();
     ctx.daemon.publish_games_changed("local", &id);
     Ok(Json(value))
 }
@@ -1584,16 +1589,14 @@ async fn local_game_test_result(
             "reason is only valid when worked is false",
         ));
     }
+    let daemon = ctx.daemon.clone();
     let id_task = id.clone();
-    let value = run_config_task(&ctx.daemon, move |daemon| {
-        let path = daemon.config_path.clone();
-        let orchestrator = daemon.orchestrator.clone();
+    let value = tokio::task::spawn_blocking(move || -> Result<Json<Value>, ApiError> {
         let mut attempts = daemon
             .test_attempts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        with_config_lock(&path, || -> Result<(Value, Config), ApiError> {
-            let mut config = load_config(&path).map_err(ApiError::from)?;
+        let (_, updated) = mutate_test_bookkeeping::<_, ApiError>(&daemon, &id_task, |config| {
             if let Some(game_config) = config.games.iter().find(|game| game.id == id_task) {
                 if game_config.state == crate::config::LocalGameState::Pending {
                     let Some(attempt) = attempts.get(&id_task) else {
@@ -1627,36 +1630,40 @@ async fn local_game_test_result(
                     }
                 }
             }
-            let game = record_local_game_test_result_in_config(
-                &mut config,
+            record_local_game_test_result_in_config(
+                config,
                 &id_task,
                 request.worked,
                 request.reason.clone(),
             )
             .map_err(config_validation_error)?;
-            let persist_path = path.clone();
-            let applied = orchestrator
-                .persist_and_reload_config(config, move |cfg| {
-                    write_config_atomic(&persist_path, cfg)?;
-                    crate::daemon::maybe_pause_after_config_write();
-                    Ok(())
-                })
-                .map_err(ApiError::from)?;
-            attempts.remove(&id_task, None);
-            Ok((
-                json!({"game": {
-                    "id": game.id,
-                    "name": game.name,
-                    "state": game.state.as_str(),
-                    "reason": game.reason,
-                }}),
-                applied,
-            ))
-        })
+            Ok(true)
+        })?;
+        attempts.remove(&id_task, None);
+        let Some(game) = updated else {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "game_not_found",
+                format!("game '{id_task}' does not exist"),
+            ));
+        };
+        Ok(Json(json!({"game": {
+            "id": game.id,
+            "name": game.name,
+            "state": game.state.as_str(),
+            "reason": game.reason,
+        }})))
     })
-    .await?;
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "test result task failed",
+        )
+    })??;
     ctx.daemon.publish_games_changed("local", &id);
-    Ok(Json(value))
+    Ok(value)
 }
 
 fn test_in_progress(id: &str) -> ApiError {
@@ -1670,55 +1677,62 @@ fn test_in_progress(id: &str) -> ApiError {
 }
 
 async fn promote_test_attempt(
-    daemon: &Arc<DaemonState>,
+    daemon: Arc<DaemonState>,
     id: String,
     attempt_id: u64,
 ) -> Result<bool, ApiError> {
-    let id_task = id.clone();
-    let value = run_config_task(daemon, move |daemon| {
-        let path = daemon.config_path.clone();
-        let orchestrator = daemon.orchestrator.clone();
+    tokio::task::spawn_blocking(move || -> Result<bool, ApiError> {
         let mut attempts = daemon
             .test_attempts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let current = attempts.get(&id_task).cloned();
-        let Some(current) = current else {
-            return Ok((false, orchestrator.config_snapshot()));
+        let Some(current) = attempts.get(&id).cloned() else {
+            return Ok(false);
         };
         if current.id != attempt_id || current.phase != TestAttemptPhase::Starting {
-            return Ok((false, orchestrator.config_snapshot()));
+            return Ok(false);
         }
-        with_config_lock(&path, || -> Result<(bool, Config), ApiError> {
-            let mut config = load_config(&path).map_err(ApiError::from)?;
-            let Some(game) = config.games.iter().find(|game| game.id == id_task) else {
-                attempts.remove(&id_task, Some(attempt_id));
-                return Ok((false, orchestrator.config_snapshot()));
+        let result = mutate_test_bookkeeping::<_, OcdError>(&daemon, &id, |config| {
+            let Some(game) = config.games.iter().find(|game| game.id == id) else {
+                return Ok(false);
             };
             let current_definition = local_game_definition_fingerprint(game);
             if game.state != crate::config::LocalGameState::Pending
                 || current_definition != current.definition
             {
-                attempts.remove(&id_task, Some(attempt_id));
-                return Ok((false, orchestrator.config_snapshot()));
+                return Ok(false);
             }
-            mark_local_game_test_launched_in_config(&mut config, &id_task)
-                .map_err(config_validation_error)?;
-            let _ = clear_local_game_test_reason_in_config(&mut config, &id_task);
-            let persist_path = path.clone();
-            let applied = orchestrator
-                .persist_and_reload_config(config, move |cfg| {
-                    write_config_atomic(&persist_path, cfg)?;
-                    crate::daemon::maybe_pause_after_config_write();
-                    Ok(())
-                })
-                .map_err(ApiError::from)?;
-            attempts.promote(&id_task, attempt_id, &current_definition);
-            Ok((true, applied))
-        })
+            mark_local_game_test_launched_in_config(config, &id)?;
+            let _ = clear_local_game_test_reason_in_config(config, &id);
+            Ok(true)
+        });
+        match result {
+            Ok((true, _)) => {
+                attempts.promote(&id, attempt_id, &current.definition);
+                Ok(true)
+            }
+            Ok((false, _)) => {
+                attempts.remove(&id, Some(attempt_id));
+                Ok(false)
+            }
+            Err(err) => {
+                attempts.remove(&id, Some(attempt_id));
+                Err(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "config_write_failed",
+                    format!("game '{id}' opened but the test launch could not be recorded: {err}"),
+                ))
+            }
+        }
     })
-    .await?;
-    Ok(value)
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "test launch recording task failed",
+        )
+    })?
 }
 
 enum TestSetup {
@@ -1766,7 +1780,7 @@ async fn run_admin_test_launch_task(
                 .test_attempts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .begin(&id_for_op, definition)
+                .begin(&id_for_op, definition, console)
             {
                 Ok(attempt_id) => attempt_id,
                 Err(()) => return Ok(TestSetup::InProgress),
@@ -1793,9 +1807,26 @@ async fn run_admin_test_launch_task(
         Ok(TestSetup::InProgress) => Err(test_in_progress(&id)),
         Ok(TestSetup::Launched) => {
             if let Some(attempt_id) = attempt_id {
-                match promote_test_attempt(&daemon, id.clone(), attempt_id).await {
+                match promote_test_attempt(daemon.clone(), id.clone(), attempt_id).await {
                     Ok(true) => daemon.publish_games_changed("local", &id),
-                    Ok(false) => {}
+                    Ok(false) => {
+                        let reason = daemon
+                            .take_test_attempt_cancellation(attempt_id)
+                            .unwrap_or_else(|| {
+                                "the test launch ended before it could be recorded".to_string()
+                            });
+                        let (_, marker_cleared) = drop_test_attempt(&daemon, &id, Some(attempt_id));
+                        if marker_cleared {
+                            daemon.publish_games_changed("local", &id);
+                        }
+                        return Err(ApiError::new(
+                            StatusCode::CONFLICT,
+                            "test_not_started",
+                            format!(
+                                "game '{id}' opened but the test launch could not be recorded: {reason}"
+                            ),
+                        ));
+                    }
                     Err(err) => {
                         let (_, marker_cleared) = drop_test_attempt(&daemon, &id, Some(attempt_id));
                         if marker_cleared {
@@ -1812,6 +1843,7 @@ async fn run_admin_test_launch_task(
         }
         Err(err) => {
             if let Some(attempt_id) = attempt_id {
+                let _ = daemon.take_test_attempt_cancellation(attempt_id);
                 let (_, marker_cleared) = drop_test_attempt(&daemon, &id, Some(attempt_id));
                 if marker_cleared {
                     daemon.publish_games_changed("local", &id);
@@ -1880,7 +1912,6 @@ async fn config_remove_game(
         })
     })
     .await?;
-    ctx.daemon.sync_test_attempts_with_config();
     ctx.daemon.publish_games_changed("local", &id);
     Ok(Json(value))
 }
@@ -2030,7 +2061,6 @@ async fn reload_config(State(ctx): State<Ctx>) -> Result<Json<Value>, ApiError> 
         ))
     })
     .await?;
-    ctx.daemon.sync_test_attempts_with_config();
     Ok(Json(value))
 }
 

@@ -1826,21 +1826,22 @@ impl Orchestrator {
         crate::local_game::local_game_ready_launch_check(&path, game)
     }
 
-    /// Clear a pending game's persisted test marker in the in-memory config
-    /// snapshot after the file was updated on a failed/ended launch.
-    pub fn clear_test_launch_in_memory(&self, id: &str) {
+    /// Mirror a test-bookkeeping update (state, reason, marker/definition) into
+    /// the in-memory config snapshot without treating it as a configuration
+    /// change or touching the runtime.
+    pub fn apply_local_game_bookkeeping(&self, updated: &crate::config::LocalGame) -> bool {
         let mut config = self
             .config
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(game) = config
-            .games
-            .iter_mut()
-            .find(|game| game.id == id && game.state == crate::config::LocalGameState::Pending)
-        {
-            game.test_launched = false;
-            game.test_definition = None;
-        }
+        let Some(game) = config.games.iter_mut().find(|game| game.id == updated.id) else {
+            return false;
+        };
+        game.state = updated.state;
+        game.reason = updated.reason.clone();
+        game.test_launched = updated.test_launched;
+        game.test_definition = updated.test_definition.clone();
+        true
     }
 
     /// Precheck every condition for an admin test launch before changing the

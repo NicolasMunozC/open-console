@@ -129,6 +129,32 @@ fn validate_args(id: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn local_game_metadata_size(game: &LocalGame) -> u64 {
+    fn pair(key: &str, value: &str) -> u64 {
+        key.len() as u64 + 1 + value.len() as u64 + 1
+    }
+    let mut size = pair("runner", &game.runner)
+        + pair("definition", &local_game_definition_fingerprint(game))
+        + pair("proton", game.proton.as_deref().unwrap_or("-"))
+        + pair("exe", &game.exe)
+        + pair("no_conhost", if game.no_conhost { "1" } else { "0" });
+    for arg in &game.args {
+        size += pair("arg", arg);
+    }
+    size
+}
+
+fn validate_local_game_metadata_size(game: &LocalGame) -> Result<(), String> {
+    let size = local_game_metadata_size(game);
+    if size > MAX_LOCAL_GAME_METADATA_BYTES {
+        return Err(format!(
+            "game '{}' launch metadata would be {size} bytes, over the {MAX_LOCAL_GAME_METADATA_BYTES}-byte limit; shorten or remove arguments",
+            game.id
+        ));
+    }
+    Ok(())
+}
+
 /// Static rules checked on load as well as on `game add`.
 pub fn validate_local_game_static(game: &LocalGame) -> Result<(), String> {
     validate_game_id(&game.id)?;
@@ -161,6 +187,7 @@ pub fn validate_local_game_static(game: &LocalGame) -> Result<(), String> {
     }
     validate_exe_syntax(&game.id, &game.exe)?;
     validate_args(&game.id, &game.args)?;
+    validate_local_game_metadata_size(game)?;
     if let Some(proton) = &game.proton {
         validate_proton_name(proton)?;
     }
@@ -1273,7 +1300,7 @@ fn validate_local_game_for_config_inner(
             )
         })?,
     };
-    Ok(LocalGame {
+    let game = LocalGame {
         id: input.id.clone(),
         name: input.name.clone(),
         dir: canonical_dir,
@@ -1287,7 +1314,9 @@ fn validate_local_game_for_config_inner(
         test_launched: false,
         test_definition: None,
         detected_shortcut: None,
-    })
+    };
+    validate_local_game_metadata_size(&game).map_err(OcdError::Failure)?;
+    Ok(game)
 }
 
 pub fn add_local_game(config_path: &Path, input: LocalGameInput) -> Result<LocalGame, OcdError> {
@@ -1458,32 +1487,22 @@ pub fn record_local_game_test_result_in_config(
     Ok(game)
 }
 
-/// Clear a pending game's test-launch marker when the launch failed or ended
-/// before the game reached running. Returns whether the config changed.
-pub fn clear_local_game_test_launch(config_path: &Path, id: &str) -> Result<bool, OcdError> {
-    crate::store::with_config_lock(config_path, || -> Result<bool, OcdError> {
-        let mut config = crate::config::load_config(config_path)?;
-        let Some(game) = config
-            .games
-            .iter_mut()
-            .find(|game| game.id == id && game.state == crate::config::LocalGameState::Pending)
-        else {
-            return Ok(false);
-        };
-        if !game.test_launched && game.test_definition.is_none() {
-            return Ok(false);
-        }
-        game.test_launched = false;
-        game.test_definition = None;
-        config.validate().map_err(|message| {
-            OcdError::failure(format!(
-                "invalid config {}: {message}",
-                config_path.display()
-            ))
-        })?;
-        crate::store::write_config_atomic(config_path, &config)?;
-        Ok(true)
-    })
+/// Clear a pending game's persisted test-launch marker in a loaded config.
+/// Returns whether anything changed.
+pub fn clear_local_game_test_launch_in_config(config: &mut Config, id: &str) -> bool {
+    let Some(game) = config
+        .games
+        .iter_mut()
+        .find(|game| game.id == id && game.state == crate::config::LocalGameState::Pending)
+    else {
+        return false;
+    };
+    if !game.test_launched && game.test_definition.is_none() {
+        return false;
+    }
+    game.test_launched = false;
+    game.test_definition = None;
+    true
 }
 
 pub fn record_local_game_test_result(

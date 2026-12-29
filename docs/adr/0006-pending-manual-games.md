@@ -91,10 +91,13 @@ without breaking old configs or slots.
    game remembers only the canonical shortcut executable path (never an account
    id), matched by executable, id, name or folder, so confirming with the
    user's own id, a new name and an edited exe never lists both the game and
-   the shortcut it came from. The folder fallback applies only when exactly one
-   detected shortcut is in that folder and it is not already linked to another
-   configured game; otherwise no link is stored, nothing is hidden and no
-   Proton is taken from that shortcut.
+   the shortcut it came from. The folder fallback applies only when the folder has exactly one
+   distinct detected shortcut identity (resolved executable plus folder; the
+   display name is not part of identity, so the same shortcut duplicated into
+   several Steam accounts or renamed counts once) and it is not already linked
+   to another configured game; otherwise no link is stored, nothing is hidden
+   and no Proton is taken from that shortcut. Two different executables in one
+   folder never get linked or hidden.
 6. **Test launch and approval are strict.** A test launch checks everything
    (console running, game pending/available/mounted with its current
    definition, no open game, profile mounted and free or already active on that
@@ -109,14 +112,20 @@ without breaking old configs or slots.
    moment (pick, launch error/timeout, failed/ended report before or after
    launch returns, cancellation) removes the attempt, and an older attempt's
    completion can never promote or remove a newer one. Only `launched` with the
-   same definition can be approved; `starting` never can. A daemon restart
+   same definition can be approved; `starting` never can. Marker and reason writes are bookkeeping serialized with real config writes
+   by the config file lock, never gated or delayed by console operations; if the
+   write itself fails (disk error) the attempt is not approvable and the answer
+   says the game opened but the test could not be recorded, and a console stop
+   during the launch cancels the attempt with a truthful error. A daemon restart
    drops in-memory `starting` attempts; a persisted `launched` marker is
    reconciled: game gone (session idle) clears it and requires a new test, game
    still observed keeps it, and a normal close before approval stays
    approvable. `ocd game test-ok` requires the running daemon: with it stopped
    it refuses with exit 1 telling to start it (`systemctl --user start ocd.service`)
-   and run the test again if needed; offline confirm/edit still work and always
-   drop any attempt when the definition changes. Console launch metadata
+   and run the test again if needed; offline confirm/edit still work and drop
+   any attempt when the definition changes, while an identical confirm keeps an
+   in-memory `starting` attempt (confirm clears a persisted `launched` marker).
+   Console launch metadata
    carries the same definition fingerprint, so confirming with the daemon
    stopped while a console runs cannot test the old definition: the console
    must be restarted. Metadata written by the previous daemon without a

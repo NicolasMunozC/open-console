@@ -3089,6 +3089,468 @@ fn oversized_launch_metadata_refuses_ready_launch_with_clear_reason() {
     );
 }
 
+#[test]
+fn test_launch_is_recorded_while_another_console_is_busy() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Busy", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "busy",
+        "--name",
+        "Busy",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    d.start_console(1);
+    d.fake.set("run.gate", "1");
+    let socket = d.world.admin_socket();
+    let other = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/consoles/2/start",
+            None,
+            Some(Duration::from_secs(20)),
+        )
+        .map(|r| r.status)
+    });
+    wait_for_path(&d.fake.control.join("run.started"));
+    let test = d.cli(&["game", "test", "busy", "--console", "1", "--profile", "a"]);
+    d.fake.clear("run.gate");
+    let _ = other.join();
+    assert_eq!(test.status.code(), Some(0), "{}", stderr(&test));
+    let out = d.cli(&["game", "test-ok", "busy"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+fn same_shortcut_in_two_accounts_still_lists_one_game_after_confirm() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Twice", "old.exe");
+    make_game_dir(&d.world.home.join("Juegos"), "Twice", "new.exe");
+    d.game_shortcut("1", "Twice", &dir, "old.exe", None);
+    d.game_shortcut("2", "Twice", &dir, "old.exe", None);
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "mine",
+        "--name",
+        "Mine",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "new.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let games = d.admin("POST", "/games/rescan", None).json();
+    let local: Vec<&Value> = games["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["source"] == "local")
+        .collect();
+    assert_eq!(local.len(), 1, "{local:?}");
+}
+
+#[test]
+fn same_executable_with_different_names_counts_as_one_shortcut() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Same Exe", "old.exe");
+    make_game_dir(&d.world.home.join("Juegos"), "Same Exe", "new.exe");
+    d.game_shortcut("1", "Old Name", &dir, "old.exe", None);
+    d.game_shortcut("2", "Other Name", &dir, "old.exe", None);
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "mine",
+        "--name",
+        "Mine",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "new.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = fs::read_to_string(d.world.config_path()).unwrap();
+    assert!(config.contains("detected_shortcut"), "{config}");
+    let games = d.admin("POST", "/games/rescan", None).json();
+    let local: Vec<&Value> = games["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["source"] == "local")
+        .collect();
+    assert_eq!(local.len(), 1, "{local:?}");
+}
+
+#[test]
+fn two_games_each_in_two_accounts_do_not_use_folder_fallback() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Two Games", "alpha.exe");
+    make_game_dir(&d.world.home.join("Juegos"), "Two Games", "beta.exe");
+    make_game_dir(&d.world.home.join("Juegos"), "Two Games", "gamma2.exe");
+    for account in ["1", "2"] {
+        write_steam_shortcuts(
+            &d.steam_root(),
+            account,
+            &[
+                ShortcutFixture {
+                    name: "Alpha",
+                    exe: dir.join("alpha.exe"),
+                    start: dir.clone(),
+                    proton: Some("GE-Proton11-14"),
+                    app_id: None,
+                    launch_options: "",
+                },
+                ShortcutFixture {
+                    name: "Beta",
+                    exe: dir.join("beta.exe"),
+                    start: dir.clone(),
+                    proton: Some("GE-Proton11-14"),
+                    app_id: None,
+                    launch_options: "",
+                },
+            ],
+        );
+    }
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "mine",
+        "--name",
+        "Mine",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "gamma2.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let config = fs::read_to_string(d.world.config_path()).unwrap();
+    assert!(!config.contains("detected_shortcut"), "{config}");
+    assert_eq!(
+        d.admin_local_game("mine").unwrap()["proton"],
+        "Proton - Experimental"
+    );
+    let games = d.admin("POST", "/games/rescan", None).json();
+    let names: Vec<&str> = games["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["source"] == "local")
+        .filter_map(|g| g["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"Mine") && names.contains(&"Alpha") && names.contains(&"Beta"),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn identical_confirm_keeps_a_starting_attempt() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Same", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "same",
+        "--name",
+        "Same",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    d.start_console(1);
+    d.fake.set("oc-profile.launch.gate", "1");
+    let socket = d.world.admin_socket();
+    let test = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/consoles/1/games/same/test",
+            Some(r#"{"profile":"a"}"#),
+            Some(Duration::from_secs(20)),
+        )
+        .unwrap()
+    });
+    wait_for_path(&d.fake.control.join("oc-profile.launch.started"));
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "same",
+        "--name",
+        "Same",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    d.fake.clear("oc-profile.launch.gate");
+    let response = test.join().unwrap();
+    assert_eq!(response.status, 200, "{}", response.body);
+    let out = d.cli(&["game", "test-ok", "same"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+fn console_stop_during_launch_ends_attempt_with_truthful_error() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Stop Mid", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "stop-mid",
+        "--name",
+        "Stop Mid",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    d.start_console(1);
+    d.fake.set("oc-profile.launch.gate", "1");
+    d.fake.set("stop.gate", "1");
+    let socket = d.world.admin_socket();
+    let test = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/consoles/1/games/stop-mid/test",
+            Some(r#"{"profile":"a"}"#),
+            Some(Duration::from_secs(20)),
+        )
+        .unwrap()
+    });
+    wait_for_path(&d.fake.control.join("oc-profile.launch.started"));
+    let stop_socket = d.world.admin_socket();
+    let stop = std::thread::spawn(move || {
+        raw_http(
+            &stop_socket,
+            "POST",
+            "/consoles/1/stop",
+            None,
+            Some(Duration::from_secs(20)),
+        )
+        .unwrap()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    d.fake.clear("oc-profile.launch.gate");
+    wait_for_path(&d.fake.control.join("stop.started"));
+    let response = test.join().unwrap();
+    d.fake.clear("stop.gate");
+    let stopped = stop.join().unwrap();
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    assert_ne!(response.status, 200, "{}", response.body);
+    let error = response.json()["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase();
+    assert!(error.contains("stop"), "{}", response.body);
+    assert!(!error.contains("config_in_use"), "{}", response.body);
+    let out = d.cli(&["game", "test-ok", "stop-mid"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+}
+
+#[test]
+fn test_result_bookkeeping_succeeds_while_another_console_is_busy() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Result Busy", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "result-busy",
+        "--name",
+        "Result Busy",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    d.start_console(1);
+    let out = d.cli(&[
+        "game",
+        "test",
+        "result-busy",
+        "--console",
+        "1",
+        "--profile",
+        "a",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    d.fake.set("run.gate", "1");
+    let socket = d.world.admin_socket();
+    let other = std::thread::spawn(move || {
+        raw_http(
+            &socket,
+            "POST",
+            "/consoles/2/start",
+            None,
+            Some(Duration::from_secs(20)),
+        )
+        .map(|r| r.status)
+    });
+    wait_for_path(&d.fake.control.join("run.started"));
+    let out = d.cli(&["game", "test-ok", "result-busy"]);
+    d.fake.clear("run.gate");
+    let _ = other.join();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+fn disk_error_recording_the_test_marker_is_reported_and_not_approvable() {
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home.join("Juegos"), "Disk", "game.exe");
+    let out = d.cli(&[
+        "game",
+        "confirm",
+        "disk",
+        "--name",
+        "Disk",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    d.start_console(1);
+    fs::set_permissions(d.world.config_dir(), fs::Permissions::from_mode(0o500)).unwrap();
+    let response = d.admin(
+        "POST",
+        "/consoles/1/games/disk/test",
+        Some(r#"{"profile":"a"}"#),
+    );
+    fs::set_permissions(d.world.config_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_ne!(response.status, 200, "{}", response.body);
+    let error = response.json()["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase();
+    assert!(
+        error.contains("opened") && error.contains("recorded"),
+        "{}",
+        response.body
+    );
+    let out = d.cli(&["game", "test-ok", "disk"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(!d.slot_has_local_game(1, "disk"));
+}
+
+#[test]
+fn args_that_make_launch_metadata_too_large_are_refused_online_and_offline() {
+    let long_arg = "a".repeat(1018);
+    let args: Vec<&str> = std::iter::repeat_n(long_arg.as_str(), 64).collect();
+    // Online add through the daemon.
+    let d = Daemon::new();
+    let dir = make_game_dir(&d.world.home, "H", "game.exe");
+    let mut command = vec![
+        "game",
+        "add",
+        "h",
+        "--name",
+        "H",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ];
+    for value in &args {
+        command.push("--arg");
+        command.push(value);
+    }
+    let out = d.cli(&command);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let err = stderr(&out).to_lowercase();
+    assert!(err.contains("metadata") && err.contains("limit"), "{err}");
+    assert!(
+        !d.world.config_path().exists()
+            || !fs::read_to_string(d.world.config_path())
+                .unwrap()
+                .contains("\nid = \"h\"")
+    );
+
+    // Offline add and confirm with the same arguments.
+    let env = TestEnv::new();
+    let library = env.home.join(".local/share/Steam/steamapps");
+    fs::create_dir_all(library.join("common")).unwrap();
+    install_library_proton(&library, "Proton - Experimental");
+    install_library_proton(&library, "Proton 11.0");
+    install_compat_proton(&env.home, "GE-Proton11-14");
+    let offline_dir = make_game_dir(&env.home, "H", "game.exe");
+    for (subcommand, id) in [("add", "h-off"), ("confirm", "c-off")] {
+        let mut command = vec![
+            "game",
+            subcommand,
+            id,
+            "--name",
+            "H",
+            "--dir",
+            arg(&offline_dir),
+            "--exe",
+            "game.exe",
+            "--proton",
+            "GE-Proton11-14",
+        ];
+        for value in &args {
+            command.push("--arg");
+            command.push(value);
+        }
+        let out = env.ocd(&command);
+        assert_eq!(out.status.code(), Some(1), "{subcommand}: {}", stdout(&out));
+        let err = stderr(&out).to_lowercase();
+        assert!(
+            err.contains("metadata") && err.contains("limit"),
+            "{subcommand}: {err}"
+        );
+    }
+    // Online confirm too.
+    let confirm_dir = make_game_dir(&d.world.home, "H", "game.exe");
+    let mut command = vec![
+        "game",
+        "confirm",
+        "c",
+        "--name",
+        "H",
+        "--dir",
+        arg(&confirm_dir),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ];
+    for value in &args {
+        command.push("--arg");
+        command.push(value);
+    }
+    let out = d.cli(&command);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let err = stderr(&out).to_lowercase();
+    assert!(err.contains("metadata") && err.contains("limit"), "{err}");
+}
+
 // Minimal WebSocket text-frame client for event assertions.
 struct WsClient {
     stream: UnixStream,

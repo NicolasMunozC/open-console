@@ -413,7 +413,15 @@ pub fn detected_shortcut_for_input(
         .iter()
         .filter(|found| found.folder_matches)
         .collect();
-    let by_folder = if folder_matches.len() == 1 {
+    // A shortcut's identity is its resolved executable plus the folder.
+    // Display names are not part of it: the same shortcut copied into several
+    // Steam accounts (or renamed) is still one physical game, while two
+    // different executables in the folder remain two distinct games.
+    let folder_identities: BTreeSet<&str> = folder_matches
+        .iter()
+        .map(|found| found.identity.as_str())
+        .collect();
+    let by_folder = if folder_identities.len() == 1 {
         let only = folder_matches[0];
         let linked_elsewhere = config.games.iter().any(|game| {
             game.id != id && game.detected_shortcut.as_deref() == Some(only.identity.as_str())
