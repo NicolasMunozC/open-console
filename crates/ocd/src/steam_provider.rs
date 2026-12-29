@@ -161,6 +161,7 @@ impl GameProvider for SteamProvider {
                 detected: false,
                 launch_options: None,
                 args: None,
+                no_conhost: None,
             })
             .collect())
     }

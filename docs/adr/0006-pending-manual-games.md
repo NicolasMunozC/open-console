@@ -67,7 +67,8 @@ without breaking old configs or slots.
    unknown and a new test is required. State-only changes (pending↔ready,
    reason, test marker) do not remount a running console; changing the folder,
    executable, arguments or Proton of a mounted game still requires stopping
-   the console.
+   the console, except the explicit edit path in point 8 (which leaves the old
+   mount with its old fingerprint so launches there refuse until a restart).
 4. **Slots and events.** Slot `/games`, slot details and slot launches only
    accept `ready` games; non-ready local games are refused with a clear
    `game_not_ready` error and never expose host paths on slot sockets. Admin
@@ -174,12 +175,22 @@ without breaking old configs or slots.
    after the owner's real shortcuts showed two Windows games installed there;
    Steam files are never modified.
 
+8. **Editing configured games (S9 follow-up).** Admin `GET /games` and rescan answers carry `args` (possibly empty) and `no_conhost` for every configured local game besides `dir`/`exe`/`proton`; these fields never appear on slot answers and `game list` keeps its columns. `POST /config/games/confirm` accepts additive `"edit":true` (CLI `game confirm <id> --edit`): the id must be a configured local game in any state (`ready`, `pending`, `unavailable`, including a raw invalid entry), else `404 game_not_found`. The edit replaces its data and makes it `pending`, clearing any failed reason, test marker and in-memory test attempt; absent `args`/`no_conhost`/`proton` keep the current values while explicit values (including empty list and false) replace them; `name`, `dir` and `exe` stay required and the same strict validation and shortcut-link rules apply (`from`/existing link kept or switched, unknown/already linked refused). An edit of a `ready` game that changes nothing keeps it `ready`, writes nothing and answers `unchanged:true` (CLI `game '<id>' is unchanged`); any other successful edit is `pending`. Edits are refused with the existing codes while the game is open (`409 game_running`), a test attempt exists (`409 test_in_progress`) or a console operation is in flight (`409 config_in_use`), leaving `config.toml` byte-identical. Editing a mounted game while a console runs but the game is not open/tested is allowed: slots hide it while pending and the old console's mount keeps its old definition fingerprint, so normal or test launches there are refused by the existing definition check with the restart-the-console message. Editing never touches profile saves, Proton prefixes or per-game layers of that id. Because the profile game overlay upper `lib-upper/local/<id>/game` lies over the configured PC folder, changing `dir` while that overlay holds files from the old folder would mix two folders and is refused (`400 invalid_config`) with that explanation; a prefix-only layer does not block a folder change and stays attached to the id.
+
 ## Consequences
 
 - Positive: manual games can be discovered without writing Steam config or
   running a scanner; old configs and `game add` unchanged; consoles stay
   protected by an explicit ready boundary; every transition and refusal is
   testable through the public CLI/admin API.
+- Positive (edit follow-up): the desktop app can edit a ready, pending or
+  unavailable manual game without losing its arguments/Proton/workaround or
+  its saves; unchanged edits are explicit and harmless, and the old console
+  mount is caught by the existing definition check instead of running the old
+  binary under the new definition.
+- Negative / limits (edit follow-up): changing `dir` of a game that already
+  wrote game-folder files in any profile needs a new id or moving the folder
+  back; editing does not migrate old prefixes or overlays to another folder.
 - Negative / limits: detection currently supports only Steam non-Steam
   shortcuts and maps Proton from `CompatToolMapping` using stored appids, known
   non-Steam appid forms, internal tool names from the tools' own manifests and

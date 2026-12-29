@@ -41,8 +41,9 @@ commands:\n\
 \x20             add a non-Steam game from a folder on the PC (ready now)\n\
 \x20 game confirm <id> --name <name> --dir <dir> --exe <relative path>\n\
 \x20             [--proton <tool>] [--arg <a>]... [--no-args] [--no-conhost]\n\
-\x20             [--from <detected-id>]\n\
-\x20             confirm a detected game as pending until a test works\n\
+\x20             [--from <detected-id>] [--edit]\n\
+\x20             confirm a detected game as pending until a test works;\n\
+\x20             with --edit update a configured game (ready/pending/unavailable)\n\
 \x20 game list\n\
 \x20 game rescan\n\
 \x20             rescan Steam non-Steam shortcuts (read-only); detected\n\
@@ -497,7 +498,7 @@ fn print_local_summary(game: &crate::providers::GameSummary) {
         reason: game.reason.as_deref(),
         detected: game.detected,
         launch_options: game.launch_options.as_deref(),
-        args: game.args.as_deref(),
+        args: game.detected.then_some(game.args.as_deref()).flatten(),
     });
 }
 
@@ -531,7 +532,7 @@ fn print_local_value(game: &Value) {
         reason,
         detected,
         launch_options,
-        args: args.as_deref(),
+        args: detected.then_some(args.as_deref()).flatten(),
     });
 }
 
@@ -544,7 +545,9 @@ fn parse_local_game_input(args: &[String]) -> Result<LocalGameInput, OcdError> {
     let mut game_args: Option<Vec<String>> = None;
     let mut no_args = false;
     let mut no_conhost = false;
+    let mut no_conhost_value: Option<bool> = None;
     let mut from: Option<String> = None;
+    let mut edit = false;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -623,6 +626,14 @@ fn parse_local_game_input(args: &[String]) -> Result<LocalGameInput, OcdError> {
                     return Err(OcdError::usage("option '--no-conhost' given twice"));
                 }
                 no_conhost = true;
+                no_conhost_value = Some(true);
+                i += 1;
+            }
+            "--edit" => {
+                if edit {
+                    return Err(OcdError::usage("option '--edit' given twice"));
+                }
+                edit = true;
                 i += 1;
             }
             _ if arg.starts_with("--") => {
@@ -647,8 +658,9 @@ fn parse_local_game_input(args: &[String]) -> Result<LocalGameInput, OcdError> {
         exe,
         args: game_args,
         proton,
-        no_conhost,
+        no_conhost: no_conhost_value,
         from,
+        edit,
     })
 }
 
@@ -659,6 +671,11 @@ fn game_add(args: &[String]) -> Result<(), OcdError> {
             "option '--from' is only valid for game confirm",
         ));
     }
+    if input.edit {
+        return Err(OcdError::usage(
+            "option '--edit' is only valid for game confirm",
+        ));
+    }
     let id = input.id.clone();
     let mut body = json!({
         "id": input.id,
@@ -666,7 +683,7 @@ fn game_add(args: &[String]) -> Result<(), OcdError> {
         "dir": input.dir,
         "exe": input.exe,
         "proton": input.proton,
-        "no_conhost": input.no_conhost,
+        "no_conhost": input.no_conhost.unwrap_or(false),
     });
     if let Some(args) = &input.args {
         body["args"] = json!(args);
@@ -691,15 +708,24 @@ fn game_confirm(args: &[String]) -> Result<(), OcdError> {
         "dir": input.dir,
         "exe": input.exe,
         "proton": input.proton,
-        "no_conhost": input.no_conhost,
         "from": input.from,
     });
+    if let Some(no_conhost) = input.no_conhost {
+        body["no_conhost"] = json!(no_conhost);
+    }
+    if input.edit {
+        body["edit"] = json!(true);
+    }
     if let Some(args) = &input.args {
         body["args"] = json!(args);
     }
     let body = body.to_string();
     if let Some(value) = admin_call_if_running("POST", "/config/games/confirm", Some(&body))? {
-        println!("confirmed game '{id}' (pending test)");
+        if value.get("unchanged").and_then(Value::as_bool) == Some(true) {
+            println!("game '{id}' is unchanged");
+        } else {
+            println!("confirmed game '{id}' (pending test)");
+        }
         if let Some(warning) = value.get("warning").and_then(Value::as_str) {
             println!("warning: {warning}");
         }
@@ -710,7 +736,11 @@ fn game_confirm(args: &[String]) -> Result<(), OcdError> {
     }
     let path = config_path_from_env()?;
     let outcome = confirm_local_game(&path, input)?;
-    println!("confirmed game '{}' (pending test)", outcome.game.id);
+    if outcome.unchanged {
+        println!("game '{}' is unchanged", outcome.game.id);
+    } else {
+        println!("confirmed game '{}' (pending test)", outcome.game.id);
+    }
     if let Some(warning) = &outcome.warning {
         println!("warning: {warning}");
     }

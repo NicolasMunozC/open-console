@@ -29,6 +29,8 @@ pub struct GameSummary {
     pub launch_options: Option<String>,
     /// Parsed plain arguments for a detected shortcut, when importable.
     pub args: Option<Vec<String>>,
+    /// Configured local games only: per-game conhost workaround flag.
+    pub no_conhost: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -199,6 +201,7 @@ mod tests {
             detected: false,
             launch_options: None,
             args: None,
+            no_conhost: None,
         }
     }
 

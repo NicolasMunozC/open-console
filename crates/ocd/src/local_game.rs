@@ -2,11 +2,11 @@
 //! config mutations shared by the CLI and the daemon.
 
 use crate::config::{
-    data_dir_from_env, paths_overlap, resolved_home, user_home_from_env, validate_named, Config,
-    LocalGame, Profile,
+    data_dir_from_env, load_config, paths_overlap, resolved_home, user_home_from_env,
+    validate_named, Config, LocalGame, Profile,
 };
 use crate::error::OcdError;
-use crate::store::update_config;
+use crate::store::{update_config, with_config_lock, write_config_atomic};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -22,8 +22,11 @@ pub struct LocalGameInput {
     /// `None` when the request omitted `args`; `Some(vec![])` is explicit none.
     pub args: Option<Vec<String>>,
     pub proton: Option<String>,
-    pub no_conhost: bool,
+    /// `None` when the request omitted `no_conhost`; `Some(bool)` is explicit.
+    pub no_conhost: Option<bool>,
     pub from: Option<String>,
+    /// True for an edit of an existing configured game (`--edit`/`edit`).
+    pub edit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +35,7 @@ pub struct ConfirmOutcome {
     pub linked_shortcut: Option<String>,
     pub hints: Vec<crate::game_detect::LinkHint>,
     pub warning: Option<String>,
+    pub unchanged: bool,
 }
 
 impl ConfirmOutcome {
@@ -1159,7 +1163,13 @@ pub fn validate_local_game_for_config(
     config: &Config,
     input: &LocalGameInput,
 ) -> Result<LocalGame, OcdError> {
-    validate_local_game_for_config_inner(config, input, crate::config::LocalGameState::Ready, false)
+    validate_local_game_for_config_inner(
+        config,
+        input,
+        crate::config::LocalGameState::Ready,
+        false,
+        false,
+    )
 }
 
 fn validate_local_game_for_config_inner(
@@ -1167,10 +1177,12 @@ fn validate_local_game_for_config_inner(
     input: &LocalGameInput,
     state: crate::config::LocalGameState,
     allow_pending_update: bool,
+    edit_existing: bool,
 ) -> Result<LocalGame, OcdError> {
     validate_game_id(&input.id).map_err(OcdError::Failure)?;
     validate_game_name(&input.id, &input.name).map_err(OcdError::Failure)?;
     let args = input.args.clone().unwrap_or_default();
+    let no_conhost = input.no_conhost.unwrap_or(false);
     validate_args(&input.id, &args).map_err(OcdError::Failure)?;
     if let Some(proton) = &input.proton {
         validate_proton_name(proton).map_err(OcdError::Failure)?;
@@ -1238,20 +1250,16 @@ fn validate_local_game_for_config_inner(
         config_dir.as_deref(),
     )
     .map_err(OcdError::Failure)?;
-    let updating_pending = config
-        .games
-        .iter()
-        .find(|game| game.id == input.id)
-        .is_some_and(|game| game.state == crate::config::LocalGameState::Pending);
-    if config.games.iter().any(|game| game.id == input.id)
-        && !(allow_pending_update && updating_pending)
-    {
+    let existing_game = config.games.iter().find(|game| game.id == input.id);
+    let updating_pending =
+        existing_game.is_some_and(|game| game.state == crate::config::LocalGameState::Pending);
+    if existing_game.is_some() && !(edit_existing || (allow_pending_update && updating_pending)) {
         return Err(OcdError::failure(format!(
             "game '{}' already exists",
             input.id
         )));
     }
-    if !updating_pending {
+    if !updating_pending && !edit_existing {
         if let Some(layer) = local_game_profile_data_path(data_dir.as_deref(), &input.id) {
             return Err(OcdError::failure(format!(
                 "game '{}' already has local profile data in '{}' (old saves are kept); use a new game id to keep them, or delete that directory to discard them before reusing the id",
@@ -1325,7 +1333,7 @@ fn validate_local_game_for_config_inner(
         args,
         proton: Some(proton),
         runner: "proton".to_string(),
-        no_conhost: input.no_conhost,
+        no_conhost,
         state,
         reason: None,
         test_launched: false,
@@ -1353,10 +1361,199 @@ pub fn add_local_game_in_config(
     Ok(game)
 }
 
+/// Return the profile game-folder overlay path when it holds anything besides
+/// empty directories. Changing a game's folder while this has files would mix
+/// files from two folders in the same overlay.
+fn local_game_profile_game_overlay_with_data(data_dir: Option<&Path>, id: &str) -> Option<PathBuf> {
+    let data_dir = data_dir?;
+    let profiles = data_dir.join("profiles");
+    let entries = fs::read_dir(&profiles).ok()?;
+    for entry in entries.flatten() {
+        let overlay = entry
+            .path()
+            .join("lib-upper")
+            .join("local")
+            .join(id)
+            .join("game");
+        let Ok(meta) = fs::symlink_metadata(&overlay) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() || dir_tree_has_file(&overlay) {
+            return Some(overlay);
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct RawEditDefaults {
+    args: Option<Vec<String>>,
+    no_conhost: Option<bool>,
+    proton: Option<String>,
+}
+
+fn raw_edit_defaults(raw: &toml::Value) -> RawEditDefaults {
+    let Some(table) = raw.as_table() else {
+        return RawEditDefaults::default();
+    };
+    let args = table
+        .get("args")
+        .and_then(toml::Value::as_array)
+        .and_then(|values| {
+            values
+                .iter()
+                .map(|value| value.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+        });
+    let no_conhost = table.get("no_conhost").and_then(toml::Value::as_bool);
+    let proton = table
+        .get("proton")
+        .and_then(toml::Value::as_str)
+        .map(str::to_string);
+    RawEditDefaults {
+        args,
+        no_conhost,
+        proton,
+    }
+}
+
+fn same_local_game_definition(a: &LocalGame, b: &LocalGame) -> bool {
+    a.id == b.id
+        && a.name == b.name
+        && a.dir == b.dir
+        && a.exe == b.exe
+        && a.args == b.args
+        && a.proton == b.proton
+        && a.runner == b.runner
+        && a.no_conhost == b.no_conhost
+}
+
+fn confirm_local_game_edit_in_config(
+    config: &mut Config,
+    input: &LocalGameInput,
+) -> Result<ConfirmOutcome, OcdError> {
+    let id = input.id.clone();
+    let existing_valid = config.games.iter().find(|game| game.id == id).cloned();
+    let existing_raw = if existing_valid.is_none() {
+        config
+            .invalid_games
+            .iter()
+            .find(|game| game.id == id)
+            .map(|game| raw_edit_defaults(&game.raw))
+    } else {
+        None
+    };
+    if existing_valid.is_none() && existing_raw.is_none() {
+        return Err(OcdError::failure(format!("game '{id}' does not exist")));
+    }
+    let raw_defaults = existing_raw.unwrap_or_default();
+    let mut input = input.clone();
+    if input.args.is_none() {
+        input.args = Some(match &existing_valid {
+            Some(current) => current.args.clone(),
+            None => raw_defaults.args.unwrap_or_default(),
+        });
+    }
+    if input.no_conhost.is_none() {
+        input.no_conhost = Some(match &existing_valid {
+            Some(current) => current.no_conhost,
+            None => raw_defaults.no_conhost.unwrap_or(false),
+        });
+    }
+    if input.proton.is_none() {
+        input.proton = match &existing_valid {
+            Some(current) => current.proton.clone(),
+            None => raw_defaults.proton,
+        };
+    }
+
+    let link = crate::game_detect::resolve_confirm_link(
+        config,
+        &id,
+        Path::new(&input.dir),
+        &input.exe,
+        input.args.as_deref().unwrap_or(&[]),
+        input.from.as_deref(),
+    )
+    .map_err(OcdError::Failure)?;
+    let mut game = validate_local_game_for_config_inner(
+        config,
+        &input,
+        crate::config::LocalGameState::Pending,
+        false,
+        true,
+    )?;
+    game.detected_shortcut = link
+        .linked
+        .as_ref()
+        .map(|linked| linked.identity_key.clone());
+
+    if let Some(current) = &existing_valid {
+        if current.dir != game.dir {
+            let data_dir = data_dir_from_env().ok();
+            if let Some(overlay) =
+                local_game_profile_game_overlay_with_data(data_dir.as_deref(), &id)
+            {
+                return Err(OcdError::failure(format!(
+                    "cannot change game '{id}' dir from '{}' to '{}': profile game layer '{}' already holds files from the old folder and would mix both folders; move the folder back or use a new game id (profile saves are kept)",
+                    current.dir.display(),
+                    game.dir.display(),
+                    overlay.display()
+                )));
+            }
+        }
+    }
+
+    let unchanged = existing_valid.as_ref().is_some_and(|current| {
+        current.state == crate::config::LocalGameState::Ready
+            && same_local_game_definition(current, &game)
+            && current.detected_shortcut == game.detected_shortcut
+    });
+    if unchanged {
+        let current = existing_valid.expect("unchanged needs an existing game");
+        return Ok(ConfirmOutcome {
+            game: current,
+            linked_shortcut: link.linked.as_ref().and_then(|l| l.detected_id.clone()),
+            hints: link.hints,
+            warning: None,
+            unchanged: true,
+        });
+    }
+
+    if let Some(index) = config.games.iter().position(|entry| entry.id == game.id) {
+        config.games[index] = game.clone();
+        let mut kept = false;
+        config.games.retain(|entry| {
+            if entry.id != game.id {
+                return true;
+            }
+            if kept {
+                false
+            } else {
+                kept = true;
+                true
+            }
+        });
+    } else {
+        config.games.push(game.clone());
+    }
+    config.invalid_games.retain(|entry| entry.id != game.id);
+    Ok(ConfirmOutcome {
+        linked_shortcut: link.linked.as_ref().and_then(|l| l.detected_id.clone()),
+        hints: link.hints,
+        game,
+        warning: None,
+        unchanged: false,
+    })
+}
+
 pub fn confirm_local_game_in_config(
     config: &mut Config,
     input: &LocalGameInput,
 ) -> Result<ConfirmOutcome, OcdError> {
+    if input.edit {
+        return confirm_local_game_edit_in_config(config, input);
+    }
     let mut input = input.clone();
     let link = crate::game_detect::resolve_confirm_link(
         config,
@@ -1400,6 +1597,7 @@ pub fn confirm_local_game_in_config(
         &input,
         crate::config::LocalGameState::Pending,
         true,
+        false,
     )?;
     game.detected_shortcut = link
         .linked
@@ -1415,6 +1613,7 @@ pub fn confirm_local_game_in_config(
         hints: link.hints,
         game,
         warning,
+        unchanged: false,
     })
 }
 
@@ -1422,8 +1621,24 @@ pub fn confirm_local_game(
     config_path: &Path,
     input: LocalGameInput,
 ) -> Result<ConfirmOutcome, OcdError> {
-    update_config(config_path, |config| {
-        confirm_local_game_in_config(config, &input)
+    if !input.edit {
+        return update_config(config_path, |config| {
+            confirm_local_game_in_config(config, &input)
+        });
+    }
+    with_config_lock(config_path, || {
+        let mut config = load_config(config_path)?;
+        let outcome = confirm_local_game_in_config(&mut config, &input)?;
+        if !outcome.unchanged {
+            config.validate().map_err(|message| {
+                OcdError::failure(format!(
+                    "invalid config {}: {message}",
+                    config_path.display()
+                ))
+            })?;
+            write_config_atomic(config_path, &config)?;
+        }
+        Ok(outcome)
     })
 }
 
