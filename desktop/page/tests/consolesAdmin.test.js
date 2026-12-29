@@ -258,6 +258,78 @@ describe('create console and firewall', () => {
     expect(button(card(h.target, 1), 'Reintentar abrir el firewall')).toBeTruthy();
   });
 
+  it('updates the firewall open notice to only what is missing and hides it when nothing is', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('consoles', { consoles: [] });
+    const h = await bootReady(bridge);
+    bridge.setHandler('add_console', () => {
+      bridge.setResponse('consoles', {
+        consoles: [
+          { index: 1, name: 'Sala', port: 28989, running: false, session: { state: 'idle' } },
+        ],
+      });
+      bridge.setResponse('devices', { console: 1, devices: [] });
+      return Promise.resolve({ console: { index: 1, name: 'Sala', port: 28989 }, skipped: [] });
+    });
+    await click(h, button(section(h.target, 'consoles'), 'Crear mi primera consola'));
+    const nameInput = section(h.target, 'consoles').querySelector('#console-name');
+    await h.sync(() => {
+      nameInput.value = 'Sala';
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click(h, button(section(h.target, 'consoles'), 'Crear consola'));
+    await settle(24);
+    await h.sync(() => {});
+    await click(h, button(card(h.target, 1), 'Abrir el firewall'));
+    await settle(16);
+    await h.sync(() => {});
+    expect(text(card(h.target, 1))).toContain(
+      'Ya solo faltan encender la consola y emparejar el dispositivo.',
+    );
+
+    bridge.setResponse('consoles', {
+      consoles: [
+        { index: 1, name: 'Sala', port: 28989, running: true, session: { state: 'idle' } },
+      ],
+    });
+    bridge.setResponse('start_console', { console: 1, running: true, warnings: [] });
+    await click(h, h.target.querySelector('[aria-label="Encender consola Sala"]'));
+    await settle(24);
+    await h.sync(() => {});
+    expect(text(card(h.target, 1))).toContain('Ya solo falta emparejar el dispositivo.');
+    expect(text(card(h.target, 1))).not.toContain('encender la consola');
+
+    bridge.setResponse('pairing_requests', {
+      console: 1,
+      requests: [{ id: REQUEST_A, name: 'Tablet', address: '192.168.1.50' }],
+    });
+    bridge.setResponse('pairing_pin', {
+      console: 1,
+      paired: { name: 'Tablet', uuid: 'u-tablet', enabled: true },
+      previously_paired: false,
+      replaced: [],
+      remaining: [],
+    });
+    await click(h, button(card(h.target, 1), 'Emparejar dispositivo en Sala'));
+    await settle(16);
+    const input = card(h.target, 1).querySelector('input[name="pin"]');
+    await h.sync(() => {
+      input.value = '1234';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    bridge.setResponse('devices', {
+      console: 1,
+      devices: [{ name: 'Tablet', uuid: 'u-tablet', enabled: true }],
+    });
+    await click(h, button(card(h.target, 1), 'Emparejar'));
+    await settle(24);
+    await h.sync(() => {});
+    const view = text(card(h.target, 1));
+    expect(view).toContain('Tablet');
+    expect(view).not.toContain('Firewall abierto para Sala');
+    expect(view).not.toContain('Ya solo falta');
+  });
+
   it('shows a clear Spanish create error and keeps the form usable', async () => {
     const bridge = makeManualBridge();
     bridge.setResponse('consoles', { consoles: [] });

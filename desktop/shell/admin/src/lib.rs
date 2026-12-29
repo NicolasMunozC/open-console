@@ -6,6 +6,7 @@
 //! run without WebKitGTK.
 
 mod client;
+mod doctor;
 mod error;
 mod feed;
 mod firewall;
@@ -13,6 +14,11 @@ mod operations;
 
 pub use client::{
     admin_socket_path, admin_socket_path_from_env, AdminClient, ClientTimeouts, Status,
+};
+pub use doctor::{
+    doctor_binary_path, doctor_binary_path_for_home, run_doctor, run_doctor_with,
+    validate_doctor_binary, DoctorError, DoctorRun, DOCTOR_BINARY_RELATIVE,
+    DOCTOR_MAX_OUTPUT_BYTES, DOCTOR_MAX_STDERR_BYTES, DOCTOR_TIMEOUT,
 };
 pub use error::AdminError;
 pub use feed::{AdminEvent, AdminFeed, FeedEvent};

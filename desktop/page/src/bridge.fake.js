@@ -146,6 +146,125 @@ const FAKE_GAMES = Object.freeze([
 
 const CONNECTIONS = ['connecting', 'ready', 'rebuilding', 'stopped'];
 
+const FAKE_DOCTOR_OK_IDS = [
+  ['config', 'valid (/home/ana/.config/open-console/config.toml)'],
+  ['profiles', '1 profile home exists'],
+  ['library', 'exists (/home/ana/.steam/steamapps)'],
+  ['image', "image 'localhost/open-console:dev' has contract '4'"],
+  ['nvidia_driver', 'loaded driver 620.85.02'],
+  ['cdi', 'NVIDIA CDI spec matches driver 620.85.02'],
+  ['stale_cdi', 'no stale or conflicting CDI specs'],
+  ['lib32', '32-bit NVIDIA libraries match driver 620.85.02'],
+  ['gamepad_groups', 'host groups oc-console-1..8 exist'],
+  ['gamepad_subgid', "subgid maps oc-console-1..8 for user 'ana'"],
+  ['uhid', "'/dev/uhid' is readable and writable"],
+  ['udev_rule', 'installed and matches the shipped rule'],
+  ['firewall_helper', 'installed (/usr/lib/open-console/oc-firewall)'],
+  ['firewall_policy', 'installed (/usr/share/polkit-1/actions/oc.policy)'],
+  ['firewall_ports', 'console 1 firewall is open'],
+  ['discovery', 'Avahi is running on the system bus; 1 LAN interface found'],
+  ['nvenc', 'NVENC library is present for driver 620.85.02; real encoding is not tested by doctor'],
+  ['disk_space', 'data and library share one filesystem with 20.0 GiB free'],
+  ['service', 'installed and active (/home/ana/.config/systemd/user/ocd.service)'],
+  ['daemon', 'daemon is running'],
+];
+
+function fakeDoctorOkStdout() {
+  return FAKE_DOCTOR_OK_IDS.map(([id, found]) => `ok\t${id}\t${found}`).join('\n') + '\n';
+}
+
+function fakeDoctorRun(overrides = {}) {
+  return {
+    exit_code: 0,
+    signal: null,
+    stdout: fakeDoctorOkStdout(),
+    stderr: '',
+    stdout_truncated: false,
+    stderr_truncated: false,
+    ...overrides,
+  };
+}
+
+const FAKE_DOCTOR_MIXED = [
+  'ok\tconfig\tvalid',
+  'fail\tcdi\tthe CDI spec is stale\tsudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml',
+  'skip\tfirewall_ports\tconsole 1 firewall status not checked\tocd console firewall 1 status',
+  'warn\tdaemon\tdaemon is not running\tstart it with: systemctl --user start ocd.service',
+  'ok\tdisk_space\tshared filesystem with 20.0 GiB free',
+].join('\n') + '\n';
+
+function fakeDoctorScenario(scenario) {
+  switch (scenario) {
+    case 'problems':
+      return fakeDoctorRun({
+        exit_code: 1,
+        stdout: FAKE_DOCTOR_MIXED,
+        stderr: 'ocd: doctor found 1 failing check\n',
+      });
+    case 'warnings':
+      return fakeDoctorRun({
+        stdout:
+          'ok\tconfig\tvalid\nwarn\tstale_cdi\tstale CDI spec overridden by a valid one\tsudo rm /etc/cdi/nvidia-old.yaml\nok\tdisk_space\tshared filesystem with 20.0 GiB free\n',
+      });
+    case 'skipped':
+      return fakeDoctorRun({
+        stdout:
+          'ok\tconfig\tvalid\nskip\tfirewall_ports\tconsole 1 firewall status not checked\tocd console firewall 1 status\n',
+      });
+    case 'unknown':
+      return fakeDoctorRun({
+        stdout: [
+          'ok\tconfig\tvalid',
+          'warn\tfuture_check\tnew warning\tfix future',
+          'mystery\todd_check\todd found\todd fix',
+          'not a tab line at all',
+          'ok\tbroken_shape',
+        ].join('\n') + '\n',
+      });
+    case 'malformed':
+      return fakeDoctorRun({ stdout: 'not a tab line at all\n' });
+    case 'huge': {
+      const lines = [];
+      for (let i = 0; i < 300; i += 1) {
+        lines.push(`ok\tconfig\tline ${i} ${'x'.repeat(120)}`);
+      }
+      return fakeDoctorRun({ stdout: lines.join('\n') + '\n', stdout_truncated: true });
+    }
+    case 'exit2':
+      return fakeDoctorRun({ exit_code: 2, stdout: '', stderr: 'ocd: something broke\n' });
+    case 'signal':
+      return fakeDoctorRun({ exit_code: null, signal: 9, stdout: '', stderr: '' });
+    case 'no-output':
+      return fakeDoctorRun({ stdout: '', stderr: '' });
+    default:
+      return fakeDoctorRun();
+  }
+}
+
+const FAKE_DOCTOR_ERRORS = {
+  missing: {
+    code: 'doctor_binary_missing',
+    message: 'installed ocd not found at ~/.local/bin/ocd',
+  },
+  'not-executable': {
+    code: 'doctor_binary_untrusted',
+    message: 'installed ocd at ~/.local/bin/ocd is not executable',
+  },
+  old: {
+    code: 'doctor_unsupported',
+    message:
+      'the installed ocd is an older version without the doctor command; update ocd (~/.local/bin/ocd)',
+  },
+  timeout: {
+    code: 'doctor_timeout',
+    message: 'doctor timed out after 60000 ms and was stopped',
+  },
+  busy: {
+    code: 'doctor_busy',
+    message: 'another doctor run is already in progress',
+  },
+};
+
 function profileIdError(id, field) {
   if (typeof id !== 'string') {
     return { code: 'invalid_operation', message: `field '${field}' must be a string` };
@@ -187,6 +306,7 @@ export function createFakeBridge(options = {}) {
   const importError = params.get('import_error') || '';
   const pairingScenario = params.get('pairing') || '';
   const firewallScenario = params.get('firewall') || '';
+  const doctorScenario = params.get('doctor') || 'ok';
   const savesEmpty = params.get('saves') === 'empty';
   let connection = initialConnection(query);
   let consoles = params.get('consoles') === 'empty' ? [] : clone(FAKE_CONSOLES);
@@ -200,6 +320,7 @@ export function createFakeBridge(options = {}) {
   const connectionCallbacks = new Set();
   const eventCallbacks = new Set();
   const requests = [];
+  let doctorCalls = 0;
   let seq = 1;
   let timer = null;
   let disposed = false;
@@ -676,8 +797,22 @@ export function createFakeBridge(options = {}) {
     return Promise.resolve(responseFor(op));
   }
 
+  function runDoctor() {
+    doctorCalls += 1;
+    const error = FAKE_DOCTOR_ERRORS[doctorScenario];
+    if (error) return Promise.reject(clone(error));
+    if (doctorScenario === 'slow') {
+      const delay = Number(params.get('doctor_ms')) || 8000;
+      return new Promise((resolve) => later(() => resolve(fakeDoctorScenario('ok')), delay));
+    }
+    return Promise.resolve(fakeDoctorScenario(doctorScenario));
+  }
+
   return {
     requests,
+    get doctorCalls() {
+      return doctorCalls;
+    },
     onConnection(cb) {
       connectionCallbacks.add(cb);
       cb(connection);
@@ -689,6 +824,7 @@ export function createFakeBridge(options = {}) {
     },
     request,
     openFirewall,
+    runDoctor,
     debugEmitEvent(event) {
       emitEvent(event);
     },
@@ -715,3 +851,4 @@ export const onConnection = (cb) => defaultFake.onConnection(cb);
 export const onEvent = (cb) => defaultFake.onEvent(cb);
 export const request = (op) => defaultFake.request(op);
 export const openFirewall = (console) => defaultFake.openFirewall(console);
+export const runDoctor = () => defaultFake.runDoctor();

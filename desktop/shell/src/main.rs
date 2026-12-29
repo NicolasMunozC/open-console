@@ -123,6 +123,19 @@ async fn open_console_firewall(console: u32) -> Result<(), FirewallError> {
     }
 }
 
+#[tauri::command]
+async fn run_doctor() -> Result<oc_admin::DoctorRun, oc_admin::DoctorError> {
+    // No page input at all: the host resolves the installed ocd binary, runs
+    // the fixed `doctor` argument, and never executes any fix command.
+    log("doctor: run");
+    match tauri::async_runtime::spawn_blocking(oc_admin::run_doctor).await {
+        Ok(result) => result,
+        Err(err) => Err(oc_admin::DoctorError::failed(format!(
+            "doctor task failed: {err}"
+        ))),
+    }
+}
+
 fn operation_name(operation: &oc_admin::AdminOperation) -> &'static str {
     match operation {
         oc_admin::AdminOperation::Status => "status",
@@ -210,7 +223,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             admin_ready,
             admin_request,
-            open_console_firewall
+            open_console_firewall,
+            run_doctor
         ])
         .on_permission_request(|_webview, _kind| PermissionResponse::Deny)
         .setup(move |app| {

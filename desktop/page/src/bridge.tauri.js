@@ -14,6 +14,8 @@ import { listen as realListen } from '@tauri-apps/api/event';
  *     never a free path or HTTP method
  *   - `open_console_firewall`: { console } — validated console number only; the
  *     host runs the installed helper through pkexec with fixed paths and args
+ *   - `run_doctor`: no arguments; the host runs the installed ocd with the
+ *     fixed `doctor` argument and never executes fix commands
  */
 
 function normalizeError(err) {
@@ -180,7 +182,17 @@ export function createTauriBridge({ invoke = realInvoke, listen = realListen } =
     }
   }
 
-  return { onConnection, onEvent, request, openFirewall };
+  function runDoctor() {
+    try {
+      return Promise.resolve(invoke('run_doctor')).catch((err) =>
+        Promise.reject(normalizeError(err)),
+      );
+    } catch (err) {
+      return Promise.reject(normalizeError(err));
+    }
+  }
+
+  return { onConnection, onEvent, request, openFirewall, runDoctor };
 }
 
 const defaultBridge = createTauriBridge();
@@ -189,3 +201,4 @@ export const onConnection = (cb) => defaultBridge.onConnection(cb);
 export const onEvent = (cb) => defaultBridge.onEvent(cb);
 export const request = (op) => defaultBridge.request(op);
 export const openFirewall = (console) => defaultBridge.openFirewall(console);
+export const runDoctor = () => defaultBridge.runDoctor();

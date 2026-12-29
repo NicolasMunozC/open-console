@@ -72,6 +72,24 @@ describe('Tauri admin bridge adapter', () => {
     await expect(failing.request({ op: 'start_console', console: 1 })).rejects.toEqual(error);
   });
 
+  it('runs the doctor through the no-argument command and preserves error shape', async () => {
+    const m = mocks();
+    const b = createTauriBridge(m);
+    await b.runDoctor();
+    expect(m.invoked).toContainEqual(['run_doctor', undefined]);
+    const error = {
+      code: 'doctor_unsupported',
+      message: 'the installed ocd is an older version without the doctor command',
+    };
+    const failing = createTauriBridge({
+      invoke: vi.fn(async () => {
+        throw error;
+      }),
+      listen: vi.fn(async () => () => {}),
+    });
+    await expect(failing.runDoctor()).rejects.toEqual(error);
+  });
+
   it('opens the console firewall through the narrow validated command only', async () => {
     const m = mocks();
     const b = createTauriBridge(m);

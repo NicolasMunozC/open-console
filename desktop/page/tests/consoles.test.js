@@ -165,7 +165,7 @@ describe('consoles view', () => {
     expect(view).not.toContain('TV o monitor');
     expect(view).toContain('Crear mi primera consola');
     const navButtons = [...h.target.querySelectorAll('nav button')];
-    expect(navButtons.map((el) => text(el))).toEqual(['Consolas', 'Perfiles']);
+    expect(navButtons.map((el) => text(el))).toEqual(['Consolas', 'Perfiles', 'Doctor']);
     expect(navButtons[0].getAttribute('aria-current')).toBe('page');
     expect(
       h.target.querySelectorAll(
@@ -182,7 +182,11 @@ describe('consoles view', () => {
     expect(text(h.target)).toContain('Servicio parado');
     expect(text(h.target)).toContain('El servicio está parado');
     expect(h.target.querySelector('[data-section="consoles"]')?.hasAttribute('hidden')).toBe(true);
-    expect(h.target.querySelector('.down')?.querySelectorAll('button')).toHaveLength(0);
+    expect(
+      [...(h.target.querySelector('.down')?.querySelectorAll('button') || [])].map((el) =>
+        text(el),
+      ),
+    ).toEqual(['Ir al doctor']);
 
     bridge.setResponse('status', {
       ready: false,

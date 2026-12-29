@@ -166,7 +166,7 @@ describe('profiles view navigation', () => {
 
     const h = await bootReady(bridge);
     const navButtons = [...h.target.querySelectorAll('nav button')];
-    expect(navButtons.map((el) => text(el))).toEqual(['Consolas', 'Perfiles']);
+    expect(navButtons.map((el) => text(el))).toEqual(['Consolas', 'Perfiles', 'Doctor']);
     expect(navButtons.every((el) => el.tagName === 'BUTTON' && !el.disabled)).toBe(true);
     expect(navButton(h.target, 'Consolas').getAttribute('aria-current')).toBe('page');
     expect(profilesSection(h.target).hasAttribute('hidden')).toBe(true);
