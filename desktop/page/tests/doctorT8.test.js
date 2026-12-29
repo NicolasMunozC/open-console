@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mount, unmount, flushSync, tick } from 'svelte';
 import { makeManualBridge, mountApp, settle, text } from './helpers.js';
 import FirewallPanel from '../src/components/FirewallPanel.svelte';
+import { doctorErrorMessage } from '../src/lib/doctor.js';
 
 let cleanup = [];
 
@@ -400,5 +401,53 @@ describe('firewall first-time setup notice (T8 fixes)', () => {
       expect(view).not.toContain('Ya solo falta');
       expect(view).toContain('Falta comprobar si la consola ya tiene un dispositivo emparejado.');
     }
+  });
+});
+
+describe('doctor timeout copy (T8, S10)', () => {
+  it('does not claim the process was stopped', () => {
+    const copy = doctorErrorMessage({
+      code: 'doctor_timeout',
+      message: 'doctor timed out after 60000 ms; could not stop the child; outcome unknown',
+    });
+    expect(`${copy.title} ${copy.body}`).not.toMatch(/se detuvo|detuvo el proceso/);
+    expect(copy.detail).toContain('could not stop');
+  });
+
+  it('says the app stopped waiting, the outcome is unknown and the process may still be running', () => {
+    const copy = doctorErrorMessage({
+      code: 'doctor_timeout',
+      message:
+        'doctor timed out after 60000 ms; stop signal sent and the child will be reaped when it exits; outcome unknown',
+    });
+    const all = `${copy.title} ${copy.body}`;
+    expect(all).toContain('tardó demasiado');
+    expect(all).toMatch(/dejó de esperar/);
+    expect(all).toMatch(/desconocido|no se sabe/);
+    expect(all).toMatch(/puede seguir en marcha/);
+    expect(copy.detail).toContain('outcome unknown');
+  });
+
+  it('does not say a review is running when the earlier process is still alive', () => {
+    const copy = doctorErrorMessage({
+      code: 'doctor_busy',
+      message:
+        'previous doctor run (pid 1234) is still alive (outcome unknown); wait for it to end before retrying',
+    });
+    const all = `${copy.title} ${copy.body}`;
+    expect(all).not.toMatch(/revisión en marcha/);
+    expect(all).toMatch(/sigue vivo/);
+    expect(all).toMatch(/desconocido|no se sabe/);
+    expect(copy.detail).toContain('still alive');
+  });
+
+  it('does not claim the app only failed to start or wait when reading the pipes failed', () => {
+    const copy = doctorErrorMessage({
+      code: 'doctor_failed',
+      message:
+        'doctor stdout pipe was not captured; could not stop the child (Permission denied) and it will be reaped when it exits',
+    });
+    expect(`${copy.title} ${copy.body}`).toMatch(/iniciar, leer o esperar/);
+    expect(copy.detail).toContain('could not stop');
   });
 });

@@ -220,16 +220,16 @@ const DOCTOR_ERRORS = {
     'Esta versión de ocd no admite `ocd doctor --json`. Para revisar el PC ahora, ejecuta `ocd doctor` en una terminal. Actualiza el binario ~/.local/bin/ocd para ver aquí los comandos.',
   ],
   doctor_timeout: [
-    'La revisión tardó demasiado y se detuvo',
-    'El doctor no terminó a tiempo. La app detuvo el proceso para no dejar la revisión colgada. Vuelve a intentarlo o revisa el PC.',
+    'La revisión tardó demasiado',
+    'El doctor no terminó a tiempo. La app dejó de esperar para no dejar la revisión colgada: el resultado es desconocido y el proceso puede seguir en marcha. Vuelve a intentarlo o revisa el PC.',
   ],
   doctor_busy: [
-    'Ya hay una revisión en marcha',
-    'Espera a que termine la revisión actual y vuelve a intentarlo.',
+    'El proceso de la revisión anterior sigue vivo',
+    'La app no inició otra revisión porque una anterior aún tiene un proceso vivo. No se sabe si llegó a terminar: el resultado es desconocido. Espera a que ese proceso se cierre y vuelve a intentarlo.',
   ],
   doctor_failed: [
     'No se pudo ejecutar el doctor',
-    'La app no pudo iniciar o esperar al binario de ocd. Revisa la instalación y vuelve a intentarlo.',
+    'La app no pudo iniciar, leer o esperar al proceso de ocd. Revisa la instalación y vuelve a intentarlo.',
   ],
 };
 
