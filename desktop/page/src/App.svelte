@@ -45,7 +45,13 @@
   let activeSectionId = $state(SECTIONS[0].id);
   let dialogRequest = $state.raw(/** @type {ConfirmRequest | null} */ (null));
   let announcement = $state('');
-  let firewallFacts = $state(/** @type {Record<number, { state: string, checkedAt: number }>} */ ({}));
+  let firewallFacts = $state(/** @type {Record<number, { state: string, checkedAt: number, seq?: number }>} */ ({}));
+  let firewallFactSeqCounter = 0;
+  let firewallFactFloor = 0;
+  /** @type {Map<number, number>} */
+  const firewallFactConsoleSeq = new Map();
+  let lastFirewallConnection = null;
+  let lastFirewallResync = 0;
   let alive = false;
 
   const activeDialog = $derived.by(() => {
@@ -115,16 +121,43 @@
     if (alive) announcement = message;
   }
 
-  /** @param {number} index @param {{ state: string, checkedAt: number }} fact */
-  function setFirewallFact(index, fact) {
-    firewallFacts = { ...firewallFacts, [index]: { ...fact } };
+  function nextFirewallFactSeq() {
+    firewallFactSeqCounter += 1;
+    return firewallFactSeqCounter;
   }
 
-  /** @param {number[] | null} [indices] */
-  function clearFirewallFacts(indices = null) {
+  /**
+   * @param {number} index
+   * @param {{ state: string, checkedAt: number }} fact
+   * @param {number | null} [seq]
+   */
+  function setFirewallFact(index, fact, seq = null) {
+    const writeSeq = typeof seq === 'number' ? seq : nextFirewallFactSeq();
+    const floor = Math.max(firewallFactFloor, firewallFactConsoleSeq.get(index) || 0);
+    if (writeSeq < floor) return;
+    firewallFactConsoleSeq.set(
+      index,
+      Math.max(firewallFactConsoleSeq.get(index) || 0, writeSeq),
+    );
+    firewallFacts = { ...firewallFacts, [index]: { ...fact, seq: writeSeq } };
+  }
+
+  /**
+   * @param {number[] | null} [indices]
+   * @param {number | null} [seq]
+   */
+  function clearFirewallFacts(indices = null, seq = null) {
+    const clearSeq = typeof seq === 'number' ? seq : nextFirewallFactSeq();
     if (!Array.isArray(indices)) {
+      firewallFactFloor = Math.max(firewallFactFloor, clearSeq);
       firewallFacts = {};
       return;
+    }
+    for (const index of indices) {
+      firewallFactConsoleSeq.set(
+        index,
+        Math.max(firewallFactConsoleSeq.get(index) || 0, clearSeq),
+      );
     }
     const next = { ...firewallFacts };
     let changed = false;
@@ -136,6 +169,37 @@
     }
     if (changed) firewallFacts = next;
   }
+
+  /** @param {number[]} indices */
+  function retainFirewallFacts(indices) {
+    const pruneSeq = nextFirewallFactSeq();
+    firewallFactFloor = Math.max(firewallFactFloor, pruneSeq);
+    const keep = new Set(
+      (Array.isArray(indices) ? indices : []).filter(
+        (value) => Number.isInteger(value) && value >= 1 && value <= 8,
+      ),
+    );
+    const next = {};
+    let changed = false;
+    for (const [key, fact] of Object.entries(firewallFacts)) {
+      if (keep.has(Number(key))) next[key] = fact;
+      else changed = true;
+    }
+    if (changed) firewallFacts = next;
+  }
+
+  $effect(() => {
+    const connection = viewState.connection;
+    const resync = viewState.resyncSeq;
+    if (
+      lastFirewallConnection !== null &&
+      (connection !== lastFirewallConnection || resync !== lastFirewallResync)
+    ) {
+      clearFirewallFacts();
+    }
+    lastFirewallConnection = connection;
+    lastFirewallResync = resync;
+  });
 </script>
 
 <div class="window" data-connection={viewState.connection}>
@@ -196,6 +260,8 @@
               {firewallFacts}
               {setFirewallFact}
               {clearFirewallFacts}
+              {retainFirewallFacts}
+              {nextFirewallFactSeq}
               dialogOpen={activeDialog !== null}
               active={activeSectionId === section.id}
             />

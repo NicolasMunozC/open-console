@@ -9,6 +9,8 @@
     firewallFacts = {},
     setFirewallFact = () => {},
     clearFirewallFacts = () => {},
+    retainFirewallFacts = () => {},
+    nextFirewallFactSeq = () => 0,
     dialogOpen,
     active = true,
   } = $props();
@@ -23,6 +25,8 @@
   {firewallFacts}
   {setFirewallFact}
   {clearFirewallFacts}
+  {retainFirewallFacts}
+  {nextFirewallFactSeq}
   {dialogOpen}
   {active}
 />

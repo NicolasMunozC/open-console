@@ -1,5 +1,6 @@
 <script>
   import DoctorCheckCard from './DoctorCheckCard.svelte';
+  import { doctorSummary } from '../lib/doctor.js';
 
   let {
     result,
@@ -9,17 +10,23 @@
     actionBusy = false,
     onRunAction = () => {},
   } = $props();
+
+  const summary = $derived(
+    result && result.kind === 'result'
+      ? doctorSummary(result.parsed, result.exitCode, firewallFacts)
+      : null,
+  );
 </script>
 
-{#if result.kind === 'result'}
+{#if result.kind === 'result' && summary}
   <div class="doctor-card" data-doctor-result>
     <div
-      class={`notice ${result.summary.tone === 'err' ? 'err' : result.summary.tone === 'warn' ? 'warn' : 'ok'}`}
-      role={result.summary.tone === 'err' ? 'alert' : 'status'}
+      class={`notice ${summary.tone === 'err' ? 'err' : summary.tone === 'warn' ? 'warn' : 'ok'}`}
+      role={summary.tone === 'err' ? 'alert' : 'status'}
     >
       <div>
-        <div class="n-title">{result.summary.title}</div>
-        <div class="n-body">{result.summary.body}</div>
+        <div class="n-title">{summary.title}</div>
+        <div class="n-body">{summary.body}</div>
       </div>
     </div>
 
@@ -29,7 +36,7 @@
       </div>
     {/if}
 
-    {#each result.summary.ordered as entry, index (index)}
+    {#each summary.ordered as entry, index (index)}
       <DoctorCheckCard
         {entry}
         {firewallFacts}
@@ -40,14 +47,14 @@
       />
     {/each}
 
-    {#if result.summary.unknown.length > 0}
+    {#if summary.unknown.length > 0}
       <section class="doctor-unknown">
         <h3>Líneas sin reconocer</h3>
         <p class="small muted">
           Estas líneas no tienen un estado o formato conocido; se muestran tal cual y no se cuentan
           como correctas.
         </p>
-        {#each result.summary.unknown as entry, index (index)}
+        {#each summary.unknown as entry, index (index)}
           <article class="doctor-raw-card">
             <div class="fix-label">
               {entry.kind === 'unknown-status'

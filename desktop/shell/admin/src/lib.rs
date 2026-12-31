@@ -15,7 +15,8 @@ mod operations;
 
 pub use action::{
     execute_doctor_action, execute_doctor_action_with, parse_doctor_action, ActionError,
-    ActionPrograms, ActionResult, DoctorAction, ACTION_TIMEOUT, MODPROBE_PATH, NVIDIA_CTK_PATH,
+    ActionPartial, ActionPrograms, ActionResult, DoctorAction, ACTION_TIMEOUT, CDI_ETC_JSON_PATH,
+    CDI_ETC_YAML_PATH, CDI_RUN_JSON_PATH, CDI_RUN_YAML_PATH, MODPROBE_PATH, NVIDIA_CTK_PATH,
     SYSTEMCTL_PATH,
 };
 pub use client::{
@@ -30,7 +31,7 @@ pub use error::{AdminError, PairingOutcome, PairingOutcomeDevice};
 pub use feed::{AdminEvent, AdminFeed, FeedEvent};
 pub use firewall::{
     open_console_firewall, open_console_firewall_with, validate_console_number,
-    FirewallConsoleState, FirewallError, CONSOLE_FIREWALL_HELPER_PATH,
+    FirewallCheckOutcome, FirewallConsoleState, FirewallError, CONSOLE_FIREWALL_HELPER_PATH,
     CONSOLE_FIREWALL_PKEXEC_PATH,
 };
 pub use operations::{parse_operation, AdminOperation, RequestSpec, TimeoutClass};

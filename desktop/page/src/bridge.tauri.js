@@ -18,7 +18,8 @@ import { listen as realListen } from '@tauri-apps/api/event';
  *     fixed `doctor` argument and never executes fix commands
  *   - `run_doctor_action`: { action } — one structured action from the doctor
  *     JSON; the host maps its id to a fixed allowlist and validates its
- *     console numbers or CDI output path before running anything
+ *     console numbers before running anything (CDI output paths are chosen by
+ *     the host from a closed list, never sent by the page)
  */
 
 function normalizeError(err) {

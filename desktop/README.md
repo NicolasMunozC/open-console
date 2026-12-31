@@ -143,21 +143,31 @@ Tauri commands (page -> host):
   and `doctor_failed`. See the Doctor view section below.
 - `run_doctor_action({ action })`: receives only the structured `action` object
   from `ocd doctor --json`; the action id is a key into a fixed Rust allowlist.
-  Console numbers are validated 1..8 with no duplicates, and the CDI output
-  path must be an absolute `.yaml`/`.json` file name inside `/etc/cdi` or
-  `/var/run/cdi`; unknown or malformed actions are refused as `invalid_action`
-  before anything runs. Program paths are fixed and absolute in Rust
+  Console numbers are validated 1..8 with no duplicates; CDI actions carry no
+  path and the shell maps their ids to the fixed literal outputs
+  `/etc/cdi/nvidia.yaml`, `/var/run/cdi/nvidia.yaml` and the matching `.json`
+  names. Unknown or malformed actions are refused as `invalid_action` before
+  anything runs. Program paths are fixed and absolute in Rust
   (`/usr/bin/pkexec`, `/usr/lib/open-console/oc-firewall`,
   `/usr/bin/systemctl`, `/usr/bin/modprobe`, `/usr/bin/nvidia-ctk`), no shell
   is used, stdin is closed, output is bounded and timeouts stop the process
-  group. `firewall_check` runs one `status <n>` per console through pkexec;
-  `firewall_open` opens all listed consoles in one helper call (one password
-  prompt). Only one doctor action runs at a time (`action_busy`); other error
-  codes are `action_cancelled`, `action_not_authorized`, `action_no_agent`,
-  `action_not_started`, `action_helper_missing`, `action_timeout` and
-  `action_failed`. Results are
+  group. `firewall_check` runs one `status <n>` per console through pkexec (the
+  helper accepts only one console per check) and on a mid-way failure returns
+  `partial: {kind:"firewall_status", consoles:[...], not_checked:[...]}` so
+  obtained states are kept; `firewall_open` opens all listed consoles in one
+  helper call (one password prompt). `service_start` runs
+  `systemctl --user start ocd.service` and `service_enable` runs
+  `systemctl --user enable --now ocd.service`. Only one doctor action runs at a
+  time (`action_busy`); other error codes are `action_cancelled`,
+  `action_not_authorized`, `action_no_agent`, `action_not_started`,
+  `action_helper_missing`, `action_timeout` and `action_failed`. Results are
   `{"kind":"firewall_status","consoles":[{"console":n,"state":"..."}]}`,
-  `{"kind":"firewall_opened","consoles":[...]}` or `{"kind":"done"}`.
+  `{"kind":"firewall_opened","consoles":[...]}` or `{"kind":"done"}`. The
+  guard lives in the running host process: it is released when the action
+  finishes or times out, and closing the window exits the host so the next run
+  starts clean; dropping or reloading the page while a prompt waits leaves the
+  host action running until it finishes or times out, after which the guard is
+  free (covered by `guard_is_released_when_the_caller_goes_away_while_an_action_waits`).
 
 Events (host -> page):
 
@@ -730,21 +740,31 @@ only their command under a collapsed detail.
   only says `Revisando el PC…` with no fake progress bar or percentage.
 - **Actions (T12)**: a card with a valid `action` shows its primary button
   (`Comprobar el firewall`, `Abrir el firewall`, `Iniciar el servicio`,
-  `Cargar el driver NVIDIA`, `Cargar el módulo uhid`, `Activar Avahi`,
-  `Regenerar el CDI`). The page sends only the normalized action to
-  `runDoctorAction`, explains in one line when a password is needed (one pause
-  per console to check, because the helper checks one console per call; a
-  single prompt to open several consoles together), disables actions while one
-  runs, maps every error code to clear Spanish copy (`action_cancelled`,
-  `action_not_authorized`, `action_no_agent`, `action_not_started`,
-  `action_helper_missing`, `action_timeout`, `action_busy`, `invalid_action`,
-  `action_failed`) and repeats the doctor run after success. A skipped firewall
-  check shows the privileged result per console with the time it was checked;
-  app-level `firewallFacts` keep it visible across the unprivileged re-run
-  (which skips it again), a closed/partial state turns the button into `Abrir
-  el firewall`, a successful open updates it to open, and opening the firewall
-  from the consoles view clears or updates it so an old result never looks
-  current.
+  `Habilitar e iniciar el servicio`, `Cargar el driver NVIDIA`,
+  `Cargar el módulo uhid`, `Activar Avahi`, `Regenerar el CDI`). The page sends
+  only the normalized action to `runDoctorAction`, explains in one line when a
+  password is needed and how many prompts to expect before the first one (for
+  example `Tienes 2 consolas: te pedirá la contraseña 2 veces`, because the
+  helper checks one console per call; opening several consoles is one prompt),
+  disables actions while one runs, maps every error code to clear Spanish copy
+  (`action_cancelled`, `action_not_authorized`, `action_no_agent`,
+  `action_not_started`, `action_helper_missing`, `action_timeout`,
+  `action_busy`, `invalid_action`, `action_failed`) and repeats the doctor run
+  after success. A manual `Volver a revisar` clears old action errors. A skipped
+  firewall check shows the privileged result per console with that console's
+  own checked time (plus the date when it is not today); app-level
+  `firewallFacts` keep it visible across the unprivileged re-run only for
+  consoles the current doctor run lists, drop facts when the daemon reconnects
+  and are ordered by a sequence so a slow check never overwrites a later open
+  from the consoles view. A closed/partial state turns the primary button into
+  `Abrir el firewall` and keeps a secondary `Volver a comprobar`; a successful
+  open updates it to open, and the page never sends an open for a console not
+  listed in the current action. A cancelled multi-console check keeps the
+  states already obtained and names the consoles not checked. Headline, counts
+  and card badge use the effective result (doctor plus valid privileged
+  facts): all listed consoles open makes the check correct, and any
+  closed/partial state is a problem; failure copy does not point to a command
+  when the card has a button.
 - **Other failures**: a signal, any exit other than 0/1, a timeout/error from
   the host (including `doctor_timeout_output`), truncated output, invalid or
   empty JSON is shown as a failure with its truthful cause and bounded
@@ -892,10 +912,10 @@ socket, and the page tests use the fake/manual bridges.
   fixed `doctor --json` arguments (no shell, bounded output/time, one run at a
   time), and `run_doctor_action`, which accepts only a structured doctor
   action: its id is a key into a fixed Rust allowlist, console numbers are
-  validated 1..8, the CDI output path is restricted to `.yaml`/`.json` inside
-  `/etc/cdi` or `/var/run/cdi`, all program paths are fixed absolute paths, no
-  shell or page-supplied environment/path is used, and only one action runs at
-  a time.
+  validated 1..8, CDI action ids map in the host to a closed list of fixed
+  literal output paths, all program paths are fixed absolute paths, no shell
+  or page-supplied environment/path is used, and only one action runs at a
+  time.
 - The window disables devtools and drag-and-drop, denies permission requests,
   blocks navigation outside the local page, new windows and downloads.
 - The page never gets a free path, method, program or socket name from the

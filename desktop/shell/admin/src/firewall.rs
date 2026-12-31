@@ -38,6 +38,13 @@ pub struct FirewallConsoleState {
     pub state: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallCheckOutcome {
+    pub states: Vec<FirewallConsoleState>,
+    pub not_checked: Vec<u32>,
+    pub error: Option<FirewallError>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FirewallError {
     pub code: &'static str,
@@ -559,35 +566,54 @@ pub fn open_console_firewalls_with(
 
 /// Reads the real firewall state of each console through `pkexec`. The helper
 /// only checks one console per call, so each console needs its own invocation.
+/// When a check fails or is cancelled midway, the states already obtained are
+/// kept and the remaining consoles are listed in `not_checked`.
 #[doc(hidden)]
-pub fn check_console_firewalls_with(
+pub fn check_console_firewalls_partial_with(
     consoles: &[u32],
     pkexec: &Path,
     helper: &Path,
     timeout: Duration,
-) -> Result<Vec<FirewallConsoleState>, FirewallError> {
+) -> FirewallCheckOutcome {
+    let fail_all = |err: FirewallError| FirewallCheckOutcome {
+        states: Vec::new(),
+        not_checked: consoles.to_vec(),
+        error: Some(err),
+    };
     if consoles.is_empty() {
-        return Err(FirewallError::invalid_console());
+        return fail_all(FirewallError::invalid_console());
     }
     for console in consoles {
-        validate_console(*console)?;
+        if let Err(err) = validate_console(*console) {
+            return fail_all(err);
+        }
     }
     if !helper_installed_at(helper) {
-        return Err(FirewallError::new(
+        return fail_all(FirewallError::new(
             "firewall_helper_missing",
             "firewall helper is not installed (/usr/lib/open-console/oc-firewall)",
         ));
     }
     let mut states = Vec::with_capacity(consoles.len());
-    for console in consoles {
-        let (stdout, _stderr) = run_helper_with_kill(
+    for (index, console) in consoles.iter().enumerate() {
+        let outcome = run_helper_with_kill(
             &[*console],
             "status",
             pkexec,
             helper,
             timeout,
             &kill_process_group,
-        )?;
+        );
+        let (stdout, _stderr) = match outcome {
+            Ok(output) => output,
+            Err(err) => {
+                return FirewallCheckOutcome {
+                    states,
+                    not_checked: consoles[index..].to_vec(),
+                    error: Some(err),
+                }
+            }
+        };
         let text = String::from_utf8_lossy(&stdout);
         let state = text.lines().find_map(|line| {
             line.strip_prefix("state\t")
@@ -595,16 +621,24 @@ pub fn check_console_firewalls_with(
                 .filter(|state| !state.is_empty())
         });
         let Some(state) = state else {
-            return Err(FirewallError::failed(format!(
-                "firewall helper did not report a state for console {console}"
-            )));
+            return FirewallCheckOutcome {
+                states,
+                not_checked: consoles[index..].to_vec(),
+                error: Some(FirewallError::failed(format!(
+                    "firewall helper did not report a state for console {console}"
+                ))),
+            };
         };
         states.push(FirewallConsoleState {
             console: *console,
             state,
         });
     }
-    Ok(states)
+    FirewallCheckOutcome {
+        states,
+        not_checked: Vec::new(),
+        error: None,
+    }
 }
 
 /// Opens the firewall ports of a validated console through the installed

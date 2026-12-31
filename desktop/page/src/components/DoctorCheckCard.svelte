@@ -5,10 +5,10 @@
     doctorActionKey,
     doctorActionLabel,
     doctorEffectiveAction,
-    doctorFirewallFactsList,
+    doctorFirewallFactsForEntry,
     doctorFirewallStateLabel,
     doctorStatusLabel,
-    formatDoctorTime,
+    formatDoctorFirewallTime,
   } from '../lib/doctor.js';
 
   let {
@@ -29,20 +29,33 @@
   const commands = $derived(Array.isArray(entry.commands) ? entry.commands : []);
   const effectiveAction = $derived(doctorEffectiveAction(entry, firewallFacts));
   const actionKey = $derived(doctorActionKey(entry.name, effectiveAction));
-  const actionState = $derived(actionKey ? actionStates[actionKey] || null : null);
+  const baseActionKey = $derived(doctorActionKey(entry.name, entry.action || null));
+  const actionState = $derived(
+    (actionKey && actionStates[actionKey]) ||
+      (baseActionKey && actionStates[baseActionKey]) ||
+      null,
+  );
   const runningAction = $derived(Boolean(actionKey && actionState?.status === 'running'));
   const actionLabel = $derived(doctorActionLabel(effectiveAction, runningAction));
   const actionExplanation = $derived(doctorActionExplanation(effectiveAction));
   const hasAction = $derived(Boolean(effectiveAction && actionLabel));
   const firewallFactsList = $derived(
-    entry.name === 'firewall_ports' ? doctorFirewallFactsList(firewallFacts) : [],
+    entry.name === 'firewall_ports' ? doctorFirewallFactsForEntry(entry, firewallFacts) : [],
   );
-  const checkedAt = $derived.by(() => {
-    const times = firewallFactsList
-      .map((fact) => fact.checkedAt)
-      .filter((value) => typeof value === 'number' && Number.isFinite(value));
-    if (times.length === 0) return null;
-    return Math.max(...times);
+  const recheckAction = $derived.by(() => {
+    if (effectiveAction?.id !== 'firewall_open' || !entry.action) return null;
+    if (entry.action.id === 'firewall_check') return entry.action;
+    if (
+      entry.action.id === 'firewall_open' &&
+      Array.isArray(entry.action.consoles) &&
+      entry.action.consoles.length > 0
+    ) {
+      return {
+        id: 'firewall_check',
+        consoles: entry.action.consoles.slice().sort((a, b) => a - b),
+      };
+    }
+    return null;
   });
 
   /** @param {string} command @param {number} index */
@@ -73,15 +86,15 @@
         <ul class="doctor-firewall-list">
           {#each firewallFactsList as fact (fact.console)}
             <li data-firewall-console={fact.console}>
-              Consola {fact.console}: {doctorFirewallStateLabel(fact.state)}
+              <span>Consola {fact.console}: {doctorFirewallStateLabel(fact.state)}</span>
+              {#if fact.checkedAt !== null}
+                <span class="small muted" data-firewall-time>
+                  · Comprobado a las {formatDoctorFirewallTime(fact.checkedAt)}
+                </span>
+              {/if}
             </li>
           {/each}
         </ul>
-        {#if checkedAt !== null}
-          <p class="small muted" data-doctor-firewall-time>
-            Comprobado a las {formatDoctorTime(new Date(checkedAt))}.
-          </p>
-        {/if}
       </div>
     {/if}
 
@@ -97,6 +110,13 @@
           <div class="detail-line">Código: {actionState.error.code}</div>
           {#if actionState.error.detail}
             <div class="detail-line">Detalle: {actionState.error.detail}</div>
+          {/if}
+          {#if Array.isArray(actionState.partial?.notChecked) && actionState.partial.notChecked.length > 0}
+            <div class="detail-line" data-doctor-not-checked>
+              Sin comprobar: {actionState.partial.notChecked
+                .map((consoleNumber) => `consola ${consoleNumber}`)
+                .join(', ')}.
+            </div>
           {/if}
         </div>
       </div>
@@ -114,6 +134,18 @@
       >
         {actionLabel}
       </button>
+      {#if recheckAction}
+        <button
+          type="button"
+          class="btn small"
+          data-action-doctor-secondary
+          data-action-id="firewall_check"
+          disabled={actionLocked}
+          onclick={() => onRunAction(entry.name, recheckAction)}
+        >
+          Volver a comprobar
+        </button>
+      {/if}
     </div>
 
     <details class="doctor-command-detail">

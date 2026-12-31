@@ -119,11 +119,14 @@ describe('doctor actions (T12, S12)', () => {
         consoles: [1],
       }),
       check('cdi', 'fail', 'stale', 'fix', ['sudo fix'], {
-        id: 'cdi_generate',
-        output: '/etc/cdi/nvidia.yaml',
+        id: 'cdi_generate_etc_yaml',
       }),
       check('service', 'fail', 'inactive', 'fix', ['systemctl --user enable --now ocd.service'], {
-        id: 'service_start',
+        id: 'service_enable',
+      }),
+      check('stale_cdi', 'warn', 'old', 'fix', ['sudo rm'], {
+        id: 'cdi_generate',
+        output: '/etc/cdi/nvidia.yaml',
       }),
       check('nvidia_driver', 'fail', 'missing', 'fix', ['sudo modprobe nvidia'], {
         id: 'modprobe_nvidia',
@@ -148,8 +151,9 @@ describe('doctor actions (T12, S12)', () => {
     expect(parsed.valid).toBe(true);
     const byId = Object.fromEntries(parsed.checks.map((entry) => [entry.name, entry]));
     expect(byId.firewall_ports.action).toEqual({ id: 'firewall_check', consoles: [1] });
-    expect(byId.cdi.action).toEqual({ id: 'cdi_generate', output: '/etc/cdi/nvidia.yaml' });
-    expect(byId.service.action).toEqual({ id: 'service_start' });
+    expect(byId.cdi.action).toEqual({ id: 'cdi_generate_etc_yaml' });
+    expect(byId.service.action).toEqual({ id: 'service_enable' });
+    expect(byId.stale_cdi.action).toBeNull();
     expect(byId.nvidia_driver.action).toEqual({ id: 'modprobe_nvidia' });
     expect(byId.uhid.action).toEqual({ id: 'modprobe_uhid' });
     expect(byId.discovery.action).toEqual({ id: 'avahi_start' });
@@ -175,7 +179,9 @@ describe('doctor actions (T12, S12)', () => {
     expect(firewallCard.querySelector('[data-copy-command]')).toBeTruthy();
     // It asks for the password as few times as the fixed helper allows and says why.
     expect(text(firewallCard)).toContain('contraseña');
-    expect(text(firewallCard)).toContain('una vez por cada consola');
+    expect(text(firewallCard)).toContain(
+      'Tienes 2 consolas: te pedirá la contraseña 2 veces',
+    );
     // No terminal command is the main path outside the collapsed detail.
     const outside = [...firewallCard.children]
       .filter((child) => child.tagName !== 'DETAILS')
@@ -319,7 +325,7 @@ describe('doctor actions (T12, S12)', () => {
         'user service is installed but not running (inactive)',
         'systemctl --user enable --now ocd.service',
         ['systemctl --user enable --now ocd.service'],
-        { id: 'service_start' },
+        { id: 'service_enable' },
       ),
       check(
         'nvidia_driver',
@@ -351,7 +357,7 @@ describe('doctor actions (T12, S12)', () => {
         'stale CDI',
         'regenerate it with: sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml',
         ['sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml'],
-        { id: 'cdi_generate', output: '/etc/cdi/nvidia.yaml' },
+        { id: 'cdi_generate_etc_yaml' },
       ),
     ];
     bridge.setDoctorHandler(() => Promise.resolve(runJson(checks)));
@@ -359,11 +365,11 @@ describe('doctor actions (T12, S12)', () => {
     await settle(24);
     await h.sync(() => {});
     const labels = [
-      ['service', 'Iniciar el servicio', { id: 'service_start' }],
+      ['service', 'Habilitar e iniciar el servicio', { id: 'service_enable' }],
       ['nvidia_driver', 'Cargar el driver NVIDIA', { id: 'modprobe_nvidia' }],
       ['uhid', 'Cargar el módulo uhid', { id: 'modprobe_uhid' }],
       ['discovery', 'Activar Avahi', { id: 'avahi_start' }],
-      ['cdi', 'Regenerar el CDI', { id: 'cdi_generate', output: '/etc/cdi/nvidia.yaml' }],
+      ['cdi', 'Regenerar el CDI', { id: 'cdi_generate_etc_yaml' }],
     ];
     for (const [id, label, expectedAction] of labels) {
       const before = bridge.doctorActionCalls.length;

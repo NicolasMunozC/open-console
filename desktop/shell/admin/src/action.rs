@@ -2,10 +2,10 @@
 //!
 //! The page only sends the structured `action` object printed by `ocd doctor
 //! --json`. The action id is a key into the fixed operations below; the only
-//! page-supplied parameters are validated console numbers (1..8) and a CDI
-//! output path inside the fixed system CDI directories. Every program path is
-//! fixed here, no shell is used, and no environment or program path comes from
-//! the page or from the doctor's prose.
+//! page-supplied parameter is a validated console list (numbers 1..8). CDI
+//! action ids select one of a closed set of fixed literal output paths here in
+//! Rust. Every program path is fixed here, no shell is used, and no
+//! environment or path comes from the page or from the doctor's prose.
 
 use crate::firewall::{self, FirewallConsoleState, FirewallError};
 use serde::Serialize;
@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 pub const SYSTEMCTL_PATH: &str = "/usr/bin/systemctl";
 pub const MODPROBE_PATH: &str = "/usr/bin/modprobe";
 pub const NVIDIA_CTK_PATH: &str = "/usr/bin/nvidia-ctk";
+pub const CDI_ETC_YAML_PATH: &str = "/etc/cdi/nvidia.yaml";
+pub const CDI_RUN_YAML_PATH: &str = "/var/run/cdi/nvidia.yaml";
+pub const CDI_ETC_JSON_PATH: &str = "/etc/cdi/nvidia.json";
+pub const CDI_RUN_JSON_PATH: &str = "/var/run/cdi/nvidia.json";
 /// A graphical polkit prompt can wait for minutes, like the firewall helper.
 pub const ACTION_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_READ_BYTES: usize = 64 * 1024;
@@ -36,9 +40,20 @@ unsafe extern "C" {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActionPartial {
+    FirewallStatus {
+        consoles: Vec<FirewallConsoleState>,
+        not_checked: Vec<u32>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ActionError {
     pub code: &'static str,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<Box<ActionPartial>>,
 }
 
 impl ActionError {
@@ -46,7 +61,13 @@ impl ActionError {
         Self {
             code,
             message: message.into(),
+            partial: None,
         }
+    }
+
+    fn with_partial(mut self, partial: ActionPartial) -> Self {
+        self.partial = Some(Box::new(partial));
+        self
     }
 
     fn invalid(message: impl Into<String>) -> Self {
@@ -83,7 +104,6 @@ pub struct ActionPrograms {
     pub systemctl: PathBuf,
     pub modprobe: PathBuf,
     pub nvidia_ctk: PathBuf,
-    pub cdi_roots: Vec<PathBuf>,
     pub timeout: Duration,
 }
 
@@ -95,7 +115,6 @@ impl ActionPrograms {
             systemctl: PathBuf::from(SYSTEMCTL_PATH),
             modprobe: PathBuf::from(MODPROBE_PATH),
             nvidia_ctk: PathBuf::from(NVIDIA_CTK_PATH),
-            cdi_roots: vec![PathBuf::from("/etc/cdi"), PathBuf::from("/var/run/cdi")],
             timeout: ACTION_TIMEOUT,
         }
     }
@@ -106,6 +125,7 @@ pub enum DoctorAction {
     FirewallCheck { consoles: Vec<u32> },
     FirewallOpen { consoles: Vec<u32> },
     ServiceStart,
+    ServiceEnable,
     ModprobeNvidia,
     ModprobeUhid,
     AvahiStart,
@@ -167,60 +187,7 @@ fn ensure_fields(
     Ok(())
 }
 
-fn validate_cdi_output(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, ActionError> {
-    if raw.is_empty() || raw.chars().any(char::is_control) {
-        return Err(ActionError::invalid("CDI output path is not valid"));
-    }
-    let path = Path::new(raw);
-    if !path.is_absolute() {
-        return Err(ActionError::invalid("CDI output path must be absolute"));
-    }
-    let mut normal = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir => normal.push("/"),
-            Component::Normal(part) => normal.push(part),
-            _ => {
-                return Err(ActionError::invalid(
-                    "CDI output path must not contain '.' or '..'",
-                ))
-            }
-        }
-    }
-    let Some(parent) = normal.parent() else {
-        return Err(ActionError::invalid("CDI output path has no directory"));
-    };
-    if !roots.iter().any(|root| root == parent) {
-        return Err(ActionError::invalid(
-            "CDI output path is outside the allowed CDI directories",
-        ));
-    }
-    let Some(name) = normal.file_name().and_then(|value| value.to_str()) else {
-        return Err(ActionError::invalid("CDI output file name is not valid"));
-    };
-    if name.starts_with('.')
-        || name.len() > 128
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
-        return Err(ActionError::invalid("CDI output file name is not valid"));
-    }
-    if !matches!(
-        normal.extension().and_then(|value| value.to_str()),
-        Some("yaml") | Some("json")
-    ) {
-        return Err(ActionError::invalid(
-            "CDI output file must end in .yaml or .json",
-        ));
-    }
-    Ok(normal)
-}
-
-fn parse_doctor_action_with(
-    value: &Value,
-    cdi_roots: &[PathBuf],
-) -> Result<DoctorAction, ActionError> {
+fn parse_doctor_action_with(value: &Value) -> Result<DoctorAction, ActionError> {
     let Some(object) = value.as_object() else {
         return Err(ActionError::invalid("doctor action must be an object"));
     };
@@ -241,6 +208,10 @@ fn parse_doctor_action_with(
             ensure_fields(object, &["id"])?;
             Ok(DoctorAction::ServiceStart)
         }
+        "service_enable" => {
+            ensure_fields(object, &["id"])?;
+            Ok(DoctorAction::ServiceEnable)
+        }
         "modprobe_nvidia" => {
             ensure_fields(object, &["id"])?;
             Ok(DoctorAction::ModprobeNvidia)
@@ -253,24 +224,37 @@ fn parse_doctor_action_with(
             ensure_fields(object, &["id"])?;
             Ok(DoctorAction::AvahiStart)
         }
-        "cdi_generate" => {
-            ensure_fields(object, &["id", "output"])?;
-            let raw = object
-                .get("output")
-                .and_then(Value::as_str)
-                .ok_or_else(|| ActionError::invalid("CDI action needs a string 'output'"))?;
+        "cdi_generate_etc_yaml" => {
+            ensure_fields(object, &["id"])?;
             Ok(DoctorAction::CdiGenerate {
-                output: validate_cdi_output(raw, cdi_roots)?,
+                output: PathBuf::from(CDI_ETC_YAML_PATH),
+            })
+        }
+        "cdi_generate_run_yaml" => {
+            ensure_fields(object, &["id"])?;
+            Ok(DoctorAction::CdiGenerate {
+                output: PathBuf::from(CDI_RUN_YAML_PATH),
+            })
+        }
+        "cdi_generate_etc_json" => {
+            ensure_fields(object, &["id"])?;
+            Ok(DoctorAction::CdiGenerate {
+                output: PathBuf::from(CDI_ETC_JSON_PATH),
+            })
+        }
+        "cdi_generate_run_json" => {
+            ensure_fields(object, &["id"])?;
+            Ok(DoctorAction::CdiGenerate {
+                output: PathBuf::from(CDI_RUN_JSON_PATH),
             })
         }
         _ => Err(ActionError::invalid("unknown doctor action id")),
     }
 }
 
-/// Parses and validates an action using the production CDI directories.
+/// Parses and validates an action using the fixed production allowlist.
 pub fn parse_doctor_action(value: &Value) -> Result<DoctorAction, ActionError> {
-    let roots = [PathBuf::from("/etc/cdi"), PathBuf::from("/var/run/cdi")];
-    parse_doctor_action_with(value, &roots)
+    parse_doctor_action_with(value)
 }
 
 fn active_slot() -> &'static Mutex<Option<u32>> {
@@ -643,16 +627,25 @@ fn run_pkexec(
     Err(map_pkexec_failure(output.code, detail))
 }
 
-fn run_service_start(
+fn run_service(
     active: &mut ActiveAction,
     programs: &ActionPrograms,
+    enable: bool,
 ) -> Result<(), ActionError> {
-    let args = vec![
-        "--user".to_string(),
-        "enable".to_string(),
-        "--now".to_string(),
-        "ocd.service".to_string(),
-    ];
+    let args = if enable {
+        vec![
+            "--user".to_string(),
+            "enable".to_string(),
+            "--now".to_string(),
+            "ocd.service".to_string(),
+        ]
+    } else {
+        vec![
+            "--user".to_string(),
+            "start".to_string(),
+            "ocd.service".to_string(),
+        ]
+    };
     let output = run_process(
         active,
         &programs.systemctl,
@@ -699,18 +692,27 @@ pub fn execute_doctor_action_with(
     value: &Value,
     programs: &ActionPrograms,
 ) -> Result<ActionResult, ActionError> {
-    let action = parse_doctor_action_with(value, &programs.cdi_roots)?;
+    let action = parse_doctor_action_with(value)?;
     let mut active = ActiveAction::acquire()?;
     match action {
         DoctorAction::FirewallCheck { consoles } => {
-            let states = firewall::check_console_firewalls_with(
+            let outcome = firewall::check_console_firewalls_partial_with(
                 &consoles,
                 &programs.pkexec,
                 &programs.firewall_helper,
                 programs.timeout,
-            )
-            .map_err(map_firewall_error)?;
-            Ok(ActionResult::FirewallStatus { consoles: states })
+            );
+            if let Some(err) = outcome.error {
+                return Err(
+                    map_firewall_error(err).with_partial(ActionPartial::FirewallStatus {
+                        consoles: outcome.states,
+                        not_checked: outcome.not_checked,
+                    }),
+                );
+            }
+            Ok(ActionResult::FirewallStatus {
+                consoles: outcome.states,
+            })
         }
         DoctorAction::FirewallOpen { consoles } => {
             firewall::open_console_firewalls_with(
@@ -723,7 +725,11 @@ pub fn execute_doctor_action_with(
             Ok(ActionResult::FirewallOpened { consoles })
         }
         DoctorAction::ServiceStart => {
-            run_service_start(&mut active, programs)?;
+            run_service(&mut active, programs, false)?;
+            Ok(ActionResult::Done)
+        }
+        DoctorAction::ServiceEnable => {
+            run_service(&mut active, programs, true)?;
             Ok(ActionResult::Done)
         }
         DoctorAction::ModprobeNvidia => {

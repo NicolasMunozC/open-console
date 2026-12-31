@@ -1022,8 +1022,8 @@ fn doctor_fails_when_nvenc_is_not_in_the_cdi_spec() {
         &mut expected,
         "nvenc",
         &format!(
-            "fail\tnvenc\tNVENC library libnvidia-encode.so is not listed in the NVIDIA CDI spec\tmake sure the NVIDIA CDI spec includes libnvidia-encode.so (regenerate it with: {})",
-            GENERATE_CDI
+            "fail\tnvenc\tNVENC library libnvidia-encode.so is not listed in the NVIDIA CDI spec\tmake sure the NVIDIA CDI spec includes libnvidia-encode.so (regenerate it with: sudo nvidia-ctk cdi generate --output={})",
+            fixture.cdi_run_spec.display()
         ),
     );
     assert_doctor(&fixture, &[], 1, &expected);
@@ -2269,14 +2269,32 @@ fn doctor_json_lists_exact_commands_for_every_check_with_a_fix() {
         &["sudo systemctl enable --now avahi-daemon"],
     );
 
-    // nvenc: missing library listing and missing file.
+    // nvenc: missing library listing and missing file target the effective spec.
     let fixture = Fixture::new();
     let cuda = fixture.env.temp.path().join("libcuda.so.620.85.02");
     fs::write(&fixture.cdi_run_spec, cdi_spec(&cuda, None)).expect("write spec without nvenc");
-    assert_commands(&fixture, &[], &[], "nvenc", &[GENERATE_CDI]);
+    assert_commands(
+        &fixture,
+        &[],
+        &[],
+        "nvenc",
+        &[&format!(
+            "sudo nvidia-ctk cdi generate --output={}",
+            fixture.cdi_run_spec.display()
+        )],
+    );
     let fixture = Fixture::new();
     fs::remove_file(&fixture.encode_lib).expect("remove encode lib");
-    assert_commands(&fixture, &[], &[], "nvenc", &[GENERATE_CDI]);
+    assert_commands(
+        &fixture,
+        &[],
+        &[],
+        "nvenc",
+        &[&format!(
+            "sudo nvidia-ctk cdi generate --output={}",
+            fixture.cdi_run_spec.display()
+        )],
+    );
 
     // disk_space: prose only.
     let fixture = Fixture::new();
@@ -2573,8 +2591,9 @@ fn doctor_json_exposes_structured_actions_only_for_supported_fixes() {
         assert_commands(&fixture, &[], &[], "uhid", &[INSTALL_UHID]);
     }
 
-    // CDI: missing spec and nvenc use the existing /etc/cdi/nvidia.yaml; a stale
-    // effective spec uses that spec's exact output path.
+    // CDI: missing spec action has no path in the JSON; the shell maps the id
+    // to the fixed literal /etc/cdi/nvidia.yaml. A stale effective spec or
+    // nvenc spec outside the fixed literal names keeps only its command.
     let fixture = Fixture::new();
     let empty_etc = fixture.env.temp.path().join("empty-action-cdi-etc");
     let empty_run = fixture.env.temp.path().join("empty-action-cdi-run");
@@ -2588,7 +2607,7 @@ fn doctor_json_exposes_structured_actions_only_for_supported_fixes() {
     ];
     assert_eq!(
         json_action(&fixture, &[], &extra, "cdi"),
-        serde_json::json!({"id": "cdi_generate", "output": "/etc/cdi/nvidia.yaml"})
+        serde_json::json!({"id": "cdi_generate_etc_yaml"})
     );
     assert_commands(&fixture, &[], &extra, "cdi", &[GENERATE_CDI]);
 
@@ -2604,12 +2623,9 @@ fn doctor_json_exposes_structured_actions_only_for_supported_fixes() {
         cdi_spec(&old_cuda, Some(&old_encode)),
     )
     .expect("write old cdi spec");
-    assert_eq!(
-        json_action(&fixture, &[], &[], "cdi"),
-        serde_json::json!({
-            "id": "cdi_generate",
-            "output": fixture.cdi_run_spec.display().to_string()
-        })
+    assert!(
+        json_action(&fixture, &[], &[], "cdi").is_null(),
+        "a temp spec path must not produce a button"
     );
     assert_commands(
         &fixture,
@@ -2625,11 +2641,26 @@ fn doctor_json_exposes_structured_actions_only_for_supported_fixes() {
     let fixture = Fixture::new();
     let cuda = fixture.env.temp.path().join("libcuda.so.620.85.02");
     fs::write(&fixture.cdi_run_spec, cdi_spec(&cuda, None)).expect("write spec without nvenc");
-    assert_eq!(
-        json_action(&fixture, &[], &[], "nvenc"),
-        serde_json::json!({"id": "cdi_generate", "output": "/etc/cdi/nvidia.yaml"})
+    assert!(
+        json_action(&fixture, &[], &[], "nvenc").is_null(),
+        "nvenc outside the fixed literal names must not produce a button"
     );
-    assert_commands(&fixture, &[], &[], "nvenc", &[GENERATE_CDI]);
+    assert_commands(
+        &fixture,
+        &[],
+        &[],
+        "nvenc",
+        &[&format!(
+            "sudo nvidia-ctk cdi generate --output={}",
+            fixture.cdi_run_spec.display()
+        )],
+    );
+    let fixture = Fixture::new();
+    fs::remove_file(&fixture.encode_lib).expect("remove encode lib");
+    assert!(
+        json_action(&fixture, &[], &[], "nvenc").is_null(),
+        "a missing encode file must not offer a button that cannot fix it"
+    );
 
     // Discovery: Avahi not running -> action; no LAN only keeps prose.
     let fixture = Fixture::new();
@@ -2652,13 +2683,14 @@ fn doctor_json_exposes_structured_actions_only_for_supported_fixes() {
     )
     .is_null());
 
-    // Service: installed but inactive -> action; missing unit keeps install command only.
+    // Service: installed but inactive -> enable action; missing unit has no
+    // action on either service or daemon.
     let fixture = Fixture::new();
     fs::write(fixture.systemctl_control.join("stdout"), "inactive\n").expect("inactive stdout");
     fs::write(fixture.systemctl_control.join("exit"), "3\n").expect("exit 3");
     assert_eq!(
         json_action(&fixture, &[], &[], "service"),
-        serde_json::json!({"id": "service_start"})
+        serde_json::json!({"id": "service_enable"})
     );
     assert_commands(
         &fixture,
@@ -2671,13 +2703,12 @@ fn doctor_json_exposes_structured_actions_only_for_supported_fixes() {
     let fixture = Fixture::new();
     let missing = fixture.env.temp.path().join("missing-action.service");
     let missing_text = missing.display().to_string();
-    assert!(json_action(
-        &fixture,
-        &[],
-        &[("OCD_TEST_SYSTEMD_UNIT_PATH", missing_text.as_str())],
-        "service"
-    )
-    .is_null());
+    let extra = [("OCD_TEST_SYSTEMD_UNIT_PATH", missing_text.as_str())];
+    assert!(json_action(&fixture, &[], &extra, "service").is_null());
+    assert!(
+        json_action(&fixture, &[], &extra, "daemon").is_null(),
+        "daemon must not offer to start a user unit that is not installed"
+    );
 
     // Fixes that install files or packages (and stale-file removal) keep only commands.
     let fixture = Fixture::new();

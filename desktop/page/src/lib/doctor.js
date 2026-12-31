@@ -52,13 +52,22 @@ const ACTION_IDS = new Set([
   'firewall_check',
   'firewall_open',
   'service_start',
+  'service_enable',
   'modprobe_nvidia',
   'modprobe_uhid',
   'avahi_start',
-  'cdi_generate',
+  'cdi_generate_etc_yaml',
+  'cdi_generate_run_yaml',
+  'cdi_generate_etc_json',
+  'cdi_generate_run_json',
 ]);
 
-const CDI_ROOTS = ['/etc/cdi', '/var/run/cdi'];
+const CDI_ACTION_IDS = new Set([
+  'cdi_generate_etc_yaml',
+  'cdi_generate_run_yaml',
+  'cdi_generate_etc_json',
+  'cdi_generate_run_json',
+]);
 
 /**
  * Validates the optional structured action beside `commands`. An unknown or
@@ -91,20 +100,9 @@ export function parseDoctorAction(raw, status = 'fail') {
     consoles.sort((a, b) => a - b);
     return { id, consoles };
   }
-  if (id === 'cdi_generate') {
-    if (!only('id', 'output')) return null;
-    const output = shaped.output;
-    if (typeof output !== 'string' || !output || output.includes('\0')) return null;
-    if (/[\u0000-\u001f\u007f]/.test(output)) return null;
-    if (!output.startsWith('/')) return null;
-    const parts = output.split('/');
-    if (parts.some((part) => part === '.' || part === '..')) return null;
-    const name = parts[parts.length - 1];
-    const parent = parts.slice(0, -1).join('/');
-    if (!CDI_ROOTS.includes(parent)) return null;
-    if (!/^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/.test(name)) return null;
-    if (!/\.(yaml|json)$/.test(name)) return null;
-    return { id, output };
+  if (CDI_ACTION_IDS.has(id)) {
+    if (!only('id')) return null;
+    return { id };
   }
   if (!only('id')) return null;
   return { id };
@@ -117,10 +115,14 @@ export function doctorActionLabel(action, running = false) {
     firewall_check: ['Comprobar el firewall', 'Comprobando el firewall…'],
     firewall_open: ['Abrir el firewall', 'Abriendo el firewall…'],
     service_start: ['Iniciar el servicio', 'Iniciando el servicio…'],
+    service_enable: ['Habilitar e iniciar el servicio', 'Habilitando e iniciando el servicio…'],
     modprobe_nvidia: ['Cargar el driver NVIDIA', 'Cargando el driver NVIDIA…'],
     modprobe_uhid: ['Cargar el módulo uhid', 'Cargando el módulo uhid…'],
     avahi_start: ['Activar Avahi', 'Activando Avahi…'],
-    cdi_generate: ['Regenerar el CDI', 'Regenerando el CDI…'],
+    cdi_generate_etc_yaml: ['Regenerar el CDI', 'Regenerando el CDI…'],
+    cdi_generate_run_yaml: ['Regenerar el CDI', 'Regenerando el CDI…'],
+    cdi_generate_etc_json: ['Regenerar el CDI', 'Regenerando el CDI…'],
+    cdi_generate_run_json: ['Regenerar el CDI', 'Regenerando el CDI…'],
   };
   const pair = labels[id];
   if (!pair) return '';
@@ -132,23 +134,30 @@ export function doctorActionExplanation(action) {
   if (!action || typeof action !== 'object') return '';
   const consoles = Array.isArray(action.consoles) ? action.consoles : [];
   if (action.id === 'firewall_check') {
-    if (consoles.length > 1) {
-      return 'Se pedirá la contraseña una vez por cada consola: el ayudante del firewall solo comprueba una consola por llamada. La app no guarda tu contraseña.';
+    if (consoles.length > 0) {
+      const noun = consoles.length === 1 ? 'consola' : 'consolas';
+      const times = consoles.length === 1 ? 'vez' : 'veces';
+      const why =
+        consoles.length === 1
+          ? ' para comprobar el firewall'
+          : ' (el ayudante del firewall comprueba una consola por llamada)';
+      return `Tienes ${consoles.length} ${noun}: te pedirá la contraseña ${consoles.length} ${times}${why}. La app no guarda tu contraseña.`;
     }
     return 'El sistema pedirá la contraseña de tu usuario en su propia ventana para comprobar el firewall. La app no guarda tu contraseña.';
   }
   if (action.id === 'firewall_open') {
     if (consoles.length > 1) {
-      return 'El sistema pedirá la contraseña una sola vez y abrirá el firewall de todas las consolas juntas. La app no guarda tu contraseña.';
+      return `Tienes ${consoles.length} consolas: te pedirá la contraseña 1 vez y abrirá el firewall de todas juntas. La app no guarda tu contraseña.`;
     }
     return 'El sistema pedirá la contraseña de tu usuario en su propia ventana para abrir el firewall. La app no guarda tu contraseña.';
   }
   if (action.id === 'service_start') return 'Se inicia sin pedir contraseña.';
+  if (action.id === 'service_enable') return 'Se habilita e inicia sin pedir contraseña.';
   if (
     action.id === 'modprobe_nvidia' ||
     action.id === 'modprobe_uhid' ||
     action.id === 'avahi_start' ||
-    action.id === 'cdi_generate'
+    CDI_ACTION_IDS.has(action.id)
   ) {
     return 'El sistema pedirá la contraseña de tu usuario en su propia ventana. La app no guarda tu contraseña.';
   }
@@ -159,8 +168,7 @@ export function doctorActionExplanation(action) {
 export function doctorActionKey(checkName, action) {
   if (!action || typeof action !== 'object' || typeof action.id !== 'string') return '';
   const consoles = Array.isArray(action.consoles) ? action.consoles.join(',') : '';
-  const output = typeof action.output === 'string' ? action.output : '';
-  return `${checkName || ''}:${action.id}:${consoles}:${output}`;
+  return `${checkName || ''}:${action.id}:${consoles}`;
 }
 
 /** @param {unknown} state */
@@ -199,17 +207,92 @@ export function doctorFirewallFactsList(firewallFacts) {
   return list;
 }
 
+/** @param {unknown} entry */
+export function doctorFirewallListedConsoles(entry) {
+  if (!entry || typeof entry !== 'object' || entry.name !== 'firewall_ports') return [];
+  const action = entry.action;
+  if (!action || typeof action !== 'object' || !Array.isArray(action.consoles)) return [];
+  return action.consoles.filter((value) => Number.isInteger(value) && value >= 1 && value <= 8);
+}
+
+/** @param {unknown} entry @param {unknown} firewallFacts */
+export function doctorFirewallFactsForEntry(entry, firewallFacts) {
+  const listed = new Set(doctorFirewallListedConsoles(entry));
+  if (listed.size === 0) return [];
+  return doctorFirewallFactsList(firewallFacts).filter((fact) => listed.has(fact.console));
+}
+
+/** @param {unknown} entry @param {unknown} firewallFacts */
+export function doctorEffectiveStatus(entry, firewallFacts) {
+  if (!entry || typeof entry !== 'object') return 'ok';
+  if (entry.name !== 'firewall_ports' || entry.status !== 'skip') return entry.status;
+  const listed = doctorFirewallListedConsoles(entry);
+  if (listed.length === 0) return entry.status;
+  const facts = doctorFirewallFactsForEntry(entry, firewallFacts);
+  if (facts.some((fact) => fact.state !== 'open')) return 'fail';
+  const open = new Set(
+    facts.filter((fact) => fact.state === 'open').map((fact) => fact.console),
+  );
+  if (listed.every((consoleNumber) => open.has(consoleNumber))) return 'ok';
+  return entry.status;
+}
+
+/** @param {unknown} entry @param {unknown} firewallFacts */
+export function doctorEffectiveEntry(entry, firewallFacts) {
+  if (!entry || typeof entry !== 'object') return entry;
+  const status = doctorEffectiveStatus(entry, firewallFacts);
+  return status === entry.status ? entry : { ...entry, status };
+}
+
 /** @param {unknown} entry @param {unknown} firewallFacts */
 export function doctorEffectiveAction(entry, firewallFacts) {
   if (!entry || typeof entry !== 'object') return null;
-  if (entry.name === 'firewall_ports') {
-    const closed = doctorFirewallFactsList(firewallFacts)
+  const action = entry.action || null;
+  if (entry.name === 'firewall_ports' && action) {
+    const closed = doctorFirewallFactsForEntry(entry, firewallFacts)
       .filter((fact) => doctorFirewallStateCanOpen(fact.state))
       .map((fact) => fact.console)
       .sort((a, b) => a - b);
     if (closed.length > 0) return { id: 'firewall_open', consoles: closed };
   }
-  return entry.action || null;
+  return action;
+}
+
+/** @param {unknown} action @param {unknown} partial */
+export function parseDoctorActionPartial(action, partial) {
+  if (!action || typeof action !== 'object' || action.id !== 'firewall_check') return null;
+  if (!partial || typeof partial !== 'object' || Array.isArray(partial)) return null;
+  const shaped = /** @type {Record<string, unknown>} */ (partial);
+  if (shaped.kind !== 'firewall_status') return null;
+  if (!Array.isArray(shaped.consoles) || !Array.isArray(shaped.not_checked)) return null;
+  const requested = new Set(
+    Array.isArray(action.consoles)
+      ? action.consoles.filter((value) => Number.isInteger(value) && value >= 1 && value <= 8)
+      : [],
+  );
+  const seen = new Set();
+  const states = [];
+  for (const item of shaped.consoles) {
+    if (!item || typeof item !== 'object') return null;
+    const entry = /** @type {Record<string, unknown>} */ (item);
+    if (!Number.isInteger(entry.console) || !requested.has(entry.console)) return null;
+    if (typeof entry.state !== 'string' || !entry.state || entry.state.length > 64) return null;
+    if (/[\u0000-\u001f\u007f]/.test(entry.state)) return null;
+    if (seen.has(entry.console)) return null;
+    seen.add(entry.console);
+    states.push({ console: entry.console, state: entry.state });
+  }
+  const notChecked = [];
+  for (const value of shaped.not_checked) {
+    if (!Number.isInteger(value) || !requested.has(value)) return null;
+    if (seen.has(value)) return null;
+    seen.add(value);
+    notChecked.push(value);
+  }
+  if (seen.size !== requested.size) return null;
+  states.sort((a, b) => a.console - b.console);
+  notChecked.sort((a, b) => a - b);
+  return { kind: 'firewall_status', consoles: states, notChecked };
 }
 
 /** @param {unknown} action @param {unknown} result */
@@ -397,29 +480,37 @@ export function parseDoctorJson(stdout) {
 /**
  * @param {ReturnType<typeof parseDoctorJson>} parsed
  * @param {number} exitCode
+ * @param {Record<string, unknown>} [firewallFacts]
  * @returns {DoctorResultModel}
  */
-export function doctorSummary(parsed, exitCode) {
-  const { counts } = parsed;
+export function doctorSummary(parsed, exitCode, firewallFacts = {}) {
+  const rawCounts = { ...parsed.counts };
+  const checks = parsed.checks.map((entry) => doctorEffectiveEntry(entry, firewallFacts));
+  /** @type {{ fail: number, warn: number, skip: number, ok: number }} */
+  const counts = { fail: 0, warn: 0, skip: 0, ok: 0 };
+  for (const entry of checks) {
+    counts[/** @type {'ok' | 'fail' | 'warn' | 'skip'} */ (entry.status)] += 1;
+  }
   const ordered = [
-    ...parsed.checks.filter((entry) => entry.status === 'fail'),
-    ...parsed.checks.filter((entry) => entry.status === 'warn'),
-    ...parsed.checks.filter((entry) => entry.status === 'skip'),
-    ...parsed.checks.filter((entry) => entry.status === 'ok'),
+    ...checks.filter((entry) => entry.status === 'fail'),
+    ...checks.filter((entry) => entry.status === 'warn'),
+    ...checks.filter((entry) => entry.status === 'skip'),
+    ...checks.filter((entry) => entry.status === 'ok'),
   ];
   const countWord = (value, one, many) => `${value} ${value === 1 ? one : many}`;
   /** @type {'ok' | 'warn' | 'err'} */
   let tone = 'ok';
   let title = '';
   let body = '';
-  const mismatch = (exitCode === 1 && counts.fail === 0) || (exitCode === 0 && counts.fail > 0);
+  const mismatch =
+    (exitCode === 1 && rawCounts.fail === 0) || (exitCode === 0 && rawCounts.fail > 0);
   if (mismatch) {
     tone = 'err';
     title = 'El resultado no coincide con el código de salida';
     if (exitCode === 1) {
       body = `ocd terminó con código 1 (la revisión encontró fallos) pero ninguna comprobación es un fallo (${countWord(counts.ok, 'correcta', 'correctas')}${counts.warn > 0 ? `, ${countWord(counts.warn, 'aviso', 'avisos')}` : ''}${counts.skip > 0 ? `, ${counts.skip} sin hacer` : ''}). No des por buena la revisión; vuelve a revisarla o revisa el PC.`;
     } else {
-      body = `ocd terminó con código 0 (sin fallos) pero hay ${countWord(counts.fail, 'fallo', 'fallos')} en las comprobaciones. No des por buena la revisión; arréglalo con el comando de abajo y vuelve a revisar.`;
+      body = `ocd terminó con código 0 (sin fallos) pero hay ${countWord(rawCounts.fail, 'fallo', 'fallos')} en las comprobaciones. No des por buena la revisión; revisa y arréglalo con el botón o el comando de la tarjeta, y vuelve a revisar.`;
     }
   } else if (counts.fail > 0) {
     tone = 'err';
@@ -428,7 +519,13 @@ export function doctorSummary(parsed, exitCode) {
     if (counts.warn > 0) parts.push(countWord(counts.warn, 'aviso', 'avisos'));
     if (counts.skip > 0) parts.push(`${counts.skip} sin hacer`);
     if (counts.ok > 0) parts.push(countWord(counts.ok, 'correcta', 'correctas'));
-    body = `${parts.length ? `${parts.join(', ')}. ` : ''}Revisa los fallos y arréglalos con el comando de abajo; vuelve a revisar cuando termines.`;
+    const actionable = ordered.some(
+      (entry) => entry.status === 'fail' && entry.action && typeof entry.action.id === 'string',
+    );
+    const hint = actionable
+      ? 'Revisa los fallos y arréglalos con el botón de la tarjeta o, si no tiene botón, con su comando; vuelve a revisar cuando termines.'
+      : 'Revisa los fallos y arréglalos con el comando de abajo; vuelve a revisar cuando termines.';
+    body = `${parts.length ? `${parts.join(', ')}. ` : ''}${hint}`;
   } else if (counts.warn > 0) {
     tone = 'warn';
     title = `Sin problemas: ${countWord(counts.warn, 'aviso', 'avisos')}`;
@@ -446,13 +543,32 @@ export function doctorSummary(parsed, exitCode) {
     title = 'La revisión no devolvió comprobaciones';
     body = 'No hay comprobaciones que mostrar.';
   }
-  return { tone, title, body, ordered, counts: { ...counts }, unknown: parsed.unknown, unknownCount: 0 };
+  return { tone, title, body, ordered, counts, unknown: parsed.unknown, unknownCount: 0 };
 }
 
 /** @param {Date} date */
 export function formatDoctorTime(date) {
   const pad = (value) => String(value).padStart(2, '0');
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+/**
+ * Shows only the time when the check happened today, and the date too when it
+ * was on another day.
+ * @param {number} timestamp
+ * @param {Date} [now]
+ */
+export function formatDoctorFirewallTime(timestamp, now = new Date()) {
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.getTime())) return '';
+  const pad = (value) => String(value).padStart(2, '0');
+  const time = `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) return time;
+  return `${pad(date.getDate())}/${pad(date.getMonth() + 1)}/${date.getFullYear()} ${time}`;
 }
 
 /**

@@ -367,7 +367,7 @@ const FAKE_DOCTOR_MIXED = [
     'the CDI spec is stale',
     'sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml',
     ['sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml'],
-    { id: 'cdi_generate', output: '/etc/cdi/nvidia.yaml' },
+    { id: 'cdi_generate_etc_yaml' },
   ),
   fakeDoctorCheck(
     'firewall_ports',

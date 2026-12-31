@@ -7,8 +7,10 @@
     doctorActionLabel,
     doctorErrorMessage,
     doctorFirewallStateLabel,
+    doctorSummary,
     formatDoctorTime,
     interpretDoctorRun,
+    parseDoctorActionPartial,
     parseDoctorActionResult,
   } from '../lib/doctor.js';
 
@@ -18,6 +20,8 @@
     firewallFacts = {},
     setFirewallFact = () => {},
     clearFirewallFacts = () => {},
+    retainFirewallFacts = () => {},
+    nextFirewallFactSeq = () => 0,
   } = $props();
 
   let running = $state(false);
@@ -33,6 +37,14 @@
     alive = false;
   });
 
+  function currentFirewallListedConsoles() {
+    if (!result || result.kind !== 'result' || !result.parsed) return [];
+    const entry = (result.parsed.checks || []).find((item) => item.name === 'firewall_ports');
+    return entry && entry.action && Array.isArray(entry.action.consoles)
+      ? entry.action.consoles.filter((value) => Number.isInteger(value) && value >= 1 && value <= 8)
+      : [];
+  }
+
   /** @param {{ announceStart?: boolean }} [options] */
   async function runDoctorInternal(options = {}) {
     if (running) return;
@@ -41,26 +53,37 @@
     requestSeq += 1;
     const token = requestSeq;
     result = null;
+    actionStates = {};
     if (options.announceStart !== false) announce('Revisando el PC…');
     try {
       const run = await bridge.runDoctor();
       if (!alive || token !== requestSeq) return;
       const interpreted = interpretDoctorRun(run);
       const ranAt = formatDoctorTime(new Date());
-      result = { ...interpreted, ranAt };
       if (interpreted.kind === 'result') {
-        const firewallCheck = interpreted.summary.ordered.find(
+        const firewallCheck = (interpreted.parsed.checks || []).find(
           (entry) => entry.name === 'firewall_ports',
         );
-        if (firewallCheck && firewallCheck.status !== 'skip') {
+        if (!firewallCheck) {
+          retainFirewallFacts([]);
+        } else if (firewallCheck.status !== 'skip') {
           // A newer unprivileged check knows the real state, so an older
           // privileged fact must not look current beside it.
           clearFirewallFacts();
+        } else if (firewallCheck.action && Array.isArray(firewallCheck.action.consoles)) {
+          retainFirewallFacts(firewallCheck.action.consoles);
+        } else {
+          retainFirewallFacts([]);
         }
       }
-      announce(
+      result = { ...interpreted, ranAt };
+      const effectiveSummary =
         interpreted.kind === 'result'
-          ? `Revisión terminada: ${interpreted.summary.title}`
+          ? doctorSummary(interpreted.parsed, interpreted.exitCode, firewallFacts)
+          : null;
+      announce(
+        effectiveSummary
+          ? `Revisión terminada: ${effectiveSummary.title}`
           : interpreted.title,
       );
     } catch (err) {
@@ -90,30 +113,41 @@
 
   /**
    * @param {string} entryName
-   * @param {{ id: string, consoles?: number[], output?: string }} action
+   * @param {{ id: string, consoles?: number[] }} action
    */
   async function runAction(entryName, action) {
     if (!alive || running || activeActionKey || !action) return;
-    const key = doctorActionKey(entryName, action);
+    let safeAction = { ...action };
+    if (safeAction.id === 'firewall_open') {
+      // Never open a console the current doctor action does not list.
+      const allowed = new Set(currentFirewallListedConsoles());
+      const consoles = (Array.isArray(safeAction.consoles) ? safeAction.consoles : [])
+        .filter((value) => allowed.has(value))
+        .sort((a, b) => a - b);
+      if (consoles.length === 0) return;
+      safeAction = { ...safeAction, consoles };
+    }
+    const key = doctorActionKey(entryName, safeAction);
     if (!key) return;
     actionSeq += 1;
     const token = actionSeq;
     activeActionKey = key;
     actionStates = { ...actionStates, [key]: { status: 'running' } };
+    const factSeq = nextFirewallFactSeq();
     if (
       entryName === 'firewall_ports' &&
-      Array.isArray(action.consoles) &&
-      action.consoles.length > 0
+      Array.isArray(safeAction.consoles) &&
+      safeAction.consoles.length > 0
     ) {
       // Clear old privileged facts before a new privileged step so a failed
       // or cancelled attempt never leaves a stale result looking current.
-      clearFirewallFacts(action.consoles);
+      clearFirewallFacts(safeAction.consoles, factSeq);
     }
-    announce(doctorActionLabel(action, true));
+    announce(doctorActionLabel(safeAction, true));
     try {
-      const raw = await bridge.runDoctorAction({ ...action });
+      const raw = await bridge.runDoctorAction({ ...safeAction });
       if (!alive || token !== actionSeq) return;
-      const parsed = parseDoctorActionResult(action, raw);
+      const parsed = parseDoctorActionResult(safeAction, raw);
       if (!parsed) {
         throw {
           code: 'action_failed',
@@ -123,7 +157,7 @@
       const now = Date.now();
       if (parsed.kind === 'firewall_status') {
         for (const item of parsed.consoles) {
-          setFirewallFact(item.console, { state: item.state, checkedAt: now });
+          setFirewallFact(item.console, { state: item.state, checkedAt: now }, factSeq);
         }
         actionStates = { ...actionStates, [key]: { status: 'ok' } };
         announce(
@@ -133,7 +167,7 @@
         );
       } else if (parsed.kind === 'firewall_opened') {
         for (const consoleNumber of parsed.consoles) {
-          setFirewallFact(consoleNumber, { state: 'open', checkedAt: now });
+          setFirewallFact(consoleNumber, { state: 'open', checkedAt: now }, factSeq);
         }
         actionStates = { ...actionStates, [key]: { status: 'ok' } };
         announce(
@@ -149,11 +183,36 @@
     } catch (err) {
       if (!alive || token !== actionSeq) return;
       const mapped = doctorActionErrorMessage(err);
-      actionStates = {
-        ...actionStates,
-        [key]: { status: 'error', error: mapped },
-      };
-      announce(`${mapped.title}: ${mapped.code}`);
+      const partial = parseDoctorActionPartial(
+        safeAction,
+        err && typeof err === 'object' ? /** @type {any} */ (err).partial : null,
+      );
+      if (partial) {
+        const now = Date.now();
+        for (const item of partial.consoles) {
+          setFirewallFact(item.console, { state: item.state, checkedAt: now }, factSeq);
+        }
+        clearFirewallFacts(partial.notChecked, factSeq);
+        actionStates = {
+          ...actionStates,
+          [key]: {
+            status: 'error',
+            error: mapped,
+            partial: { notChecked: partial.notChecked },
+          },
+        };
+        announce(
+          `${mapped.title}: sin comprobar ${partial.notChecked
+            .map((consoleNumber) => `consola ${consoleNumber}`)
+            .join(', ')}`,
+        );
+      } else {
+        actionStates = {
+          ...actionStates,
+          [key]: { status: 'error', error: mapped },
+        };
+        announce(`${mapped.title}: ${mapped.code}`);
+      }
     } finally {
       if (alive && token === actionSeq) activeActionKey = null;
     }

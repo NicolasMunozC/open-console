@@ -458,12 +458,18 @@ bash and fish. Exit code and stderr are exactly the same as `ocd doctor`. The
 desktop app's doctor button uses `ocd doctor --json`. Each non-ok check may
 also carry an optional additive `action` object beside `commands`: the app
 shows a button as the main path for the fixed allowlisted actions (firewall
-check/open with `pkexec`, starting/enabling the `ocd` user service without
+check/open with `pkexec`, starting or enabling the `ocd` user service without
 root, and fixed root fixes such as `modprobe`, enabling Avahi and regenerating
 the CDI file), then repeats `ocd doctor --json`. The app never takes a program
 or command from the doctor's text and falls back to the old command card when
 an action is unknown or malformed; fixes that install files or packages keep
-their command under a collapsed detail with `Copiar comando`. `ocd doctor`
+their command under a collapsed detail with `Copiar comando`. Service and
+daemon actions are not offered when the user unit is not installed. CDI
+actions carry no path in the JSON: the shell picks one of the fixed literal
+names `/etc/cdi/nvidia.yaml`, `/var/run/cdi/nvidia.yaml` (and `.json` names)
+for the effective spec, and a spec outside that list keeps only its command;
+`nvenc` targets the effective spec and has no button when regenerating cannot
+fix it. `ocd doctor`
 itself remains read-only and never asks for a password. An older `ocd` without
 `--json` is reported as too old for the button, with the instruction to run
 `ocd doctor` in a terminal, and an older app ignores the additive `action`
@@ -500,12 +506,23 @@ checked) in the card; when it is closed the card then offers «Abrir el
 firewall». When several consoles need the same privileged step the app asks
 for the password as few times as the fixed helper allows (one prompt for
 opening several consoles together; one per console for `status`, because the
-helper checks only one console per call) and says so in a line. Cancelled
-prompts, wrong passwords/refusals, a missing agent or `pkexec`, a missing
-helper, timeout and a second click while busy each show a clear state. The
-privileged result survives the unprivileged re-run (which skips it again), but
-is cleared or refreshed when the firewall is opened or closed elsewhere so it
-never looks more current than it is. The firewall port check stops after the
+helper checks only one console per call) and tells the person before the first
+prompt (for example «Tienes 2 consolas: te pedirá la contraseña 2 veces»).
+Cancelled prompts, wrong passwords/refusals, a missing agent or `pkexec`, a
+missing helper, timeout and a second click while busy each show a clear state;
+a check cancelled midway keeps the consoles already checked and names the ones
+not checked. Each console keeps its own checked time (with the date when it is
+not today), a closed result also offers «Volver a comprobar», and the headline,
+counts and badge use the effective result: all open is correct and any
+closed/partial is a problem. The privileged result survives the unprivileged
+re-run (which skips it again) only for consoles the current doctor run lists,
+is dropped when the daemon reconnects, and is cleared or refreshed when the
+firewall is opened or closed elsewhere (ordered by sequence so a slow check
+never overwrites a later open); a manual «Volver a revisar» also clears old
+action errors. Only one doctor action runs at a time; the guard lives in the
+running host process and is released when the action finishes or times out,
+so dropping the page or closing the window never leaves a stuck guard for the
+next run. The firewall port check stops after the
 first timeout and spends at most 5 seconds in total (default command timeout);
 the daemon probe is bounded by the same timeout and sends a real status
 request. `nvenc` reports that the library is present for

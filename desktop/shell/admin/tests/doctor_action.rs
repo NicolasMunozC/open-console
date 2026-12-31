@@ -69,15 +69,12 @@ fn programs(temp: &TempDir, pkexec: &Path, systemctl: &Path) -> ActionPrograms {
     let helper = executable(temp.path(), "oc-firewall");
     let modprobe = executable(temp.path(), "modprobe");
     let nvidia_ctk = executable(temp.path(), "nvidia-ctk");
-    let cdi_root = temp.path().join("cdi");
-    fs::create_dir_all(&cdi_root).expect("create cdi root");
     ActionPrograms {
         pkexec: pkexec.to_path_buf(),
         firewall_helper: helper,
         systemctl: systemctl.to_path_buf(),
         modprobe,
         nvidia_ctk,
-        cdi_roots: vec![cdi_root],
         timeout: Duration::from_secs(2),
     }
 }
@@ -129,10 +126,7 @@ fn production_programs_are_fixed_absolute_paths() {
     assert_eq!(production.systemctl, PathBuf::from("/usr/bin/systemctl"));
     assert_eq!(production.modprobe, PathBuf::from("/usr/bin/modprobe"));
     assert_eq!(production.nvidia_ctk, PathBuf::from("/usr/bin/nvidia-ctk"));
-    assert_eq!(
-        production.cdi_roots,
-        vec![PathBuf::from("/etc/cdi"), PathBuf::from("/var/run/cdi")]
-    );
+    assert_eq!(production.timeout, oc_admin::ACTION_TIMEOUT);
 }
 
 #[test]
@@ -167,15 +161,13 @@ fn invalid_or_unknown_actions_are_refused_without_running_anything() {
         json!({"id": "modprobe_uhid", "env": "X=1"}),
         json!({"id": "avahi_start", "args": ["--now"]}),
         json!({"id": "cdi_generate"}),
-        json!({"id": "cdi_generate", "output": "/etc/cdi/nvidia.yaml", "extra": 1}),
-        json!({"id": "cdi_generate", "output": "relative.yaml"}),
-        json!({"id": "cdi_generate", "output": "/etc/cdi/../evil.yaml"}),
-        json!({"id": "cdi_generate", "output": "/tmp/evil.yaml"}),
-        json!({"id": "cdi_generate", "output": "/etc/cdi/evil.txt"}),
-        json!({"id": "cdi_generate", "output": "/etc/cdi/.hidden.yaml"}),
-        json!({"id": "cdi_generate", "output": "/etc/cdi/evil$(x).yaml"}),
-        json!({"id": "cdi_generate", "output": "/etc/cdi/bad\nname.yaml"}),
-        json!({"id": "cdi_generate", "output": 7}),
+        json!({"id": "cdi_generate_other"}),
+        json!({"id": "cdi_generate_etc_yaml", "output": "/etc/cdi/nvidia.yaml"}),
+        json!({"id": "cdi_generate_run_yaml", "output": "/var/run/cdi/nvidia.yaml"}),
+        json!({"id": "cdi_generate_etc_yaml", "consoles": [1]}),
+        json!({"id": "cdi_generate_etc_yaml", "extra": 1}),
+        json!({"id": "service_start", "enable": true}),
+        json!({"id": "service_enable", "now": true}),
     ];
     for action in bad {
         let err = execute_retry(&action, &programs)
@@ -249,6 +241,41 @@ fn firewall_check_without_a_state_is_an_error() {
         .expect_err("missing state must fail");
     assert_eq!(err.code, "action_failed", "{err:?}");
     assert!(err.message.contains("console 1"), "{}", err.message);
+}
+
+#[test]
+fn firewall_check_cancelled_midway_keeps_partial_results() {
+    let _guard = serial();
+    let temp = TempDir::new();
+    let log = temp.path().join("pkexec.log");
+    let pkexec = pkexec_script(
+        temp.path(),
+        &log,
+        r#"case "$4" in
+  1) printf 'console\t1\nbackend\tufw\nstate\topen\n' ;;
+  2) printf 'authorization cancelled' >&2; exit 126 ;;
+  *) printf 'should not run console %s\n' "$4" >&2; exit 9 ;;
+esac"#,
+    );
+    let systemctl = executable(temp.path(), "systemctl");
+    let programs = programs(&temp, &pkexec, &systemctl);
+    let err = execute_retry(
+        &json!({"id": "firewall_check", "consoles": [1, 2, 3]}),
+        &programs,
+    )
+    .expect_err("cancelled midway");
+    assert_eq!(err.code, "action_cancelled", "{err:?}");
+    let value = serde_json::to_value(&err).expect("serialize");
+    assert_eq!(value["code"], "action_cancelled");
+    assert_eq!(
+        value["partial"],
+        json!({
+            "kind": "firewall_status",
+            "consoles": [{"console": 1, "state": "open"}],
+            "not_checked": [2, 3]
+        })
+    );
+    assert_eq!(calls(&log).len(), 2);
 }
 
 #[test]
@@ -368,6 +395,77 @@ fn timeout_reports_unknown_outcome_and_stops_quickly() {
     assert_eq!(err.code, "action_timeout", "{err:?}");
     assert!(err.message.contains("unknown"), "{}", err.message);
     assert!(started.elapsed() < Duration::from_secs(3));
+
+    // A timeout must still release the guard for the next action once stopped.
+    let quick = executable(temp.path(), "quick-pkexec");
+    let mut quick_programs = programs.clone();
+    quick_programs.pkexec = quick;
+    let mut ok = false;
+    for _ in 0..100 {
+        match execute_retry(&json!({"id": "modprobe_nvidia"}), &quick_programs) {
+            Ok(_) => {
+                ok = true;
+                break;
+            }
+            Err(err) if err.code == "action_busy" => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!("unexpected error after timeout: {err:?}"),
+        }
+    }
+    assert!(ok, "guard must be released after a timeout");
+}
+
+#[test]
+fn guard_is_released_when_the_caller_goes_away_while_an_action_waits() {
+    let _guard = serial();
+    let temp = TempDir::new();
+    let log = temp.path().join("pkexec.log");
+    let started = temp.path().join("started");
+    let done = temp.path().join("done");
+    let pkexec = pkexec_script(
+        temp.path(),
+        &log,
+        &format!(
+            "printf 'started\\n' > '{}'\nsleep 0.2\nprintf 'done\\n' > '{}'\nexit 0",
+            started.display(),
+            done.display()
+        ),
+    );
+    let systemctl = executable(temp.path(), "systemctl");
+    let programs = programs(&temp, &pkexec, &systemctl);
+    let first = programs.clone();
+    let handle =
+        std::thread::spawn(move || execute_retry(&json!({"id": "modprobe_nvidia"}), &first));
+    for _ in 0..200 {
+        if started.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started.exists(), "first action must be running");
+    drop(handle);
+    for _ in 0..200 {
+        if done.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(done.exists(), "first action completed without its caller");
+    let mut ok = false;
+    for _ in 0..100 {
+        match execute_retry(&json!({"id": "service_start"}), &programs) {
+            Ok(_) => {
+                ok = true;
+                break;
+            }
+            Err(err) if err.code == "action_busy" => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("unexpected error after dropped caller: {err:?}"),
+        }
+    }
+    assert!(ok, "next run must not see a stuck guard");
 }
 
 #[test]
@@ -405,6 +503,13 @@ fn second_click_while_an_action_is_running_is_refused_as_busy() {
         json!({"kind": "done"})
     );
     assert_eq!(calls(&log).len(), 1);
+    // After the first action finishes the guard is free for the next run.
+    let next = execute_retry(&json!({"id": "service_start"}), &programs)
+        .expect("next action after busy one works");
+    assert_eq!(
+        serde_json::to_value(next).expect("serialize"),
+        json!({"kind": "done"})
+    );
 }
 
 #[test]
@@ -415,8 +520,18 @@ fn non_firewall_pkexec_actions_use_fixed_programs_and_arguments() {
     let pkexec = pkexec_script(temp.path(), &log, "printf 'ok\\n'");
     let systemctl = executable(temp.path(), "systemctl");
     let programs = programs(&temp, &pkexec, &systemctl);
-    let cdi_output = programs.cdi_roots[0].join("nvidia.yaml");
-    let cdi_output_text = cdi_output.display().to_string();
+    let cdi_case = |id: &str, output: &str| {
+        (
+            json!({"id": id}),
+            vec![
+                "--disable-internal-agent".to_string(),
+                programs.nvidia_ctk.display().to_string(),
+                "cdi".to_string(),
+                "generate".to_string(),
+                format!("--output={output}"),
+            ],
+        )
+    };
     let cases: Vec<(serde_json::Value, Vec<String>)> = vec![
         (
             json!({"id": "modprobe_nvidia"}),
@@ -444,19 +559,10 @@ fn non_firewall_pkexec_actions_use_fixed_programs_and_arguments() {
                 "avahi-daemon".to_string(),
             ],
         ),
-        (
-            json!({"id": "cdi_generate", "output": cdi_output_text}),
-            vec![
-                "--disable-internal-agent".to_string(),
-                programs.nvidia_ctk.display().to_string(),
-                "cdi".to_string(),
-                "generate".to_string(),
-                format!(
-                    "--output={}",
-                    programs.cdi_roots[0].join("nvidia.yaml").display()
-                ),
-            ],
-        ),
+        cdi_case("cdi_generate_etc_yaml", "/etc/cdi/nvidia.yaml"),
+        cdi_case("cdi_generate_run_yaml", "/var/run/cdi/nvidia.yaml"),
+        cdi_case("cdi_generate_etc_json", "/etc/cdi/nvidia.json"),
+        cdi_case("cdi_generate_run_json", "/var/run/cdi/nvidia.json"),
     ];
     for (action, expected_args) in cases {
         let _ = fs::remove_file(&log);
@@ -488,6 +594,21 @@ fn service_start_runs_user_systemctl_without_pkexec() {
         calls(&systemctl_log),
         vec![vec![
             "--user".to_string(),
+            "start".to_string(),
+            "ocd.service".to_string(),
+        ]]
+    );
+    let _ = fs::remove_file(&systemctl_log);
+    let enabled = execute_retry(&json!({"id": "service_enable"}), &programs_ok)
+        .expect("service enable succeeds");
+    assert_eq!(
+        serde_json::to_value(enabled).expect("serialize"),
+        json!({"kind": "done"})
+    );
+    assert_eq!(
+        calls(&systemctl_log),
+        vec![vec![
+            "--user".to_string(),
             "enable".to_string(),
             "--now".to_string(),
             "ocd.service".to_string(),
@@ -501,7 +622,7 @@ fn service_start_runs_user_systemctl_without_pkexec() {
         "printf 'user bus unavailable\\n' >&2\nexit 1",
     );
     let programs_fail = programs(&temp, &pkexec, &failing);
-    let err = execute_retry(&json!({"id": "service_start"}), &programs_fail)
+    let err = execute_retry(&json!({"id": "service_enable"}), &programs_fail)
         .expect_err("systemctl failure");
     assert_eq!(err.code, "action_failed", "{err:?}");
     assert!(
@@ -512,7 +633,7 @@ fn service_start_runs_user_systemctl_without_pkexec() {
 
     let missing = temp.path().join("missing-systemctl");
     let programs_missing = programs(&temp, &pkexec, &missing);
-    let err = execute_retry(&json!({"id": "service_start"}), &programs_missing)
+    let err = execute_retry(&json!({"id": "service_enable"}), &programs_missing)
         .expect_err("missing systemctl");
     assert_eq!(err.code, "action_not_started", "{err:?}");
     assert!(err.message.contains("systemctl"), "{}", err.message);
