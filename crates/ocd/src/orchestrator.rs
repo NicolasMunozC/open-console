@@ -634,6 +634,7 @@ struct State {
     next_prefix_token: u64,
     rebuilt: bool,
     shutting_down: bool,
+    launches_in_flight: usize,
     next_epoch: u64,
 }
 
@@ -704,6 +705,23 @@ fn config_is_additions_only(current: &Config, candidate: &Config) -> bool {
 type ConfigPersist = Box<dyn FnOnce(&Config) -> Result<(), OcdError> + Send>;
 type GameObserver = Arc<dyn Fn(GameChange) + Send + Sync>;
 
+/// Keeps the in-flight launch count until the launch exec returns.
+struct LaunchGuard<'a> {
+    orchestrator: &'a Orchestrator,
+}
+
+impl Drop for LaunchGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.orchestrator.lock_state();
+        state.launches_in_flight = state.launches_in_flight.saturating_sub(1);
+        let idle = state.launches_in_flight == 0;
+        drop(state);
+        if idle {
+            self.orchestrator.launch_changed.notify_all();
+        }
+    }
+}
+
 pub struct Orchestrator {
     config: RwLock<Config>,
     registry: SessionRegistry,
@@ -712,7 +730,7 @@ pub struct Orchestrator {
     game_changed: Condvar,
     seed_changed: Condvar,
     console_locks: Mutex<BTreeMap<u32, Arc<Mutex<()>>>>,
-    launch_gate: Mutex<()>,
+    launch_changed: Condvar,
     rebuild_lock: RwLock<()>,
     state_observer: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     game_observer: RwLock<Option<GameObserver>>,
@@ -729,7 +747,7 @@ impl Orchestrator {
             game_changed: Condvar::new(),
             seed_changed: Condvar::new(),
             console_locks: Mutex::new(BTreeMap::new()),
-            launch_gate: Mutex::new(()),
+            launch_changed: Condvar::new(),
             rebuild_lock: RwLock::new(()),
             state_observer: RwLock::new(None),
             game_observer: RwLock::new(None),
@@ -950,26 +968,48 @@ impl Orchestrator {
     }
 
     /// Cancel every in-flight prefix copy and wait for it to stop, used on
-    /// daemon shutdown and before dropping runtime state. No new seed can
-    /// register once shutdown begins and finishing workers stay tracked until
-    /// their launch decision is made.
+    /// daemon shutdown and before dropping runtime state. No new seed or
+    /// launch exec can register once shutdown begins and finishing workers
+    /// stay tracked until their launch decision is made. In-flight launch
+    /// execs are waited for only within the shutdown bound, never under a
+    /// lock that other consoles' launches or stops would need.
     pub fn cancel_all_prefix_seeds_and_wait(&self) {
+        const IN_FLIGHT_LAUNCH_WAIT: Duration = Duration::from_secs(4);
         let targets = {
-            let _launch_guard = self
-                .launch_gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut state = self.lock_state();
             state.shutting_down = true;
             state.prefix_preps.clear();
-            state
+            let targets: Vec<_> = state
                 .seeds
                 .iter()
                 .map(|(key, seed)| (key.clone(), seed.token, seed.cancel.clone()))
-                .collect()
+                .collect();
+            let deadline = Instant::now() + IN_FLIGHT_LAUNCH_WAIT;
+            while state.launches_in_flight > 0 {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                state = self
+                    .launch_changed
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0;
+            }
+            targets
         };
         self.seed_changed.notify_all();
         self.cancel_and_wait_seed_keys(targets, true);
+    }
+
+    /// Register a launch exec as in flight under the state lock; `None` once
+    /// shutdown has begun so no new exec starts after it.
+    fn begin_launch_exec(&self) -> Option<LaunchGuard<'_>> {
+        let mut state = self.lock_state();
+        if state.shutting_down {
+            return None;
+        }
+        state.launches_in_flight += 1;
+        Some(LaunchGuard { orchestrator: self })
     }
 
     /// Mark the current game as closing because the player asked
@@ -2628,17 +2668,9 @@ impl Orchestrator {
             );
         }
         let runtime = self.runtime();
-        let launch = {
-            let _launch_guard = self
-                .launch_gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.lock_state().shutting_down {
-                None
-            } else {
-                Some(runtime.exec_launch(console, &entry.instance, source.container_arg(), id))
-            }
-        };
+        let launch = self.begin_launch_exec().map(|_inflight| {
+            runtime.exec_launch(console, &entry.instance, source.container_arg(), id)
+        });
         let result = match launch {
             Some(result) => result,
             None => {
@@ -2750,22 +2782,14 @@ impl Orchestrator {
         next.progress = None;
         self.set_game(job.console, next);
         let runtime = self.runtime();
-        let launch = {
-            let _launch_guard = self
-                .launch_gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.lock_state().shutting_down {
-                None
-            } else {
-                Some(runtime.exec_launch(
-                    job.console,
-                    &entry.instance,
-                    job.source.container_arg(),
-                    &job.id,
-                ))
-            }
-        };
+        let launch = self.begin_launch_exec().map(|_inflight| {
+            runtime.exec_launch(
+                job.console,
+                &entry.instance,
+                job.source.container_arg(),
+                &job.id,
+            )
+        });
         let result = match launch {
             Some(result) => result,
             None => {

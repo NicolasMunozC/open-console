@@ -2412,6 +2412,122 @@ fn launching_a_different_mounted_game_while_one_is_seeding_is_refused() {
     assert!(!second_prefix.exists());
 }
 
+fn add_ext_game(daemon: &Daemon) {
+    let dir = daemon.world.temp.path().join("ext-game");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("ext.exe"), b"exe").unwrap();
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "ext",
+        "--name",
+        "ext",
+        "--dir",
+        arg(&dir),
+        "--exe",
+        "ext.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+fn hung_launch_exec_on_one_console_does_not_block_another_console() {
+    let daemon = Daemon::new();
+    add_ext_game(&daemon);
+    let added = daemon.admin(
+        "POST",
+        "/config/consoles",
+        Some(r#"{"index":2,"name":"two","port":29089}"#),
+    );
+    assert_eq!(added.status, 200, "{}", added.body);
+    assert_eq!(added.json()["console"]["index"], 2, "{}", added.body);
+    wait_for_path(&daemon.world.slot_socket(2));
+    daemon.start_console(1);
+    daemon.start_console(2);
+    daemon.pick(1, "a");
+    daemon.pick(2, "b");
+    daemon.fake.set("exec.sleep", "20");
+    let socket_1 = daemon.world.slot_socket(1);
+    let launch_1 = std::thread::spawn(move || {
+        raw_http(
+            &socket_1,
+            "POST",
+            "/session/launch",
+            Some(r#"{"source":"local","id":"ext"}"#),
+            Some(Duration::from_secs(60)),
+        )
+        .expect("console 1 launch")
+    });
+    wait_until("console 1 launch exec started", || {
+        daemon.has_launch_invocation("ext")
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    daemon.fake.clear("exec.sleep");
+    let launch_2 = raw_http(
+        &daemon.world.slot_socket(2),
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"ext"}"#),
+        Some(Duration::from_secs(8)),
+    )
+    .expect("console 2 launch must answer while console 1 exec hangs");
+    assert_eq!(launch_2.status, 200, "{}", launch_2.body);
+    let stop = raw_http(
+        &daemon.world.admin_socket(),
+        "POST",
+        "/consoles/2/stop",
+        None,
+        Some(Duration::from_secs(10)),
+    )
+    .expect("console 2 stop must answer while console 1 exec hangs");
+    assert_eq!(stop.status, 200, "{}", stop.body);
+    let launch_1 = launch_1.join().expect("console 1 launch thread");
+    assert_eq!(launch_1.status, 200, "{}", launch_1.body);
+}
+
+#[test]
+fn sigterm_while_launch_exec_hangs_exits_within_bound() {
+    let mut daemon = Daemon::new();
+    add_ext_game(&daemon);
+    daemon.start_console(1);
+    daemon.pick(1, "a");
+    daemon.fake.set("exec.sleep", "8");
+    let socket = daemon.world.slot_socket(1);
+    let launch = std::thread::spawn(move || {
+        // The daemon exits mid-request, so an empty reply is expected here.
+        let _ = std::panic::catch_unwind(|| {
+            raw_http(
+                &socket,
+                "POST",
+                "/session/launch",
+                Some(r#"{"source":"local","id":"ext"}"#),
+                Some(Duration::from_secs(60)),
+            )
+        });
+    });
+    wait_until("launch exec started", || {
+        daemon.has_launch_invocation("ext")
+    });
+    let started = Instant::now();
+    daemon._child.signal(libc::SIGTERM);
+    let status = daemon
+        ._child
+        .wait_exit_for(Duration::from_secs(8))
+        .expect("daemon did not exit after SIGTERM while a launch exec hung");
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "shutdown took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        status.code() == Some(0) || status.code().is_none(),
+        "unexpected exit status {status:?}"
+    );
+    launch.join().expect("launch thread");
+    let remaining = Duration::from_secs(9).saturating_sub(started.elapsed());
+    std::thread::sleep(remaining);
+}
+
 #[test]
 fn sigterm_with_prefix_copy_paused_never_launches_and_leaves_no_half_prefix() {
     for stage in ["copy", "after-copy"] {

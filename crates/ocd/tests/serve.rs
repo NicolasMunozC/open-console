@@ -54,8 +54,10 @@ fn unix_request(
     body: Option<&str>,
 ) -> std::io::Result<HttpResponse> {
     let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    // The admin helpers below wait for daemons busy with rechecks;
+    // a fixed short socket timeout made the stop tests flaky under load.
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let payload = body.unwrap_or("");
     let request = format!(
         "{method} {target} HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",

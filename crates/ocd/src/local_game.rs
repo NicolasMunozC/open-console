@@ -478,6 +478,42 @@ fn prefix_layout_path(dir: &Path, library: &Path) -> bool {
         })
 }
 
+fn check_no_symlink_below(
+    id: &str,
+    raw_dir: &Path,
+    start: &Path,
+    library: &Path,
+    relative: &Path,
+) -> Result<(), String> {
+    let mut current = start.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "game '{id}' dir '{}' has a symlink component '{}' below the Steam library '{}'; refusing",
+                    raw_dir.display(),
+                    current.display(),
+                    library.display()
+                ))
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(format!(
+                    "cannot inspect '{}' below the Steam library '{}': {err}",
+                    current.display(),
+                    library.display()
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuse any symlink component in the Steam prefix layout (lexically or
 /// resolved under `<steamapps>/compatdata`). Other library paths keep their
 /// pre-prefix symlink rules.
@@ -489,54 +525,46 @@ fn reject_symlink_components_under_library(
     if !prefix_layout_path(raw_dir, library) {
         return Ok(());
     }
-    let mut bases = vec![library.to_path_buf()];
     let resolved_library = resolved_home(library);
+    let mut bases = vec![library.to_path_buf()];
     if resolved_library != library {
-        bases.push(resolved_library);
+        bases.push(resolved_library.clone());
     }
     let mut checked = false;
-    for base in bases {
-        if raw_dir == base {
+    for base in &bases {
+        if raw_dir == *base {
             continue;
         }
-        let Ok(relative) = raw_dir.strip_prefix(&base) else {
+        let Ok(relative) = raw_dir.strip_prefix(base) else {
             continue;
         };
         checked = true;
-        let mut current = base.clone();
-        for component in relative.components() {
-            let Component::Normal(part) = component else {
-                continue;
-            };
-            current.push(part);
-            match fs::symlink_metadata(&current) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(format!(
-                        "game '{id}' dir '{}' has a symlink component '{}' below the Steam library '{}'; refusing",
-                        raw_dir.display(),
-                        current.display(),
-                        base.display()
-                    ))
-                }
-                Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
-                Err(err) => {
-                    return Err(format!(
-                        "cannot inspect '{}' below the Steam library '{}': {err}",
-                        current.display(),
-                        base.display()
-                    ))
-                }
+        check_no_symlink_below(id, raw_dir, base, base, relative)?;
+    }
+    if checked {
+        return Ok(());
+    }
+    // Steam's usual `~/.steam/steam` alias sits above the library and points
+    // at it or one of its ancestors; such a path is fine as long as it
+    // resolves exactly inside the library and nothing below the library is a
+    // symlink. Any other crossing into the prefix layout stays refused.
+    let resolved = resolved_home(raw_dir);
+    let mut ancestor = Some(raw_dir);
+    while let Some(base) = ancestor {
+        if let Ok(relative) = raw_dir.strip_prefix(base) {
+            let resolved_base = resolved_home(base);
+            if resolved_library.starts_with(&resolved_base)
+                && resolved_base.join(relative) == resolved
+            {
+                return check_no_symlink_below(id, raw_dir, base, &resolved_library, relative);
             }
         }
+        ancestor = base.parent();
     }
-    if !checked && resolved_home(raw_dir) != raw_dir {
-        return Err(format!(
-            "game '{id}' dir '{}' has a symlink component reaching the Steam library prefix layout; refusing",
-            raw_dir.display()
-        ));
-    }
-    Ok(())
+    Err(format!(
+        "game '{id}' dir '{}' has a symlink component reaching the Steam library prefix layout; refusing",
+        raw_dir.display()
+    ))
 }
 
 fn validate_prefix_game_dir(
@@ -2386,6 +2414,48 @@ mod prefix_symlink_tests {
             None,
             "configured game through symlinked common must be available"
         );
+    }
+
+    #[test]
+    fn steam_alias_above_library_is_accepted_when_paths_below_library_are_real() {
+        let root = TempRoot::new("alias");
+        let library = root.0.join("real/Steam/steamapps");
+        proton(&library.join("common"));
+        game(&library.join("compatdata/500/pfx/drive_c/Game"));
+        let steam_alias = root.0.join("dot-steam/steam");
+        fs::create_dir_all(steam_alias.parent().unwrap()).unwrap();
+        symlink(root.0.join("real/Steam"), &steam_alias).unwrap();
+        let library_alias = root.0.join("steamapps-alias");
+        symlink(&library, &library_alias).unwrap();
+        let config = config(&library);
+        for (id, dir) in [
+            (
+                "ancestor",
+                steam_alias.join("steamapps/compatdata/500/pfx/drive_c/Game"),
+            ),
+            (
+                "steamapps",
+                library_alias.join("compatdata/500/pfx/drive_c/Game"),
+            ),
+        ] {
+            let added = validate(&config, id, &dir)
+                .unwrap_or_else(|err| panic!("alias {id} must be accepted: {err}"));
+            assert_eq!(added.dir, fs::canonicalize(&dir).unwrap());
+            assert_eq!(unavailable(&added, &library), None);
+        }
+        game(&library.join("compatdata/600/pfx/drive_c/Real"));
+        symlink(
+            library.join("compatdata/600/pfx/drive_c/Real"),
+            library.join("compatdata/600/pfx/drive_c/Game"),
+        )
+        .unwrap();
+        let err = validate(
+            &config,
+            "alias-link",
+            &steam_alias.join("steamapps/compatdata/600/pfx/drive_c/Game"),
+        )
+        .expect_err("symlink below the library must stay refused through the alias");
+        assert!(err.to_string().contains("symlink"), "{err}");
     }
 
     #[test]
