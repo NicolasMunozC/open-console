@@ -82,6 +82,8 @@ Every profile owns its Proton prefixes (`<data dir>/profiles/<id>/lib-upper/comp
 
 This copies **Proton prefixes only**. Native Linux games keep their saves in the profile HOME, which is not copied for individual games, and Steam Cloud games may sync their saves by themselves.
 
+Windows non-Steam games installed inside a Steam prefix (`steamapps/compatdata/<id>/pfx/drive_c/...`) are detected as pending local games without touching the library. The first time a profile opens or tests one, `ocd` seeds that profile's own prefix from the PC's on the host (registry and installed runtimes; no game folder, no `drive_c/users` personal data), links the game folder to `/games/<id>` inside the slot, checks free space and refuses while the PC is using that prefix. Explicit `import-saves` copies the whole prefix including saves, still skipping the game folder. Games depending on another launcher such as Ubisoft Connect may need their own login per profile or may not run. See `docs/adr/0008-prefix-installed-games.md`.
+
 With a daemon running it is the only writer of `config.toml`: config-changing CLI commands (`profile add`, `console add`, `console remove`) send the change to the daemon, which validates it, writes atomically and applies it under one lock, and reports a refusal; without a daemon they behave exactly as before. `XDG_RUNTIME_DIR` must be owned by the user with mode `0700`. A profile in use elsewhere is shown in the slot API as `en uso en <console display name>` so the launcher can lock it (for example `en uso en TV comedor`).
 
 Results go to stdout and errors to stderr prefixed with `ocd: `. Exit codes: `0` success, `2` usage error, `1` any other failure.

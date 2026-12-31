@@ -163,6 +163,7 @@ impl GameProvider for SteamProvider {
                 args: None,
                 no_conhost: None,
                 proton_default: None,
+                prefix_installed: None,
             })
             .collect())
     }

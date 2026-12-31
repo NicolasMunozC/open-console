@@ -64,6 +64,9 @@ pub enum SavesError {
         source: String,
         id: String,
     },
+    PrefixInUseLaunch {
+        id: String,
+    },
     LegacyLayer {
         profile: String,
     },
@@ -95,6 +98,10 @@ impl std::fmt::Display for SavesError {
             Self::PrefixInUse { source, id } => write!(
                 f,
                 "{source}:{id} is running on the PC with that prefix; close it before importing"
+            ),
+            Self::PrefixInUseLaunch { id } => write!(
+                f,
+                "local:{id} is running on the PC with that prefix; close it before opening the game in a console"
             ),
             Self::LegacyLayer { profile } => write!(
                 f,
@@ -173,6 +180,247 @@ pub struct SavedGame {
 pub struct SavesListing {
     pub profile: String,
     pub games: Vec<SavedGame>,
+}
+
+/// How a prefix copy treats the game folder and the PC user's personal data.
+#[derive(Debug, Clone)]
+pub(crate) struct PrefixCopyOptions {
+    /// Game folder relative to `drive_c`, replaced by a link in the copy.
+    pub relative_dir: PathBuf,
+    pub game_id: String,
+    /// Skip `drive_c/users` contents (personal data) in the copy.
+    pub skip_users: bool,
+}
+
+impl PrefixCopyOptions {
+    pub(crate) fn for_seed(relative_dir: &Path, game_id: &str) -> Self {
+        Self {
+            relative_dir: relative_dir.to_path_buf(),
+            game_id: game_id.to_string(),
+            skip_users: true,
+        }
+    }
+
+    pub(crate) fn for_import(relative_dir: &Path, game_id: &str) -> Self {
+        Self {
+            relative_dir: relative_dir.to_path_buf(),
+            game_id: game_id.to_string(),
+            skip_users: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CopyRules {
+    skip_game: Option<PathBuf>,
+    skip_users_dir: Option<PathBuf>,
+    link: Option<(PathBuf, PathBuf)>,
+}
+
+fn valid_relative_copy_path(relative: &Path) -> bool {
+    let mut has_normal = false;
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(_) => has_normal = true,
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
+impl CopyRules {
+    fn from_options(options: Option<&PrefixCopyOptions>) -> Self {
+        let Some(options) = options else {
+            return Self::default();
+        };
+        if !valid_relative_copy_path(&options.relative_dir) {
+            return Self::default();
+        }
+        let game_rel = Path::new("pfx").join("drive_c").join(&options.relative_dir);
+        Self {
+            skip_game: Some(game_rel.clone()),
+            skip_users_dir: options
+                .skip_users
+                .then(|| Path::new("pfx").join("drive_c").join("users")),
+            link: Some((
+                game_rel,
+                PathBuf::from(format!("/games/{}", options.game_id)),
+            )),
+        }
+    }
+
+    fn skips_game(&self, relative: &Path) -> bool {
+        self.skip_game
+            .as_deref()
+            .is_some_and(|skip| skip == relative)
+    }
+
+    fn skips_users(&self, relative: &Path) -> bool {
+        self.skip_users_dir
+            .as_deref()
+            .is_some_and(|skip| skip == relative)
+    }
+}
+
+pub(crate) fn local_prefix_path(data_dir: &Path, profile: &str, game_id: &str) -> PathBuf {
+    data_dir
+        .join("profiles")
+        .join(profile)
+        .join("lib-upper")
+        .join("local")
+        .join(game_id)
+        .join("compatdata")
+}
+
+/// True when the profile already has a non-empty (or otherwise unsafe)
+/// prefix for the game. An empty real directory left by a pick is not a prefix.
+pub(crate) fn profile_prefix_has_data(path: &Path) -> Result<bool, SavesError> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(io_error(
+            format!("cannot inspect '{}'", path.display()),
+            err,
+        )),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(SavesError::InvalidPath(format!(
+                    "profile prefix '{}' is not a real directory",
+                    path.display()
+                )));
+            }
+            let mut entries = fs::read_dir(path)
+                .map_err(|err| io_error(format!("cannot read '{}'", path.display()), err))?;
+            Ok(entries.next().is_some())
+        }
+    }
+}
+
+fn probe_available_space(start: &Path) -> Result<u64, SavesError> {
+    let mut probe = start.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&probe) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(SavesError::InvalidPath(format!(
+                        "'{}' is not a real directory",
+                        probe.display()
+                    )));
+                }
+                return available_space(&probe);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let Some(parent) = probe.parent() else {
+                    return available_space(Path::new("/"));
+                };
+                if parent == probe {
+                    return available_space(&probe);
+                }
+                probe = parent.to_path_buf();
+            }
+            Err(err) => {
+                return Err(io_error(
+                    format!("cannot inspect '{}'", probe.display()),
+                    err,
+                ));
+            }
+        }
+    }
+}
+
+pub(crate) fn prefix_in_use_now(prefix: &Path, client_pid: Option<u32>) -> bool {
+    let excluded = excluded_import_pids(client_pid);
+    prefix_in_use(prefix, &excluded)
+}
+
+/// Read-only first check before seeding: the PC prefix must be free, the copy
+/// must fit on the destination filesystem and the source must be real.
+pub(crate) fn precheck_prefix_seed(
+    data_dir: &Path,
+    profile: &str,
+    game_id: &str,
+    pc_prefix: &Path,
+    relative_dir: &Path,
+    client_pid: Option<u32>,
+) -> Result<(), SavesError> {
+    let meta = match fs::symlink_metadata(pc_prefix) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(SavesError::PcSavesMissing {
+                source: "local".to_string(),
+                id: game_id.to_string(),
+            })
+        }
+        Err(err) => return Err(io_error("cannot inspect PC prefix", err)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(SavesError::InvalidPath(format!(
+            "PC prefix is not a real directory: '{}'",
+            pc_prefix.display()
+        )));
+    }
+    let pfx = pc_prefix.join("pfx");
+    let pfx_meta = match fs::symlink_metadata(&pfx) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(SavesError::InvalidPath(format!(
+                "PC prefix '{}' does not contain a Proton 'pfx' directory",
+                pc_prefix.display()
+            )))
+        }
+        Err(err) => return Err(io_error("cannot inspect PC prefix pfx", err)),
+    };
+    if pfx_meta.file_type().is_symlink() || !pfx_meta.is_dir() {
+        return Err(SavesError::InvalidPath(format!(
+            "PC prefix '{}' pfx is not a real directory",
+            pc_prefix.display()
+        )));
+    }
+    if prefix_in_use_now(pc_prefix, client_pid) {
+        return Err(SavesError::PrefixInUseLaunch {
+            id: game_id.to_string(),
+        });
+    }
+    let options = PrefixCopyOptions::for_seed(relative_dir, game_id);
+    let rules = CopyRules::from_options(Some(&options));
+    let required = measure_source_tree(pc_prefix, &rules)?;
+    let dest = local_prefix_path(data_dir, profile, game_id);
+    let probe = dest.parent().unwrap_or(&dest);
+    let available = probe_available_space(probe)?;
+    if available < required {
+        return Err(SavesError::InsufficientSpace {
+            required,
+            available,
+        });
+    }
+    Ok(())
+}
+
+/// Seed one profile's own prefix from the PC's prefix, atomically, skipping
+/// the game folder (replaced by a link to `/games/<id>`) and the PC user's
+/// personal data under `drive_c/users`. An existing profile prefix is never
+/// overwritten.
+pub(crate) fn seed_prefix_for_game(
+    data_dir: &Path,
+    profile: &str,
+    game_id: &str,
+    pc_prefix: &Path,
+    relative_dir: &Path,
+    client_pid: Option<u32>,
+) -> Result<ImportReport, SavesError> {
+    let options = PrefixCopyOptions::for_seed(relative_dir, game_id);
+    let rules = CopyRules::from_options(Some(&options));
+    import_prefix_at(
+        data_dir,
+        profile,
+        "local",
+        game_id,
+        pc_prefix,
+        &["local".to_string(), game_id.to_string()],
+        "compatdata",
+        false,
+        client_pid,
+        &rules,
+    )
 }
 
 pub fn parse_appid(raw: &str) -> Result<u32, SavesError> {
@@ -690,7 +938,7 @@ fn tree_size_nofollow(root: &Path) -> Result<u64, SavesError> {
     Ok(total)
 }
 
-fn measure_source_tree(root: &Path) -> Result<u64, SavesError> {
+fn measure_source_tree(root: &Path, rules: &CopyRules) -> Result<u64, SavesError> {
     let meta = fs::symlink_metadata(root)
         .map_err(|err| io_error(format!("cannot inspect '{}'", root.display()), err))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -699,12 +947,21 @@ fn measure_source_tree(root: &Path) -> Result<u64, SavesError> {
             root.display()
         )));
     }
-    fn walk(path: &Path, total: &mut u64) -> Result<(), SavesError> {
+    fn walk(
+        path: &Path,
+        relative: &Path,
+        total: &mut u64,
+        rules: &CopyRules,
+    ) -> Result<(), SavesError> {
         let entries = fs::read_dir(path)
             .map_err(|err| io_error(format!("cannot read '{}'", path.display()), err))?;
         for entry in entries {
             let entry = entry.map_err(|err| io_error("cannot read directory entry", err))?;
             let entry_path = entry.path();
+            let child_rel = relative.join(entry.file_name());
+            if rules.skips_game(&child_rel) {
+                continue;
+            }
             let meta = fs::symlink_metadata(&entry_path).map_err(|err| {
                 io_error(format!("cannot inspect '{}'", entry_path.display()), err)
             })?;
@@ -712,7 +969,10 @@ fn measure_source_tree(root: &Path) -> Result<u64, SavesError> {
                 continue;
             }
             if meta.is_dir() {
-                walk(&entry_path, total)?;
+                if rules.skips_users(&child_rel) {
+                    continue;
+                }
+                walk(&entry_path, &child_rel, total, rules)?;
             } else if meta.is_file() {
                 *total = total.saturating_add(meta.len());
             }
@@ -720,7 +980,7 @@ fn measure_source_tree(root: &Path) -> Result<u64, SavesError> {
         Ok(())
     }
     let mut total = 0;
-    walk(root, &mut total)?;
+    walk(root, Path::new(""), &mut total, rules)?;
     Ok(total)
 }
 
@@ -1328,12 +1588,15 @@ fn debug_fail_after_entries(stats: &CopyStats, limits: &CopyLimits) -> Result<()
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_dir_contents(
     source_root: &Path,
     source_dir: &Path,
+    relative_dir: &Path,
     dest_dir: &Path,
     stats: &mut CopyStats,
     limits: &CopyLimits,
+    rules: &CopyRules,
     depth: usize,
 ) -> Result<(), SavesError> {
     if depth > 256 {
@@ -1348,8 +1611,12 @@ fn copy_dir_contents(
         .map_err(|err| io_error(format!("cannot read '{}'", source_dir.display()), err))?;
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
-        stats.entries += 1;
         let source = entry.path();
+        let child_rel = relative_dir.join(entry.file_name());
+        if rules.skips_game(&child_rel) {
+            continue;
+        }
+        stats.entries += 1;
         let dest = dest_dir.join(entry.file_name());
         let meta = fs::symlink_metadata(&source)
             .map_err(|err| io_error(format!("cannot inspect '{}'", source.display()), err))?;
@@ -1366,7 +1633,18 @@ fn copy_dir_contents(
             builder.create(&dest).map_err(|err| {
                 io_error(format!("cannot create directory '{}'", dest.display()), err)
             })?;
-            copy_dir_contents(source_root, &source, &dest, stats, limits, depth + 1)?;
+            if !rules.skips_users(&child_rel) {
+                copy_dir_contents(
+                    source_root,
+                    &source,
+                    &child_rel,
+                    &dest,
+                    stats,
+                    limits,
+                    rules,
+                    depth + 1,
+                )?;
+            }
             fs::set_permissions(&dest, fs::Permissions::from_mode(meta.mode() & 0o7777)).map_err(
                 |err| io_error(format!("cannot preserve mode on '{}'", dest.display()), err),
             )?;
@@ -1388,6 +1666,73 @@ fn copy_dir_contents(
         debug_pause("copy")?;
     }
     Ok(())
+}
+
+fn create_copy_link(temp: &Path, rules: &CopyRules) -> Result<(), SavesError> {
+    let Some((relative, target)) = &rules.link else {
+        return Ok(());
+    };
+    let link_path = temp.join(relative);
+    let Some(parent_rel) = relative.parent() else {
+        return Err(SavesError::InvalidPath(
+            "game link has no parent directory".to_string(),
+        ));
+    };
+    let mut current = temp.to_path_buf();
+    for component in parent_rel.components() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(SavesError::InvalidPath(
+                "game link parent contains an invalid component".to_string(),
+            ));
+        };
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(SavesError::InvalidPath(format!(
+                    "'{}' is not a real directory for the game link",
+                    current.display()
+                )))
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder.create(&current).map_err(|err| {
+                    io_error(
+                        format!("cannot create link directory '{}'", current.display()),
+                        err,
+                    )
+                })?;
+            }
+            Err(err) => {
+                return Err(io_error(
+                    format!("cannot inspect '{}'", current.display()),
+                    err,
+                ))
+            }
+        }
+    }
+    match fs::symlink_metadata(&link_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(SavesError::InvalidPath(format!(
+                "game link path '{}' already exists in the copied prefix",
+                link_path.display()
+            )))
+        }
+        Err(err) => {
+            return Err(io_error(
+                format!("cannot inspect '{}'", link_path.display()),
+                err,
+            ))
+        }
+    }
+    std::os::unix::fs::symlink(target, &link_path).map_err(|err| {
+        io_error(
+            format!("cannot create game link '{}'", link_path.display()),
+            err,
+        )
+    })
 }
 
 struct ImportTempGuard {
@@ -1433,6 +1778,7 @@ fn import_prefix_at(
     entry_name: &str,
     replace: bool,
     client_pid: Option<u32>,
+    rules: &CopyRules,
 ) -> Result<ImportReport, SavesError> {
     let excluded = excluded_import_pids(client_pid);
     if prefix_in_use(source, &excluded) {
@@ -1441,7 +1787,7 @@ fn import_prefix_at(
             id: game_id.to_string(),
         });
     }
-    let required = measure_source_tree(source)?;
+    let required = measure_source_tree(source, rules)?;
 
     // Validate existing destination components and the format marker before
     // creating or cleaning anything; a symlink anywhere in the destination
@@ -1569,7 +1915,17 @@ fn import_prefix_at(
     };
     let source_meta = fs::symlink_metadata(source)
         .map_err(|err| io_error(format!("cannot inspect '{}'", source.display()), err))?;
-    copy_dir_contents(source, source, &temp, &mut stats, &limits, 0)?;
+    copy_dir_contents(
+        source,
+        source,
+        Path::new(""),
+        &temp,
+        &mut stats,
+        &limits,
+        rules,
+        0,
+    )?;
+    create_copy_link(&temp, rules)?;
     fs::set_permissions(
         &temp,
         fs::Permissions::from_mode(source_meta.mode() & 0o7777),
@@ -1774,6 +2130,7 @@ pub fn import_saves_prefix(
 ) -> Result<ImportReport, SavesError> {
     let appid_text = appid.to_string();
     let source = resolve_source_prefix(library, &appid_text)?;
+    let rules = CopyRules::default();
     import_prefix_at(
         data_dir,
         profile,
@@ -1784,6 +2141,7 @@ pub fn import_saves_prefix(
         &appid_text,
         replace,
         client_pid,
+        &rules,
     )
 }
 
@@ -1794,6 +2152,20 @@ pub fn import_local_saves_prefix(
     from: &Path,
     replace: bool,
     client_pid: Option<u32>,
+) -> Result<ImportReport, SavesError> {
+    import_local_saves_prefix_with_options(
+        data_dir, profile, game_id, from, replace, client_pid, None,
+    )
+}
+
+pub fn import_local_saves_prefix_with_options(
+    data_dir: &Path,
+    profile: &str,
+    game_id: &str,
+    from: &Path,
+    replace: bool,
+    client_pid: Option<u32>,
+    options: Option<&PrefixCopyOptions>,
 ) -> Result<ImportReport, SavesError> {
     crate::local_game::validate_game_id(game_id)
         .map_err(|_| SavesError::InvalidGameId(crate::text::bounded_echo(game_id, 32)))?;
@@ -1845,6 +2217,7 @@ pub fn import_local_saves_prefix(
             from.display()
         )));
     }
+    let rules = CopyRules::from_options(options);
     import_prefix_at(
         data_dir,
         profile,
@@ -1855,6 +2228,7 @@ pub fn import_local_saves_prefix(
         "compatdata",
         replace,
         client_pid,
+        &rules,
     )
 }
 

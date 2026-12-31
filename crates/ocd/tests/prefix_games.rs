@@ -1,0 +1,1343 @@
+//! Behavioural tests for Windows games installed inside a Steam prefix
+//! (T13, S13): strict folder validation, detection as pending, host-side
+//! per-profile prefix seeding and explicit imports.
+
+mod common;
+
+use common::{stderr, stdout, FakePodman, TestEnv};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Output, Stdio};
+use std::time::{Duration, Instant};
+
+struct Response {
+    status: u16,
+    body: String,
+}
+
+impl Response {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body)
+            .unwrap_or_else(|err| panic!("invalid JSON response: {err}: {}", self.body))
+    }
+}
+
+struct OwnedChild(Option<Child>);
+impl OwnedChild {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+    fn kill_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        self.kill_wait();
+    }
+}
+
+struct Daemon {
+    world: TestEnv,
+    fake: FakePodman,
+    _child: OwnedChild,
+    library: PathBuf,
+    data_dir: PathBuf,
+    pause_marker: Option<PathBuf>,
+}
+
+impl Daemon {
+    fn new() -> Self {
+        Self::from_world(TestEnv::new(), Vec::new(), None)
+    }
+
+    fn new_with_env(extra: &[(&str, &str)]) -> Self {
+        let extra = extra
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        Self::from_world(TestEnv::new(), extra, None)
+    }
+
+    fn new_paused() -> Self {
+        let world = TestEnv::new();
+        let marker = world.temp.path().join("import-pause");
+        let extra = vec![(
+            "OCD_TEST_IMPORT_PAUSE_MARKER".to_string(),
+            marker.to_string_lossy().into_owned(),
+        )];
+        Self::from_world(world, extra, Some(marker))
+    }
+
+    fn from_world(
+        world: TestEnv,
+        extra: Vec<(String, String)>,
+        pause_marker: Option<PathBuf>,
+    ) -> Self {
+        let fake = FakePodman::new(world.temp.path());
+        let hostdev = world.temp.path().join("hostdev");
+        fs::create_dir_all(hostdev.join("input")).unwrap();
+        let uhid = world.temp.path().join("uhid");
+        fs::write(&uhid, "").unwrap();
+        let passwd = world.temp.path().join("passwd");
+        fs::write(&passwd, "tester:x:1000:1000:Test:/tmp:/bin/sh\n").unwrap();
+        let group = world.temp.path().join("group");
+        let mut groups = String::new();
+        for index in 1..=8 {
+            groups.push_str(&format!("oc-console-{index}:x:{}:\n", 105010 + index));
+        }
+        fs::write(&group, groups).unwrap();
+        let subgid = world.temp.path().join("subgid");
+        fs::write(&subgid, "tester:100000:65536\n").unwrap();
+        let library = world.home.join(".local/share/Steam/steamapps");
+        fs::create_dir_all(library.join("common")).unwrap();
+        for name in ["Proton - Experimental", "Proton 11.0"] {
+            install_library_proton(&library, name);
+        }
+        fs::create_dir_all(library.join("common/SteamLinuxRuntime_4")).unwrap();
+        fs::write(
+            library.join("appmanifest_4183110.acf"),
+            "\"AppState\"\n{\n  \"appid\" \"4183110\"\n  \"installdir\" \"SteamLinuxRuntime_4\"\n}\n",
+        )
+        .unwrap();
+        install_compat_proton(&world.home, "GE-Proton11-14");
+        let profiles_root = world.temp.path().join("profiles");
+        let home_a = profiles_root.join("a");
+        let home_b = profiles_root.join("b");
+        fs::create_dir_all(&home_a).unwrap();
+        fs::create_dir_all(&home_b).unwrap();
+        fs::create_dir_all(world.config_dir()).unwrap();
+        fs::write(
+            world.config_path(),
+            format!(
+                "[[profiles]]\nid = \"a\"\nname = \"Profile A\"\nhome = \"{}\"\n\
+                 [[profiles]]\nid = \"b\"\nname = \"Profile B\"\nhome = \"{}\"\n\
+                 [[consoles]]\nindex = 1\nname = \"TV comedor\"\nport = 28989\n\
+                 [library]\nsteamapps = \"{}\"\n",
+                home_a.display(),
+                home_b.display(),
+                library.display()
+            ),
+        )
+        .unwrap();
+        let data_dir = world.xdg_data_home.join("open-console");
+        let mut cmd = world.ocd_command(&["serve"]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env("OCD_PODMAN", &fake.script)
+            .env("OCD_HOST_DEV", &hostdev)
+            .env("OCD_UHID", &uhid)
+            .env("OCD_GPU_DEVICE", "")
+            .env("OCD_GROUP_FILE", &group)
+            .env("OCD_SUBGID_FILE", &subgid)
+            .env("OCD_PASSWD_FILE", &passwd)
+            .env("OCD_USER", "tester")
+            .env("OCD_LIB32_BINDS", "")
+            .env("OCD_INSTANCE_ID", "inst-test")
+            .env("OCD_PORT_PROBE", "free")
+            .env("OCD_RECHECK_INTERVAL_MS", "600000")
+            .env("OCD_REBUILD_BACKOFF_MS", "20")
+            .env("OCD_EVENTS_BACKOFF_MS", "20")
+            .env("OCD_GAMES_CACHE_TTL_MS", "10")
+            .env("OCD_GAMES_CACHE_MAX_AGE_MS", "20");
+        for (key, value) in &extra {
+            cmd.env(key, value);
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = OwnedChild::new(cmd.spawn().expect("spawn ocd serve"));
+        wait_for_path(&world.admin_socket());
+        wait_until("daemon ready", || {
+            match raw_http(
+                &world.admin_socket(),
+                "GET",
+                "/status",
+                None,
+                Some(Duration::from_secs(1)),
+            ) {
+                Ok(response) if response.status == 200 => response
+                    .json()
+                    .get("ready")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                _ => false,
+            }
+        });
+        Self {
+            world,
+            fake,
+            _child: child,
+            library,
+            data_dir,
+            pause_marker,
+        }
+    }
+
+    fn admin(&self, method: &str, target: &str, body: Option<&str>) -> Response {
+        raw_http(
+            &self.world.admin_socket(),
+            method,
+            target,
+            body,
+            Some(Duration::from_secs(20)),
+        )
+        .expect("admin request")
+    }
+
+    fn slot(&self, console: u32, method: &str, target: &str, body: Option<&str>) -> Response {
+        raw_http(
+            &self.world.slot_socket(console),
+            method,
+            target,
+            body,
+            Some(Duration::from_secs(20)),
+        )
+        .expect("slot request")
+    }
+
+    fn cli(&self, args: &[&str]) -> Output {
+        self.world.ocd(args)
+    }
+
+    fn start_console(&self, console: u32) {
+        let response = self.admin("POST", &format!("/consoles/{console}/start"), None);
+        assert_eq!(response.status, 200, "{}", response.body);
+    }
+
+    fn pick(&self, console: u32, profile: &str) {
+        let response = self.admin(
+            "POST",
+            &format!("/consoles/{console}/profile"),
+            Some(&json!({"profile": profile}).to_string()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+    }
+
+    fn session_game(&self, console: u32) -> Option<Value> {
+        let response = self.admin("GET", "/consoles", None);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let consoles = response.json()["consoles"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let console_entry = consoles
+            .into_iter()
+            .find(|entry| entry["index"] == console)
+            .expect("console listed");
+        console_entry
+            .get("session")
+            .and_then(|session| session.get("game"))
+            .filter(|game| !game.is_null())
+            .cloned()
+    }
+
+    fn has_launch_invocation(&self, id: &str) -> bool {
+        let calls = self.fake.invocations();
+        calls
+            .iter()
+            .any(|call| call.windows(3).any(|w| w == ["launch", "local", id]))
+    }
+}
+
+fn raw_http(
+    socket: &Path,
+    method: &str,
+    target: &str,
+    body: Option<&str>,
+    timeout: Option<Duration>,
+) -> std::io::Result<Response> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    let payload = body.unwrap_or("");
+    let request = format!(
+        "{method} {target} HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("invalid HTTP response: {text}"));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok(Response {
+        status,
+        body: body.to_string(),
+    })
+}
+
+fn wait_for_path(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_until(label: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {label}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn arg(path: &Path) -> &str {
+    path.to_str().expect("utf-8 path")
+}
+
+fn install_library_proton(library: &Path, name: &str) {
+    let dir = library.join("common").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("toolmanifest.vdf"),
+        "\"manifest\"\n{\n  \"version\" \"2\"\n  \"commandline\" \"/proton %verb%\"\n  \"require_tool_appid\" \"4183110\"\n}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("proton"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(dir.join("proton"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn install_compat_proton(home: &Path, name: &str) {
+    let dir = home
+        .join(".local/share/Steam/compatibilitytools.d")
+        .join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("toolmanifest.vdf"),
+        "\"manifest\"\n{\n  \"version\" \"2\"\n  \"commandline\" \"/proton %verb%\"\n  \"require_tool_appid\" \"4183110\"\n}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("proton"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(dir.join("proton"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn add_steam_library(env: &TestEnv) -> PathBuf {
+    let library = env.home.join(".local/share/Steam/steamapps");
+    fs::create_dir_all(library.join("common")).unwrap();
+    for name in ["Proton - Experimental", "Proton 11.0"] {
+        install_library_proton(&library, name);
+    }
+    fs::create_dir_all(library.join("common/SteamLinuxRuntime_4")).unwrap();
+    fs::write(
+        library.join("appmanifest_4183110.acf"),
+        "\"AppState\"\n{\n  \"appid\" \"4183110\"\n  \"installdir\" \"SteamLinuxRuntime_4\"\n}\n",
+    )
+    .unwrap();
+    install_compat_proton(&env.home, "GE-Proton11-14");
+    library
+}
+
+fn create_prefix_game(prefix: &Path, relative_dir: &str, exe_name: &str) -> PathBuf {
+    let drive_c = prefix.join("pfx/drive_c");
+    let game_dir = drive_c.join(relative_dir);
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join(exe_name), b"game exe bytes\n").unwrap();
+    fs::write(game_dir.join("game-data.bin"), b"game secret data\n").unwrap();
+    game_dir
+}
+
+fn populate_pc_prefix(prefix: &Path) -> PathBuf {
+    let drive_c = prefix.join("pfx/drive_c");
+    let common = drive_c.join("windows/system32");
+    fs::create_dir_all(&common).unwrap();
+    fs::write(common.join("kernel32.dll"), b"runtime dll\n").unwrap();
+    fs::write(prefix.join("pfx/system.reg"), b"registry data\n").unwrap();
+    fs::write(prefix.join("pfx/user.reg"), b"user registry data\n").unwrap();
+    let dosdevices = prefix.join("pfx/dosdevices");
+    fs::create_dir_all(&dosdevices).unwrap();
+    std::os::unix::fs::symlink("../drive_c", dosdevices.join("c:")).unwrap();
+    let other = drive_c.join("Program Files/Common Files");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("readme.txt"), b"runtime component\n").unwrap();
+    let users = drive_c.join("users/steamuser");
+    for (name, content) in [
+        ("Documents/save.doc", b"personal document\n".as_slice()),
+        (
+            "Saved Games/LEGO/save.sav",
+            b"personal saved game\n".as_slice(),
+        ),
+        (
+            "AppData/Local/game/config.ini",
+            b"personal app data\n".as_slice(),
+        ),
+        ("other.txt", b"other personal file\n".as_slice()),
+    ] {
+        let path = users.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    create_prefix_game(prefix, "Program Files/LEGO Party", "LEGO Party.exe")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TreeEntry {
+    kind: u8, // 1 dir, 2 file, 3 symlink
+    mode: u32,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ino: u64,
+    content: Vec<u8>,
+}
+
+fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, TreeEntry> {
+    fn walk(root: &Path, path: &Path, out: &mut BTreeMap<PathBuf, TreeEntry>) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        let rel = path.strip_prefix(root).unwrap().to_path_buf();
+        let ft = meta.file_type();
+        let (kind, content) = if ft.is_symlink() {
+            (
+                3,
+                fs::read_link(path)
+                    .unwrap()
+                    .to_string_lossy()
+                    .as_bytes()
+                    .to_vec(),
+            )
+        } else if meta.is_dir() {
+            (1, Vec::new())
+        } else {
+            (2, fs::read(path).unwrap())
+        };
+        out.insert(
+            rel,
+            TreeEntry {
+                kind,
+                mode: meta.mode() & 0o7777,
+                len: meta.len(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ino: meta.ino(),
+                content,
+            },
+        );
+        if kind == 1 {
+            let mut entries: Vec<PathBuf> = fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            entries.sort();
+            for entry in entries {
+                walk(root, &entry, out);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn read_link(path: &Path) -> PathBuf {
+    fs::read_link(path).unwrap_or_else(|err| panic!("read link {}: {err}", path.display()))
+}
+
+fn find_regular_file_with_content(root: &Path, content: &[u8]) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() && fs::read(&path).ok().as_deref() == Some(content) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// --- Steam shortcut fixtures (read-only detection) ------------------------
+
+struct ShortcutFixture<'a> {
+    name: &'a str,
+    exe: PathBuf,
+    start: PathBuf,
+    proton: Option<&'a str>,
+}
+
+fn cstr(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(text.as_bytes());
+    out.push(0);
+}
+
+fn vdf_string(out: &mut Vec<u8>, key: &str, value: &str) {
+    out.push(1);
+    cstr(out, key);
+    cstr(out, value);
+}
+
+fn encode_shortcuts(fixtures: &[ShortcutFixture]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(0);
+    cstr(&mut out, "shortcuts");
+    for (index, fixture) in fixtures.iter().enumerate() {
+        out.push(0);
+        cstr(&mut out, &index.to_string());
+        vdf_string(&mut out, "AppName", fixture.name);
+        vdf_string(&mut out, "Exe", &format!("\"{}\"", fixture.exe.display()));
+        vdf_string(
+            &mut out,
+            "StartDir",
+            &format!("\"{}\"", fixture.start.display()),
+        );
+        vdf_string(&mut out, "LaunchOptions", "");
+        out.push(8);
+    }
+    out.push(8);
+    out
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn write_steam_shortcuts(steam_root: &Path, account: &str, fixtures: &[ShortcutFixture]) {
+    let shortcuts_path = steam_root
+        .join("userdata")
+        .join(account)
+        .join("config")
+        .join("shortcuts.vdf");
+    fs::create_dir_all(shortcuts_path.parent().unwrap()).unwrap();
+    fs::write(&shortcuts_path, encode_shortcuts(fixtures)).unwrap();
+    let config_path = steam_root.join("config/config.vdf");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    let mut text = String::from(
+        "\"InstallConfigStore\"\n{\n  \"Software\"\n  {\n    \"Valve\"\n    {\n      \"Steam\"\n      {\n        \"CompatToolMapping\"\n        {\n",
+    );
+    for fixture in fixtures {
+        if let Some(proton) = fixture.proton {
+            let raw_exe = format!("\"{}\"", fixture.exe.display());
+            let appid = crc32(format!("{raw_exe}{}", fixture.name).as_bytes()) | 0x8000_0000;
+            text.push_str(&format!(
+                "          \"{appid}\"\n          {{\n            \"name\" \"{proton}\"\n            \"config\" \"\"\n            \"priority\" \"250\"\n          }}\n"
+            ));
+        }
+    }
+    text.push_str("        }\n      }\n    }\n  }\n}\n");
+    fs::write(config_path, text).unwrap();
+}
+
+#[test]
+fn prefix_game_folder_validation_accepts_only_safe_real_dirs() {
+    let env = TestEnv::new();
+    let library = add_steam_library(&env);
+    let prefix = library.join("compatdata/1234");
+    let drive_c = prefix.join("pfx/drive_c");
+    fs::create_dir_all(&drive_c).unwrap();
+
+    for (id, rel) in [
+        ("games-folder", "Games/LEGO Party"),
+        ("program-files", "Program Files/LEGO Party"),
+        ("program-files-x86", "Program Files (x86)/Old Game"),
+    ] {
+        let dir = drive_c.join(rel);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("game.exe"), b"exe\n").unwrap();
+        let out = env.ocd(&[
+            "game",
+            "add",
+            id,
+            "--name",
+            id,
+            "--dir",
+            arg(&dir),
+            "--exe",
+            "game.exe",
+            "--proton",
+            "GE-Proton11-14",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{id}: {}", stderr(&out));
+        assert_eq!(stdout(&out), format!("added game '{id}'\n"));
+    }
+    let before_config = fs::read(env.config_path()).unwrap();
+
+    let refused = [
+        ("drive-root", drive_c.clone()),
+        ("windows", drive_c.join("windows/Game")),
+        ("windows-case", drive_c.join("WiNdOwS/Game")),
+        ("programdata", drive_c.join("ProgramData/Game")),
+        ("users", drive_c.join("users/steamuser/Game")),
+        ("users-case", drive_c.join("USERS/steamuser/Game")),
+        ("program-files-itself", drive_c.join("Program Files")),
+        ("pfx-itself", prefix.join("pfx")),
+        ("no-drive-c", prefix.join("other")),
+        ("compatdata-direct", library.join("compatdata/1234/game")),
+        (
+            "non-numeric",
+            library.join("compatdata/notnum/pfx/drive_c/Game"),
+        ),
+        (
+            "pf-common-files",
+            drive_c.join("Program Files/Common Files/Game"),
+        ),
+        (
+            "pf-internet-explorer",
+            drive_c.join("Program Files/Internet Explorer/Game"),
+        ),
+        (
+            "pf86-common-files",
+            drive_c.join("Program Files (x86)/Common Files/Game"),
+        ),
+        (
+            "pf86-internet-explorer",
+            drive_c.join("Program Files (x86)/Internet Explorer/Game"),
+        ),
+    ];
+    for (id, dir) in &refused {
+        fs::create_dir_all(dir).unwrap();
+        if !dir.join("game.exe").exists() {
+            fs::write(dir.join("game.exe"), b"exe\n").unwrap();
+        }
+        let out = env.ocd(&[
+            "game",
+            "add",
+            id,
+            "--name",
+            id,
+            "--dir",
+            arg(dir),
+            "--exe",
+            "game.exe",
+            "--proton",
+            "GE-Proton11-14",
+        ]);
+        assert_eq!(out.status.code(), Some(1), "case {id}: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "case {id}");
+        let err = stderr(&out).to_lowercase();
+        assert!(
+            err.contains("steam")
+                || err.contains("library")
+                || err.contains("prefix")
+                || err.contains("system")
+                || err.contains("symlink"),
+            "case {id}: {err}"
+        );
+        assert_eq!(
+            fs::read(env.config_path()).unwrap(),
+            before_config,
+            "case {id}"
+        );
+    }
+
+    // A symlink in any component below the library is refused, even when it
+    // resolves to a real game folder.
+    let outside = env.home.join("Outside Game");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("game.exe"), b"exe\n").unwrap();
+    std::os::unix::fs::symlink(&outside, drive_c.join("Linked Game")).unwrap();
+    let real_parent = drive_c.join("Real Parent/Game");
+    fs::create_dir_all(&real_parent).unwrap();
+    fs::write(real_parent.join("game.exe"), b"exe\n").unwrap();
+    std::os::unix::fs::symlink("Real Parent", drive_c.join("Linked Parent")).unwrap();
+    let real_prefix = library.join("compatdata/5678/pfx/drive_c/Game");
+    fs::create_dir_all(&real_prefix).unwrap();
+    fs::write(real_prefix.join("game.exe"), b"exe\n").unwrap();
+    std::os::unix::fs::symlink("5678", library.join("compatdata/9999")).unwrap();
+    for (id, dir) in [
+        ("linked-final", drive_c.join("Linked Game")),
+        ("linked-parent", drive_c.join("Linked Parent/Game")),
+        (
+            "linked-compatdata",
+            library.join("compatdata/9999/pfx/drive_c/Game"),
+        ),
+    ] {
+        let out = env.ocd(&[
+            "game",
+            "add",
+            id,
+            "--name",
+            id,
+            "--dir",
+            arg(&dir),
+            "--exe",
+            "game.exe",
+            "--proton",
+            "GE-Proton11-14",
+        ]);
+        assert_eq!(out.status.code(), Some(1), "case {id}: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "case {id}");
+        assert_eq!(
+            fs::read(env.config_path()).unwrap(),
+            before_config,
+            "case {id}"
+        );
+    }
+}
+
+#[test]
+fn detected_shortcut_in_prefix_game_folder_becomes_pending_and_confirms() {
+    let daemon = Daemon::new();
+    let prefix = daemon.library.join("compatdata/4321");
+    let game_dir = populate_pc_prefix(&prefix);
+    let canonical = fs::canonicalize(&game_dir).unwrap();
+    let steam_root = daemon.world.home.join(".local/share/Steam");
+    write_steam_shortcuts(
+        &steam_root,
+        "76561198000000999",
+        &[ShortcutFixture {
+            name: "LEGO Party",
+            exe: game_dir.join("LEGO Party.exe"),
+            start: game_dir.clone(),
+            proton: Some("GE-Proton11-14"),
+        }],
+    );
+
+    let response = daemon.admin("GET", "/games", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let games = response.json()["games"].as_array().cloned().unwrap();
+    let detected = games
+        .iter()
+        .find(|game| game["source"] == "local" && game["detected"] == true)
+        .cloned()
+        .expect("detected prefix game listed");
+    assert_eq!(detected["state"], "pending", "{detected}");
+    assert_eq!(
+        detected["dir"],
+        canonical.display().to_string(),
+        "{detected}"
+    );
+    assert_eq!(detected["exe"], "LEGO Party.exe", "{detected}");
+    assert_eq!(detected["prefix_installed"], true, "{detected}");
+    assert!(detected["reason"].is_null(), "{detected}");
+    let detected_id = detected["id"].as_str().unwrap().to_string();
+    assert!(!detected_id.contains("76561198000000999"));
+
+    let out = daemon.cli(&["game", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let listed = stdout(&out);
+    assert!(
+        listed.contains(&format!(
+            "{detected_id}\tLEGO Party\t{}\tLEGO Party.exe\tGE-Proton11-14\tpending\tdetected\n",
+            canonical.display()
+        )),
+        "{listed}"
+    );
+
+    let out = daemon.cli(&[
+        "game",
+        "confirm",
+        "lego-party",
+        "--name",
+        "LEGO Party",
+        "--dir",
+        arg(&game_dir),
+        "--exe",
+        "LEGO Party.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "confirmed game 'lego-party' (pending test)\n");
+    let config = fs::read_to_string(daemon.world.config_path()).unwrap();
+    assert!(config.contains("state = \"pending\""), "{config}");
+    let response = daemon.slot(1, "GET", "/games", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(response.json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|game| game["id"] != "lego-party"));
+}
+
+#[test]
+fn first_launch_seeds_profile_prefix_off_request_path_without_game_or_personal_data() {
+    let daemon = Daemon::new_paused();
+    let pc_prefix = daemon.library.join("compatdata/4321");
+    let game_dir = populate_pc_prefix(&pc_prefix);
+    let source_before = snapshot_tree(&pc_prefix);
+
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "lego-party",
+        "--name",
+        "LEGO Party",
+        "--dir",
+        arg(&game_dir),
+        "--exe",
+        "LEGO Party.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    daemon.start_console(1);
+    daemon.pick(1, "a");
+    daemon.fake.clear_log();
+
+    let started = Instant::now();
+    let response = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"lego-party"}"#),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "launch request blocked on prefix preparation: {:?}",
+        started.elapsed()
+    );
+
+    let marker = daemon.pause_marker.clone().expect("pause marker");
+    wait_for_path(&marker);
+    let game = daemon
+        .session_game(1)
+        .expect("game opening while prefix is prepared");
+    assert_eq!(game["source"], "local", "{game}");
+    assert_eq!(game["id"], "lego-party", "{game}");
+    assert_eq!(game["state"], "opening", "{game}");
+    assert_eq!(game["stage"], "preparing_prefix", "{game}");
+
+    let dest_prefix = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/lego-party/compatdata");
+    assert!(
+        !dest_prefix.join("pfx/system.reg").exists(),
+        "half prefix became visible before the copy finished"
+    );
+    assert!(!daemon.has_launch_invocation("lego-party"));
+
+    fs::write(marker.with_extension("release"), b"go\n").unwrap();
+    wait_until("launch after prefix seed", || {
+        daemon.has_launch_invocation("lego-party")
+    });
+    wait_until("seeded prefix installed", || {
+        dest_prefix.join("pfx/system.reg").is_file()
+    });
+
+    assert_eq!(
+        fs::read(dest_prefix.join("pfx/system.reg")).unwrap(),
+        b"registry data\n"
+    );
+    assert_eq!(
+        fs::read(dest_prefix.join("pfx/user.reg")).unwrap(),
+        b"user registry data\n"
+    );
+    assert_eq!(
+        fs::read(dest_prefix.join("pfx/drive_c/windows/system32/kernel32.dll")).unwrap(),
+        b"runtime dll\n"
+    );
+    assert_eq!(
+        fs::read(dest_prefix.join("pfx/drive_c/Program Files/Common Files/readme.txt")).unwrap(),
+        b"runtime component\n"
+    );
+    let dosdevices = dest_prefix.join("pfx/dosdevices/c:");
+    assert!(fs::symlink_metadata(&dosdevices)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(read_link(&dosdevices), PathBuf::from("../drive_c"));
+
+    let link = dest_prefix.join("pfx/drive_c/Program Files/LEGO Party");
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "game folder was not replaced by a link"
+    );
+    assert_eq!(read_link(&link), PathBuf::from("/games/lego-party"));
+    assert!(!find_regular_file_with_content(
+        &dest_prefix,
+        b"game secret data\n"
+    ));
+    assert!(!find_regular_file_with_content(
+        &dest_prefix,
+        b"game exe bytes\n"
+    ));
+
+    // Personal data under drive_c/users is not copied.
+    let users = dest_prefix.join("pfx/drive_c/users");
+    assert!(users.is_dir());
+    assert_eq!(
+        fs::read_dir(&users).unwrap().count(),
+        0,
+        "users data copied"
+    );
+    for personal in [
+        "Documents/save.doc",
+        "Saved Games/LEGO/save.sav",
+        "AppData/Local/game/config.ini",
+        "other.txt",
+    ] {
+        assert!(
+            !dest_prefix
+                .join("pfx/drive_c/users/steamuser")
+                .join(personal)
+                .exists(),
+            "personal data copied: {personal}"
+        );
+    }
+    for content in [
+        b"personal document\n".as_slice(),
+        b"personal saved game\n".as_slice(),
+        b"personal app data\n".as_slice(),
+        b"other personal file\n".as_slice(),
+    ] {
+        assert!(
+            !find_regular_file_with_content(&dest_prefix, content),
+            "personal content copied: {:?}",
+            String::from_utf8_lossy(content)
+        );
+    }
+    let marker_file = daemon.data_dir.join("profiles/a/.steamapps-v2");
+    assert_eq!(
+        fs::symlink_metadata(&marker_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // The real PC library prefix was only read: bytes and metadata unchanged.
+    assert_eq!(snapshot_tree(&pc_prefix), source_before);
+}
+
+#[test]
+fn existing_profile_prefix_is_never_overwritten_and_pc_prefix_in_use_is_refused() {
+    let daemon = Daemon::new();
+    let pc_prefix = daemon.library.join("compatdata/4321");
+    let game_dir = populate_pc_prefix(&pc_prefix);
+    let source_before = snapshot_tree(&pc_prefix);
+
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "lego-party",
+        "--name",
+        "LEGO Party",
+        "--dir",
+        arg(&game_dir),
+        "--exe",
+        "LEGO Party.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    daemon.start_console(1);
+    daemon.pick(1, "a");
+
+    let existing = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/lego-party/compatdata/pfx/mine.txt");
+    fs::create_dir_all(existing.parent().unwrap()).unwrap();
+    fs::write(&existing, b"keep me\n").unwrap();
+    daemon.fake.clear_log();
+    let response = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"lego-party"}"#),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    wait_until("launch with existing prefix", || {
+        daemon.has_launch_invocation("lego-party")
+    });
+    assert_eq!(fs::read(&existing).unwrap(), b"keep me\n");
+    assert!(
+        !existing.parent().unwrap().join("system.reg").exists(),
+        "existing profile prefix was overwritten"
+    );
+    assert!(
+        !existing
+            .parent()
+            .unwrap()
+            .join("drive_c/Program Files/LEGO Party")
+            .exists(),
+        "existing profile prefix was overwritten"
+    );
+
+    // Release profile A, then use profile B while a process on the PC really
+    // uses the prefix.
+    let response = daemon.admin("DELETE", "/consoles/1/profile", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let response = daemon.admin("POST", "/consoles/1/profile", Some(r#"{"profile":"b"}"#));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let mut holder = daemon
+        .world
+        .command("sh")
+        .arg("-c")
+        .arg(format!(
+            "WINEPREFIX='{}' exec sleep 30",
+            pc_prefix.join("pfx").display()
+        ))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn prefix user");
+    daemon.fake.clear_log();
+    let config_before = fs::read(daemon.world.config_path()).unwrap();
+    let response = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"lego-party"}"#),
+    );
+    let _ = holder.kill();
+    let _ = holder.wait();
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(
+        response.json()["error"]["code"],
+        "game_running_on_pc",
+        "{}",
+        response.body
+    );
+    let message = response.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_lowercase();
+    assert!(
+        message.contains("running on the pc")
+            || message.contains("using")
+            || message.contains("prefix"),
+        "{message}"
+    );
+    assert!(
+        message.contains("close") || message.contains("clos") || message.contains("cierr"),
+        "{message}"
+    );
+    let dest_b = daemon
+        .data_dir
+        .join("profiles/b/lib-upper/local/lego-party/compatdata");
+    assert!(!dest_b.join("pfx/system.reg").exists());
+    assert!(!daemon.has_launch_invocation("lego-party"));
+    assert_eq!(fs::read(daemon.world.config_path()).unwrap(), config_before);
+    assert!(
+        daemon.session_game(1).is_none(),
+        "refusal left a game state"
+    );
+
+    // Once the PC process is gone, profile B gets its own fresh seed and
+    // profile A keeps its existing prefix.
+    daemon.fake.clear_log();
+    let response = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"lego-party"}"#),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    wait_until("profile B seeded and launched", || {
+        daemon.has_launch_invocation("lego-party") && dest_b.join("pfx/system.reg").is_file()
+    });
+    assert_eq!(
+        fs::read(dest_b.join("pfx/system.reg")).unwrap(),
+        b"registry data\n"
+    );
+    assert_eq!(
+        read_link(&dest_b.join("pfx/drive_c/Program Files/LEGO Party")),
+        PathBuf::from("/games/lego-party")
+    );
+    assert!(!find_regular_file_with_content(
+        &dest_b,
+        b"personal saved game\n"
+    ));
+    assert_eq!(fs::read(&existing).unwrap(), b"keep me\n");
+    assert!(
+        !existing.parent().unwrap().join("system.reg").exists(),
+        "profile A prefix changed while seeding profile B"
+    );
+    assert_eq!(snapshot_tree(&pc_prefix), source_before);
+}
+
+#[test]
+fn insufficient_space_refuses_before_creating_anything() {
+    let daemon = Daemon::new_with_env(&[("OCD_TEST_IMPORT_AVAILABLE_BYTES", "1")]);
+    let pc_prefix = daemon.library.join("compatdata/4321");
+    let game_dir = populate_pc_prefix(&pc_prefix);
+    let source_before = snapshot_tree(&pc_prefix);
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "lego-party",
+        "--name",
+        "LEGO Party",
+        "--dir",
+        arg(&game_dir),
+        "--exe",
+        "LEGO Party.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    daemon.start_console(1);
+    daemon.pick(1, "a");
+    daemon.fake.clear_log();
+    let config_before = fs::read(daemon.world.config_path()).unwrap();
+
+    let response = daemon.admin(
+        "POST",
+        "/consoles/1/launch",
+        Some(r#"{"source":"local","id":"lego-party"}"#),
+    );
+    assert_eq!(response.status, 507, "{}", response.body);
+    assert_eq!(
+        response.json()["error"]["code"],
+        "insufficient_space",
+        "{}",
+        response.body
+    );
+    let message = response.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_lowercase();
+    assert!(message.contains("space"), "{message}");
+
+    let response = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"lego-party"}"#),
+    );
+    assert_eq!(response.status, 507, "{}", response.body);
+    assert_eq!(
+        response.json()["error"]["code"],
+        "insufficient_space",
+        "{}",
+        response.body
+    );
+    assert!(!daemon.has_launch_invocation("lego-party"));
+    assert!(daemon.session_game(1).is_none());
+    let dest_parent = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/lego-party");
+    assert!(!dest_parent.join("compatdata/pfx").exists());
+    assert!(!dest_parent
+        .read_dir()
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false));
+    assert_eq!(fs::read(daemon.world.config_path()).unwrap(), config_before);
+    assert_eq!(snapshot_tree(&pc_prefix), source_before);
+}
+
+#[test]
+fn disk_failure_during_seed_leaves_no_half_prefix_or_temp_sibling() {
+    let daemon = Daemon::new_with_env(&[("OCD_TEST_IMPORT_FAIL_AFTER_ENTRIES", "2")]);
+    let pc_prefix = daemon.library.join("compatdata/4321");
+    let game_dir = populate_pc_prefix(&pc_prefix);
+    let source_before = snapshot_tree(&pc_prefix);
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "lego-party",
+        "--name",
+        "LEGO Party",
+        "--dir",
+        arg(&game_dir),
+        "--exe",
+        "LEGO Party.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    daemon.start_console(1);
+    daemon.pick(1, "a");
+    daemon.fake.clear_log();
+
+    let response = daemon.admin(
+        "POST",
+        "/consoles/1/launch",
+        Some(r#"{"source":"local","id":"lego-party"}"#),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    wait_until("failed preparation clears game", || {
+        daemon.session_game(1).is_none()
+    });
+    let dest_parent = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/lego-party");
+    assert!(!dest_parent.join("compatdata/pfx").exists());
+    let leftovers: Vec<_> = fs::read_dir(&dest_parent)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".oc-import-"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "temporary copy left behind: {leftovers:?}"
+    );
+    assert!(!daemon.has_launch_invocation("lego-party"));
+    assert_eq!(snapshot_tree(&pc_prefix), source_before);
+}
+
+#[test]
+fn explicit_import_for_prefix_game_copies_saves_skips_game_folder_and_links_it() {
+    let daemon = Daemon::new();
+    let pc_prefix = daemon.library.join("compatdata/4321");
+    let game_dir = populate_pc_prefix(&pc_prefix);
+    let source_before = snapshot_tree(&pc_prefix);
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "lego-party",
+        "--name",
+        "LEGO Party",
+        "--dir",
+        arg(&game_dir),
+        "--exe",
+        "LEGO Party.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    let body = json!({
+        "source": "local",
+        "id": "lego-party",
+        "from": pc_prefix,
+        "replace": false,
+    })
+    .to_string();
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(&body));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let dest = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/lego-party/compatdata");
+    assert_eq!(
+        fs::read(dest.join("pfx/system.reg")).unwrap(),
+        b"registry data\n"
+    );
+    assert_eq!(
+        fs::read(dest.join("pfx/drive_c/users/steamuser/Documents/save.doc")).unwrap(),
+        b"personal document\n"
+    );
+    assert_eq!(
+        fs::read(dest.join("pfx/drive_c/users/steamuser/Saved Games/LEGO/save.sav")).unwrap(),
+        b"personal saved game\n"
+    );
+    assert_eq!(
+        fs::read(dest.join("pfx/drive_c/users/steamuser/AppData/Local/game/config.ini")).unwrap(),
+        b"personal app data\n"
+    );
+    let link = dest.join("pfx/drive_c/Program Files/LEGO Party");
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(read_link(&link), PathBuf::from("/games/lego-party"));
+    assert!(!find_regular_file_with_content(
+        &dest,
+        b"game secret data\n"
+    ));
+    assert!(!find_regular_file_with_content(&dest, b"game exe bytes\n"));
+    assert_eq!(snapshot_tree(&pc_prefix), source_before);
+}
+
+#[test]
+fn first_test_launch_also_seeds_the_profile_prefix_and_can_be_approved() {
+    let daemon = Daemon::new();
+    let pc_prefix = daemon.library.join("compatdata/4321");
+    let game_dir = populate_pc_prefix(&pc_prefix);
+    let source_before = snapshot_tree(&pc_prefix);
+    let out = daemon.cli(&[
+        "game",
+        "confirm",
+        "lego-party",
+        "--name",
+        "LEGO Party",
+        "--dir",
+        arg(&game_dir),
+        "--exe",
+        "LEGO Party.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    daemon.start_console(1);
+    daemon.fake.clear_log();
+    let response = daemon.admin(
+        "POST",
+        "/consoles/1/games/lego-party/test",
+        Some(r#"{"profile":"a"}"#),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.json()["test_launch"]["id"],
+        "lego-party",
+        "{}",
+        response.body
+    );
+    let dest = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/lego-party/compatdata");
+    assert_eq!(
+        fs::read(dest.join("pfx/system.reg")).unwrap(),
+        b"registry data\n"
+    );
+    assert_eq!(
+        read_link(&dest.join("pfx/drive_c/Program Files/LEGO Party")),
+        PathBuf::from("/games/lego-party")
+    );
+    assert!(!find_regular_file_with_content(
+        &dest,
+        b"game secret data\n"
+    ));
+    assert!(!find_regular_file_with_content(
+        &dest,
+        b"personal saved game\n"
+    ));
+    assert!(daemon.has_launch_invocation("lego-party"));
+    let config = fs::read_to_string(daemon.world.config_path()).unwrap();
+    assert!(config.contains("test_launched = true"), "{config}");
+    let out = daemon.cli(&["game", "test-ok", "lego-party"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "game 'lego-party' is ready\n");
+    assert_eq!(snapshot_tree(&pc_prefix), source_before);
+}

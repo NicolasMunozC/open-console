@@ -603,6 +603,12 @@ pub fn detected_local_games(config: &Config) -> Vec<GameSummary> {
             args: entry.args,
             no_conhost: None,
             proton_default: Some(entry.proton_default),
+            prefix_installed: Some(config.steamapps_path().ok().is_some_and(|library| {
+                crate::local_game::prefix_installed_game_info_for(&library, &candidate.dir)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })),
         });
     }
     detected

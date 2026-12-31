@@ -22,8 +22,8 @@ use crate::local_game::{
 };
 use crate::orchestrator::{
     normalize_stage_and_progress, valid_game_id_token, valid_game_source_token, GameReport,
-    GameSource, LiveConsole, Orchestrator, OrchestratorError, RecheckOutcome, ReportedEndReason,
-    ReportedGame,
+    GameSource, LaunchOutcome, LiveConsole, Orchestrator, OrchestratorError, PrefixSeedJob,
+    RecheckOutcome, ReportedEndReason, ReportedGame,
 };
 use crate::pairing::{self, PairingError, PairingGate, PairingSlot};
 use crate::profile::prepare_profile;
@@ -845,6 +845,69 @@ async fn admin_release(
     ))
 }
 
+fn safe_prefix_failure_message(err: &crate::saves::SavesError) -> String {
+    use crate::saves::SavesError;
+    match err {
+        SavesError::InsufficientSpace { .. } => {
+            "not enough free space to prepare the game prefix".to_string()
+        }
+        SavesError::PrefixInUse { .. } | SavesError::PrefixInUseLaunch { .. } => {
+            "the game is running on the PC with the same prefix; close it first".to_string()
+        }
+        SavesError::PcSavesMissing { .. } => "the PC prefix for the game is missing".to_string(),
+        _ => "could not prepare the game prefix".to_string(),
+    }
+}
+
+async fn seed_and_finish_prefix(
+    daemon: Arc<DaemonState>,
+    job: PrefixSeedJob,
+) -> Result<(), OrchestratorError> {
+    let job_for_seed = job.clone();
+    let seed = tokio::task::spawn_blocking(move || {
+        crate::saves::seed_prefix_for_game(
+            &job_for_seed.data_dir,
+            &job_for_seed.profile,
+            &job_for_seed.id,
+            &job_for_seed.pc_prefix,
+            &job_for_seed.relative_dir,
+            None,
+        )
+    })
+    .await;
+    let seed_result = match seed {
+        Ok(result) => result,
+        Err(_) => Err(crate::saves::SavesError::Io {
+            context: "prefix preparation task failed".to_string(),
+            message: "task join error".to_string(),
+        }),
+    };
+    let orchestrator = daemon.orchestrator.clone();
+    let result = tokio::task::spawn_blocking(move || match seed_result {
+        Ok(_) => orchestrator.finish_prefix_launch(&job),
+        Err(err) => {
+            let safe = safe_prefix_failure_message(&err);
+            orchestrator.fail_prefix_launch(&job, &safe);
+            Err(OrchestratorError::Saves(err))
+        }
+    })
+    .await;
+    daemon.publish_state();
+    match result {
+        Ok(result) => result,
+        Err(_) => Err(OrchestratorError::Saves(crate::saves::SavesError::Io {
+            context: "prefix preparation task failed".to_string(),
+            message: "task join error".to_string(),
+        })),
+    }
+}
+
+fn spawn_prefix_launch(daemon: Arc<DaemonState>, job: PrefixSeedJob) {
+    tokio::spawn(async move {
+        let _ = seed_and_finish_prefix(daemon, job).await;
+    });
+}
+
 async fn admin_launch(
     State(ctx): State<Ctx>,
     AxumPath(n): AxumPath<String>,
@@ -873,7 +936,7 @@ async fn admin_launch(
     if let Some(err) = ctx.daemon.orchestrator.closing_game_error(console) {
         return Err(ApiError::from(err));
     }
-    run_orchestrator(
+    let outcome = run_orchestrator(
         &ctx.daemon,
         console,
         false,
@@ -881,6 +944,9 @@ async fn admin_launch(
         move |orch| orch.launch(console, source, &id),
     )
     .await?;
+    if let LaunchOutcome::Preparing(job) = outcome {
+        spawn_prefix_launch(ctx.daemon.clone(), job);
+    }
     Ok(Json(json!({
         "console": console,
         "launched": {"source": request.source, "id": request.id}
@@ -1138,7 +1204,7 @@ async fn slot_launch(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>,
     if let Some(err) = ctx.daemon.orchestrator.closing_game_error(console) {
         return Err(slot_orchestrator_error(&ctx.daemon, console, err));
     }
-    run_orchestrator(
+    let outcome = run_orchestrator(
         &ctx.daemon,
         console,
         true,
@@ -1146,6 +1212,9 @@ async fn slot_launch(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>,
         move |orch| orch.launch(console, source, &id),
     )
     .await?;
+    if let LaunchOutcome::Preparing(job) = outcome {
+        spawn_prefix_launch(ctx.daemon.clone(), job);
+    }
     Ok(Json(json!({
         "launched": {"source": request.source, "id": request.id}
     })))
@@ -1340,6 +1409,9 @@ async fn game_detail(
             }
             if let Some(no_conhost) = summary.no_conhost {
                 object.insert("no_conhost".to_string(), Value::Bool(no_conhost));
+            }
+            if summary.prefix_installed == Some(true) {
+                object.insert("prefix_installed".to_string(), Value::Bool(true));
             }
             if let Some(proton_default) = summary.proton_default {
                 object.insert("proton_default".to_string(), Value::Bool(proton_default));
@@ -1932,6 +2004,7 @@ async fn promote_test_attempt(
 enum TestSetup {
     Launched,
     InProgress,
+    Preparing(PrefixSeedJob),
 }
 
 async fn drop_test_attempt_async(
@@ -1999,8 +2072,11 @@ async fn run_admin_test_launch_task(
                     crate::registry::LibraryAccess::Play,
                 )?;
             }
-            orch.launch_for_test(console, &id_for_op)?;
-            Ok(TestSetup::Launched)
+            match orch.launch_for_test(console, &id_for_op)? {
+                LaunchOutcome::Launched => Ok(TestSetup::Launched),
+                LaunchOutcome::Preparing(job) => Ok(TestSetup::Preparing(job)),
+                LaunchOutcome::AlreadyPreparing => Ok(TestSetup::InProgress),
+            }
         },
     )
     .await;
@@ -2009,6 +2085,62 @@ async fn run_admin_test_launch_task(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     match setup {
         Ok(TestSetup::InProgress) => Err(test_in_progress(&id)),
+        Ok(TestSetup::Preparing(job)) => {
+            if let Err(err) = seed_and_finish_prefix(daemon.clone(), job).await {
+                if let Some(attempt_id) = attempt_id {
+                    daemon.discard_test_attempt_cancellation(attempt_id);
+                }
+                let marker_cleared =
+                    drop_test_attempt_async(daemon.clone(), id.clone(), attempt_id).await;
+                if marker_cleared {
+                    daemon.publish_games_changed("local", &id);
+                }
+                return Err(ApiError::from(err));
+            }
+            if let Some(attempt_id) = attempt_id {
+                match promote_test_attempt(daemon.clone(), id.clone(), attempt_id).await {
+                    Ok(true) => daemon.publish_games_changed("local", &id),
+                    Ok(false) => {
+                        let reason = {
+                            let daemon = daemon.clone();
+                            tokio::task::spawn_blocking(move || {
+                                daemon.wait_test_attempt_cancellation(attempt_id)
+                            })
+                            .await
+                            .unwrap_or_else(|_| {
+                                "the test launch ended before it could be recorded".to_string()
+                            })
+                        };
+                        let marker_cleared =
+                            drop_test_attempt_async(daemon.clone(), id.clone(), Some(attempt_id))
+                                .await;
+                        if marker_cleared {
+                            daemon.publish_games_changed("local", &id);
+                        }
+                        return Err(ApiError::new(
+                            StatusCode::CONFLICT,
+                            "test_not_started",
+                            format!(
+                                "game '{id}' opened but the test launch could not be recorded: {reason}"
+                            ),
+                        ));
+                    }
+                    Err(err) => {
+                        let marker_cleared =
+                            drop_test_attempt_async(daemon.clone(), id.clone(), Some(attempt_id))
+                                .await;
+                        if marker_cleared {
+                            daemon.publish_games_changed("local", &id);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(Json(json!({
+                "console": console,
+                "test_launch": {"source": "local", "id": id, "profile": profile},
+            })))
+        }
         Ok(TestSetup::Launched) => {
             if let Some(attempt_id) = attempt_id {
                 match promote_test_attempt(daemon.clone(), id.clone(), attempt_id).await {

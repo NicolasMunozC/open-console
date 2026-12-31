@@ -12,6 +12,7 @@
     consoles = [],
     profiles = [],
     attempt = null,
+    preparingPrefix = false,
     connected = true,
     onStart = () => {},
     onResult = () => {},
@@ -129,10 +130,17 @@
   {#if phase === 'starting'}
     <div class="notice card-notice" role="status" data-attempt="starting">
       <div>
-        <div class="n-title">Iniciando prueba de {name}…</div>
+        <div class="n-title">
+          {preparingPrefix ? `Preparando el prefijo de ${name}…` : `Iniciando prueba de ${name}…`}
+        </div>
         <div class="n-body">
-          Se está abriendo {name} una vez en {attempt?.consoleName || 'la consola elegida'}. Puede
-          tardar hasta un minuto; no apagues la consola.
+          {#if preparingPrefix}
+            Es la primera vez que {name} se abre en este perfil: se está copiando su prefijo del PC sin
+            el juego ni tus partidas, y puede tardar un poco más. No apagues la consola.
+          {:else}
+            Se está abriendo {name} una vez en {attempt?.consoleName || 'la consola elegida'}. Puede
+            tardar hasta un minuto; no apagues la consola.
+          {/if}
         </div>
       </div>
     </div>

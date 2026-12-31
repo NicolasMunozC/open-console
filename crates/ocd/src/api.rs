@@ -233,7 +233,7 @@ impl From<SavesError> for ApiError {
             SavesError::AlreadyPresent { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "saves_already_present", message)
             }
-            SavesError::PrefixInUse { .. } => {
+            SavesError::PrefixInUse { .. } | SavesError::PrefixInUseLaunch { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "game_running_on_pc", message)
             }
             SavesError::LegacyLayer { .. } => {
@@ -394,6 +394,7 @@ impl From<OrchestratorError> for ApiError {
         match err {
             OrchestratorError::Registry(inner) => inner.into(),
             OrchestratorError::Runtime(inner) => inner.into(),
+            OrchestratorError::Saves(inner) => inner.into(),
             OrchestratorError::UpdateNotAvailable => {
                 ApiError::new(StatusCode::CONFLICT, "update_not_available", message)
             }
@@ -509,6 +510,12 @@ pub fn slot_error(err: ApiError) -> ApiError {
             }
         }
         "game_not_pending" => "the game is not pending".to_string(),
+        "game_running_on_pc" => {
+            "the game is running on the PC with the same prefix; close it first".to_string()
+        }
+        "insufficient_space" => {
+            "not enough free space to prepare the game prefix; free space and try again".to_string()
+        }
         "update_not_available" => "Update is not available yet".to_string(),
         "library_in_use" => "the library is in use".to_string(),
         "port_busy" => "the console cannot start because a port is busy".to_string(),

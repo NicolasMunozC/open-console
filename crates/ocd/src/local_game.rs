@@ -365,17 +365,291 @@ fn steam_tool_marker_between(dir: &Path, common: &Path) -> bool {
     false
 }
 
+/// A Windows game installed inside a Steam Proton prefix
+/// (`<steamapps>/compatdata/<numeric id>/pfx/drive_c/<game folder>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixInstalledGame {
+    pub prefix_id: String,
+    pub prefix_dir: PathBuf,
+    pub drive_c: PathBuf,
+    /// Game folder relative to `drive_c`.
+    pub relative_dir: PathBuf,
+}
+
+const WINE_SYSTEM_FIRST_COMPONENTS: &[&str] = &[
+    "windows",
+    "programdata",
+    "users",
+    "$recycle.bin",
+    "system volume information",
+];
+
+const PROGRAM_FILES_NAMES: &[&str] = &[
+    "program files",
+    "program files (x86)",
+    "program files (arm)",
+];
+
+/// Windows' own subfolders of `Program Files` that are never a game install.
+/// Normal game installs such as `Program Files/LEGO Party` are allowed.
+const PROGRAM_FILES_SYSTEM_SUBFOLDERS: &[&str] = &[
+    "common files",
+    "internet explorer",
+    "modifiablewindowsapps",
+    "reference assemblies",
+    "uninstall information",
+    "windows defender",
+    "windows mail",
+    "windows media player",
+    "windows nt",
+    "windows photo viewer",
+    "windows portable devices",
+    "windows security",
+    "windowspowershell",
+];
+
+fn os_component_lower(component: &OsStr) -> Option<String> {
+    component.to_str().map(str::to_ascii_lowercase)
+}
+
+fn prefix_game_components(path: &Path) -> Vec<std::ffi::OsString> {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(value) => Some(value.to_os_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn check_real_dir_components_below(library: &Path, target: &Path) -> Result<(), String> {
+    let relative = target.strip_prefix(library).map_err(|_| {
+        format!(
+            "path '{}' is not strictly inside the Steam library '{}'",
+            target.display(),
+            library.display()
+        )
+    })?;
+    let mut current = library.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err(format!(
+                "path '{}' in the Steam library '{}' contains an invalid component",
+                target.display(),
+                library.display()
+            ));
+        };
+        current.push(part);
+        let meta = fs::symlink_metadata(&current).map_err(|err| {
+            format!(
+                "cannot inspect '{}' in the Steam library '{}': {err}",
+                current.display(),
+                library.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "path '{}' in the Steam library '{}' has a symlink component '{}'; refusing",
+                target.display(),
+                library.display(),
+                current.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "path '{}' in the Steam library '{}' has a non-directory component '{}'; refusing",
+                target.display(),
+                library.display(),
+                current.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse any symlink component at or below the Steam library in a lexical
+/// path a user supplied or a hand-edited config stored. Canonicalization
+/// alone would hide an intermediate symlink.
+fn reject_symlink_components_under_library(
+    id: &str,
+    raw_dir: &Path,
+    library: &Path,
+) -> Result<(), String> {
+    let mut bases = vec![library.to_path_buf()];
+    let resolved_library = resolved_home(library);
+    if resolved_library != library {
+        bases.push(resolved_library);
+    }
+    for base in bases {
+        if raw_dir == base {
+            continue;
+        }
+        let Ok(relative) = raw_dir.strip_prefix(&base) else {
+            continue;
+        };
+        let mut current = base.clone();
+        for component in relative.components() {
+            let Component::Normal(part) = component else {
+                continue;
+            };
+            current.push(part);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "game '{id}' dir '{}' has a symlink component '{}' below the Steam library '{}'; refusing",
+                        raw_dir.display(),
+                        current.display(),
+                        base.display()
+                    ))
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                Err(err) => {
+                    return Err(format!(
+                        "cannot inspect '{}' below the Steam library '{}': {err}",
+                        current.display(),
+                        base.display()
+                    ))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_prefix_game_dir(
+    id: &str,
+    resolved: &Path,
+    library: &Path,
+) -> Result<PrefixInstalledGame, String> {
+    let relative = resolved.strip_prefix(library).map_err(|_| {
+        format!(
+            "game '{id}' dir '{}' is not strictly inside the Steam library '{}'",
+            resolved.display(),
+            library.display()
+        )
+    })?;
+    let parts = prefix_game_components(relative);
+    if parts.len() < 5
+        || parts[0] != OsStr::new("compatdata")
+        || parts[2] != OsStr::new("pfx")
+        || parts[3] != OsStr::new("drive_c")
+    {
+        return Err(format!(
+            "game '{id}' dir '{}' is inside the Steam library '{}' but not a game folder inside steamapps/compatdata/<numeric id>/pfx/drive_c/; refusing",
+            resolved.display(),
+            library.display()
+        ));
+    }
+    let Some(prefix_id) = parts[1].to_str().map(str::to_string) else {
+        return Err(format!(
+            "game '{id}' dir '{}' has a non-numeric compatdata id in the Steam library '{}'; refusing",
+            resolved.display(),
+            library.display()
+        ));
+    };
+    if prefix_id.is_empty()
+        || !prefix_id.bytes().all(|byte| byte.is_ascii_digit())
+        || prefix_id.parse::<u64>().is_err()
+    {
+        return Err(format!(
+            "game '{id}' dir '{}' has a non-numeric compatdata id '{prefix_id}' in the Steam library '{}'; refusing",
+            resolved.display(),
+            library.display()
+        ));
+    }
+    check_real_dir_components_below(library, resolved)?;
+    let Some(first) = parts.get(4).and_then(|value| os_component_lower(value)) else {
+        return Err(format!(
+            "game '{id}' dir '{}' is the Steam library prefix drive_c itself; refusing",
+            resolved.display()
+        ));
+    };
+    if WINE_SYSTEM_FIRST_COMPONENTS.contains(&first.as_str()) {
+        return Err(format!(
+            "game '{id}' dir '{}' is inside the Wine system folder '{}' of the Steam library prefix '{}'; refusing",
+            resolved.display(),
+            parts[4].to_string_lossy(),
+            library.display()
+        ));
+    }
+    if PROGRAM_FILES_NAMES.contains(&first.as_str()) {
+        let Some(second) = parts.get(5).and_then(|value| os_component_lower(value)) else {
+            return Err(format!(
+                "game '{id}' dir '{}' is the Windows system folder '{}' itself in the Steam library prefix '{}'; refusing",
+                resolved.display(),
+                parts[4].to_string_lossy(),
+                library.display()
+            ));
+        };
+        if PROGRAM_FILES_SYSTEM_SUBFOLDERS.contains(&second.as_str()) {
+            return Err(format!(
+                "game '{id}' dir '{}' is inside the Windows system subfolder '{}' in the Steam library prefix '{}'; refusing",
+                resolved.display(),
+                parts[5].to_string_lossy(),
+                library.display()
+            ));
+        }
+    }
+    let relative_dir: PathBuf = parts[4..].iter().collect();
+    let prefix_dir = library.join("compatdata").join(&prefix_id);
+    let drive_c = prefix_dir.join("pfx").join("drive_c");
+    Ok(PrefixInstalledGame {
+        prefix_id,
+        prefix_dir,
+        drive_c,
+        relative_dir,
+    })
+}
+
+/// Information for a valid game folder inside a Steam prefix, or `None` when
+/// it is not inside the library at all. Invalid library paths are refused.
+pub fn prefix_installed_game_info_for(
+    library: &Path,
+    dir: &Path,
+) -> Result<Option<PrefixInstalledGame>, String> {
+    let library = resolved_home(library);
+    let resolved = resolved_home(dir);
+    if !paths_overlap(&resolved, &library) {
+        return Ok(None);
+    }
+    if resolved == library {
+        return Ok(None);
+    }
+    let relative = match resolved.strip_prefix(&library) {
+        Ok(relative) => relative,
+        Err(_) => return Ok(None),
+    };
+    let first = prefix_game_components(relative)
+        .into_iter()
+        .next()
+        .and_then(|value| os_component_lower(&value));
+    if first.as_deref() != Some("compatdata") {
+        return Ok(None);
+    }
+    validate_prefix_game_dir("", &resolved, &library).map(Some)
+}
+
 /// A local game folder may live inside `<steamapps>/common/` only when it is
 /// strictly inside `common`, is not a Steam tool folder and belongs to no
-/// installed Steam app (no appmanifest `installdir` overlaps it). The folder
-/// is mounted read-only like any other local game, so Steam files are never
-/// modified.
+/// installed Steam app (no appmanifest `installdir` overlaps it). A Windows
+/// game folder inside `<steamapps>/compatdata/<numeric id>/pfx/drive_c/` is
+/// accepted under the stricter prefix rules. The folder is mounted read-only
+/// like any other local game, so Steam files are never modified.
 fn validate_game_dir_against_steam_library(
     id: &str,
     resolved: &Path,
     library: &Path,
 ) -> Result<(), String> {
     if !paths_overlap(resolved, library) {
+        return Ok(());
+    }
+    let relative = resolved.strip_prefix(library).ok();
+    let first_component = relative
+        .map(prefix_game_components)
+        .and_then(|parts| parts.into_iter().next())
+        .and_then(|component| os_component_lower(&component));
+    if first_component.as_deref() == Some("compatdata") {
+        validate_prefix_game_dir(id, resolved, library)?;
         return Ok(());
     }
     let common = library.join("common");
@@ -925,6 +1199,11 @@ pub fn local_game_unavailable_reason_with(
             game.id
         ));
     }
+    if let Some(library) = library {
+        if let Err(reason) = reject_symlink_components_under_library(&game.id, &game.dir, library) {
+            return Some(reason);
+        }
+    }
     match fs::symlink_metadata(&game.dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Some(format!(
@@ -1255,6 +1534,10 @@ fn validate_local_game_for_config_inner(
         return Err(OcdError::failure(
             "game dir must not contain control characters",
         ));
+    }
+    if let Ok(library) = config.steamapps_path() {
+        reject_symlink_components_under_library(&input.id, raw_dir, &library)
+            .map_err(OcdError::Failure)?;
     }
     let metadata = match fs::metadata(raw_dir) {
         Ok(metadata) if metadata.is_dir() => metadata,

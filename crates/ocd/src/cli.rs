@@ -34,6 +34,7 @@ commands:\n\
 \x20 profile list\n\
 \x20 profile import-saves <profile> <source> <game> [--replace] [--from <dir>]\n\
 \x20             copy the PC's Proton prefix into the profile's lib-upper layer\n\
+\x20             (games inside a Steam prefix skip the game folder and link it)\n\
 \x20 profile saves <profile>\n\
 \x20             list profile lib-upper save data and PC import availability\n\
 \x20 game add <id> --name <name> --dir <dir> --exe <relative path>\n\

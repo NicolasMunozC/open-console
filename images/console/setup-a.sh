@@ -268,10 +268,12 @@ for g in /run/oc-games/*; do
     mount -t overlay "oc-game-$name-$id" \
         -o "lowerdir=/run/oc-games/$id,upperdir=$UPPER/local/$id/game,workdir=$P/lib-work/local/$id/game,userxattr" \
         "/games/$id" || fail "game overlay for '$id' failed"
+    # Bind the per-game parent so ocd can build a missing prefix on the host
+    # atomically (temp sibling then rename over compatdata) while the profile
+    # is already mounted; a bind of compatdata itself would pin the old inode.
     mkdir -m 0755 "/local-games/$id" || fail "cannot create local game data dir for '$id'"
-    mkdir -m 0755 "/local-games/$id/compatdata" || fail "cannot create local prefix mount point for '$id'"
-    mount --bind "$UPPER/local/$id/compatdata" "/local-games/$id/compatdata" \
-        || fail "local prefix bind for '$id' failed"
+    mount --bind "$UPPER/local/$id" "/local-games/$id" \
+        || fail "local game data bind for '$id' failed"
     local_game_ids="$local_game_ids $id"
 done
 

@@ -619,11 +619,23 @@ and one line says they appear by themselves on the consoles.
   changes or disappears while its form is open, a changed entry blocks saving
   with a notice and a disappeared entry closes the form/card without sending
   a stale request.
+- **Prefix-installed games (T13)**: an admin game carrying additive
+  `prefix_installed: true` shows that it lives inside a Steam prefix and that
+  each profile prepares its own prefix the first time, without receiving the
+  PC's saves unless they are imported. While a profile prefix is being seeded
+  the console session game has stage `preparing_prefix`; the console card and
+  the test panel show it in Spanish (preparing the prefix may take longer than
+  a normal opening) and the test panel stays in its starting state until the
+  daemon-owned seed and launch finish. `game_running_on_pc` (the PC is using
+  that prefix) and `insufficient_space` (checked on the real size to copy)
+  have their own Spanish messages in `lib/games.js`; a refused launch leaves
+  the game and prefix untouched.
 - **Error codes**: `library_unavailable`, `daemon_not_ready`, `invalid_config`,
   `invalid_operation`, `invalid_game_id`, `config_in_use`,
   `config_write_failed`, `game_not_found`, `game_not_pending`,
   `game_not_ready`, `game_not_available`, `test_in_progress`,
-  `test_not_started`, `game_running`, `console_not_running`,
+  `test_not_started`, `game_running`, `game_running_on_pc`,
+  `insufficient_space`, `console_not_running`,
   `console_not_found`, `console_busy`, `console_has_session`,
   `profile_in_use`, `profile_may_be_in_use`, `profile_not_mounted`,
   `profile_home_missing`, `profile_not_found`, `bad_request` and connection

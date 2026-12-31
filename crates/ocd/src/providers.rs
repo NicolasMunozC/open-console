@@ -35,6 +35,9 @@ pub struct GameSummary {
     /// (configured game with no stored proton, or detected shortcut with no
     /// own Proton that resolves to an installed tool).
     pub proton_default: Option<bool>,
+    /// Local games only: true when the game folder lives inside a Steam
+    /// prefix and each profile prepares its own prefix on first launch.
+    pub prefix_installed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -207,6 +210,7 @@ mod tests {
             args: None,
             no_conhost: None,
             proton_default: None,
+            prefix_installed: None,
         }
     }
 

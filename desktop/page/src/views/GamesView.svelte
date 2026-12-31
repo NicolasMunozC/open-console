@@ -998,6 +998,21 @@
     await refreshGamesFresh();
   }
 
+  /** @param {string} gameId */
+  function isPreparingPrefix(gameId) {
+    const consoles = Array.isArray(viewState.consoles) ? viewState.consoles : [];
+    return consoles.some((item) => {
+      const game = item?.session?.game;
+      return (
+        game &&
+        typeof game === 'object' &&
+        game.source === 'local' &&
+        game.id === gameId &&
+        game.stage === 'preparing_prefix'
+      );
+    });
+  }
+
   function argsSummary(game) {
     if (!Array.isArray(game.args)) return null;
     if (game.args.length === 0) return 'Sin argumentos';
@@ -1250,6 +1265,13 @@
                 <dd>{game.exe || '—'}</dd>
                 <dt>Proton</dt>
                 <dd>{protonLabel(game.proton, game.proton_default === true)}</dd>
+                {#if game.prefix_installed === true}
+                  <dt>Instalación</dt>
+                  <dd>
+                    Dentro de un prefijo de Steam: cada perfil prepara su propio prefijo la primera vez y
+                    no recibe las partidas del PC salvo que las importes.
+                  </dd>
+                {/if}
                 {#if argsSummary(game) !== null}
                   <dt>Argumentos</dt>
                   <dd>{argsSummary(game)}</dd>
@@ -1315,6 +1337,7 @@
                   consoles={viewState.consoles}
                   profiles={viewState.profiles}
                   attempt={liveAttempts[game.id]}
+                  preparingPrefix={isPreparingPrefix(game.id)}
                   connected={viewState.connection === 'ready' && viewState.ready === true}
                   onStart={(consoleIndex, profileId) => startTest(game, consoleIndex, profileId)}
                   onResult={(outcome) => submitResult(game, outcome)}

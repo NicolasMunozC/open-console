@@ -43,6 +43,27 @@ impl GameSource {
     }
 }
 
+/// Work needed before a local game inside a Steam prefix can start in a
+/// profile that has no prefix of its own yet.
+#[derive(Debug, Clone)]
+pub struct PrefixSeedJob {
+    pub console: u32,
+    pub source: GameSource,
+    pub id: String,
+    pub profile: String,
+    pub token: u64,
+    pub data_dir: PathBuf,
+    pub pc_prefix: PathBuf,
+    pub relative_dir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub enum LaunchOutcome {
+    Launched,
+    AlreadyPreparing,
+    Preparing(PrefixSeedJob),
+}
+
 /// Source-neutral stage values the image may report while a game opens or
 /// closes (T11). Unknown values are dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +74,7 @@ pub enum GameStage {
     Syncing,
     Installing,
     PreparingGraphics,
+    PreparingPrefix,
     Launching,
     ClosingGame,
     ClosingClient,
@@ -67,6 +89,7 @@ impl GameStage {
             "syncing" => Some(Self::Syncing),
             "installing" => Some(Self::Installing),
             "preparing_graphics" => Some(Self::PreparingGraphics),
+            "preparing_prefix" => Some(Self::PreparingPrefix),
             "launching" => Some(Self::Launching),
             "closing_game" => Some(Self::ClosingGame),
             "closing_client" => Some(Self::ClosingClient),
@@ -82,6 +105,7 @@ impl GameStage {
             Self::Syncing => "syncing",
             Self::Installing => "installing",
             Self::PreparingGraphics => "preparing_graphics",
+            Self::PreparingPrefix => "preparing_prefix",
             Self::Launching => "launching",
             Self::ClosingGame => "closing_game",
             Self::ClosingClient => "closing_client",
@@ -378,6 +402,7 @@ pub enum OrchestratorError {
     },
     ConfigReload(String),
     ConfigWrite(String),
+    Saves(SavesError),
 }
 
 impl fmt::Display for OrchestratorError {
@@ -486,6 +511,7 @@ impl fmt::Display for OrchestratorError {
             ),
             Self::ConfigReload(message) => f.write_str(message),
             Self::ConfigWrite(message) => write!(f, "cannot write config: {message}"),
+            Self::Saves(err) => write!(f, "{err}"),
         }
     }
 }
@@ -501,6 +527,12 @@ impl From<RegistryError> for OrchestratorError {
 impl From<RuntimeError> for OrchestratorError {
     fn from(err: RuntimeError) -> Self {
         Self::Runtime(err)
+    }
+}
+
+impl From<SavesError> for OrchestratorError {
+    fn from(err: SavesError) -> Self {
+        Self::Saves(err)
     }
 }
 
@@ -562,6 +594,14 @@ impl Default for RunningConsole {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingPrefix {
+    token: u64,
+    source: GameSource,
+    id: String,
+    profile: String,
+}
+
 #[derive(Default)]
 struct State {
     running: BTreeMap<u32, RunningConsole>,
@@ -569,6 +609,8 @@ struct State {
     /// the library could not be read for the baseline.
     snapshots: BTreeMap<u32, Option<LibrarySnapshot>>,
     games: BTreeMap<u32, GameRecord>,
+    prefix_preps: BTreeMap<u32, PendingPrefix>,
+    next_prefix_token: u64,
     rebuilt: bool,
     next_epoch: u64,
 }
@@ -763,7 +805,11 @@ impl Orchestrator {
     }
 
     fn clear_game(&self, console: u32, reason: GameEndReason, message: Option<String>) -> bool {
-        let removed = self.lock_state().games.remove(&console);
+        let removed = {
+            let mut state = self.lock_state();
+            state.prefix_preps.remove(&console);
+            state.games.remove(&console)
+        };
         self.game_changed.notify_all();
         if let Some(game) = removed {
             self.notify_game_observer(GameChange::Ended {
@@ -791,6 +837,7 @@ impl Orchestrator {
     /// without a stage clears any previous opening stage.
     fn begin_closing_game(&self, console: u32) -> Option<GameRecord> {
         let previous = self.game_for(console)?;
+        self.lock_state().prefix_preps.remove(&console);
         let mut next = previous.clone();
         next.close_requested = true;
         if next.state != GameState::Closing {
@@ -843,6 +890,9 @@ impl Orchestrator {
     }
 
     fn sync_game_from_helper(&self, console: u32, status: &ConsoleStatus) {
+        if self.lock_state().prefix_preps.contains_key(&console) {
+            return;
+        }
         if !status.game_state_known {
             return;
         }
@@ -1249,25 +1299,45 @@ impl Orchestrator {
             GameSource::Local => {
                 crate::local_game::validate_game_id(game)
                     .map_err(|_| SavesError::InvalidGameId(crate::text::bounded_echo(game, 32)))?;
-                if !config.games.iter().any(|entry| entry.id == game) {
+                let Some(configured) = config.games.iter().find(|entry| entry.id == game) else {
                     return Err(SavesError::UnknownGame {
                         source: "local".to_string(),
                         id: game.to_string(),
                     });
-                }
+                };
                 let from = from.ok_or_else(|| {
                     SavesError::InvalidPath(
                         "a local game import requires --from <prefix dir>".to_string(),
                     )
                 })?;
-                saves::import_local_saves_prefix(
-                    &runtime_config.data_dir,
-                    &reservation.profile,
-                    game,
-                    &from,
-                    replace,
-                    client_pid,
+                let prefix_game = crate::local_game::prefix_installed_game_info_for(
+                    &runtime_config.library_steamapps,
+                    &configured.dir,
                 )
+                .ok()
+                .flatten();
+                let options = prefix_game
+                    .as_ref()
+                    .map(|info| saves::PrefixCopyOptions::for_import(&info.relative_dir, game));
+                match options.as_ref() {
+                    Some(options) => saves::import_local_saves_prefix_with_options(
+                        &runtime_config.data_dir,
+                        &reservation.profile,
+                        game,
+                        &from,
+                        replace,
+                        client_pid,
+                        Some(options),
+                    ),
+                    None => saves::import_local_saves_prefix(
+                        &runtime_config.data_dir,
+                        &reservation.profile,
+                        game,
+                        &from,
+                        replace,
+                        client_pid,
+                    ),
+                }
             }
         }
     }
@@ -1819,7 +1889,7 @@ impl Orchestrator {
         console: u32,
         source: GameSource,
         id: &str,
-    ) -> Result<(), OrchestratorError> {
+    ) -> Result<LaunchOutcome, OrchestratorError> {
         self.launch_inner(console, source, id, false)
     }
 
@@ -2001,7 +2071,11 @@ impl Orchestrator {
     /// Admin-only test launch for a pending local game. It uses the same
     /// launch path as a normal launch, allowing the pending game to open
     /// even though slots cannot list or launch it.
-    pub fn launch_for_test(&self, console: u32, id: &str) -> Result<(), OrchestratorError> {
+    pub fn launch_for_test(
+        &self,
+        console: u32,
+        id: &str,
+    ) -> Result<LaunchOutcome, OrchestratorError> {
         self.launch_inner(console, GameSource::Local, id, true)
     }
 
@@ -2011,7 +2085,7 @@ impl Orchestrator {
         source: GameSource,
         id: &str,
         test_launch: bool,
-    ) -> Result<(), OrchestratorError> {
+    ) -> Result<LaunchOutcome, OrchestratorError> {
         let _op = self
             .rebuild_lock
             .read()
@@ -2046,15 +2120,18 @@ impl Orchestrator {
             }
         }
         let snapshot = self.registry.snapshot();
-        let active = snapshot
+        let active_profile = snapshot
             .sessions
             .iter()
             .find(|session| session.console == console)
-            .map(|session| matches!(session.state, SessionState::Active(_)))
-            .unwrap_or(false);
-        if !active {
+            .and_then(|session| match &session.state {
+                SessionState::Active(held) => Some(held.profile.clone()),
+                _ => None,
+            });
+        let Some(active_profile) = active_profile else {
             return Err(OrchestratorError::LaunchRequiresActive { console });
-        }
+        };
+        let mut prefix_candidate: Option<(PathBuf, PathBuf)> = None;
         if source == GameSource::Local {
             let config = self.config_snapshot();
             let Some(configured) = config.games.iter().find(|game| game.id == id) else {
@@ -2116,6 +2193,16 @@ impl Orchestrator {
                     reason,
                 });
             }
+            if let Ok(library) = config.steamapps_path() {
+                if let Some(info) =
+                    crate::local_game::prefix_installed_game_info_for(&library, &configured.dir)
+                        .map_err(|reason| {
+                            OrchestratorError::Saves(SavesError::InvalidPath(reason))
+                        })?
+                {
+                    prefix_candidate = Some((info.prefix_dir, info.relative_dir));
+                }
+            }
         }
         let existing = self.game_for(console);
         if let Some(game) = &existing {
@@ -2130,6 +2217,82 @@ impl Orchestrator {
                     console,
                     game: labelled.label(),
                 });
+            }
+        }
+        let mut prefix_seed: Option<(PathBuf, PathBuf)> = None;
+        if let Some((pc_prefix, relative_dir)) = prefix_candidate {
+            let data_dir = self.data_dir();
+            let dest = saves::local_prefix_path(&data_dir, &active_profile, id);
+            let has_data =
+                saves::profile_prefix_has_data(&dest).map_err(OrchestratorError::Saves)?;
+            if !has_data {
+                saves::precheck_prefix_seed(
+                    &data_dir,
+                    &active_profile,
+                    id,
+                    &pc_prefix,
+                    &relative_dir,
+                    None,
+                )?;
+                prefix_seed = Some((pc_prefix, relative_dir));
+            }
+        }
+        if let Some((pc_prefix, relative_dir)) = prefix_seed {
+            if existing
+                .as_ref()
+                .is_none_or(|game| game.state == GameState::Opening)
+            {
+                if let Some(pending) = self.lock_state().prefix_preps.get(&console).cloned() {
+                    if pending.source == source
+                        && pending.id == id
+                        && pending.profile == active_profile
+                    {
+                        return Ok(LaunchOutcome::AlreadyPreparing);
+                    }
+                }
+                let token = {
+                    let mut state = self.lock_state();
+                    state.next_prefix_token += 1;
+                    let token = state.next_prefix_token;
+                    state.prefix_preps.insert(
+                        console,
+                        PendingPrefix {
+                            token,
+                            source,
+                            id: id.to_string(),
+                            profile: active_profile.clone(),
+                        },
+                    );
+                    token
+                };
+                let name = existing
+                    .as_ref()
+                    .and_then(|game| game.name.clone())
+                    .or_else(|| self.lookup_game_name(&source_name, id));
+                self.set_game(
+                    console,
+                    GameRecord {
+                        source: source_name.clone(),
+                        id: id.to_string(),
+                        name,
+                        state: GameState::Opening,
+                        attention: false,
+                        stage: Some(GameStage::PreparingPrefix),
+                        progress: None,
+                        close_requested: false,
+                        reached_running: false,
+                    },
+                );
+                return Ok(LaunchOutcome::Preparing(PrefixSeedJob {
+                    console,
+                    source,
+                    id: id.to_string(),
+                    profile: active_profile,
+                    token,
+                    data_dir: self.data_dir(),
+                    pc_prefix,
+                    relative_dir,
+                }));
             }
         }
         let started_new = existing.is_none();
@@ -2154,7 +2317,7 @@ impl Orchestrator {
             .runtime()
             .exec_launch(console, &entry.instance, source.container_arg(), id)
         {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(LaunchOutcome::Launched),
             Err(err) => {
                 let exists = self.container_exists_for_reconcile(console);
                 if exists == Some(false) {
@@ -2183,11 +2346,146 @@ impl Orchestrator {
         }
     }
 
+    /// Complete a deferred local-game launch after its profile prefix was
+    /// built. If the console stopped, the profile changed or the game was
+    /// closed meanwhile, nothing is launched.
+    pub fn finish_prefix_launch(&self, job: &PrefixSeedJob) -> Result<(), OrchestratorError> {
+        let _op = self
+            .rebuild_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.begin_operation()?;
+        let lock = self.console_lock(job.console);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pending = {
+            let mut state = self.lock_state();
+            match state.prefix_preps.get(&job.console) {
+                Some(pending) if pending.token == job.token => {
+                    state.prefix_preps.remove(&job.console)
+                }
+                _ => None,
+            }
+        };
+        let Some(pending) = pending else {
+            return Err(OrchestratorError::NoGame {
+                console: job.console,
+            });
+        };
+        if pending.source != job.source || pending.id != job.id || pending.profile != job.profile {
+            return Err(OrchestratorError::NoGame {
+                console: job.console,
+            });
+        }
+        let entry = self.resolve_running_entry(job.console)?.ok_or(
+            OrchestratorError::ConsoleNotRunning {
+                console: job.console,
+            },
+        )?;
+        self.check_profile_mounted_and_home(job.console, &job.profile, &entry)?;
+        let current = self.game_for(job.console);
+        let Some(current) = current.filter(|game| {
+            game.source == job.source.name()
+                && game.id == job.id
+                && game.state == GameState::Opening
+                && !game.close_requested
+        }) else {
+            return Err(OrchestratorError::NoGame {
+                console: job.console,
+            });
+        };
+        let mut next = current;
+        next.stage = None;
+        next.progress = None;
+        self.set_game(job.console, next);
+        match self.runtime().exec_launch(
+            job.console,
+            &entry.instance,
+            job.source.container_arg(),
+            &job.id,
+        ) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let exists = self.container_exists_for_reconcile(job.console);
+                if exists == Some(false) {
+                    let ticket = self.registry.begin_release(job.console)?;
+                    self.notify_state_observer();
+                    ticket.confirm_success()?;
+                    self.remove_snapshot(job.console);
+                    self.lock_state().running.remove(&job.console);
+                }
+                let still_opening = self
+                    .lock_state()
+                    .games
+                    .get(&job.console)
+                    .is_some_and(|game| {
+                        game.source == job.source.name()
+                            && game.id == job.id
+                            && game.state == GameState::Opening
+                    });
+                if still_opening {
+                    self.clear_game(
+                        job.console,
+                        GameEndReason::Failed,
+                        Some("the source did not start the game".to_string()),
+                    );
+                }
+                Err(OrchestratorError::Runtime(err))
+            }
+        }
+    }
+
+    /// Clear a deferred local-game launch whose prefix preparation failed.
+    pub fn fail_prefix_launch(&self, job: &PrefixSeedJob, message: &str) {
+        let _op = self
+            .rebuild_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.begin_operation().is_err() {
+            return;
+        }
+        let lock = self.console_lock(job.console);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pending = {
+            let mut state = self.lock_state();
+            match state.prefix_preps.get(&job.console) {
+                Some(pending) if pending.token == job.token => {
+                    state.prefix_preps.remove(&job.console)
+                }
+                _ => None,
+            }
+        };
+        let Some(pending) = pending else {
+            return;
+        };
+        if pending.source != job.source || pending.id != job.id || pending.profile != job.profile {
+            return;
+        }
+        let still_opening = self
+            .lock_state()
+            .games
+            .get(&job.console)
+            .is_some_and(|game| {
+                game.source == job.source.name()
+                    && game.id == job.id
+                    && game.state == GameState::Opening
+            });
+        if still_opening {
+            self.clear_game(
+                job.console,
+                GameEndReason::Failed,
+                Some(sanitize_failed_message(Some(message))),
+            );
+        }
+    }
+
     pub fn apply_game_report(
         &self,
         console: u32,
         report: GameReport,
     ) -> Result<bool, OrchestratorError> {
+        if self.lock_state().prefix_preps.contains_key(&console) {
+            return Ok(false);
+        }
         let current = self.lock_state().games.get(&console).cloned();
         let Some(current) = current else {
             return Ok(false);
@@ -2279,6 +2577,16 @@ impl Orchestrator {
         let entry = self
             .resolve_running_entry(console)?
             .ok_or(OrchestratorError::ConsoleNotRunning { console })?;
+        let pending_prefix = self.lock_state().prefix_preps.remove(&console);
+        if pending_prefix.is_some() {
+            self.clear_game(console, GameEndReason::Closed, None);
+            return Ok(GameCloseReport {
+                source: current.source,
+                id: current.id,
+                outcome: "cancel_requested".to_string(),
+                message: "the launch request was cancelled before the game started".to_string(),
+            });
+        }
         if current.state == GameState::Closing {
             // The client is already closing (usually because the game ended
             // by itself). Asking now is a player close too, but it must not

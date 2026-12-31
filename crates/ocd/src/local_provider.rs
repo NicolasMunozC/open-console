@@ -8,6 +8,15 @@ use std::path::PathBuf;
 
 /// Lists configured local games (with their effective state) plus detected
 /// Steam non-Steam shortcuts not already configured.
+fn is_prefix_installed(config: &Config, dir: &std::path::Path) -> bool {
+    config.steamapps_path().ok().is_some_and(|library| {
+        crate::local_game::prefix_installed_game_info_for(&library, dir)
+            .ok()
+            .flatten()
+            .is_some()
+    })
+}
+
 pub fn local_game_summaries(config: &Config) -> Vec<GameSummary> {
     let mut games: Vec<GameSummary> = config
         .games
@@ -29,6 +38,7 @@ pub fn local_game_summaries(config: &Config) -> Vec<GameSummary> {
                 args: Some(game.args.clone()),
                 no_conhost: Some(game.no_conhost),
                 proton_default: Some(game.proton.is_none()),
+                prefix_installed: Some(is_prefix_installed(config, &game.dir)),
             }
         })
         .collect();
@@ -48,6 +58,7 @@ pub fn local_game_summaries(config: &Config) -> Vec<GameSummary> {
             args: None,
             no_conhost: None,
             proton_default: None,
+            prefix_installed: None,
         });
     }
     games.extend(crate::game_detect::detected_local_games(config));

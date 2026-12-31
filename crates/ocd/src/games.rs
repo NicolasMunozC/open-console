@@ -145,6 +145,9 @@ fn scan_games(registry: &ProviderRegistry, config: &Config) -> Result<ScanOutput
             if let Some(no_conhost) = game.no_conhost {
                 object.insert("no_conhost".into(), json!(no_conhost));
             }
+            if game.prefix_installed == Some(true) {
+                object.insert("prefix_installed".into(), json!(true));
+            }
             if let Some(proton_default) = game.proton_default {
                 object.insert("proton_default".into(), json!(proton_default));
             }

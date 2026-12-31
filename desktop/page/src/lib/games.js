@@ -93,6 +93,7 @@ export function gameFingerprint(game) {
     launch_options: game.launch_options ?? null,
     args: Array.isArray(game.args) ? game.args : null,
     no_conhost: typeof game.no_conhost === 'boolean' ? game.no_conhost : null,
+    prefix_installed: game.prefix_installed === true,
   });
 }
 
@@ -721,6 +722,22 @@ export function testErrorMessage(error, options = {}) {
     return {
       title: 'La consola no está libre para probar',
       body: 'La consola tiene otra sesión o está cambiando de estado. Espera a que quede libre o ciérrala en Consolas y vuelve a intentarlo; no se abrió el juego.',
+      detail,
+      code,
+    };
+  }
+  if (code === 'game_running_on_pc') {
+    return {
+      title: 'El juego está abierto en el PC con el mismo prefijo',
+      body: 'El juego usa ahora mismo su prefijo en el PC, así que no se preparó el prefijo del perfil ni se abrió nada. Ciérralo en el PC y vuelve a probarlo.',
+      detail,
+      code,
+    };
+  }
+  if (code === 'insufficient_space') {
+    return {
+      title: 'No hay espacio para preparar el prefijo del juego',
+      body: 'El servicio comprobó el tamaño real de lo que hay que copiar y no cabe en el disco. Libera espacio y vuelve a intentarlo; no se creó ningún prefijo.',
       detail,
       code,
     };

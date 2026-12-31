@@ -228,8 +228,10 @@ kill it.
     `/run/oc-compat-tools` (the PC Steam root's `compatibilitytools.d`,
     read-only; empty tmpfs when absent). Session and profiles detach these
     views fail-closed; profiles mount game overlays at `/games/<id>`,
-    per-game prefixes at `/local-games/<id>/compatdata` and read-only metadata
-    at `/local-games/config`.
+    per-game prefixes at `/local-games/<id>/compatdata` (the per-game parent
+    `lib-upper/local/<id>` is bound at `/local-games/<id>`, so `ocd` can build
+    a missing prefix on the host atomically while the profile is mounted) and
+    read-only metadata at `/local-games/config`.
   - `/run/oc-host-dev` (host `/dev`, read-only; broker only)
   - `/run/oc-api` (optional; the host's slot-scoped `ocd` socket directory,
     mounted read-only as a directory). When present it is visible and

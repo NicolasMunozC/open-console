@@ -72,6 +72,8 @@ export function stageLabel(value) {
       return 'Instalando';
     case 'preparing_graphics':
       return 'Preparando gráficos';
+    case 'preparing_prefix':
+      return 'Preparando el prefijo del juego';
     case 'launching':
       return 'Lanzando';
     case 'closing_game':
