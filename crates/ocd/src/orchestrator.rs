@@ -3871,3 +3871,318 @@ impl Orchestrator {
         self.lock_state().snapshots.remove(&console);
     }
 }
+
+#[cfg(test)]
+mod seed_lifecycle_tests {
+    use super::*;
+    use crate::config::{Config, Console, LibraryConfig, LocalGame, LocalGameState, Profile};
+    use crate::console::PortProbe;
+    use crate::runtime::RuntimeConfig;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::thread;
+
+    struct FreeProbe;
+    impl PortProbe for FreeProbe {
+        fn first_busy_port(&self, _base: u16) -> Result<Option<u16>, OcdError> {
+            Ok(None)
+        }
+    }
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ocd-seed-{}-{}-{}",
+                std::process::id(),
+                nanos,
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct FakePodman {
+        control: PathBuf,
+        log: PathBuf,
+        script: PathBuf,
+    }
+
+    impl FakePodman {
+        fn new(root: &Path) -> Self {
+            let dir = root.join("fake-podman");
+            let control = dir.join("control");
+            fs::create_dir_all(control.join("containers")).unwrap();
+            let log = dir.join("argv.log");
+            let script = dir.join("podman");
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("fixtures")
+                .join("fake-podman.sh");
+            std::os::unix::fs::symlink(fixture, &script).unwrap();
+            Self {
+                control,
+                log,
+                script,
+            }
+        }
+
+        fn create_container(&self, name: &str, id: &str, labels: &[(&str, &str)]) {
+            let dir = self.control.join("containers").join(name);
+            let labels_dir = dir.join("labels");
+            fs::create_dir_all(&labels_dir).unwrap();
+            fs::write(dir.join("running"), "1\n").unwrap();
+            fs::write(dir.join("id"), id).unwrap();
+            for (key, value) in labels {
+                fs::write(labels_dir.join(key), value).unwrap();
+            }
+        }
+
+        fn has_launch_invocation(&self, id: &str) -> bool {
+            let Ok(text) = fs::read_to_string(&self.log) else {
+                return false;
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            lines
+                .windows(3)
+                .any(|window| window == ["launch", "local", id])
+        }
+    }
+
+    struct Fixture {
+        _root: TempDir,
+        fake: FakePodman,
+        orchestrator: Arc<Orchestrator>,
+    }
+
+    fn fixture() -> Fixture {
+        let root = TempDir::new();
+        let fake = FakePodman::new(&root.path);
+        let home_a = root.path.join("profiles/a");
+        fs::create_dir_all(&home_a).unwrap();
+        let library = root.path.join("steamapps");
+        let game_dir = library.join("compatdata/4321/pfx/drive_c/Program Files/LEGO Party");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(game_dir.join("LEGO Party.exe"), b"exe\n").unwrap();
+        fs::write(game_dir.join("data.bin"), b"data\n").unwrap();
+        let pc_prefix = library.join("compatdata/4321");
+        fs::write(pc_prefix.join("pfx/system.reg"), b"registry\n").unwrap();
+        let proton = library.join("common/Proton - Experimental");
+        fs::create_dir_all(&proton).unwrap();
+        fs::write(
+            proton.join("toolmanifest.vdf"),
+            "\"manifest\"\n{\n  \"version\" \"2\"\n  \"commandline\" \"/proton %verb%\"\n  \"require_tool_appid\" \"4183110\"\n}\n",
+        )
+        .unwrap();
+        fs::write(proton.join("proton"), "#!/bin/sh\nexit 0\n").unwrap();
+        let data_dir = root.path.join("data/open-console");
+        fs::create_dir_all(&data_dir).unwrap();
+        let game = LocalGame {
+            id: "lego".to_string(),
+            name: "LEGO Party".to_string(),
+            dir: game_dir,
+            exe: "LEGO Party.exe".to_string(),
+            args: Vec::new(),
+            proton: Some("Proton - Experimental".to_string()),
+            runner: "proton".to_string(),
+            no_conhost: false,
+            state: LocalGameState::Ready,
+            reason: None,
+            test_launched: false,
+            test_definition: None,
+            detected_shortcut: None,
+        };
+        let config = Config {
+            profiles: vec![Profile {
+                id: "a".to_string(),
+                name: "A".to_string(),
+                home: home_a,
+            }],
+            consoles: vec![Console {
+                index: 1,
+                name: "TV".to_string(),
+                port: 28989,
+            }],
+            games: vec![game.clone()],
+            invalid_games: Vec::new(),
+            library: LibraryConfig {
+                steamapps: Some(library.clone()),
+            },
+            discovery: Default::default(),
+        };
+        let runtime_config = RuntimeConfig {
+            podman: fake.script.clone(),
+            image: "localhost/open-console:dev".to_string(),
+            data_dir: data_dir.clone(),
+            library_steamapps: library.clone(),
+            local_games: vec![game],
+            host_dev: root.path.join("hostdev"),
+            uhid: None,
+            gpu_device: Some(String::new()),
+            group_file: root.path.join("group"),
+            subgid_file: root.path.join("subgid"),
+            passwd_file: root.path.join("passwd"),
+            user: "tester".to_string(),
+            user_home: root.path.join("home"),
+            config_dir: root.path.join("config"),
+            id_command: PathBuf::from("id"),
+            instance_id: Some("inst-1".to_string()),
+            lib32_binds: Some(Vec::new()),
+            command_timeout: Duration::from_secs(2),
+            close_game_command_timeout: Duration::from_secs(2),
+            start_timeout: Duration::from_secs(2),
+            poll_interval: Duration::from_millis(10),
+            container_stop_timeout_secs: 10,
+            container_gone_timeout: Duration::from_millis(100),
+            logs_tail_lines: 20,
+            container_name_prefix: "open-console-".to_string(),
+            runtime_dir: root.path.join("runtime"),
+            timezone: Some("UTC".to_string()),
+        };
+        let orchestrator = Arc::new(Orchestrator::new(
+            config.clone(),
+            PodmanRuntime::new(runtime_config, Box::new(FreeProbe)),
+        ));
+        orchestrator.registry.rebuild(vec![ObservedSession {
+            console: 1,
+            profile: "a".to_string(),
+            access: LibraryAccess::Play,
+        }]);
+        {
+            let mut state = orchestrator.lock_state();
+            state.rebuilt = true;
+            state.running.insert(
+                1,
+                RunningConsole {
+                    instance: "inst-1".to_string(),
+                    mounted_profiles: BTreeSet::from(["a".to_string()]),
+                    mounted_games: BTreeSet::from(["lego".to_string()]),
+                    contract_compatible: true,
+                    lifecycle: ContainerLifecycle::Running,
+                    sunshine_ready: true,
+                    pending: false,
+                    conflict: None,
+                    epoch: 1,
+                },
+            );
+        }
+        fake.create_container(
+            "open-console-1",
+            "id-open-console-1",
+            &[
+                ("open-console.console", "1"),
+                ("open-console.instance", "inst-1"),
+                ("open-console.profiles", "a"),
+                ("open-console.games", "lego"),
+                (
+                    "open-console.contract",
+                    crate::runtime::CONTAINER_CONTRACT_VERSION,
+                ),
+            ],
+        );
+        Fixture {
+            _root: root,
+            fake,
+            orchestrator,
+        }
+    }
+
+    fn started_seed(fixture: &Fixture) -> PrefixSeedJob {
+        match fixture
+            .orchestrator
+            .launch(1, GameSource::Local, "lego")
+            .expect("launch prepares a prefix seed")
+        {
+            LaunchOutcome::Preparing(job) => job,
+            other => panic!("expected a deferred prefix seed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rebuild_keeps_live_seed_tracked_cancelled_and_notifies_its_exit() {
+        let fixture = fixture();
+        let job = started_seed(&fixture);
+        let key = Orchestrator::seed_key(job.source, &job.id, &job.profile);
+        let orch_waiter = fixture.orchestrator.clone();
+        let key_waiter = key.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (woke_tx, woke_rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut state = orch_waiter.lock_state();
+            started_tx.send(()).unwrap();
+            while state.seeds.contains_key(&key_waiter) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    woke_tx.send(false).unwrap();
+                    return;
+                }
+                let (guard, _) = orch_waiter
+                    .seed_changed
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = guard;
+            }
+            woke_tx.send(true).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        fixture.orchestrator.lock_state().rebuilt = false;
+        fixture.orchestrator.rebuild().expect("rebuild");
+        let still_tracked = fixture.orchestrator.any_seed_for_profile("a");
+        let cancelled = job.cancel.load(Ordering::SeqCst);
+        let import_refused = matches!(
+            fixture.orchestrator.reserve_import_saves("a"),
+            Err(SavesError::Registry(RegistryError::ProfileImporting { .. }))
+        );
+
+        fixture.orchestrator.finish_prefix_seed_copy(&job);
+        let woke = woke_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_or(false);
+        waiter.join().unwrap();
+        assert!(still_tracked, "rebuild dropped the live seed entry");
+        assert!(cancelled, "rebuild did not cancel the live seed");
+        assert!(
+            import_refused,
+            "a new import was admitted while the seed was still tracked"
+        );
+        assert!(woke, "worker exit did not wake a seed waiter");
+        assert!(!fixture.orchestrator.any_seed_for_profile("a"));
+    }
+
+    #[test]
+    fn shutdown_after_copy_finished_never_launches_the_deferred_game() {
+        let fixture = fixture();
+        let job = started_seed(&fixture);
+        fixture.orchestrator.finish_prefix_seed_copy(&job);
+        fixture.orchestrator.cancel_all_prefix_seeds_and_wait();
+        let result = fixture.orchestrator.finish_prefix_launch(&job);
+        assert!(
+            result.is_err(),
+            "deferred launch succeeded after shutdown: {result:?}"
+        );
+        assert!(
+            !fixture.fake.has_launch_invocation("lego"),
+            "launch was invoked after shutdown"
+        );
+    }
+}

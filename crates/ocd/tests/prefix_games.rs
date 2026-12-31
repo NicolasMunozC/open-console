@@ -39,6 +39,27 @@ impl OwnedChild {
             let _ = child.wait();
         }
     }
+    fn signal(&self, signal: libc::c_int) {
+        if let Some(child) = &self.0 {
+            let _ = unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+        }
+    }
+    fn wait_exit_for(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let child = self.0.as_mut()?;
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.0 = None;
+                    return Some(status);
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    }
 }
 impl Drop for OwnedChild {
     fn drop(&mut self) {
@@ -132,12 +153,19 @@ impl Daemon {
     }
 
     fn new_paused() -> Self {
+        Self::new_paused_stage("copy")
+    }
+
+    fn new_paused_stage(stage: &str) -> Self {
         let world = TestEnv::new();
         let marker = world.temp.path().join("import-pause");
-        let extra = vec![(
-            "OCD_TEST_IMPORT_PAUSE_MARKER".to_string(),
-            marker.to_string_lossy().into_owned(),
-        )];
+        let extra = vec![
+            (
+                "OCD_TEST_IMPORT_PAUSE_MARKER".to_string(),
+                marker.to_string_lossy().into_owned(),
+            ),
+            ("OCD_TEST_IMPORT_PAUSE_STAGE".to_string(), stage.to_string()),
+        ];
         Self::from_world(world, extra, Some(marker))
     }
 
@@ -2382,4 +2410,177 @@ fn launching_a_different_mounted_game_while_one_is_seeding_is_refused() {
         daemon.has_launch_invocation("lego-a")
     });
     assert!(!second_prefix.exists());
+}
+
+#[test]
+fn sigterm_with_prefix_copy_paused_never_launches_and_leaves_no_half_prefix() {
+    for stage in ["copy", "after-copy"] {
+        let mut daemon = Daemon::new_paused_stage(stage);
+        let pc_prefix = daemon.library.join("compatdata/4321");
+        let game_dir = populate_pc_prefix(&pc_prefix);
+        let out = daemon.cli(&[
+            "game",
+            "add",
+            "lego-party",
+            "--name",
+            "LEGO Party",
+            "--dir",
+            arg(&game_dir),
+            "--exe",
+            "LEGO Party.exe",
+            "--proton",
+            "GE-Proton11-14",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{stage}: {}", stderr(&out));
+        daemon.start_console(1);
+        daemon.pick(1, "a");
+        let launched = daemon.slot(
+            1,
+            "POST",
+            "/session/launch",
+            Some(r#"{"source":"local","id":"lego-party"}"#),
+        );
+        assert_eq!(launched.status, 200, "{stage}: {}", launched.body);
+        let marker = daemon.pause_marker.clone().expect("pause marker");
+        wait_for_path(&marker);
+
+        let started = Instant::now();
+        daemon._child.signal(libc::SIGTERM);
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(marker.with_extension("release"), b"go\n").unwrap();
+        let status = daemon
+            ._child
+            .wait_exit_for(Duration::from_secs(8))
+            .unwrap_or_else(|| panic!("{stage}: daemon did not exit after SIGTERM"));
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{stage}: shutdown took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            status.code() == Some(0) || status.code().is_none(),
+            "{stage}: unexpected exit status {status:?}"
+        );
+        assert!(
+            !daemon.has_launch_invocation("lego-party"),
+            "{stage}: launch invoked after shutdown"
+        );
+        let dest_prefix = daemon
+            .data_dir
+            .join("profiles/a/lib-upper/local/lego-party/compatdata");
+        assert!(
+            !dest_prefix.exists(),
+            "{stage}: half prefix installed after shutdown"
+        );
+        let temp_root = daemon.data_dir.join("profiles/a/.oc-prefix-tmp");
+        let leftovers: Vec<_> = fs::read_dir(&temp_root)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "{stage}: temporary copy left behind after shutdown: {leftovers:?}"
+        );
+    }
+}
+
+#[test]
+fn readoption_after_paused_copy_relaunch_and_import_leave_one_complete_prefix() {
+    let mut daemon = Daemon::new_paused();
+    let pc_prefix = daemon.library.join("compatdata/4321");
+    let game_dir = populate_pc_prefix(&pc_prefix);
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "lego-party",
+        "--name",
+        "LEGO Party",
+        "--dir",
+        arg(&game_dir),
+        "--exe",
+        "LEGO Party.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    daemon.start_console(1);
+    daemon.pick(1, "a");
+    let launched = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"lego-party"}"#),
+    );
+    assert_eq!(launched.status, 200, "{}", launched.body);
+    let marker = daemon.pause_marker.clone().expect("pause marker");
+    wait_for_path(&marker);
+    let dest_prefix = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/lego-party/compatdata");
+    assert!(!dest_prefix.exists());
+
+    daemon.fake.set("ps.out", "1\n");
+    daemon.respawn();
+    assert!(
+        !dest_prefix.exists(),
+        "readoption during a paused copy left a half-installed prefix"
+    );
+    let pick = daemon.admin("POST", "/consoles/1/profile", Some(r#"{"profile":"a"}"#));
+    assert!(pick.status == 200 || pick.status == 409, "{}", pick.body);
+    daemon.fake.clear_log();
+    let relaunched = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"lego-party"}"#),
+    );
+    assert_eq!(relaunched.status, 200, "{}", relaunched.body);
+    wait_until("reseeded prefix after readoption", || {
+        dest_prefix.join("pfx/system.reg").is_file() && daemon.has_launch_invocation("lego-party")
+    });
+    assert_eq!(
+        fs::read(dest_prefix.join("pfx/system.reg")).unwrap(),
+        b"registry data\n"
+    );
+    assert_eq!(
+        read_link(&dest_prefix.join("pfx/drive_c/Program Files/LEGO Party")),
+        PathBuf::from("/games/lego-party")
+    );
+
+    let stopped = daemon.admin("POST", "/consoles/1/stop", None);
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    let body = json!({
+        "source": "local",
+        "id": "lego-party",
+        "from": pc_prefix,
+        "replace": true,
+    })
+    .to_string();
+    let imported = daemon.admin("POST", "/profiles/a/import-saves", Some(&body));
+    assert_eq!(imported.status, 200, "{}", imported.body);
+    assert_eq!(
+        fs::read(dest_prefix.join("pfx/system.reg")).unwrap(),
+        b"registry data\n"
+    );
+    assert_eq!(
+        read_link(&dest_prefix.join("pfx/drive_c/Program Files/LEGO Party")),
+        PathBuf::from("/games/lego-party")
+    );
+    let temp_root = daemon.data_dir.join("profiles/a/.oc-prefix-tmp");
+    let leftovers: Vec<_> = fs::read_dir(&temp_root)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "temporary copy left behind after readoption/import: {leftovers:?}"
+    );
 }
