@@ -1876,7 +1876,7 @@ describe('local game automatic PC saves', () => {
     const h = await bootReady(bridge);
     await openProfiles(h);
     const row = saveRow(h.target, 'Juego Local');
-    expect(text(row)).toContain('Partidas del PC, usadas por última vez el 29 de diciembre');
+    expect(text(row)).toContain('Datos del PC modificados por última vez el 29 de diciembre');
     expect(row.querySelector('input')).toBeFalsy();
     const importButton = button(row, 'Importar del PC');
     expect(importButton).toBeTruthy();
@@ -1889,7 +1889,7 @@ describe('local game automatic PC saves', () => {
       id: 'local-game',
       replace: false,
     });
-    expect(request.from).toBeUndefined();
+    expect(request.from).toBe('/pc/compatdata/4321');
     expect(text(profilesSection(h.target))).not.toContain('/pc/compatdata/4321');
     pending.resolve({
       profile: 'alex',
@@ -1938,7 +1938,7 @@ describe('local game automatic PC saves', () => {
     await settle(16);
     const request = bridge.requests.find((r) => r.op === 'import_saves');
     expect(request).toMatchObject({ profile: 'alex', source: 'local', id: 'local-game', replace: true });
-    expect(request.from).toBeUndefined();
+    expect(request.from).toBe('/pc/compatdata/4321');
     pending.resolve({
       profile: 'alex',
       imported: {
@@ -2055,6 +2055,124 @@ describe('local game automatic PC saves', () => {
         skipped: [],
         replaced: false,
         backup: null,
+      },
+    });
+    await settle(16);
+    await h.sync(() => {});
+  });
+
+  it('confirms replacement for an ambiguous chosen source and sends that candidate', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', { profiles: [PROFILES.profiles[0]] });
+    setSaves(
+      bridge,
+      localSaves({
+        in_profile: true,
+        size: 12,
+        pc_has_data: true,
+        pc_status: 'ambiguous',
+        pc_candidates: [
+          { from: '/pc/compatdata/100', last_used: day(28), size: 3 * 1024 * 1024, origin: 'layout' },
+          { from: '/pc/compatdata/200', last_used: day(29), size: 1536 * 1024, origin: 'shortcut' },
+        ],
+      }),
+    );
+    const pending = deferred();
+    bridge.setHandler('import_saves', () => pending.promise);
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    const row = saveRow(h.target, 'Juego Local');
+    const choices = [...row.querySelectorAll('button')].filter(
+      (el) => text(el) === 'Importar estas partidas',
+    );
+    expect(choices).toHaveLength(2);
+    await click(h, choices[1]);
+    const dialog = h.target.querySelector('[role="dialog"]');
+    expect(dialog).toBeTruthy();
+    expect(text(dialog)).toContain('29 de diciembre');
+    expect(text(dialog)).toContain('1,5 MB');
+    expect(bridge.requests.filter((r) => r.op === 'import_saves')).toHaveLength(0);
+    await click(h, button(dialog, 'Sí, reemplazar partidas'));
+    await settle(16);
+    const request = bridge.requests.find((r) => r.op === 'import_saves');
+    expect(request).toMatchObject({
+      profile: 'alex',
+      source: 'local',
+      id: 'local-game',
+      replace: true,
+      from: '/pc/compatdata/200',
+    });
+    pending.resolve({
+      profile: 'alex',
+      imported: {
+        source: 'local',
+        id: 'local-game',
+        bytes: 1,
+        files: 1,
+        symlinks: 0,
+        skipped: [],
+        replaced: true,
+        backup: 'compatdata.old-1798000000-123',
+      },
+    });
+    await settle(16);
+    await h.sync(() => {});
+  });
+
+  it('imports a found source with leftover other-folder text using the shown candidate', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', { profiles: [PROFILES.profiles[0]] });
+    setSaves(
+      bridge,
+      localSaves({
+        in_profile: true,
+        size: 12,
+        pc_has_data: true,
+        pc_status: 'found',
+        pc_candidates: [
+          { from: '/pc/compatdata/4321', last_used: day(29), size: 2048, origin: 'layout' },
+        ],
+      }),
+    );
+    const pending = deferred();
+    bridge.setHandler('import_saves', () => pending.promise);
+    const h = await bootReady(bridge);
+    await openProfiles(h);
+    const row = saveRow(h.target, 'Juego Local');
+    await click(h, button(row, 'Usar otra carpeta'));
+    const input = row.querySelector('input');
+    expect(input).toBeTruthy();
+    await h.sync(() => {
+      input.value = '/pc/otra-carpeta';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click(h, button(row, 'Importar del PC (reemplaza)'));
+    const dialog = h.target.querySelector('[role="dialog"]');
+    expect(dialog).toBeTruthy();
+    expect(text(dialog)).toContain('29 de diciembre');
+    expect(text(dialog)).toContain('2 KB');
+    await click(h, button(dialog, 'Sí, reemplazar partidas'));
+    await settle(16);
+    const request = bridge.requests.find((r) => r.op === 'import_saves');
+    expect(request).toMatchObject({
+      profile: 'alex',
+      source: 'local',
+      id: 'local-game',
+      replace: true,
+      from: '/pc/compatdata/4321',
+    });
+    expect(request.from).not.toBe('/pc/otra-carpeta');
+    pending.resolve({
+      profile: 'alex',
+      imported: {
+        source: 'local',
+        id: 'local-game',
+        bytes: 1,
+        files: 1,
+        symlinks: 0,
+        skipped: [],
+        replaced: true,
+        backup: 'compatdata.old-1798000000-123',
       },
     });
     await settle(16);

@@ -64,6 +64,15 @@
   }
 
   /** @param {any} game @param {HTMLButtonElement | null} button */
+  function importFound(game, button) {
+    const candidates = Array.isArray(game.pc_candidates) ? game.pc_candidates : [];
+    const first = candidates.length > 0 ? candidates[0] : null;
+    const from =
+      first && typeof first.from === 'string' && first.from.trim() ? first.from : null;
+    importLocalAt(game, from, button);
+  }
+
+  /** @param {any} game @param {HTMLButtonElement | null} button */
   function importLocal(game, button) {
     const value = (localPaths[game.id] || '').trim();
     if (!value) {
@@ -107,7 +116,7 @@
     <div>
       <div class="n-title">Importando partidas de {importEntry.name}…</div>
       <div class="n-body">
-        {importTargetText(profile, { source: importEntry.source, name: importEntry.name }, importEntry.from)}
+        {importTargetText(profile, { source: importEntry.source, name: importEntry.name }, importEntry.from, importEntry.fromMode)}
       </div>
       <div class="n-body">
         Puede tardar varios minutos; puedes cambiar de sección o usar las consolas mientras tanto.
@@ -271,7 +280,7 @@
                     class="btn small primary"
                     disabled={busy || importBlocked}
                     aria-busy={row.gameBusy ? 'true' : undefined}
-                    onclick={(event) => importLocalAt(row.game, null, event.currentTarget)}
+                    onclick={(event) => importFound(row.game, event.currentTarget)}
                   >
                     {row.gameBusy
                       ? 'Importando…'

@@ -2335,7 +2335,14 @@ fn shortcut_appid(exe: &Path, name: &str) -> u32 {
     crc32(format!("\"{}\"{}", exe.display(), name).as_bytes()) | 0x8000_0000
 }
 
-fn write_shortcut(library: &Path, name: &str, exe: &Path, start: &Path) {
+struct TestShortcut<'a> {
+    name: &'a str,
+    exe: &'a Path,
+    start: &'a Path,
+    stored_appid: Option<u32>,
+}
+
+fn write_shortcuts(library: &Path, shortcuts: &[TestShortcut<'_>]) {
     let mut out = Vec::new();
     fn cstr(text: &str, out: &mut Vec<u8>) {
         out.extend_from_slice(text.as_bytes());
@@ -2343,26 +2350,45 @@ fn write_shortcut(library: &Path, name: &str, exe: &Path, start: &Path) {
     }
     out.push(0);
     cstr("shortcuts", &mut out);
-    out.push(0);
-    cstr("0", &mut out);
-    out.push(1);
-    cstr("AppName", &mut out);
-    cstr(name, &mut out);
-    out.push(1);
-    cstr("Exe", &mut out);
-    cstr(&format!("\"{}\"", exe.display()), &mut out);
-    out.push(1);
-    cstr("StartDir", &mut out);
-    cstr(&format!("\"{}\"", start.display()), &mut out);
-    out.push(1);
-    cstr("LaunchOptions", &mut out);
-    cstr("", &mut out);
-    out.push(8);
+    for (index, shortcut) in shortcuts.iter().enumerate() {
+        out.push(0);
+        cstr(&index.to_string(), &mut out);
+        out.push(1);
+        cstr("AppName", &mut out);
+        cstr(shortcut.name, &mut out);
+        out.push(1);
+        cstr("Exe", &mut out);
+        cstr(&format!("\"{}\"", shortcut.exe.display()), &mut out);
+        out.push(1);
+        cstr("StartDir", &mut out);
+        cstr(&format!("\"{}\"", shortcut.start.display()), &mut out);
+        out.push(1);
+        cstr("LaunchOptions", &mut out);
+        cstr("", &mut out);
+        if let Some(appid) = shortcut.stored_appid {
+            out.push(2);
+            cstr("AppId", &mut out);
+            out.extend_from_slice(&appid.to_le_bytes());
+        }
+        out.push(8);
+    }
     out.push(8);
     let steam_root = library.parent().unwrap();
     let path = steam_root.join("userdata/test-account/config/shortcuts.vdf");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, out).unwrap();
+}
+
+fn write_shortcut(library: &Path, name: &str, exe: &Path, start: &Path) {
+    write_shortcuts(
+        library,
+        &[TestShortcut {
+            name,
+            exe,
+            start,
+            stored_appid: None,
+        }],
+    );
 }
 
 fn setup_proton(daemon: &SavesDaemon) {
@@ -2894,4 +2920,319 @@ fn local_saves_shortcut_refuses_while_pc_uses_prefix_and_replace_keeps_backup() 
         b"second save\n"
     );
     assert_eq!(snapshot_tree(&daemon.library), before_replace);
+}
+
+struct RestoreDirMode(PathBuf);
+
+impl Drop for RestoreDirMode {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn write_user_save(prefix: &Path, name: &str, bytes: &[u8], mtime: i64) -> PathBuf {
+    let save = prefix
+        .join("pfx/drive_c/users/steamuser/Saved Games")
+        .join(name);
+    write_file(&save, bytes, 0o640);
+    set_mtime(&save, mtime, 0);
+    save
+}
+
+#[test]
+fn local_saves_stored_shortcut_appid_selects_its_prefix_over_stale_crc() {
+    let daemon = SavesDaemon::new();
+    setup_proton(&daemon);
+    let game_dir = make_game_dir(
+        &daemon.world.temp.path().join("juegos"),
+        "Stored Game",
+        "stored.exe",
+    );
+    add_local_game(&daemon, "stored", "Stored Game", &game_dir, "stored.exe");
+    let exe = game_dir.join("stored.exe");
+    let stored = 3_000_000_001u32;
+    let stale_crc = shortcut_appid(&exe, "Stored Game");
+    assert_ne!(stored, stale_crc);
+    write_shortcuts(
+        &daemon.library,
+        &[TestShortcut {
+            name: "Stored Game",
+            exe: &exe,
+            start: &game_dir,
+            stored_appid: Some(stored),
+        }],
+    );
+    let stored_prefix = daemon.library.join("compatdata").join(stored.to_string());
+    let save = write_user_save(
+        &stored_prefix,
+        "stored.dat",
+        b"stored save\n",
+        1_767_500_000,
+    );
+    // Files Proton rewrites on update, and temporary files under users, are
+    // newer but must not replace the person's newest data time.
+    let proton_file = stored_prefix.join("pfx/system.reg");
+    write_file(&proton_file, b"proton registry\n", 0o600);
+    set_mtime(&proton_file, 1_770_000_000, 0);
+    let temp_file =
+        stored_prefix.join("pfx/drive_c/users/steamuser/AppData/Local/Temp/proton-update.tmp");
+    write_file(&temp_file, b"proton temp\n", 0o600);
+    set_mtime(&temp_file, 1_770_000_001, 0);
+    let stale_prefix = daemon
+        .library
+        .join("compatdata")
+        .join(stale_crc.to_string());
+    write_user_save(&stale_prefix, "stale.dat", b"stale save\n", 1_769_000_000);
+    let before = snapshot_tree(&daemon.library);
+
+    let local = listing_local(&daemon, "a", "stored");
+    assert_eq!(local["pc_has_data"], true, "{local}");
+    assert_eq!(local["pc_status"], "found", "{local}");
+    let candidates = local["pc_candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{local}");
+    let candidate = candidate_for(&local, "shortcut");
+    assert_eq!(
+        PathBuf::from(candidate["from"].as_str().unwrap()),
+        fs::canonicalize(&stored_prefix).unwrap()
+    );
+    assert_eq!(candidate["last_used"], 1_767_500_000u64, "{local}");
+    assert_eq!(candidate["size"], 40, "{local}");
+    assert_eq!(snapshot_tree(&daemon.library), before);
+
+    let body = r#"{"source":"local","id":"stored","replace":false}"#;
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(body));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let dest = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/stored/compatdata");
+    assert_eq!(
+        fs::read(dest.join(save.strip_prefix(&stored_prefix).unwrap())).unwrap(),
+        b"stored save\n"
+    );
+    assert!(!dest
+        .join("pfx/drive_c/users/steamuser/Saved Games/stale.dat")
+        .exists());
+    assert_eq!(snapshot_tree(&daemon.library), before);
+}
+
+#[test]
+fn local_saves_layout_and_stored_shortcut_appid_with_data_is_ambiguous() {
+    let daemon = SavesDaemon::new();
+    setup_proton(&daemon);
+    let game_dir = create_layout_game(
+        &daemon,
+        "4321",
+        "Program Files/LEGO Party",
+        "LEGO Party.exe",
+    );
+    let layout_prefix = daemon.library.join("compatdata/4321");
+    write_user_save(
+        &layout_prefix,
+        "LEGO/layout.sav",
+        b"layout\n",
+        1_767_200_000,
+    );
+    let exe = game_dir.join("LEGO Party.exe");
+    let stored = 3_000_000_002u32;
+    write_shortcuts(
+        &daemon.library,
+        &[TestShortcut {
+            name: "LEGO Party",
+            exe: &exe,
+            start: &game_dir,
+            stored_appid: Some(stored),
+        }],
+    );
+    let shortcut_prefix = daemon.library.join("compatdata").join(stored.to_string());
+    write_user_save(
+        &shortcut_prefix,
+        "LEGO/shortcut.sav",
+        b"shortcut data\n",
+        1_767_300_000,
+    );
+    add_local_game(&daemon, "lego", "LEGO Party", &game_dir, "LEGO Party.exe");
+
+    let local = listing_local(&daemon, "a", "lego");
+    assert_eq!(local["pc_has_data"], true, "{local}");
+    assert_eq!(local["pc_status"], "ambiguous", "{local}");
+    let candidates = local["pc_candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2, "{local}");
+    let layout = candidate_for(&local, "layout");
+    assert_eq!(
+        PathBuf::from(layout["from"].as_str().unwrap()),
+        fs::canonicalize(&layout_prefix).unwrap()
+    );
+    let shortcut = candidate_for(&local, "shortcut");
+    assert_eq!(
+        PathBuf::from(shortcut["from"].as_str().unwrap()),
+        fs::canonicalize(&shortcut_prefix).unwrap()
+    );
+
+    let body = r#"{"source":"local","id":"lego","replace":false}"#;
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(body));
+    assert_error(&response, 409, "saves_source_ambiguous");
+}
+
+#[test]
+fn local_saves_two_shortcuts_sharing_identity_with_different_appids_are_ambiguous() {
+    let daemon = SavesDaemon::new();
+    setup_proton(&daemon);
+    let game_dir = make_game_dir(
+        &daemon.world.temp.path().join("juegos"),
+        "Shared Game",
+        "game.exe",
+    );
+    add_local_game(&daemon, "shared", "Shared Game", &game_dir, "game.exe");
+    let exe = game_dir.join("game.exe");
+    let old_appid = 3_000_000_003u32;
+    let new_appid = 3_000_000_004u32;
+    write_shortcuts(
+        &daemon.library,
+        &[
+            TestShortcut {
+                name: "Game old",
+                exe: &exe,
+                start: &game_dir,
+                stored_appid: Some(old_appid),
+            },
+            TestShortcut {
+                name: "Game new",
+                exe: &exe,
+                start: &game_dir,
+                stored_appid: Some(new_appid),
+            },
+        ],
+    );
+    let old_prefix = daemon
+        .library
+        .join("compatdata")
+        .join(old_appid.to_string());
+    let new_prefix = daemon
+        .library
+        .join("compatdata")
+        .join(new_appid.to_string());
+    write_user_save(&old_prefix, "old.sav", b"old split\n", 1_767_100_000);
+    write_user_save(&new_prefix, "new.sav", b"new split\n", 1_767_400_000);
+
+    let local = listing_local(&daemon, "a", "shared");
+    assert_eq!(local["pc_has_data"], true, "{local}");
+    assert_eq!(local["pc_status"], "ambiguous", "{local}");
+    let candidates = local["pc_candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2, "{local}");
+    let froms: BTreeMap<String, String> = candidates
+        .iter()
+        .map(|candidate| {
+            (
+                candidate["from"].as_str().unwrap().to_string(),
+                candidate["origin"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        froms.get(&fs::canonicalize(&old_prefix).unwrap().display().to_string()),
+        Some(&"shortcut".to_string()),
+        "{local}"
+    );
+    assert_eq!(
+        froms.get(&fs::canonicalize(&new_prefix).unwrap().display().to_string()),
+        Some(&"shortcut".to_string()),
+        "{local}"
+    );
+
+    let body = r#"{"source":"local","id":"shared","replace":false}"#;
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(body));
+    assert_error(&response, 409, "saves_source_ambiguous");
+}
+
+#[test]
+fn local_saves_uninspectable_candidate_stays_and_import_without_from_is_not_accepted() {
+    let daemon = SavesDaemon::new();
+    setup_proton(&daemon);
+    let game_dir = create_layout_game(&daemon, "4321", "Program Files/Locked Game", "locked.exe");
+    let layout_prefix = daemon.library.join("compatdata/4321");
+    write_user_save(
+        &layout_prefix,
+        "locked/layout.sav",
+        b"layout\n",
+        1_767_200_000,
+    );
+    let exe = game_dir.join("locked.exe");
+    let stored = 3_000_000_005u32;
+    write_shortcuts(
+        &daemon.library,
+        &[TestShortcut {
+            name: "Locked Game",
+            exe: &exe,
+            start: &game_dir,
+            stored_appid: Some(stored),
+        }],
+    );
+    let shortcut_prefix = daemon.library.join("compatdata").join(stored.to_string());
+    let locked_dir = shortcut_prefix.join("pfx/drive_c/users/steamuser/Locked");
+    write_file(&locked_dir.join("secret.dat"), b"secret\n", 0o600);
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = RestoreDirMode(locked_dir);
+    add_local_game(&daemon, "locked", "Locked Game", &game_dir, "locked.exe");
+
+    let local = listing_local(&daemon, "a", "locked");
+    assert_eq!(local["pc_has_data"], true, "{local}");
+    assert_eq!(local["pc_status"], "ambiguous", "{local}");
+    assert_eq!(
+        local["pc_candidates"].as_array().unwrap().len(),
+        2,
+        "{local}"
+    );
+    let shortcut = candidate_for(&local, "shortcut");
+    assert!(shortcut["size"].is_null(), "{local}");
+    assert!(shortcut["last_used"].is_null(), "{local}");
+
+    let body = r#"{"source":"local","id":"locked","replace":false}"#;
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(body));
+    assert_ne!(response.status, 200, "{}", response.body);
+    assert!(!daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/locked/compatdata")
+        .exists());
+}
+
+#[test]
+fn local_saves_stored_shortcut_appid_equal_to_layout_id_is_found() {
+    let daemon = SavesDaemon::new();
+    setup_proton(&daemon);
+    let game_dir = create_layout_game(
+        &daemon,
+        "4321",
+        "Program Files/LEGO Party",
+        "LEGO Party.exe",
+    );
+    let prefix = daemon.library.join("compatdata/4321");
+    write_user_save(&prefix, "LEGO/same.sav", b"same prefix\n", 1_767_600_000);
+    let exe = game_dir.join("LEGO Party.exe");
+    write_shortcuts(
+        &daemon.library,
+        &[TestShortcut {
+            name: "LEGO Party",
+            exe: &exe,
+            start: &game_dir,
+            stored_appid: Some(4321),
+        }],
+    );
+    add_local_game(&daemon, "lego", "LEGO Party", &game_dir, "LEGO Party.exe");
+
+    let local = listing_local(&daemon, "a", "lego");
+    assert_eq!(local["pc_has_data"], true, "{local}");
+    assert_eq!(local["pc_status"], "found", "{local}");
+    let candidates = local["pc_candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{local}");
+    let candidate = candidate_for(&local, "layout");
+    assert_eq!(
+        PathBuf::from(candidate["from"].as_str().unwrap()),
+        fs::canonicalize(&prefix).unwrap()
+    );
+    assert_eq!(candidate["last_used"], 1_767_600_000u64, "{local}");
+    assert_eq!(candidate["size"], 12, "{local}");
+
+    let body = r#"{"source":"local","id":"lego","replace":false}"#;
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(body));
+    assert_eq!(response.status, 200, "{}", response.body);
 }

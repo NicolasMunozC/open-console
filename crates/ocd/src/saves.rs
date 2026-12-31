@@ -186,7 +186,10 @@ pub struct PcPrefixCandidate {
     pub from: PathBuf,
     pub origin: String,
     pub last_used: Option<u64>,
-    pub size: u64,
+    /// Regular-file bytes an import would copy, or `None` when the prefix
+    /// exists but could not be fully inspected (for example an unreadable
+    /// directory mid-walk).
+    pub size: Option<u64>,
 }
 
 impl PcPrefixCandidate {
@@ -2333,11 +2336,44 @@ fn valid_local_pc_candidate(library: &Path, prefix: &Path) -> bool {
     real_candidate_dir(prefix) && real_candidate_dir(&prefix.join("pfx"))
 }
 
+fn lower_relative_components(relative: &Path) -> Vec<String> {
+    relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(value) => value.to_str().map(str::to_ascii_lowercase),
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_user_data_file(relative: &Path) -> bool {
+    let parts = lower_relative_components(relative);
+    parts.len() >= 4 && parts[0] == "pfx" && parts[1] == "drive_c" && parts[2] == "users"
+}
+
+/// Paths Proton rewrites on prefix updates or uses as scratch space under
+/// `drive_c/users`; they say nothing about when the person last played.
+fn is_proton_rewritten_user_path(relative: &Path) -> bool {
+    let parts = lower_relative_components(relative);
+    parts.iter().skip(3).any(|part| {
+        matches!(
+            part.as_str(),
+            "temp"
+                | "temporary internet files"
+                | "inetcache"
+                | "inetcookies"
+                | "crashdumps"
+                | "webcache"
+        )
+    })
+}
+
 fn inspect_prefix_candidate(
     prefix: &Path,
     rules: &CopyRules,
 ) -> Result<(u64, Option<u64>), SavesError> {
     const MAX_TREE_DEPTH: usize = 256;
+    const MAX_TREE_ENTRIES: usize = 20_000;
     let meta = fs::symlink_metadata(prefix)
         .map_err(|err| io_error(format!("cannot inspect '{}'", prefix.display()), err))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -2354,6 +2390,7 @@ fn inspect_prefix_candidate(
     };
     let mut total = 0u64;
     let mut latest: Option<u64> = None;
+    let mut seen_entries = 0usize;
     let mut stack = vec![(prefix.to_path_buf(), PathBuf::new(), 0usize)];
     while let Some((path, relative, depth)) = stack.pop() {
         if depth > MAX_TREE_DEPTH {
@@ -2364,6 +2401,12 @@ fn inspect_prefix_candidate(
         let entries = fs::read_dir(&path)
             .map_err(|err| io_error(format!("cannot read '{}'", path.display()), err))?;
         for entry in entries {
+            seen_entries += 1;
+            if seen_entries > MAX_TREE_ENTRIES {
+                return Err(SavesError::InvalidPath(format!(
+                    "source prefix directory tree has more than {MAX_TREE_ENTRIES} entries"
+                )));
+            }
             let entry = entry.map_err(|err| io_error("cannot read directory entry", err))?;
             let entry_path = entry.path();
             let child_rel = relative.join(entry.file_name());
@@ -2383,14 +2426,13 @@ fn inspect_prefix_candidate(
                 stack.push((entry_path, child_rel, depth + 1));
             } else if meta.is_file() {
                 total = total.saturating_add(meta.len());
-                if let Some(secs) = mtime_secs(&meta) {
-                    latest = Some(latest.map_or(secs, |current| current.max(secs)));
+                if is_user_data_file(&child_rel) && !is_proton_rewritten_user_path(&child_rel) {
+                    if let Some(secs) = mtime_secs(&meta) {
+                        latest = Some(latest.map_or(secs, |current| current.max(secs)));
+                    }
                 }
             }
         }
-    }
-    if latest.is_none() {
-        latest = mtime_secs(&meta);
     }
     Ok((total, latest))
 }
@@ -2424,8 +2466,8 @@ fn local_pc_candidates(
             return Ok(());
         }
         let (size, last_used) = match inspect_prefix_candidate(&canonical, &rules) {
-            Ok(info) => info,
-            Err(_) => return Ok(()),
+            Ok((size, last_used)) => (Some(size), last_used),
+            Err(_) => (None, None),
         };
         candidates.push(PcPrefixCandidate {
             from: canonical,

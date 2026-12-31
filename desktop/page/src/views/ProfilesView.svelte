@@ -6,6 +6,7 @@
   import { normalizeError } from '../lib/errors.js';
   import { shouldRestoreFocus } from '../lib/focus.js';
   import {
+    candidateDescription,
     copyIdMap,
     idMap,
     importBlockNotice,
@@ -27,7 +28,7 @@
   /**
    * @typedef {{ code: string, message: string, status?: number }} ErrorShape
    * @typedef {{ loading: boolean, loaded: boolean, games: any[], error: ErrorShape | null, refetchPending: boolean }} SavesEntry
-   * @typedef {{ status: 'busy' | 'done' | 'error' | 'unknown', source: string, id: string, name: string, from: string | null, startedAt: number, error: ErrorShape | null, result: any, epoch?: number }} ImportEntry
+   * @typedef {{ status: 'busy' | 'done' | 'error' | 'unknown', source: string, id: string, name: string, from: string | null, fromMode?: string | null, startedAt: number, error: ErrorShape | null, result: any, epoch?: number }} ImportEntry
    */
 
   let selectedProfileId = $state(/** @type {string | null} */ (null));
@@ -366,6 +367,34 @@
     );
   }
 
+  /** @param {any} game @param {string} from */
+  function candidateListed(game, from) {
+    const candidates = Array.isArray(game?.pc_candidates) ? game.pc_candidates : [];
+    return candidates.some(
+      (candidate) => candidate && typeof candidate.from === 'string' && candidate.from === from,
+    );
+  }
+
+  /** @param {any} game @param {string | null} fromPath */
+  function localFromMode(game, fromPath) {
+    if (!fromPath) return 'auto';
+    return candidateListed(game, fromPath) ? 'candidate' : 'input';
+  }
+
+  /** @param {any} game @param {string | null} fromPath */
+  function localSourceText(game, fromPath) {
+    if (!fromPath) return 'las partidas del PC';
+    const candidates = Array.isArray(game?.pc_candidates) ? game.pc_candidates : [];
+    const candidate = candidates.find(
+      (item) => item && typeof item.from === 'string' && item.from === fromPath,
+    );
+    if (candidate) {
+      const description = candidateDescription(candidate, now);
+      if (description) return `las partidas del PC (${description})`;
+    }
+    return `la carpeta «${fromPath}» del PC`;
+  }
+
   /**
    * @param {any} profile
    * @param {{ status: string } | null} entry
@@ -416,8 +445,9 @@
     if (isImportInFlight(profile.id) || imports[profile.id]?.status === 'busy') return;
     const fromPath = typeof from === 'string' && from.trim() ? from.trim() : null;
     if (game.source === 'local' && !fromPath && !localAutoImport(game)) return;
+    const fromMode = game.source === 'local' ? localFromMode(game, fromPath) : null;
     if (game.in_profile === true) {
-      askReplace(profile, game, fromPath, trigger, true);
+      askReplace(profile, game, fromPath, trigger, fromMode);
       return;
     }
     void executeImport({
@@ -426,6 +456,7 @@
       id: game.id,
       name: game.name || 'este juego',
       from: fromPath,
+      fromMode,
       replace: false,
       trigger,
     });
@@ -436,8 +467,9 @@
    * @param {any} game
    * @param {string | null} from
    * @param {HTMLButtonElement | null} trigger
+   * @param {'candidate' | 'input' | 'entry' | 'auto' | null} fromMode
    */
-  function askReplace(profile, game, from, trigger, fromInput = true) {
+  function askReplace(profile, game, from, trigger, fromMode) {
     const profileId = profile.id;
     const profileName = profile.name || profile.id;
     const source = game.source;
@@ -445,6 +477,8 @@
     const gameName = game.name || 'este juego';
     const fromPath = typeof from === 'string' && from.trim() ? from.trim() : null;
     const triggerEl = trigger && trigger.isConnected ? trigger : null;
+    const sourceText =
+      source === 'local' ? localSourceText(game, fromPath) : 'las que están en el PC';
     const facts = {
       profileId,
       profileEpoch: profileEpochFor(profileId),
@@ -456,8 +490,9 @@
       inProfile: game.in_profile === true,
       pcHasData: game.pc_has_data === true,
       from: fromPath,
+      fromMode,
+      sourceText,
       connectionSession,
-      fromInput,
     };
     openConfirm({
       kicker: 'Importar partidas',
@@ -472,11 +507,7 @@
       body: () => {
         const current = profileFor(profileId);
         const name = current?.name || profileName;
-        const sourceText =
-          source === 'local' && fromPath
-            ? `la carpeta «${fromPath}» del PC`
-            : 'las que están en el PC';
-        return `Se reemplazarán las partidas de ${gameName} en el perfil de ${name} por ${sourceText}. La copia que ya hay en el perfil no se borra nunca: se guarda como copia de seguridad. El PC no se toca; el perfil queda reservado mientras dura la copia y no se puede usar en una consola.`;
+        return `Se reemplazarán las partidas de ${gameName} en el perfil de ${name} por ${facts.sourceText}. La copia que ya hay en el perfil no se borra nunca: se guarda como copia de seguridad. El PC no se toca; el perfil queda reservado mientras dura la copia y no se puede usar en una consola.`;
       },
       valid: () => replaceStillValid(facts),
       onConfirm: () => {
@@ -502,9 +533,14 @@
         : null;
     let from = null;
     if (facts.source === 'local') {
-      if (facts.fromInput) {
+      if (facts.fromMode === 'candidate') {
+        from =
+          game && typeof facts.from === 'string' && candidateListed(game, facts.from)
+            ? facts.from
+            : null;
+      } else if (facts.fromMode === 'input') {
         from = (localPaths[facts.gameId] || '').trim() || null;
-      } else {
+      } else if (facts.fromMode === 'entry') {
         const importEntry = imports[facts.profileId];
         from =
           importEntry && typeof importEntry.from === 'string' && importEntry.from.trim()
@@ -543,6 +579,7 @@
       id: facts.gameId,
       name: game.name || facts.gameName,
       from: facts.from,
+      fromMode: facts.fromMode,
       replace: true,
       trigger: null,
     });
@@ -570,8 +607,16 @@
         pc_has_data: entry.source === 'steam',
       };
     if (game.source === 'local' && !from && !localAutoImport(game)) return;
+    const fromMode =
+      game.source === 'local'
+        ? from && candidateListed(game, from)
+          ? 'candidate'
+          : entry.fromMode === 'candidate'
+            ? 'candidate'
+            : 'entry'
+        : null;
     if (game.in_profile === true) {
-      askReplace(profile, game, from, trigger, false);
+      askReplace(profile, game, from, trigger, fromMode);
       return;
     }
     void executeImport({
@@ -580,15 +625,16 @@
       id: entry.id,
       name: game.name || entry.name,
       from,
+      fromMode,
       replace: false,
       trigger,
     });
   }
 
   /**
-   * @param {{ profileId: string, source: string, id: string, name: string, from: string | null, replace: boolean, trigger: HTMLButtonElement | null }} input
+   * @param {{ profileId: string, source: string, id: string, name: string, from: string | null, fromMode?: string | null, replace: boolean, trigger: HTMLButtonElement | null }} input
    */
-  async function executeImport({ profileId, source, id, name, from, replace, trigger }) {
+  async function executeImport({ profileId, source, id, name, from, fromMode = null, replace, trigger }) {
     if (!alive) return;
     const profile = profileFor(profileId);
     if (!profile) return;
@@ -608,6 +654,7 @@
         id,
         name,
         from: fromPath,
+        fromMode,
         startedAt,
         error: null,
         result: null,
@@ -645,6 +692,7 @@
             id,
             name,
             from: fromPath,
+            fromMode,
             startedAt,
             error,
             result: null,
@@ -664,6 +712,7 @@
           id,
           name,
           from: fromPath,
+          fromMode,
           startedAt,
           error,
           result: null,
@@ -698,6 +747,7 @@
         id,
         name,
         from: fromPath,
+        fromMode,
         startedAt,
         error: null,
         result: imported,

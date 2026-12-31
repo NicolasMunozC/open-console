@@ -157,7 +157,7 @@ export function formatLastUsedDate(seconds, nowMs = Date.now()) {
 export function candidateDescription(candidate, nowMs = Date.now()) {
   const parts = [];
   const date = formatLastUsedDate(candidate?.last_used, nowMs);
-  if (date) parts.push(`Usadas por última vez el ${date}`);
+  if (date) parts.push(`Datos modificados por última vez el ${date}`);
   const size = formatBytes(candidate?.size);
   if (size) parts.push(size);
   if (parts.length === 0) return 'Partidas del PC';
@@ -177,7 +177,7 @@ export function localPcSourceLine(game, nowMs = Date.now()) {
     const candidates = Array.isArray(game.pc_candidates) ? game.pc_candidates : [];
     const date = candidates.length > 0 ? formatLastUsedDate(candidates[0]?.last_used, nowMs) : null;
     return date
-      ? `Partidas del PC, usadas por última vez el ${date}`
+      ? `Datos del PC modificados por última vez el ${date}`
       : 'Partidas del PC';
   }
   return null;
@@ -601,13 +601,13 @@ export function importResultContent(imported) {
   return { summary, backupText, skipped };
 }
 
-/** @param {any} profile @param {any} game @param {string | null} from */
-export function importTargetText(profile, game, from) {
+/** @param {any} profile @param {any} game @param {string | null} from @param {string | null} [fromMode] */
+export function importTargetText(profile, game, from, fromMode = null) {
   const profileName = profile?.name || profile?.id || 'el perfil';
   const gameName = game?.name || 'el juego';
   if (game?.source === 'local') {
     const origin =
-      typeof from === 'string' && from
+      typeof from === 'string' && from && fromMode !== 'candidate'
         ? `la carpeta «${from}» del PC`
         : 'las partidas del PC';
     return `Se copiarán las partidas de ${gameName} desde ${origin} al perfil de ${profileName}. La carpeta del PC no se modifica.`;

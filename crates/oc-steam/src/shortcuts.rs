@@ -22,6 +22,9 @@ pub struct Shortcut {
     pub exe: String,
     pub start_dir: String,
     pub launch_options: String,
+    /// Steam's stored shortcut `AppId` (binary VDF type 2, unsigned u32);
+    /// `None` when absent or zero.
+    pub appid: Option<u32>,
     /// Raw `CompatToolMapping` tool name selected for this shortcut (or the
     /// default `0` mapping when there is no shortcut-specific entry).
     pub compat_tool: Option<String>,
@@ -138,16 +141,17 @@ fn compat_tool_for(
     mapping: &BTreeMap<String, String>,
     raw_exe: &str,
     app_name: &str,
-    explicit_appid: Option<&str>,
+    stored_appid: Option<u32>,
 ) -> Option<String> {
-    if let Some(appid) = explicit_appid {
-        if let Some(tool) = mapping.get(appid) {
+    if let Some(appid) = stored_appid {
+        if let Some(tool) = mapping.get(&appid.to_string()) {
             return Some(tool.clone());
         }
-    }
-    for id in shortcut_app_id_candidates(raw_exe, app_name) {
-        if let Some(tool) = mapping.get(&id.to_string()) {
-            return Some(tool.clone());
+    } else {
+        for id in shortcut_app_id_candidates(raw_exe, app_name) {
+            if let Some(tool) = mapping.get(&id.to_string()) {
+                return Some(tool.clone());
+            }
         }
     }
     mapping.get("0").cloned()
@@ -215,17 +219,19 @@ pub fn scan_shortcuts(steam_root: &Path) -> Vec<Shortcut> {
         }
         let start_dir = block.get_str("StartDir").unwrap_or("").to_string();
         let launch_options = block.get_str("LaunchOptions").unwrap_or("").to_string();
-        let explicit_appid = block
+        let stored_appid = block
             .get_str("AppId")
-            .or_else(|| block.get_str("appid"))
             .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let compat_tool = compat_tool_for(&mapping, &exe, &app_name, explicit_appid);
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|value| *value != 0);
+        let compat_tool = compat_tool_for(&mapping, &exe, &app_name, stored_appid);
         shortcuts.push(Shortcut {
             app_name,
             exe,
             start_dir,
             launch_options,
+            appid: stored_appid,
             compat_tool,
         });
     }

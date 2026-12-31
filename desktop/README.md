@@ -479,12 +479,14 @@ shows each game's name, source, whether it is in the profile (with its size when
 present) and whether the PC has data to import (`pc_has_data`). Configured local
 games from a new daemon also carry `pc_status` (`found`/`ambiguous`/`none`) and
 `pc_candidates` (`from`, `origin`, `last_used`, `size`): `found` shows the same
-one-button import as Steam games with a plain Spanish line saying where the data
-comes from (`Partidas del PC, usadas por última vez el 29 de diciembre`), without
-asking for a folder; `none` says plainly `No encontramos partidas de este juego
-en el PC`; `ambiguous` lists the candidates described by last used date and size
-(not raw paths) with one `Importar estas partidas` button each; choosing
-another folder is always secondary under `Usar otra carpeta`. Old daemons
+one-button import as Steam games with a plain Spanish line saying when the PC
+data was last modified (`Datos del PC modificados por última vez el 29 de
+diciembre`), without asking for a folder, and sends that candidate's `from` so
+`ocd` cannot resolve to another one meanwhile; `none` says plainly `No
+encontramos partidas de este juego en el PC`; `ambiguous` lists the candidates
+described by last modified date and size (not raw paths, omitting unknown values)
+with one `Importar estas partidas` button each; choosing another folder is always
+secondary under `Usar otra carpeta`. Old daemons
 without these fields keep the previous local behaviour (explicit PC prefix
 input as the main path). Empty and load-error states are separate:
 `legacy_profile_layer`, `invalid_saves_path` and `profile_not_found` have
@@ -504,10 +506,12 @@ PC folder when using `Usar otra carpeta`; the PC copy is never changed). When th
 asks for confirmation naming the exact profile and game, saying the save will
 be replaced and the previous copy is kept as a backup and never deleted. The
 confirmation is bound to the facts it showed (profile instance, source, game id
-and name, `in_profile`, `pc_has_data`, the explicit `from` path and the
-connection session): if the connection leaves ready or a refetch changes any of
-them, the dialog closes and nothing is sent; `replace: true` only leaves from a
-live confirmation for that exact profile and game. Cancel/Escape sends nothing,
+and name, `in_profile`, `pc_has_data`, the explicit `from` path, the chosen
+candidate still being listed and the connection session), and names the source
+with its date and size when it came from a candidate; if the connection leaves
+ready or a refetch changes any of them, the dialog closes and nothing is sent;
+`replace: true` only leaves from a live confirmation for that exact profile and
+game. Text left in `Usar otra carpeta` never overrides the shown candidate. Cancel/Escape sends nothing,
 and retrying after a failure always asks again instead of sending
 `replace: true` automatically.
 `import_saves` has no client deadline: each profile has its own busy state with

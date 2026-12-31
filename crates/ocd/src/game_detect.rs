@@ -917,7 +917,6 @@ pub fn shortcut_prefix_candidates_for_game(library: &Path, game: &LocalGame) -> 
     let steam_root = steam_root_from_steamapps(&library);
     let game_dir = fs::canonicalize(&game.dir).unwrap_or_else(|_| resolved_home(&game.dir));
     let game_exe_identity = executable_identity(&game_dir.join(&game.exe));
-    let mut seen_identities = BTreeSet::new();
     let mut prefixes = BTreeSet::new();
     for shortcut in oc_steam::scan_shortcuts(&steam_root) {
         if sanitize_name(&shortcut.app_name).is_none() {
@@ -935,15 +934,16 @@ pub fn shortcut_prefix_candidates_for_game(library: &Path, game: &LocalGame) -> 
         let canonical_dir = fs::canonicalize(&chosen_dir).unwrap_or(chosen_dir);
         let identity_key =
             shortcut_identity_key(&exe_identity, &canonical_dir, &shortcut.launch_options);
-        if !seen_identities.insert(identity_key.clone()) {
-            continue;
-        }
         let linked = game.detected_shortcut.as_deref() == Some(identity_key.as_str());
         let exact = canonical_dir == game_dir && exe_identity == game_exe_identity;
         if !linked && !exact {
             continue;
         }
-        for appid in shortcut_app_id_candidates(&shortcut.exe, &shortcut.app_name) {
+        let appids = match shortcut.appid {
+            Some(appid) if appid != 0 => vec![appid],
+            _ => shortcut_app_id_candidates(&shortcut.exe, &shortcut.app_name),
+        };
+        for appid in appids {
             prefixes.insert(library.join("compatdata").join(appid.to_string()));
         }
     }
