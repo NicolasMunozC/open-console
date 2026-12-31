@@ -5,6 +5,7 @@
 //! and never connects to a slot socket. It lives in its own crate so its tests
 //! run without WebKitGTK.
 
+mod action;
 mod client;
 mod doctor;
 mod error;
@@ -12,6 +13,11 @@ mod feed;
 mod firewall;
 mod operations;
 
+pub use action::{
+    execute_doctor_action, execute_doctor_action_with, parse_doctor_action, ActionError,
+    ActionPrograms, ActionResult, DoctorAction, ACTION_TIMEOUT, MODPROBE_PATH, NVIDIA_CTK_PATH,
+    SYSTEMCTL_PATH,
+};
 pub use client::{
     admin_socket_path, admin_socket_path_from_env, AdminClient, ClientTimeouts, Status,
 };
@@ -23,8 +29,9 @@ pub use doctor::{
 pub use error::{AdminError, PairingOutcome, PairingOutcomeDevice};
 pub use feed::{AdminEvent, AdminFeed, FeedEvent};
 pub use firewall::{
-    open_console_firewall, open_console_firewall_with, validate_console_number, FirewallError,
-    CONSOLE_FIREWALL_HELPER_PATH, CONSOLE_FIREWALL_PKEXEC_PATH,
+    open_console_firewall, open_console_firewall_with, validate_console_number,
+    FirewallConsoleState, FirewallError, CONSOLE_FIREWALL_HELPER_PATH,
+    CONSOLE_FIREWALL_PKEXEC_PATH,
 };
 pub use operations::{parse_operation, AdminOperation, RequestSpec, TimeoutClass};
 

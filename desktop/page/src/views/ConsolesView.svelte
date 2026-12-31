@@ -35,6 +35,8 @@
     store = null,
     openConfirm = () => {},
     announce = () => {},
+    setFirewallFact = () => {},
+    clearFirewallFacts = () => {},
     dialogOpen = false,
     active = true,
   } = $props();
@@ -1238,6 +1240,7 @@
     const token = ++firewallSeq;
     const item = (viewState.consoles || []).find((current) => current.index === index);
     const setupComplete = entry?.setupComplete === true;
+    clearFirewallFacts([index]);
     firewalls = {
       ...firewalls,
       [index]: { epoch, status: 'opening', error: null, token, setupComplete },
@@ -1254,6 +1257,7 @@
         ...firewalls,
         [index]: { epoch, status: 'open', error: null, token, setupComplete: current.setupComplete === true },
       };
+      setFirewallFact(index, { state: 'open', checkedAt: Date.now() });
       announce(`Firewall abierto para ${item?.name || `consola ${index}`}`);
     } catch (err) {
       if (!alive || !sameInstance(index, epoch)) return;

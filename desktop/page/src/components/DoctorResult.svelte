@@ -1,7 +1,14 @@
 <script>
   import DoctorCheckCard from './DoctorCheckCard.svelte';
 
-  let { result, onAnnounce = () => {} } = $props();
+  let {
+    result,
+    onAnnounce = () => {},
+    firewallFacts = {},
+    actionStates = {},
+    actionBusy = false,
+    onRunAction = () => {},
+  } = $props();
 </script>
 
 {#if result.kind === 'result'}
@@ -23,7 +30,14 @@
     {/if}
 
     {#each result.summary.ordered as entry, index (index)}
-      <DoctorCheckCard {entry} {onAnnounce} />
+      <DoctorCheckCard
+        {entry}
+        {firewallFacts}
+        {actionStates}
+        actionLocked={Boolean(actionBusy)}
+        onRunAction={(entryName, nextAction) => onRunAction(entryName, nextAction)}
+        {onAnnounce}
+      />
     {/each}
 
     {#if result.summary.unknown.length > 0}
@@ -58,6 +72,9 @@
       Los textos de «Encontrado» y «Arreglo» vienen tal cual de ocd, en inglés. Los botones copian
       el comando exacto que entrega ocd; si una comprobación no trae comando, solo se muestra el
       texto. La app no ejecuta esos comandos: los que empiezan por sudo los ejecutas tú en el PC.
+      Cuando una tarjeta tiene un botón de acción, la app ejecuta solo esa acción fija; los
+      arreglos que instalan archivos o paquetes, o que necesitan una decisión tuya, no tienen
+      botón y se copian o se ejecutan en una terminal.
     </p>
     <p class="doctor-note" data-doctor-ran>Última revisión: {result.ranAt}</p>
   </div>

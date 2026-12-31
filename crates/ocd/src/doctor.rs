@@ -103,6 +103,68 @@ fn print_checks(checks: &[Check]) {
     let _ = out.flush();
 }
 
+#[derive(Debug, Clone)]
+enum Action {
+    FirewallCheck { consoles: Vec<u32> },
+    FirewallOpen { consoles: Vec<u32> },
+    ServiceStart,
+    ModprobeNvidia,
+    ModprobeUhid,
+    AvahiStart,
+    CdiGenerate { output: String },
+}
+
+impl Action {
+    fn to_json(&self) -> JsonAction {
+        match self {
+            Self::FirewallCheck { consoles } => JsonAction {
+                id: "firewall_check",
+                consoles: Some(consoles.clone()),
+                output: None,
+            },
+            Self::FirewallOpen { consoles } => JsonAction {
+                id: "firewall_open",
+                consoles: Some(consoles.clone()),
+                output: None,
+            },
+            Self::ServiceStart => JsonAction {
+                id: "service_start",
+                consoles: None,
+                output: None,
+            },
+            Self::ModprobeNvidia => JsonAction {
+                id: "modprobe_nvidia",
+                consoles: None,
+                output: None,
+            },
+            Self::ModprobeUhid => JsonAction {
+                id: "modprobe_uhid",
+                consoles: None,
+                output: None,
+            },
+            Self::AvahiStart => JsonAction {
+                id: "avahi_start",
+                consoles: None,
+                output: None,
+            },
+            Self::CdiGenerate { output } => JsonAction {
+                id: "cdi_generate",
+                consoles: None,
+                output: Some(output.clone()),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct JsonAction {
+    id: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    consoles: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct JsonCheck {
     id: &'static str,
@@ -110,6 +172,8 @@ struct JsonCheck {
     found: String,
     fix: Option<String>,
     commands: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<JsonAction>,
 }
 
 #[derive(Debug, Serialize)]
@@ -136,6 +200,7 @@ fn json_document(checks: &[Check]) -> JsonDoctor {
                     found: sanitize_field(&check.found),
                     fix,
                     commands,
+                    action: check.action.as_ref().map(Action::to_json),
                 }
             })
             .collect(),
@@ -256,6 +321,7 @@ struct Check {
     name: &'static str,
     found: String,
     fix: Option<Fix>,
+    action: Option<Action>,
 }
 
 impl Check {
@@ -265,6 +331,7 @@ impl Check {
             name,
             found: found.into(),
             fix: None,
+            action: None,
         }
     }
 
@@ -274,6 +341,7 @@ impl Check {
             name,
             found: found.into(),
             fix: Some(fix),
+            action: None,
         }
     }
 
@@ -283,6 +351,7 @@ impl Check {
             name,
             found: found.into(),
             fix: Some(fix),
+            action: None,
         }
     }
 
@@ -292,7 +361,13 @@ impl Check {
             name,
             found: found.into(),
             fix: Some(fix),
+            action: None,
         }
+    }
+
+    fn action(mut self, action: Action) -> Self {
+        self.action = Some(action);
+        self
     }
 }
 
@@ -569,7 +644,8 @@ fn check_nvidia_driver() -> (Option<String>, Check) {
                         path.display()
                     ),
                     nvidia_fix(),
-                ),
+                )
+                .action(Action::ModprobeNvidia),
             )
         }
     };
@@ -584,7 +660,8 @@ fn check_nvidia_driver() -> (Option<String>, Check) {
                 "nvidia_driver",
                 format!("cannot find the driver version in '{}'", path.display()),
                 nvidia_fix(),
-            ),
+            )
+            .action(Action::ModprobeNvidia),
         ),
     }
 }
@@ -1023,7 +1100,10 @@ fn check_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
                 cdi_run_dir().display()
             ),
             Fix::run("generate one with: ", CDI_GENERATE),
-        );
+        )
+        .action(Action::CdiGenerate {
+            output: "/etc/cdi/nvidia.yaml".to_string(),
+        });
     };
     if !spec_matches(selected, driver) {
         let found = if selected.versions.is_empty() {
@@ -1047,7 +1127,7 @@ fn check_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
             text: format!("regenerate it with: sudo nvidia-ctk cdi generate --output={shown}"),
             commands: vec![command],
         };
-        return Check::fail("cdi", found, fix);
+        return Check::fail("cdi", found, fix).action(Action::CdiGenerate { output: shown });
     }
     Check::ok(
         "cdi",
@@ -1355,7 +1435,8 @@ fn check_uhid(runtime: &PodmanRuntime) -> Check {
                 "sudo modprobe uhid",
                 ")",
             ),
-        );
+        )
+        .action(Action::ModprobeUhid);
     }
     if path_accessible_rw(path) {
         Check::ok(
@@ -1475,6 +1556,8 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
     let mut any_fail = false;
     let mut any_skip = false;
     let mut timed_out = false;
+    let mut openable_consoles = Vec::new();
+    let mut skipped_consoles = Vec::new();
     for console in consoles {
         let index = console.index;
         let status_fix = format!("ocd console firewall {index} status");
@@ -1515,11 +1598,13 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
                     Some("open") => lines.push(format!("console {index} firewall is open")),
                     Some("closed") => {
                         any_fail = true;
+                        openable_consoles.push(index);
                         lines.push(format!("console {index} firewall is closed"));
                         fail_fixes.push(Fix::command(format!("ocd console firewall {index} open")));
                     }
                     Some("partial") => {
                         any_fail = true;
+                        openable_consoles.push(index);
                         lines.push(format!("console {index} firewall is partial"));
                         fail_fixes.push(Fix::command(format!("ocd console firewall {index} open")));
                     }
@@ -1538,6 +1623,7 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
                 },
                 Some(6) => {
                     any_skip = true;
+                    skipped_consoles.push(index);
                     lines.push(format!("console {index} firewall status needs root"));
                     skip_fixes.push(Fix::command(status_fix));
                 }
@@ -1564,7 +1650,7 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
             },
         }
     }
-    if any_fail {
+    let check = if any_fail {
         Check::fail(
             "firewall_ports",
             lines.join("; "),
@@ -1578,6 +1664,17 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
         )
     } else {
         Check::ok("firewall_ports", lines.join("; "))
+    };
+    if !openable_consoles.is_empty() {
+        check.action(Action::FirewallOpen {
+            consoles: openable_consoles,
+        })
+    } else if !skipped_consoles.is_empty() {
+        check.action(Action::FirewallCheck {
+            consoles: skipped_consoles,
+        })
+    } else {
+        check
     }
 }
 
@@ -1614,7 +1711,8 @@ fn check_discovery(config: Option<&Config>) -> Check {
                 "install and start Avahi with: ",
                 "sudo systemctl enable --now avahi-daemon",
             ),
-        ),
+        )
+        .action(Action::AvahiStart),
         (false, Err(err)) => Check::fail(
             "discovery",
             format!("no LAN network interface found; {err}"),
@@ -1622,7 +1720,8 @@ fn check_discovery(config: Option<&Config>) -> Check {
                 "connect the PC to the LAN and start Avahi with: ",
                 "sudo systemctl enable --now avahi-daemon",
             ),
-        ),
+        )
+        .action(Action::AvahiStart),
     }
 }
 
@@ -1650,7 +1749,10 @@ fn check_nvenc(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
                 CDI_GENERATE,
                 ")",
             ),
-        );
+        )
+        .action(Action::CdiGenerate {
+            output: "/etc/cdi/nvidia.yaml".to_string(),
+        });
     }
     for path in &spec.encode_paths {
         if !path.is_file() {
@@ -1661,7 +1763,10 @@ fn check_nvenc(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
                     "install the NVIDIA driver libraries and regenerate the CDI spec with: ",
                     CDI_GENERATE,
                 ),
-            );
+            )
+            .action(Action::CdiGenerate {
+                output: "/etc/cdi/nvidia.yaml".to_string(),
+            });
         }
     }
     Check::ok(
@@ -1854,6 +1959,7 @@ fn check_service() -> Check {
                     format!("user service is installed but not running ({state})"),
                     Fix::command("systemctl --user enable --now ocd.service"),
                 )
+                .action(Action::ServiceStart)
             } else {
                 let detail = if !result.stderr.trim().is_empty() {
                     result.stderr.trim().to_string()
@@ -1975,7 +2081,8 @@ fn check_daemon() -> Check {
             "daemon",
             "daemon is not running",
             Fix::run("start it with: ", "systemctl --user start ocd.service"),
-        ),
+        )
+        .action(Action::ServiceStart),
         DaemonProbe::Failed(reason) => Check::warn(
             "daemon",
             format!("cannot check daemon: {reason}"),

@@ -455,11 +455,20 @@ for `ok`) and `commands`: an array of exact runnable commands (empty when the
 fix only explains prose or offers alternatives, such as removing one of two
 conflicting CDI specs). Paths inside commands are quoted so they run in both
 bash and fish. Exit code and stderr are exactly the same as `ocd doctor`. The
-desktop app's doctor button uses `ocd doctor --json` and copies one of these
-exact commands; it never guesses commands from the human text. An older `ocd`
-without `--json` is reported as too old for the button, with the instruction to
-run `ocd doctor` in a terminal. The full `ocd doctor --json` contract is in
-`docs/CONFIG.md`. Check names are
+desktop app's doctor button uses `ocd doctor --json`. Each non-ok check may
+also carry an optional additive `action` object beside `commands`: the app
+shows a button as the main path for the fixed allowlisted actions (firewall
+check/open with `pkexec`, starting/enabling the `ocd` user service without
+root, and fixed root fixes such as `modprobe`, enabling Avahi and regenerating
+the CDI file), then repeats `ocd doctor --json`. The app never takes a program
+or command from the doctor's text and falls back to the old command card when
+an action is unknown or malformed; fixes that install files or packages keep
+their command under a collapsed detail with `Copiar comando`. `ocd doctor`
+itself remains read-only and never asks for a password. An older `ocd` without
+`--json` is reported as too old for the button, with the instruction to run
+`ocd doctor` in a terminal, and an older app ignores the additive `action`
+field. The full `ocd doctor --json` contract is in `docs/CONFIG.md`. Check
+names are
 `config`, `profiles`, `library`, `image`, `nvidia_driver`, `cdi`, `stale_cdi`,
 `lib32`, `gamepad_groups`, `gamepad_subgid`, `uhid`, `udev_rule`,
 `firewall_helper`, `firewall_policy`, `firewall_ports`, `discovery`, `nvenc`,
@@ -484,10 +493,22 @@ installs `images/console/host/71-open-console-uhid.rules` (not yet tried on a
 real host), or, when the installed rule already matches the shipped one, says
 to log in locally on the PC or reboot (access exists only during an active
 local session). `firewall_ports` reads the helper state without root; if it
-says it needs root, run `ocd console firewall 1 status`. The firewall port
-check stops after the first timeout and spends at most 5 seconds in total
-(default command timeout); the daemon probe is bounded by the same timeout and
-sends a real status request. `nvenc` reports that the library is present for
+says it needs root, run `ocd console firewall 1 status` in a terminal or use
+the app's «Comprobar el firewall» button, which asks for the password through
+`pkexec` and shows the real result (open or closed, with the time it was
+checked) in the card; when it is closed the card then offers «Abrir el
+firewall». When several consoles need the same privileged step the app asks
+for the password as few times as the fixed helper allows (one prompt for
+opening several consoles together; one per console for `status`, because the
+helper checks only one console per call) and says so in a line. Cancelled
+prompts, wrong passwords/refusals, a missing agent or `pkexec`, a missing
+helper, timeout and a second click while busy each show a clear state. The
+privileged result survives the unprivileged re-run (which skips it again), but
+is cleared or refreshed when the firewall is opened or closed elsewhere so it
+never looks more current than it is. The firewall port check stops after the
+first timeout and spends at most 5 seconds in total (default command timeout);
+the daemon probe is bounded by the same timeout and sends a real status
+request. `nvenc` reports that the library is present for
 the loaded driver and that real encoding is not tested by doctor; it never
 claims encoding was exercised. `daemon` reports a stopped daemon as a warning
 instead of failing. `image` distinguishes a missing image from missing or

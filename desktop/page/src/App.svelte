@@ -45,6 +45,7 @@
   let activeSectionId = $state(SECTIONS[0].id);
   let dialogRequest = $state.raw(/** @type {ConfirmRequest | null} */ (null));
   let announcement = $state('');
+  let firewallFacts = $state(/** @type {Record<number, { state: string, checkedAt: number }>} */ ({}));
   let alive = false;
 
   const activeDialog = $derived.by(() => {
@@ -113,6 +114,28 @@
   function announce(message) {
     if (alive) announcement = message;
   }
+
+  /** @param {number} index @param {{ state: string, checkedAt: number }} fact */
+  function setFirewallFact(index, fact) {
+    firewallFacts = { ...firewallFacts, [index]: { ...fact } };
+  }
+
+  /** @param {number[] | null} [indices] */
+  function clearFirewallFacts(indices = null) {
+    if (!Array.isArray(indices)) {
+      firewallFacts = {};
+      return;
+    }
+    const next = { ...firewallFacts };
+    let changed = false;
+    for (const index of indices) {
+      if (Object.hasOwn(next, index)) {
+        delete next[index];
+        changed = true;
+      }
+    }
+    if (changed) firewallFacts = next;
+  }
 </script>
 
 <div class="window" data-connection={viewState.connection}>
@@ -170,6 +193,9 @@
               store={adminStore}
               {openConfirm}
               {announce}
+              {firewallFacts}
+              {setFirewallFact}
+              {clearFirewallFacts}
               dialogOpen={activeDialog !== null}
               active={activeSectionId === section.id}
             />

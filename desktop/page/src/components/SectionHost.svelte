@@ -6,6 +6,9 @@
     store,
     openConfirm,
     announce,
+    firewallFacts = {},
+    setFirewallFact = () => {},
+    clearFirewallFacts = () => {},
     dialogOpen,
     active = true,
   } = $props();
@@ -17,6 +20,9 @@
   {store}
   {openConfirm}
   {announce}
+  {firewallFacts}
+  {setFirewallFact}
+  {clearFirewallFacts}
   {dialogOpen}
   {active}
 />
