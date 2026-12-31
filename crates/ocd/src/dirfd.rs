@@ -597,25 +597,82 @@ struct RemoveFrame {
     pending: Vec<OsString>,
 }
 
-fn open_child_dir(parent: &DirFd, name: &OsStr) -> Result<Option<DirFd>, SavesError> {
-    let cname = c_name(name)?;
-    let child_path = parent.child_path(name);
-    let fd = retry_fd(|| unsafe {
-        libc::openat(
-            parent.raw(),
-            cname.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    });
-    match fd {
-        Ok(fd) => Ok(Some(DirFd::from_raw(fd, child_path))),
+fn dir_changed(path: &Path) -> SavesError {
+    SavesError::InvalidPath(format!(
+        "directory '{}' changed while being removed",
+        path.display()
+    ))
+}
+
+fn open_at(parent: &DirFd, cname: &CStr, flags: libc::c_int) -> io::Result<Option<RawFd>> {
+    match retry_fd(|| unsafe { libc::openat(parent.raw(), cname.as_ptr(), flags) }) {
+        Ok(fd) => Ok(Some(fd)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => Ok(None),
-        Err(err) => Err(err_io(
-            format!("cannot open '{}'", child_path.display()),
-            err,
-        )),
+        Err(err) => Err(err),
     }
+}
+
+/// Opens a child directory that is about to be emptied. A copied prefix keeps
+/// its source modes, so the owner is granted `rwx` through the opened
+/// descriptor before it is enumerated. A directory without read permission is
+/// first opened `O_PATH`, verified by device/inode and chmodded through
+/// `/proc/self/fd`, then reopened and reverified.
+fn open_child_dir(
+    parent: &DirFd,
+    name: &OsStr,
+    expected: &libc::stat,
+) -> Result<Option<DirFd>, SavesError> {
+    let cname = c_name(name)?;
+    let child_path = parent.child_path(name);
+    let open_err = |err| err_io(format!("cannot open '{}'", child_path.display()), err);
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    let fd = match open_at(parent, &cname, flags) {
+        Ok(Some(fd)) => fd,
+        Ok(None) => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
+            grant_owner_rwx_unreadable(parent, &cname, &child_path, expected)?;
+            match open_at(parent, &cname, flags) {
+                Ok(Some(fd)) => fd,
+                Ok(None) => return Ok(None),
+                Err(err) => return Err(open_err(err)),
+            }
+        }
+        Err(err) => return Err(open_err(err)),
+    };
+    let dir = DirFd::from_raw(fd, child_path);
+    let stat = dir.fstat_self()?;
+    if stat.st_dev != expected.st_dev || stat.st_ino != expected.st_ino {
+        return Err(dir_changed(&dir.path));
+    }
+    let mode = stat.st_mode & 0o7777;
+    if mode & 0o700 != 0o700 {
+        retry_rc(|| unsafe { libc::fchmod(dir.raw(), mode | 0o700) })
+            .map_err(|err| err_io(format!("cannot secure '{}'", dir.path.display()), err))?;
+    }
+    Ok(Some(dir))
+}
+
+fn grant_owner_rwx_unreadable(
+    parent: &DirFd,
+    cname: &CStr,
+    child_path: &Path,
+    expected: &libc::stat,
+) -> Result<(), SavesError> {
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    let open_err = |err| err_io(format!("cannot open '{}'", child_path.display()), err);
+    let Some(fd) = open_at(parent, cname, flags).map_err(open_err)? else {
+        return Ok(());
+    };
+    let path_fd = DirFd::from_raw(fd, child_path.to_path_buf());
+    let stat = path_fd.fstat_self()?;
+    if stat.st_dev != expected.st_dev || stat.st_ino != expected.st_ino {
+        return Err(dir_changed(child_path));
+    }
+    let proc_path = CString::new(format!("/proc/self/fd/{}", path_fd.raw()))
+        .map_err(|_| SavesError::InvalidPath("path contains NUL".to_string()))?;
+    retry_rc(|| unsafe { libc::chmod(proc_path.as_ptr(), (stat.st_mode & 0o7777) | 0o700) })
+        .map_err(|err| err_io(format!("cannot secure '{}'", child_path.display()), err))
 }
 
 pub(crate) fn remove_entry_at(parent: &DirFd, name: &OsStr) -> Result<(), SavesError> {
@@ -627,7 +684,7 @@ pub(crate) fn remove_entry_at(parent: &DirFd, name: &OsStr) -> Result<(), SavesE
     }
     let root_c = c_name(name)?;
     let root_path = parent.child_path(name);
-    let Some(mut current) = open_child_dir(parent, name)? else {
+    let Some(mut current) = open_child_dir(parent, name, &stat)? else {
         // It changed to a non-directory or vanished after the stat; remove the
         // entry itself if it still exists.
         return unlink_file_at(parent, name);
@@ -650,7 +707,7 @@ pub(crate) fn remove_entry_at(parent: &DirFd, name: &OsStr) -> Result<(), SavesE
                 unlink_file_at(&current, &entry)?;
                 continue;
             }
-            let Some(child) = open_child_dir(&current, &entry)? else {
+            let Some(child) = open_child_dir(&current, &entry, &entry_stat)? else {
                 // Swapped to a symlink/file or vanished: remove that entry
                 // itself, never follow it.
                 let _ = unlink_file_at(&current, &entry);
@@ -727,5 +784,87 @@ pub(crate) fn remove_entry_at(parent: &DirFd, name: &OsStr) -> Result<(), SavesE
             }
         }
         current = parent_dir;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "oc-dirfd-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Scratch(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            restore_modes(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn restore_modes(path: &Path) {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.is_dir() {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+                    restore_modes(&entry.path());
+                }
+            }
+        }
+    }
+
+    fn assert_removed(mode: u32) {
+        let scratch = Scratch::new();
+        let victim = scratch.0.join("victim");
+        fs::create_dir_all(victim.join("a/b")).unwrap();
+        fs::write(victim.join("a/b/file"), b"data").unwrap();
+        fs::write(victim.join("top"), b"top").unwrap();
+        for dir in [&victim.join("a/b"), &victim.join("a"), &victim] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let parent = DirFd::open_path(&scratch.0).unwrap();
+        remove_entry_at(&parent, OsStr::new("victim"))
+            .unwrap_or_else(|err| panic!("mode {mode:o}: {err:?}"));
+        assert!(fs::symlink_metadata(&victim).is_err());
+    }
+
+    #[test]
+    fn remove_entry_grants_owner_rwx_to_nested_read_only_locked_and_write_only_dirs() {
+        for mode in [0o555, 0o000, 0o300] {
+            assert_removed(mode);
+        }
+    }
+
+    #[test]
+    fn remove_entry_never_chmods_outside_symlink_target() {
+        let scratch = Scratch::new();
+        let outside = scratch.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), b"keep").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o555)).unwrap();
+        let victim = scratch.0.join("victim");
+        fs::create_dir(&victim).unwrap();
+        symlink(&outside, victim.join("link")).unwrap();
+        let parent = DirFd::open_path(&scratch.0).unwrap();
+        remove_entry_at(&parent, OsStr::new("victim")).unwrap();
+        assert!(fs::symlink_metadata(&victim).is_err());
+        let mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o555);
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"keep");
     }
 }
