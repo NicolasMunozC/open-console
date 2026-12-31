@@ -44,10 +44,16 @@ assert_eq() { # got want message
     [ "$1" = "$2" ] || fail "${3:-assertion}: expected '$2', got '$1'"
 }
 assert_grep() { # text regex message
-    printf '%s\n' "$1" | grep -qE -- "$2" || fail "${3:-missing pattern /$2/}: $1"
+    grep -qE -- "$2" <<<"$1" || fail "${3:-missing pattern /$2/}: $1"
 }
 assert_not_grep() { # text regex message
-    if printf '%s\n' "$1" | grep -qE -- "$2"; then fail "${3:-unexpected pattern /$2/}"; fi
+    local rc=0
+    grep -qE -- "$2" <<<"$1" || rc=$?
+    case $rc in
+        0) fail "${3:-unexpected pattern /$2/}" ;;
+        1) ;;
+        *) fail "${3:-grep error (rc $rc) for pattern /$2/}: $1" ;;
+    esac
 }
 
 # Image label and ocd's production constant must agree before any podman work.
@@ -350,7 +356,7 @@ wait_log_grep_after() { # file start-line pattern message [ticks]
     for i in $(seq 1 "$ticks"); do
         if [ -f "$f" ]; then
             out=$(tail -n +"$from" "$f" 2>/dev/null || true)
-            if printf '%s\n' "$out" | grep -qE -- "$pat"; then return 0; fi
+            if grep -qE -- "$pat" <<<"$out"; then return 0; fi
         fi
         sleep 0.1
     done
@@ -5681,7 +5687,7 @@ last_state() { grep -E 'state: screen=' "$(launcher_log)" 2>/dev/null | tail -n 
 wait_state() { # regex ticks
     local pat=$1 ticks=${2:-150} i
     for i in $(seq 1 "$ticks"); do
-        if printf '%s\n' "$(last_state)" | grep -qE -- "$pat"; then return 0; fi
+        if grep -qE -- "$pat" <<<"$(last_state)"; then return 0; fi
         sleep 0.1
     done
     fail "launcher state did not match /$pat/ (last: $(last_state)); log tail: $(tail -20 "$(launcher_log)" | tr '\n' ' | ')"
@@ -5690,7 +5696,7 @@ last_focus() { grep -E 'window: focused=' "$(launcher_log)" 2>/dev/null | tail -
 wait_focus() { # true|false ticks
     local want=$1 ticks=${2:-80} i
     for i in $(seq 1 "$ticks"); do
-        if printf '%s\n' "$(last_focus)" | grep -qE "focused=$want label=main"; then return 0; fi
+        if grep -qE "focused=$want label=main" <<<"$(last_focus)"; then return 0; fi
         sleep 0.1
     done
     fail "launcher focus never became $want (last: $(last_focus))"
@@ -5700,7 +5706,7 @@ wait_seen() { # show|hide ticks
     local want=$1 ticks=${2:-80} i pat
     if [ "$want" = show ]; then pat='window: show fullscreen'; else pat='window: hide'; fi
     for i in $(seq 1 "$ticks"); do
-        if printf '%s\n' "$(last_visibility)" | grep -qF -- "$pat"; then return 0; fi
+        if grep -qF -- "$pat" <<<"$(last_visibility)"; then return 0; fi
         sleep 0.1
     done
     fail "launcher visibility never became $want (last: $(last_visibility))"
@@ -6685,7 +6691,7 @@ podman run -d --name "$BK" \
 wait_session "$BK"
 for _ in $(seq 1 100); do
     broker_log=$(podman exec -u 0 "$BK" cat /run/oc-ctl/broker.log 2>/dev/null || true)
-    printf '%s\n' "$broker_log" | grep -qF '+ /dev/input/event90 (1:3) FakeEvent' && break
+    grep -qF '+ /dev/input/event90 (1:3) FakeEvent' <<<"$broker_log" && break
     sleep 0.1
 done
 broker_log=$(podman exec -u 0 "$BK" cat /run/oc-ctl/broker.log 2>/dev/null || true)
@@ -7545,9 +7551,9 @@ for contract_env in "OC_CONTRACT=2" "NONE"; do
         fi
     fi
     [ "$rc" -ne 0 ] || fail "T9b B10: mismatched contract ($contract_env) still started"
-    printf '%s\n' "$out" | grep -q 'contract mismatch' \
+    grep -q 'contract mismatch' <<<"$out" \
         || fail "T9b B10: mismatched contract ($contract_env) message unclear: $out"
-    printf '%s\n' "$out" | grep -q 'rebuild the image' \
+    grep -q 'rebuild the image' <<<"$out" \
         || fail "T9b B10: mismatched contract ($contract_env) did not say to rebuild: $out"
 done
 pass "T9b B10: image contract mismatch in either direction says what to rebuild"
