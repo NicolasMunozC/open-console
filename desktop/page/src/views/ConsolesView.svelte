@@ -18,7 +18,15 @@
   } from '../lib/consoleText.js';
   import { normalizeError } from '../lib/errors.js';
   import { shouldRestoreFocus } from '../lib/focus.js';
-  import { PAIRING_POLL_MS, normalizeDevices, normalizePairingRequests, pairingErrorMessage, unpairErrorMessage } from '../lib/pairing.js';
+  import {
+    PAIRING_POLL_MS,
+    isSunshineUnavailable,
+    nextDevicesRetryDelay,
+    normalizeDevices,
+    normalizePairingRequests,
+    pairingErrorMessage,
+    unpairErrorMessage,
+  } from '../lib/pairing.js';
   import { createConsoleError, createUnreadableConsoleError, parseCreatedConsole, parsePairingOutcome } from '../lib/consoleAdmin.js';
 
   let {
@@ -34,7 +42,7 @@
   /**
    * @typedef {{ code: string, message: string, status?: number, outcome?: any }} ErrorShape
    * @typedef {{ epoch: number, token: number, busy: 'start' | 'stop' | null, lastAction: 'start' | 'stop' | null, error: ErrorShape | null, warnings: string[], syncing: boolean, confirmedRunning: boolean | null, confirmedRevision?: number | null }} Feedback
-   * @typedef {{ epoch: number, connectionSession: number, runningPeriod: number, attemptSeq: number, status: 'loading' | 'known' | 'unknown', devices: any[], error: ErrorShape | null }} DevicesEntry
+   * @typedef {{ epoch: number, connectionSession: number, runningPeriod: number, attemptSeq: number, status: 'loading' | 'waiting' | 'known' | 'unknown', devices: any[], error: ErrorShape | null, waitingSince?: number | null }} DevicesEntry
    * @typedef {{ epoch: number, token: number, status: 'pending' | 'opening' | 'open' | 'needs', error: ErrorShape | null, setupComplete?: boolean }} FirewallEntry
    * @typedef {{ epoch: number, notice: { kind: 'ok' | 'err' | 'info', title: string, body: string, code?: string | null, pairingSuccess?: boolean } }} NoticeEntry
    * @typedef {{ epoch: number, token: number, busyUuid: string | null, error: ErrorShape | null, errorTarget?: string | null }} UnpairEntry
@@ -66,6 +74,8 @@
   const identities = new Map();
   /** @type {Map<number, number>} */
   const deviceTokens = new Map();
+  /** @type {Map<number, { epoch: number, connectionSession: number, runningPeriod: number, attemptSeq: number, token: number, timer: ReturnType<typeof setTimeout> }>} */
+  const deviceRetryTimers = new Map();
   /** @type {Map<number, { epoch: number, period: number }>} */
   const runningPeriods = new Map();
   /** @type {Map<string, number>} */
@@ -171,12 +181,14 @@
       alive = false;
       document.removeEventListener('visibilitychange', onVisibility);
       clearPollTimer();
+      clearAllDeviceRetries();
       if (typeof offStore === 'function') offStore();
     };
   });
 
   function advanceLinkSession() {
     linkSession += 1;
+    clearAllDeviceRetries();
     devices = {};
   }
 
@@ -313,6 +325,17 @@
 
     const prunedDevices = pruneByEpoch(devices, seen);
     if (prunedDevices.changed) devices = prunedDevices.next;
+    for (const [index, pending] of [...deviceRetryTimers.entries()]) {
+      const entry = entryFor(devices, index, epochOf(index));
+      if (
+        !seen.has(index) ||
+        pending.epoch !== epochOf(index) ||
+        !entry ||
+        entry.status !== 'waiting'
+      ) {
+        clearDeviceRetry(index);
+      }
+    }
     const prunedFirewalls = pruneByEpoch(firewalls, seen);
     if (prunedFirewalls.changed) firewalls = prunedFirewalls.next;
     const prunedNotices = pruneByEpoch(notices, seen);
@@ -484,9 +507,48 @@
     return (activeAttempts.get(`${epoch}:${index}`) || 0) > 0;
   }
 
+  /** @param {number} index */
+  function clearDeviceRetry(index) {
+    const pending = deviceRetryTimers.get(index);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    deviceRetryTimers.delete(index);
+  }
+
+  function clearAllDeviceRetries() {
+    for (const pending of deviceRetryTimers.values()) clearTimeout(pending.timer);
+    deviceRetryTimers.clear();
+  }
+
+  /**
+   * @param {number} index
+   * @param {number} epoch
+   * @param {{ epoch: number, connectionSession: number, runningPeriod: number, attemptSeq: number }} context
+   * @param {number} token
+   * @param {number} delay
+   */
+  function scheduleDeviceRetry(index, epoch, context, token, delay) {
+    clearDeviceRetry(index);
+    const timer = setTimeout(() => {
+      const pending = deviceRetryTimers.get(index);
+      if (!pending || pending.timer !== timer) return;
+      deviceRetryTimers.delete(index);
+      if (!alive) return;
+      if (deviceTokens.get(index) !== token) return;
+      if (!devicesContextValid(context, index, epoch)) return;
+      const entry = entryFor(devices, index, epoch);
+      if (!entry || entry.status !== 'waiting') return;
+      if (!effectiveRunningFor(index, epoch)) return;
+      if (viewState.connection !== 'ready' || viewState.ready !== true) return;
+      void loadDevices(index, { force: true, retry: true });
+    }, delay);
+    deviceRetryTimers.set(index, { ...context, token, timer });
+  }
+
   /** @param {number} index @param {number} epoch */
   function invalidateDevices(index, epoch) {
     void epoch;
+    clearDeviceRetry(index);
     if (devices[index]) {
       const next = { ...devices };
       delete next[index];
@@ -582,39 +644,54 @@
     const attemptSeq = attemptSeqFor(index, epoch);
     const session = linkSession;
     const existing = entryFor(devices, index, epoch);
+    const retryingWaiting =
+      options.retry === true &&
+      existing !== null &&
+      devicesContextValid(existing, index, epoch) &&
+      existing.status === 'waiting';
     if (
       !options.force &&
       existing &&
       devicesContextValid(existing, index, epoch) &&
       (existing.status === 'loading' ||
+        existing.status === 'waiting' ||
         existing.status === 'known' ||
         (existing.status === 'unknown' && existing.error))
     ) {
       return;
     }
+    clearDeviceRetry(index);
     const token = ++deviceSeq;
     deviceTokens.set(index, token);
-    devices = {
-      ...devices,
-      [index]: {
-        epoch,
-        connectionSession: session,
-        runningPeriod: period,
-        attemptSeq,
-        status: 'loading',
-        devices: [],
-        error: null,
-      },
+    const askedAt = Date.now();
+    const waitingSince =
+      retryingWaiting && typeof existing?.waitingSince === 'number'
+        ? existing.waitingSince
+        : askedAt;
+    if (!retryingWaiting) {
+      devices = {
+        ...devices,
+        [index]: {
+          epoch,
+          connectionSession: session,
+          runningPeriod: period,
+          attemptSeq,
+          status: 'loading',
+          devices: [],
+          error: null,
+          waitingSince: null,
+        },
+      };
+    }
+    const context = {
+      epoch,
+      connectionSession: session,
+      runningPeriod: period,
+      attemptSeq,
     };
     try {
       const result = await bridge.request({ op: 'devices', console: index });
       if (!alive || epochOf(index) !== epoch || deviceTokens.get(index) !== token) return;
-      const context = {
-        epoch,
-        connectionSession: session,
-        runningPeriod: period,
-        attemptSeq,
-      };
       if (!devicesContextValid(context, index, epoch)) return;
       if (!effectiveRunningFor(index, epoch)) return;
       const normalized = normalizeDevices(result);
@@ -629,6 +706,7 @@
               code: 'unreadable_device_list',
               message: `${normalized.unreadable} unreadable device record(s)`,
             },
+            waitingSince: null,
           },
         };
         return;
@@ -640,29 +718,40 @@
           status: 'known',
           devices: normalized.devices,
           error: null,
+          waitingSince: null,
         },
       };
       clearMootUnpairError(index, epoch, normalized.devices);
     } catch (err) {
       if (!alive || epochOf(index) !== epoch || deviceTokens.get(index) !== token) return;
-      const context = {
-        epoch,
-        connectionSession: session,
-        runningPeriod: period,
-        attemptSeq,
-      };
       if (!devicesContextValid(context, index, epoch)) return;
       const error = normalizeError(err);
+      if (isSunshineUnavailable(error)) {
+        const now = Date.now();
+        const delay = nextDevicesRetryDelay(waitingSince, now);
+        if (delay !== null) {
+          devices = {
+            ...devices,
+            [index]: {
+              ...context,
+              status: 'waiting',
+              devices: [],
+              error: null,
+              waitingSince,
+            },
+          };
+          scheduleDeviceRetry(index, epoch, context, token, delay);
+          return;
+        }
+      }
       devices = {
         ...devices,
         [index]: {
-          epoch,
-          connectionSession: session,
-          runningPeriod: period,
-          attemptSeq,
+          ...context,
           status: 'unknown',
           devices: [],
           error,
+          waitingSince: null,
         },
       };
     }

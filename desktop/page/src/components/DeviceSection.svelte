@@ -24,6 +24,7 @@
 
   const devices = $derived(Array.isArray(devicesEntry?.devices) ? devicesEntry.devices : []);
   const known = $derived(devicesEntry?.status === 'known');
+  const waiting = $derived(devicesEntry?.status === 'waiting');
   const loading = $derived(devicesEntry?.status === 'loading');
   const listError = $derived(
     devicesEntry?.error ? devicesErrorMessage(devicesEntry.error, item.index) : null,
@@ -42,6 +43,11 @@
   <p class="small muted">
     No se sabe si esta consola tiene un dispositivo emparejado. Enciende la consola para ver qué
     dispositivo tiene emparejado.
+  </p>
+{:else if waiting}
+  <p class="small muted" role="status" data-device-waiting>
+    La consola está terminando de arrancar… Sunshine aún no responde; se volverá a consultar
+    automáticamente.
   </p>
 {:else if loading && !known}
   <p class="small muted" role="status">Comprobando qué dispositivo tiene emparejado…</p>

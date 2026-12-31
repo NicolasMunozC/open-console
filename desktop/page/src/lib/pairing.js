@@ -5,6 +5,27 @@
  */
 
 export const PAIRING_POLL_MS = 1500;
+export const DEVICES_START_RETRY_MS = 1500;
+export const DEVICES_START_GRACE_MS = 60000;
+
+/** @param {unknown} error */
+export function isSunshineUnavailable(error) {
+  const shaped = error && typeof error === 'object' ? /** @type {Record<string, unknown>} */ (error) : {};
+  return shaped.code === 'sunshine_unavailable';
+}
+
+/**
+ * Milliseconds to wait before another device-list query while Sunshine starts,
+ * or null once the bounded grace period has run out.
+ * @param {number} waitingSince
+ * @param {number} [now]
+ */
+export function nextDevicesRetryDelay(waitingSince, now = Date.now()) {
+  const elapsed = Math.max(0, now - waitingSince);
+  const remaining = DEVICES_START_GRACE_MS - elapsed;
+  if (remaining <= 0) return null;
+  return Math.min(DEVICES_START_RETRY_MS, remaining);
+}
 
 /** @param {unknown} value */
 export function sanitizePin(value) {

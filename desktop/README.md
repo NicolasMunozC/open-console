@@ -324,6 +324,18 @@ The consoles view implements S1, S2, S3 and S7 without a replace flow:
   named in the panel as unreadable instead of being treated as no requests.
   Devices are refetched on reconnect and after every pairing attempt (success
   or error, including failures whose fields say a device may be paired).
+  While a just-started console's Sunshine is still booting,
+  `sunshine_unavailable` on the device list is treated as starting, not as a
+  final error: the DISPOSITIVO section shows a calm waiting text (no error
+  alert, no pairing offered and no claim that there is no device) and retries
+  every 1.5 s automatically until it answers, bounded to 60 s from the first
+  query (so a console already running when the page opens gets the same quiet
+  retry). After that grace period the usual error with `Reintentar` appears,
+  and `Reintentar` starts a fresh attempt with a fresh grace period. Other
+  device-list errors still show immediately. Stopping or restarting the
+  console, changing its instance, reconnecting or unmounting the card cancels
+  pending retries, and a stale answer from an earlier run never overwrites a
+  newer one.
   Consoles with a listed device never offer pairing (S7). Unpairing a device
   asks for confirmation naming the device and console in `ConfirmDialog`
   (`unpair_device`, `DELETE /consoles/{n}/devices/{uuid}`), and multiple devices
