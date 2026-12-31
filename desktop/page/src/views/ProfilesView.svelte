@@ -356,6 +356,16 @@
     localPaths = copyIdMap({ ...localPaths, [id]: value });
   }
 
+  /** @param {any} game */
+  function localAutoImport(game) {
+    return (
+      game?.source === 'local' &&
+      game?.pc_status === 'found' &&
+      Array.isArray(game?.pc_candidates) &&
+      game.pc_candidates.length === 1
+    );
+  }
+
   /**
    * @param {any} profile
    * @param {{ status: string } | null} entry
@@ -405,7 +415,7 @@
     if (importBlockNotice(profile)) return;
     if (isImportInFlight(profile.id) || imports[profile.id]?.status === 'busy') return;
     const fromPath = typeof from === 'string' && from.trim() ? from.trim() : null;
-    if (game.source === 'local' && !fromPath) return;
+    if (game.source === 'local' && !fromPath && !localAutoImport(game)) return;
     if (game.in_profile === true) {
       askReplace(profile, game, fromPath, trigger, true);
       return;
@@ -559,7 +569,7 @@
         in_profile: false,
         pc_has_data: entry.source === 'steam',
       };
-    if (game.source === 'local' && !from) return;
+    if (game.source === 'local' && !from && !localAutoImport(game)) return;
     if (game.in_profile === true) {
       askReplace(profile, game, from, trigger, false);
       return;

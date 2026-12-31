@@ -103,7 +103,11 @@ export function saveMeta(game) {
     inProfile = 'Sin partidas en el perfil';
   }
   let pc;
-  if (game?.source === 'local') {
+  if (game?.source === 'local' && typeof game?.pc_status === 'string') {
+    if (game.pc_status === 'found') pc = 'En el PC: hay partidas';
+    else if (game.pc_status === 'ambiguous') pc = 'En el PC: hay partidas en varios lugares';
+    else pc = 'En el PC: no hay partidas';
+  } else if (game?.source === 'local') {
     pc = 'En el PC: indica la carpeta al importar';
   } else if (game?.pc_has_data === true) {
     pc = 'En el PC: hay partidas';
@@ -111,6 +115,72 @@ export function saveMeta(game) {
     pc = 'En el PC: no hay partidas';
   }
   return `${inProfile} · ${pc}`;
+}
+
+const SPANISH_MONTHS = [
+  'enero',
+  'febrero',
+  'marzo',
+  'abril',
+  'mayo',
+  'junio',
+  'julio',
+  'agosto',
+  'septiembre',
+  'octubre',
+  'noviembre',
+  'diciembre',
+];
+
+/**
+ * Spanish day/month for a Unix timestamp in seconds; adds the year only when
+ * it differs from `nowMs`'s year.
+ * @param {unknown} seconds
+ * @param {number} [nowMs]
+ */
+export function formatLastUsedDate(seconds, nowMs = Date.now()) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return null;
+  const date = new Date(seconds * 1000);
+  if (Number.isNaN(date.getTime())) return null;
+  const nowYear = new Date(Number.isFinite(nowMs) ? nowMs : Date.now()).getFullYear();
+  const year = date.getFullYear();
+  const text = `${date.getDate()} de ${SPANISH_MONTHS[date.getMonth()]}`;
+  return year === nowYear ? text : `${text} de ${year}`;
+}
+
+/**
+ * Description of one PC prefix candidate by what helps a person choose:
+ * last used date and size, never the raw path alone.
+ * @param {any} candidate
+ * @param {number} [nowMs]
+ */
+export function candidateDescription(candidate, nowMs = Date.now()) {
+  const parts = [];
+  const date = formatLastUsedDate(candidate?.last_used, nowMs);
+  if (date) parts.push(`Usadas por última vez el ${date}`);
+  const size = formatBytes(candidate?.size);
+  if (size) parts.push(size);
+  if (parts.length === 0) return 'Partidas del PC';
+  return parts.join(' · ');
+}
+
+/**
+ * Plain Spanish line saying where a local game's PC saves come from, or the
+ * plain no-data message. Null for old daemons without the additive fields.
+ * @param {any} game
+ * @param {number} [nowMs]
+ */
+export function localPcSourceLine(game, nowMs = Date.now()) {
+  if (game?.source !== 'local' || typeof game?.pc_status !== 'string') return null;
+  if (game.pc_status === 'none') return 'No encontramos partidas de este juego en el PC';
+  if (game.pc_status === 'found') {
+    const candidates = Array.isArray(game.pc_candidates) ? game.pc_candidates : [];
+    const date = candidates.length > 0 ? formatLastUsedDate(candidates[0]?.last_used, nowMs) : null;
+    return date
+      ? `Partidas del PC, usadas por última vez el ${date}`
+      : 'Partidas del PC';
+  }
+  return null;
 }
 
 /** @param {string} source */
@@ -255,6 +325,10 @@ const IMPORT_ERRORS = Object.assign(idMap(), {
       context.from
         ? 'El servicio rechazó una ruta de la importación, en el PC o en el perfil. Revisa el detalle del servicio: si indicaste una carpeta del PC, debe ser una ruta absoluta sin «..», una carpeta real (no un enlace simbólico) y contener una carpeta pfx real; y ni el origen ni las rutas del perfil deben ser enlaces simbólicos ni dejar de ser carpetas reales. Corrige lo que indique el detalle y vuelve a intentarlo.'
         : 'El servicio rechazó una ruta de la importación, en el PC o en el perfil. Revisa el detalle del servicio: ni el origen ni las rutas del perfil deben ser enlaces simbólicos y deben ser carpetas reales (el marcador del perfil, un archivo regular). Corrige lo que indique el detalle y vuelve a intentarlo.',
+  },
+  saves_source_ambiguous: {
+    title: 'Hay partidas de este juego en más de un lugar del PC',
+    body: 'El servicio encontró más de un prefijo con partidas y no elige por ti. Elige una de las opciones de la lista (o usa «Usar otra carpeta») y vuelve a intentarlo. No se copió nada.',
   },
   bad_request: {
     title: 'La petición de importación no es válida',
@@ -535,7 +609,7 @@ export function importTargetText(profile, game, from) {
     const origin =
       typeof from === 'string' && from
         ? `la carpeta «${from}» del PC`
-        : 'una carpeta del PC';
+        : 'las partidas del PC';
     return `Se copiarán las partidas de ${gameName} desde ${origin} al perfil de ${profileName}. La carpeta del PC no se modifica.`;
   }
   return `Se copiarán las partidas de ${gameName} desde el prefijo de Steam del PC al perfil de ${profileName}. El PC no se modifica.`;

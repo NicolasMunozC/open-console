@@ -34,7 +34,8 @@ commands:\n\
 \x20 profile list\n\
 \x20 profile import-saves <profile> <source> <game> [--replace] [--from <dir>]\n\
 \x20             copy the PC's Proton prefix into the profile's lib-upper layer\n\
-\x20             (games inside a Steam prefix skip the game folder and link it)\n\
+\x20             (local games resolve their PC prefix automatically; --from overrides it;\n\
+\x20             games inside a Steam prefix skip the game folder and link it)\n\
 \x20 profile saves <profile>\n\
 \x20             list profile lib-upper save data and PC import availability\n\
 \x20 game add <id> --name <name> --dir <dir> --exe <relative path>\n\
@@ -265,11 +266,6 @@ fn profile_import_saves(args: &[String]) -> Result<(), OcdError> {
     let profile = &positional[0];
     let source = &positional[1];
     let game = &positional[2];
-    if source == "local" && from.is_none() {
-        return Err(OcdError::usage(
-            "missing required option '--from' for a local game",
-        ));
-    }
     if source != "local" && from.is_some() {
         return Err(OcdError::usage(
             "option '--from' is only valid for a local game",
@@ -365,14 +361,25 @@ fn local_profile_saves(profile: &str) -> Result<Value, OcdError> {
         .map_err(|err| OcdError::failure(err.to_string()))?;
     Ok(json!({
         "profile": listing.profile,
-        "games": listing.games.iter().map(|game| json!({
-            "name": game.name,
-            "source": game.source,
-            "id": game.id,
-            "size": game.size,
-            "in_profile": game.in_profile,
-            "pc_has_data": game.pc_has_data,
-        })).collect::<Vec<_>>(),
+        "games": listing.games.iter().map(|game| {
+            let mut object = json!({
+                "name": game.name,
+                "source": game.source,
+                "id": game.id,
+                "size": game.size,
+                "in_profile": game.in_profile,
+                "pc_has_data": game.pc_has_data,
+            });
+            if let Some(status) = game.pc_status {
+                object["pc_status"] = json!(status.as_str());
+                object["pc_candidates"] = json!(game
+                    .pc_candidates
+                    .iter()
+                    .map(|candidate| candidate.to_json())
+                    .collect::<Vec<_>>());
+            }
+            object
+        }).collect::<Vec<_>>(),
     }))
 }
 

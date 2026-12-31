@@ -1045,8 +1045,12 @@ fn local_import_saves_copies_pc_prefix_once_with_explicit_from() {
     assert_eq!(local["pc_has_data"], false);
 
     let out = daemon.cli(&["profile", "import-saves", "a", "local", "graveyard-keeper"]);
-    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
-    assert!(stderr(&out).contains("--from"), "{}", stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("the PC has no Proton saves for local:graveyard-keeper"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]

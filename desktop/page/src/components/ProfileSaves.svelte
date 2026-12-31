@@ -1,5 +1,6 @@
 <script>
   import {
+    candidateDescription,
     copyIdMap,
     formatElapsed,
     idMap,
@@ -7,6 +8,7 @@
     importErrorMessage,
     importResultContent,
     importTargetText,
+    localPcSourceLine,
     saveMeta,
     saveSourceLabel,
     savesListErrorMessage,
@@ -26,6 +28,7 @@
   } = $props();
 
   let localErrors = $state(/** @type {Record<string, string>} */ (idMap()));
+  let openFolders = $state(/** @type {Record<string, boolean>} */ (idMap()));
 
   const busy = $derived(importEntry?.status === 'busy');
   const block = $derived(importBlockNotice(profile));
@@ -54,6 +57,12 @@
     onImport(game, null, button);
   }
 
+  /** @param {any} game @param {string | null} from @param {HTMLButtonElement | null} button */
+  function importLocalAt(game, from, button) {
+    localErrors = idMap();
+    onImport(game, from, button);
+  }
+
   /** @param {any} game @param {HTMLButtonElement | null} button */
   function importLocal(game, button) {
     const value = (localPaths[game.id] || '').trim();
@@ -66,6 +75,11 @@
     }
     localErrors = idMap();
     onImport(game, value, button);
+  }
+
+  /** @param {string} id */
+  function toggleFolder(id) {
+    openFolders = copyIdMap({ ...openFolders, [id]: !openFolders[id] });
   }
 
   /** @param {string} id @param {string} value */
@@ -246,6 +260,97 @@
               {:else}
                 <span class="small quiet">Nada que importar del PC</span>
               {/if}
+            {:else if typeof row.game.pc_status === 'string'}
+              <div class="local-import">
+                {#if row.game.pc_status === 'found'}
+                  <div class="local-source small muted">
+                    {localPcSourceLine(row.game, now)}
+                  </div>
+                  <button
+                    type="button"
+                    class="btn small primary"
+                    disabled={busy || importBlocked}
+                    aria-busy={row.gameBusy ? 'true' : undefined}
+                    onclick={(event) => importLocalAt(row.game, null, event.currentTarget)}
+                  >
+                    {row.gameBusy
+                      ? 'Importando…'
+                      : row.game.in_profile
+                        ? 'Importar del PC (reemplaza)'
+                        : 'Importar del PC'}
+                  </button>
+                {:else if row.game.pc_status === 'ambiguous'}
+                  <div class="local-source small muted">
+                    Encontramos partidas de este juego en más de un lugar del PC. Elige cuál
+                    importar.
+                  </div>
+                  <ul class="local-sources">
+                    {#each Array.isArray(row.game.pc_candidates)
+                      ? row.game.pc_candidates
+                      : [] as candidate, index (candidate.from || index)}
+                      <li class="local-source-item">
+                        <span class="small">{candidateDescription(candidate, now)}</span>
+                        <button
+                          type="button"
+                          class="btn small primary"
+                          disabled={busy || importBlocked}
+                          aria-busy={row.gameBusy ? 'true' : undefined}
+                          onclick={(event) =>
+                            importLocalAt(row.game, candidate.from, event.currentTarget)}
+                        >
+                          {row.gameBusy ? 'Importando…' : 'Importar estas partidas'}
+                        </button>
+                      </li>
+                    {/each}
+                  </ul>
+                {:else}
+                  <div class="local-source small muted">
+                    {localPcSourceLine(row.game, now)}
+                  </div>
+                {/if}
+                <button
+                  type="button"
+                  class="btn small local-other-toggle"
+                  disabled={busy || importBlocked}
+                  aria-expanded={openFolders[row.game.id] ? 'true' : 'false'}
+                  onclick={() => toggleFolder(row.game.id)}
+                >
+                  Usar otra carpeta
+                </button>
+                {#if openFolders[row.game.id]}
+                  <div class="local-other">
+                    <label class="sr-only" for={`local-from-${row.game.id}`}>
+                      Carpeta del prefijo en el PC para {row.game.name}
+                    </label>
+                    <input
+                      class="input input-small"
+                      id={`local-from-${row.game.id}`}
+                      type="text"
+                      value={localPaths[row.game.id] || ''}
+                      oninput={(event) => setLocalPath(row.game.id, event.currentTarget.value)}
+                      placeholder="/ruta/al/prefijo/en/el/PC"
+                      disabled={busy || importBlocked}
+                      aria-invalid={localErrors[row.game.id] ? 'true' : undefined}
+                    />
+                    <button
+                      type="button"
+                      class="btn small primary"
+                      disabled={busy || importBlocked}
+                      aria-busy={row.gameBusy ? 'true' : undefined}
+                      onclick={(event) => importLocal(row.game, event.currentTarget)}
+                    >
+                      {row.gameBusy
+                        ? 'Importando…'
+                        : row.game.in_profile
+                          ? 'Importar desde esa carpeta (reemplaza)'
+                          : 'Importar desde esa carpeta'}
+                    </button>
+                  </div>
+                {/if}
+                {#if localErrors[row.game.id]}
+                  <div class="field-error" role="alert">{localErrors[row.game.id]}</div>
+                {/if}
+              </div>
             {:else}
               <div class="local-import">
                 <label class="sr-only" for={`local-from-${row.game.id}`}>

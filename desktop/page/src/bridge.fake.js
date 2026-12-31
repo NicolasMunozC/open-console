@@ -110,6 +110,7 @@ const IMPORT_ERROR_MESSAGES = {
   saves_not_found: 'there are no saves for this game on the PC',
   profile_not_found: 'profile not found',
   game_not_found: 'game not found',
+  saves_source_ambiguous: 'more than one PC Proton prefix with saves; choose one',
   bad_request: "a local game import requires 'from' (the PC prefix directory)",
 };
 
@@ -790,8 +791,19 @@ export function createFakeBridge(options = {}) {
       if (op.source === 'steam' && !game.pc_has_data) {
         return Promise.reject(importFailure('saves_not_found'));
       }
-      if (op.source === 'local' && (typeof op.from !== 'string' || !op.from.startsWith('/'))) {
-        return Promise.reject(importFailure('bad_request'));
+      if (op.source === 'local') {
+        const from = typeof op.from === 'string' ? op.from : null;
+        if (from !== null && !from.startsWith('/')) {
+          return Promise.reject(importFailure('bad_request'));
+        }
+        if (from === null) {
+          if (game.pc_status === 'ambiguous') {
+            return Promise.reject(importFailure('saves_source_ambiguous'));
+          }
+          if (game.pc_status !== 'found' || !Array.isArray(game.pc_candidates)) {
+            return Promise.reject(importFailure('bad_request'));
+          }
+        }
       }
       if (importError) return Promise.reject(importFailure(importError));
       if (game.in_profile && op.replace !== true) {

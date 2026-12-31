@@ -72,6 +72,10 @@ pub enum SavesError {
     PrefixInUseLaunch {
         id: String,
     },
+    AmbiguousLocal {
+        id: String,
+        candidates: Vec<PcPrefixCandidate>,
+    },
     LegacyLayer {
         profile: String,
     },
@@ -108,6 +112,10 @@ impl std::fmt::Display for SavesError {
             Self::PrefixInUseLaunch { id } => write!(
                 f,
                 "local:{id} is running on the PC with that prefix; close it before opening the game in a console"
+            ),
+            Self::AmbiguousLocal { id, .. } => write!(
+                f,
+                "local:{id} has more than one PC Proton prefix with saves; choose one with --from <dir>"
             ),
             Self::LegacyLayer { profile } => write!(
                 f,
@@ -174,6 +182,42 @@ pub struct ImportReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PcPrefixCandidate {
+    pub from: PathBuf,
+    pub origin: String,
+    pub last_used: Option<u64>,
+    pub size: u64,
+}
+
+impl PcPrefixCandidate {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "from": self.from.display().to_string(),
+            "origin": self.origin,
+            "last_used": self.last_used,
+            "size": self.size,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalPcStatus {
+    Found,
+    Ambiguous,
+    None,
+}
+
+impl LocalPcStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Found => "found",
+            Self::Ambiguous => "ambiguous",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedGame {
     pub name: String,
     pub source: String,
@@ -181,6 +225,10 @@ pub struct SavedGame {
     pub size: u64,
     pub in_profile: bool,
     pub pc_has_data: bool,
+    /// Additive local-game resolution status; absent for Steam entries.
+    pub pc_status: Option<LocalPcStatus>,
+    /// Additive local-game PC prefix candidates with last used time and size.
+    pub pc_candidates: Vec<PcPrefixCandidate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2270,6 +2318,158 @@ pub fn import_local_saves_prefix_with_options(
     )
 }
 
+fn real_candidate_dir(path: &Path) -> bool {
+    matches!(
+        fs::symlink_metadata(path),
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir()
+    )
+}
+
+fn valid_local_pc_candidate(library: &Path, prefix: &Path) -> bool {
+    let compat = library.join("compatdata");
+    if !real_candidate_dir(&compat) || prefix.parent() != Some(compat.as_path()) {
+        return false;
+    }
+    real_candidate_dir(prefix) && real_candidate_dir(&prefix.join("pfx"))
+}
+
+fn inspect_prefix_candidate(
+    prefix: &Path,
+    rules: &CopyRules,
+) -> Result<(u64, Option<u64>), SavesError> {
+    const MAX_TREE_DEPTH: usize = 256;
+    let meta = fs::symlink_metadata(prefix)
+        .map_err(|err| io_error(format!("cannot inspect '{}'", prefix.display()), err))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(SavesError::InvalidPath(format!(
+            "source prefix is not a real directory: '{}'",
+            prefix.display()
+        )));
+    }
+    let mtime_secs = |meta: &fs::Metadata| -> Option<u64> {
+        meta.modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+    };
+    let mut total = 0u64;
+    let mut latest: Option<u64> = None;
+    let mut stack = vec![(prefix.to_path_buf(), PathBuf::new(), 0usize)];
+    while let Some((path, relative, depth)) = stack.pop() {
+        if depth > MAX_TREE_DEPTH {
+            return Err(SavesError::InvalidPath(
+                "source prefix directory tree is too deep".to_string(),
+            ));
+        }
+        let entries = fs::read_dir(&path)
+            .map_err(|err| io_error(format!("cannot read '{}'", path.display()), err))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| io_error("cannot read directory entry", err))?;
+            let entry_path = entry.path();
+            let child_rel = relative.join(entry.file_name());
+            if rules.skips_game(&child_rel) || rules.skips_steam_client(&child_rel) {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&entry_path).map_err(|err| {
+                io_error(format!("cannot inspect '{}'", entry_path.display()), err)
+            })?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if rules.skips_users(&child_rel) {
+                    continue;
+                }
+                stack.push((entry_path, child_rel, depth + 1));
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+                if let Some(secs) = mtime_secs(&meta) {
+                    latest = Some(latest.map_or(secs, |current| current.max(secs)));
+                }
+            }
+        }
+    }
+    if latest.is_none() {
+        latest = mtime_secs(&meta);
+    }
+    Ok((total, latest))
+}
+
+/// Read-only PC prefix candidates for a configured local game: the game
+/// folder's own Steam prefix (layout) and matching Steam non-Steam shortcut
+/// prefixes. Each candidate must be a real directory with a real `pfx`.
+fn local_pc_candidates(
+    library: &Path,
+    game: &crate::config::LocalGame,
+) -> Result<Vec<PcPrefixCandidate>, SavesError> {
+    let library = crate::config::resolved_home(library);
+    let prefix_game = crate::local_game::prefix_installed_game_info_for(&library, &game.dir)
+        .ok()
+        .flatten();
+    let options = prefix_game
+        .as_ref()
+        .map(|info| PrefixCopyOptions::for_import(&info.relative_dir, &game.id));
+    let rules = match options.as_ref() {
+        Some(options) => CopyRules::from_options(Some(options))?,
+        None => CopyRules::default(),
+    };
+    let mut seen = BTreeSet::new();
+    let mut candidates = Vec::new();
+    let mut add = |prefix: PathBuf, origin: &str| -> Result<(), SavesError> {
+        if !valid_local_pc_candidate(&library, &prefix) {
+            return Ok(());
+        }
+        let canonical = fs::canonicalize(&prefix).unwrap_or(prefix);
+        if !seen.insert(canonical.clone()) {
+            return Ok(());
+        }
+        let (size, last_used) = match inspect_prefix_candidate(&canonical, &rules) {
+            Ok(info) => info,
+            Err(_) => return Ok(()),
+        };
+        candidates.push(PcPrefixCandidate {
+            from: canonical,
+            origin: origin.to_string(),
+            last_used,
+            size,
+        });
+        Ok(())
+    };
+    if let Some(info) = prefix_game {
+        add(info.prefix_dir, "layout")?;
+    }
+    for prefix in crate::game_detect::shortcut_prefix_candidates_for_game(&library, game) {
+        add(prefix, "shortcut")?;
+    }
+    candidates.sort_by(|a, b| {
+        a.from
+            .display()
+            .to_string()
+            .cmp(&b.from.display().to_string())
+    });
+    Ok(candidates)
+}
+
+/// Resolve the single PC prefix to import for a local game. More than one
+/// distinct candidate is refused as ambiguous rather than guessed.
+pub fn resolve_local_pc_prefix(
+    library: &Path,
+    game: &crate::config::LocalGame,
+) -> Result<PathBuf, SavesError> {
+    let candidates = local_pc_candidates(library, game)?;
+    match candidates.len() {
+        0 => Err(SavesError::PcSavesMissing {
+            source: "local".to_string(),
+            id: game.id.clone(),
+        }),
+        1 => Ok(candidates.into_iter().next().expect("one candidate").from),
+        _ => Err(SavesError::AmbiguousLocal {
+            id: game.id.clone(),
+            candidates,
+        }),
+    }
+}
+
 pub fn list_profile_saves(
     data_dir: &Path,
     library: &Path,
@@ -2348,6 +2548,8 @@ pub fn list_profile_saves(
             size: profile_sizes.get(&appid).copied().unwrap_or(0),
             in_profile,
             pc_has_data,
+            pc_status: None,
+            pc_candidates: Vec::new(),
         });
     }
     // Local games: configured entries plus any valid local data folder that
@@ -2385,18 +2587,28 @@ pub fn list_profile_saves(
     }
     for id in local_ids {
         let in_profile = local_sizes.contains_key(&id);
-        let name = local_games
-            .iter()
-            .find(|game| game.id == id)
+        let configured = local_games.iter().find(|game| game.id == id);
+        let name = configured
             .map(|game| game.name.clone())
             .unwrap_or_else(|| format!("Local game {id}"));
+        let candidates = configured
+            .and_then(|game| local_pc_candidates(library, game).ok())
+            .unwrap_or_default();
+        let pc_status = match candidates.len() {
+            0 => LocalPcStatus::None,
+            1 => LocalPcStatus::Found,
+            _ => LocalPcStatus::Ambiguous,
+        };
+        let pc_has_data = !candidates.is_empty();
         games.push(SavedGame {
             name,
             source: "local".to_string(),
             id: id.clone(),
             size: local_sizes.get(&id).copied().unwrap_or(0),
             in_profile,
-            pc_has_data: false,
+            pc_has_data,
+            pc_status: Some(pc_status),
+            pc_candidates: candidates,
         });
     }
     Ok(SavesListing {

@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{FakePodman, TestEnv};
+use common::{install_proton, make_game_dir, FakePodman, TestEnv};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -2312,4 +2312,586 @@ fn previous_format_marker_and_backup_restore_never_delete_unproven_temp() {
     assert!(find_file_with_content(&compat, "only-copy", b"unproven temp\n").is_some());
     assert!(temp_siblings(&compat, appid).is_empty());
     assert!(!marker.exists());
+}
+
+// --- S15: automatic PC prefix resolution for local games ------------------
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn shortcut_appid(exe: &Path, name: &str) -> u32 {
+    crc32(format!("\"{}\"{}", exe.display(), name).as_bytes()) | 0x8000_0000
+}
+
+fn write_shortcut(library: &Path, name: &str, exe: &Path, start: &Path) {
+    let mut out = Vec::new();
+    fn cstr(text: &str, out: &mut Vec<u8>) {
+        out.extend_from_slice(text.as_bytes());
+        out.push(0);
+    }
+    out.push(0);
+    cstr("shortcuts", &mut out);
+    out.push(0);
+    cstr("0", &mut out);
+    out.push(1);
+    cstr("AppName", &mut out);
+    cstr(name, &mut out);
+    out.push(1);
+    cstr("Exe", &mut out);
+    cstr(&format!("\"{}\"", exe.display()), &mut out);
+    out.push(1);
+    cstr("StartDir", &mut out);
+    cstr(&format!("\"{}\"", start.display()), &mut out);
+    out.push(1);
+    cstr("LaunchOptions", &mut out);
+    cstr("", &mut out);
+    out.push(8);
+    out.push(8);
+    let steam_root = library.parent().unwrap();
+    let path = steam_root.join("userdata/test-account/config/shortcuts.vdf");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, out).unwrap();
+}
+
+fn setup_proton(daemon: &SavesDaemon) {
+    install_proton(&daemon.library.join("common"), "GE-Proton11-14");
+}
+
+fn add_local_game(daemon: &SavesDaemon, id: &str, name: &str, dir: &Path, exe: &str) {
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        id,
+        "--name",
+        name,
+        "--dir",
+        &dir.display().to_string(),
+        "--exe",
+        exe,
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", cli_stderr(&out));
+}
+
+fn listing_local(daemon: &SavesDaemon, profile: &str, id: &str) -> Value {
+    let response = daemon.admin("GET", &format!("/profiles/{profile}/saves"), None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    response.json()["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|game| game["source"] == "local" && game["id"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("local game {id} not listed: {}", response.body))
+}
+
+fn candidate_for<'a>(game: &'a Value, origin: &str) -> &'a Value {
+    game["pc_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["origin"] == origin)
+        .unwrap_or_else(|| panic!("no {origin} candidate in {game}"))
+}
+
+fn create_layout_game(daemon: &SavesDaemon, prefix_id: &str, relative: &str, exe: &str) -> PathBuf {
+    let prefix = daemon.library.join("compatdata").join(prefix_id);
+    let game_dir = prefix.join("pfx/drive_c").join(relative);
+    fs::create_dir_all(&game_dir).unwrap();
+    write_file(&game_dir.join(exe), b"layout game exe\n", 0o600);
+    set_mtime(&game_dir.join(exe), 1_768_000_000, 0);
+    game_dir
+}
+
+#[test]
+fn local_saves_found_by_layout_resolves_prefix_and_imports_without_from() {
+    let daemon = SavesDaemon::new();
+    setup_proton(&daemon);
+    let game_dir = create_layout_game(
+        &daemon,
+        "4321",
+        "Program Files/LEGO Party",
+        "LEGO Party.exe",
+    );
+    let prefix = daemon.library.join("compatdata/4321");
+    let save = prefix.join("pfx/drive_c/users/steamuser/Saved Games/LEGO/save.sav");
+    write_file(&save, b"layout save\n", 0o640);
+    set_mtime(&save, 1_767_000_000, 0);
+    add_local_game(&daemon, "lego", "LEGO Party", &game_dir, "LEGO Party.exe");
+    daemon.start_console(1);
+    let before = snapshot_tree(&daemon.library);
+
+    let local = listing_local(&daemon, "a", "lego");
+    assert_eq!(local["name"], "LEGO Party");
+    assert_eq!(local["in_profile"], false);
+    assert_eq!(local["pc_has_data"], true, "{local}");
+    assert_eq!(local["pc_status"], "found", "{local}");
+    let candidates = local["pc_candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{local}");
+    let candidate = candidate_for(&local, "layout");
+    assert_eq!(
+        PathBuf::from(candidate["from"].as_str().unwrap()),
+        fs::canonicalize(&prefix).unwrap()
+    );
+    assert_eq!(candidate["last_used"], 1_767_000_000u64, "{local}");
+    assert_eq!(candidate["size"], 12, "{local}");
+    assert_eq!(snapshot_tree(&daemon.library), before);
+
+    assert_error(
+        &daemon.slot(1, "GET", "/profiles/a/saves", None),
+        404,
+        "not_found",
+    );
+    assert_error(
+        &daemon.slot(
+            1,
+            "POST",
+            "/profiles/a/import-saves",
+            Some(r#"{"source":"local","id":"lego"}"#),
+        ),
+        404,
+        "not_found",
+    );
+
+    let body = r#"{"source":"local","id":"lego","replace":false}"#;
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(body));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let imported = response.json();
+    assert_eq!(imported["imported"]["source"], "local");
+    assert_eq!(imported["imported"]["id"], "lego");
+    let dest = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/lego/compatdata");
+    assert_eq!(
+        fs::read(dest.join("pfx/drive_c/users/steamuser/Saved Games/LEGO/save.sav")).unwrap(),
+        b"layout save\n"
+    );
+    let link = dest.join("pfx/drive_c/Program Files/LEGO Party");
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from("/games/lego"));
+    assert!(!dest
+        .join("pfx/drive_c/Program Files/LEGO Party/LEGO Party.exe")
+        .exists());
+    assert_eq!(snapshot_tree(&daemon.library), before);
+
+    let out = daemon.cli(&["profile", "import-saves", "b", "local", "lego"]);
+    assert_eq!(out.status.code(), Some(0), "{}", cli_stderr(&out));
+    let dest_b = daemon
+        .data_dir
+        .join("profiles/b/lib-upper/local/lego/compatdata");
+    assert_eq!(
+        fs::read(dest_b.join("pfx/drive_c/users/steamuser/Saved Games/LEGO/save.sav")).unwrap(),
+        b"layout save\n"
+    );
+    assert_eq!(snapshot_tree(&daemon.library), before);
+}
+
+#[test]
+fn local_saves_found_by_shortcut_exact_exe_and_dir() {
+    let daemon = SavesDaemon::new();
+    setup_proton(&daemon);
+    let game_dir = make_game_dir(
+        &daemon.world.temp.path().join("juegos"),
+        "Graveyard Keeper",
+        "Graveyard Keeper.exe",
+    );
+    add_local_game(
+        &daemon,
+        "graveyard-keeper",
+        "Graveyard Keeper",
+        &game_dir,
+        "Graveyard Keeper.exe",
+    );
+    let exe = game_dir.join("Graveyard Keeper.exe");
+    let appid = shortcut_appid(&exe, "Graveyard Keeper");
+    write_shortcut(&daemon.library, "Graveyard Keeper", &exe, &game_dir);
+    let prefix = daemon.library.join("compatdata").join(appid.to_string());
+    let save = prefix.join("pfx/drive_c/users/steamuser/Saved Games/GK/save.dat");
+    write_file(&save, b"shortcut save\n", 0o640);
+    set_mtime(&save, 1_767_100_000, 0);
+    let before = snapshot_tree(&daemon.library);
+
+    let local = listing_local(&daemon, "a", "graveyard-keeper");
+    assert_eq!(local["pc_has_data"], true, "{local}");
+    assert_eq!(local["pc_status"], "found", "{local}");
+    let candidates = local["pc_candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{local}");
+    let candidate = candidate_for(&local, "shortcut");
+    assert_eq!(
+        PathBuf::from(candidate["from"].as_str().unwrap()),
+        fs::canonicalize(&prefix).unwrap()
+    );
+    assert_eq!(candidate["last_used"], 1_767_100_000u64, "{local}");
+    assert_eq!(candidate["size"], 14, "{local}");
+    assert_eq!(snapshot_tree(&daemon.library), before);
+
+    let body = r#"{"source":"local","id":"graveyard-keeper","replace":false}"#;
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(body));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let dest = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/graveyard-keeper/compatdata");
+    assert_eq!(
+        fs::read(dest.join("pfx/drive_c/users/steamuser/Saved Games/GK/save.dat")).unwrap(),
+        b"shortcut save\n"
+    );
+    assert_eq!(snapshot_tree(&daemon.library), before);
+}
+
+#[test]
+fn local_saves_found_by_shortcut_explicit_link_after_edit() {
+    let daemon = SavesDaemon::new();
+    setup_proton(&daemon);
+    let game_dir = make_game_dir(
+        &daemon.world.temp.path().join("juegos"),
+        "Linked Game",
+        "real.exe",
+    );
+    fs::write(game_dir.join("wrapper.exe"), b"wrapper\n").unwrap();
+    let exe = game_dir.join("real.exe");
+    let name = "Linked Game";
+    let appid = shortcut_appid(&exe, name);
+    write_shortcut(&daemon.library, name, &exe, &game_dir);
+    let prefix = daemon.library.join("compatdata").join(appid.to_string());
+    let save = prefix.join("pfx/drive_c/users/steamuser/Saved Games/LG/save.dat");
+    write_file(&save, b"linked save\n", 0o640);
+    set_mtime(&save, 1_767_150_000, 0);
+
+    let response = daemon.admin("GET", "/games", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let games = response.json()["games"].as_array().cloned().unwrap();
+    let detected = games
+        .iter()
+        .find(|game| game["source"] == "local" && game["detected"] == true && game["name"] == name)
+        .cloned()
+        .expect("detected shortcut listed");
+    let detected_id = detected["id"].as_str().unwrap().to_string();
+    let out = daemon.cli(&[
+        "game",
+        "confirm",
+        "linked",
+        "--name",
+        name,
+        "--dir",
+        &game_dir.display().to_string(),
+        "--exe",
+        "real.exe",
+        "--proton",
+        "GE-Proton11-14",
+        "--from",
+        &detected_id,
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", cli_stderr(&out));
+
+    // Editing keeps the explicit shortcut identity; the configured exe no
+    // longer matches the shortcut exe, so only the stored link can resolve it.
+    let out = daemon.cli(&[
+        "game",
+        "confirm",
+        "linked",
+        "--edit",
+        "--name",
+        name,
+        "--dir",
+        &game_dir.display().to_string(),
+        "--exe",
+        "wrapper.exe",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", cli_stderr(&out));
+
+    let local = listing_local(&daemon, "a", "linked");
+    assert_eq!(local["pc_status"], "found", "{local}");
+    let candidate = candidate_for(&local, "shortcut");
+    assert_eq!(
+        PathBuf::from(candidate["from"].as_str().unwrap()),
+        fs::canonicalize(&prefix).unwrap()
+    );
+    assert_eq!(candidate["last_used"], 1_767_150_000u64, "{local}");
+    assert_eq!(candidate["size"], 12, "{local}");
+}
+
+#[test]
+fn local_saves_ambiguous_reports_choices_and_refuses_silent_pick() {
+    let daemon = SavesDaemon::new();
+    setup_proton(&daemon);
+    let game_dir = create_layout_game(
+        &daemon,
+        "4321",
+        "Program Files/LEGO Party",
+        "LEGO Party.exe",
+    );
+    let layout_prefix = daemon.library.join("compatdata/4321");
+    let layout_save = layout_prefix.join("pfx/drive_c/users/steamuser/Saved Games/LEGO/save.sav");
+    write_file(&layout_save, b"old l\n", 0o640);
+    set_mtime(&layout_save, 1_767_200_000, 0);
+    let exe = game_dir.join("LEGO Party.exe");
+    let appid = shortcut_appid(&exe, "LEGO Party");
+    write_shortcut(&daemon.library, "LEGO Party", &exe, &game_dir);
+    let shortcut_prefix = daemon.library.join("compatdata").join(appid.to_string());
+    let shortcut_save =
+        shortcut_prefix.join("pfx/drive_c/users/steamuser/Saved Games/LEGO/save.sav");
+    write_file(&shortcut_save, b"newer save\n", 0o640);
+    set_mtime(&shortcut_save, 1_767_300_000, 0);
+    add_local_game(&daemon, "lego", "LEGO Party", &game_dir, "LEGO Party.exe");
+    let before = snapshot_tree(&daemon.library);
+
+    let local = listing_local(&daemon, "a", "lego");
+    assert_eq!(local["pc_has_data"], true, "{local}");
+    assert_eq!(local["pc_status"], "ambiguous", "{local}");
+    let candidates = local["pc_candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2, "{local}");
+    let layout = candidate_for(&local, "layout");
+    assert_eq!(
+        PathBuf::from(layout["from"].as_str().unwrap()),
+        fs::canonicalize(&layout_prefix).unwrap()
+    );
+    assert_eq!(layout["last_used"], 1_767_200_000u64, "{local}");
+    assert_eq!(layout["size"], 6, "{local}");
+    let shortcut = candidate_for(&local, "shortcut");
+    assert_eq!(
+        PathBuf::from(shortcut["from"].as_str().unwrap()),
+        fs::canonicalize(&shortcut_prefix).unwrap()
+    );
+    assert_eq!(shortcut["last_used"], 1_767_300_000u64, "{local}");
+    assert_eq!(shortcut["size"], 11, "{local}");
+
+    let body = r#"{"source":"local","id":"lego","replace":false}"#;
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(body));
+    assert_error(&response, 409, "saves_source_ambiguous");
+    let error = response.json();
+    assert_eq!(
+        error["candidates"].as_array().unwrap().len(),
+        2,
+        "{}",
+        response.body
+    );
+    assert!(!daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/lego/compatdata")
+        .exists());
+    let out = daemon.cli(&["profile", "import-saves", "a", "local", "lego"]);
+    assert_eq!(out.status.code(), Some(1), "{}", cli_stderr(&out));
+    assert!(
+        cli_stderr(&out).contains("more than one"),
+        "{}",
+        cli_stderr(&out)
+    );
+    assert!(!daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/lego/compatdata")
+        .exists());
+    assert_eq!(snapshot_tree(&daemon.library), before);
+
+    let explicit = json!({
+        "source": "local",
+        "id": "lego",
+        "from": shortcut_prefix,
+        "replace": false,
+    })
+    .to_string();
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(&explicit));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let dest = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/lego/compatdata");
+    assert_eq!(
+        fs::read(dest.join("pfx/drive_c/users/steamuser/Saved Games/LEGO/save.sav")).unwrap(),
+        b"newer save\n"
+    );
+    assert_eq!(snapshot_tree(&daemon.library), before);
+}
+
+#[test]
+fn local_saves_none_and_prefix_without_pfx_report_no_data() {
+    let daemon = SavesDaemon::new();
+    setup_proton(&daemon);
+    let game_dir = make_game_dir(
+        &daemon.world.temp.path().join("juegos"),
+        "No Pfx",
+        "game.exe",
+    );
+    add_local_game(&daemon, "no-pfx", "No Pfx", &game_dir, "game.exe");
+    let exe = game_dir.join("game.exe");
+    let appid = shortcut_appid(&exe, "No Pfx");
+    write_shortcut(&daemon.library, "No Pfx", &exe, &game_dir);
+    let without_pfx = daemon.library.join("compatdata").join(appid.to_string());
+    write_file(&without_pfx.join("drive_c/save.dat"), b"no pfx\n", 0o640);
+
+    let plain_dir = make_game_dir(
+        &daemon.world.temp.path().join("juegos"),
+        "Plain",
+        "plain.exe",
+    );
+    add_local_game(&daemon, "plain", "Plain", &plain_dir, "plain.exe");
+
+    for id in ["no-pfx", "plain"] {
+        let local = listing_local(&daemon, "a", id);
+        assert_eq!(local["pc_has_data"], false, "{id}: {local}");
+        assert_eq!(local["pc_status"], "none", "{id}: {local}");
+        assert_eq!(
+            local["pc_candidates"].as_array().unwrap().len(),
+            0,
+            "{id}: {local}"
+        );
+        let body = json!({"source": "local", "id": id, "replace": false}).to_string();
+        let response = daemon.admin("POST", "/profiles/a/import-saves", Some(&body));
+        assert_error(&response, 404, "saves_not_found");
+        assert!(!daemon
+            .data_dir
+            .join(format!("profiles/a/lib-upper/local/{id}/compatdata"))
+            .exists());
+        let out = daemon.cli(&["profile", "import-saves", "a", "local", id]);
+        assert_eq!(out.status.code(), Some(1), "{id}: {}", cli_stderr(&out));
+        assert!(
+            cli_stderr(&out).contains("the PC has no Proton saves"),
+            "{id}: {}",
+            cli_stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn local_saves_symlinked_prefix_or_pfx_is_never_resolved() {
+    let daemon = SavesDaemon::new();
+    setup_proton(&daemon);
+    let outside = daemon.world.temp.path().join("outside-prefix");
+    write_file(
+        &outside.join("pfx/drive_c/users/steamuser/save.dat"),
+        b"secret\n",
+        0o640,
+    );
+    let before = snapshot_tree(&outside);
+
+    for (id, name, exe_name, link_pfx) in [
+        ("linked-prefix", "Linked Prefix", "lp.exe", false),
+        ("linked-pfx", "Linked Pfx", "lf.exe", true),
+    ] {
+        let game_dir = make_game_dir(&daemon.world.temp.path().join("juegos"), name, exe_name);
+        add_local_game(&daemon, id, name, &game_dir, exe_name);
+        let exe = game_dir.join(exe_name);
+        let appid = shortcut_appid(&exe, name);
+        write_shortcut(&daemon.library, name, &exe, &game_dir);
+        let candidate = daemon.library.join("compatdata").join(appid.to_string());
+        fs::create_dir_all(daemon.library.join("compatdata")).unwrap();
+        if link_pfx {
+            fs::create_dir_all(&candidate).unwrap();
+            std::os::unix::fs::symlink(outside.join("pfx"), candidate.join("pfx")).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&outside, &candidate).unwrap();
+        }
+        let local = listing_local(&daemon, "a", id);
+        assert_eq!(local["pc_status"], "none", "{id}: {local}");
+        assert_eq!(local["pc_has_data"], false, "{id}: {local}");
+        assert_eq!(
+            local["pc_candidates"].as_array().unwrap().len(),
+            0,
+            "{id}: {local}"
+        );
+        let body = json!({"source": "local", "id": id, "replace": false}).to_string();
+        let response = daemon.admin("POST", "/profiles/a/import-saves", Some(&body));
+        assert_error(&response, 404, "saves_not_found");
+        assert!(!daemon
+            .data_dir
+            .join(format!("profiles/a/lib-upper/local/{id}/compatdata"))
+            .exists());
+    }
+    assert_eq!(snapshot_tree(&outside), before);
+}
+
+#[test]
+fn local_saves_shortcut_refuses_while_pc_uses_prefix_and_replace_keeps_backup() {
+    let daemon = SavesDaemon::new();
+    setup_proton(&daemon);
+    let game_dir = make_game_dir(
+        &daemon.world.temp.path().join("juegos"),
+        "Busy Game",
+        "busy.exe",
+    );
+    add_local_game(&daemon, "busy", "Busy Game", &game_dir, "busy.exe");
+    let exe = game_dir.join("busy.exe");
+    let appid = shortcut_appid(&exe, "Busy Game");
+    write_shortcut(&daemon.library, "Busy Game", &exe, &game_dir);
+    let prefix = daemon.library.join("compatdata").join(appid.to_string());
+    let save = prefix.join("pfx/drive_c/users/steamuser/save.dat");
+    write_file(&save, b"first save\n", 0o640);
+    set_mtime(&save, 1_767_400_000, 0);
+    let before = snapshot_tree(&daemon.library);
+
+    let mut cmd = daemon.world.command("sleep");
+    cmd.arg("30")
+        .env("STEAM_COMPAT_DATA_PATH", &prefix)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut sleeper = OwnedChild::new(cmd.spawn().expect("spawn fake PC game"));
+    let pid = sleeper.0.as_ref().unwrap().id();
+    wait_until("fake game process visible with local prefix env", || {
+        fs::read(format!("/proc/{pid}/environ"))
+            .map(|data| {
+                data.split(|byte| *byte == 0).any(|entry| {
+                    entry == format!("STEAM_COMPAT_DATA_PATH={}", prefix.display()).as_bytes()
+                })
+            })
+            .unwrap_or(false)
+    });
+    let body = r#"{"source":"local","id":"busy","replace":false}"#;
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(body));
+    assert_error(&response, 409, "game_running_on_pc");
+    assert!(!daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/busy/compatdata")
+        .exists());
+    sleeper.kill_wait();
+
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(body));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let dest = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/busy/compatdata");
+    assert_eq!(
+        fs::read(dest.join("pfx/drive_c/users/steamuser/save.dat")).unwrap(),
+        b"first save\n"
+    );
+    assert_eq!(snapshot_tree(&daemon.library), before);
+
+    write_file(&save, b"second save\n", 0o640);
+    set_mtime(&save, 1_767_500_000, 0);
+    let before_replace = snapshot_tree(&daemon.library);
+    let replace_body = r#"{"source":"local","id":"busy","replace":true}"#;
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(replace_body));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let imported = response.json();
+    assert_eq!(imported["imported"]["replaced"], true, "{}", response.body);
+    let backup = imported["imported"]["backup"].as_str().unwrap().to_string();
+    assert!(backup.starts_with("compatdata.old-"), "{}", response.body);
+    let parent = dest.parent().unwrap();
+    assert_eq!(
+        fs::read(
+            parent
+                .join(&backup)
+                .join("pfx/drive_c/users/steamuser/save.dat")
+        )
+        .unwrap(),
+        b"first save\n"
+    );
+    assert_eq!(
+        fs::read(dest.join("pfx/drive_c/users/steamuser/save.dat")).unwrap(),
+        b"second save\n"
+    );
+    assert_eq!(snapshot_tree(&daemon.library), before_replace);
 }
