@@ -909,7 +909,7 @@ async fn seed_and_finish_prefix(
         )
     })
     .await;
-    daemon.orchestrator.finish_prefix_seed_copy(&job);
+    daemon.orchestrator.mark_prefix_seed_finishing(&job);
     let seed_result = match seed {
         Ok(result) => result,
         Err(_) => Err(crate::saves::SavesError::Io {
@@ -918,21 +918,23 @@ async fn seed_and_finish_prefix(
         }),
     };
     let orchestrator = daemon.orchestrator.clone();
+    let job_for_result = job.clone();
     let result = tokio::task::spawn_blocking(move || match seed_result {
-        Ok(_) => orchestrator.finish_prefix_launch(&job),
+        Ok(_) => orchestrator.finish_prefix_launch(&job_for_result),
         Err(crate::saves::SavesError::Cancelled) => {
-            orchestrator.abandon_prefix_launch(&job);
+            orchestrator.abandon_prefix_launch(&job_for_result);
             Err(OrchestratorError::Saves(
                 crate::saves::SavesError::Cancelled,
             ))
         }
         Err(err) => {
             let safe = safe_prefix_failure_message(&err);
-            orchestrator.fail_prefix_launch(&job, &safe);
+            orchestrator.fail_prefix_launch(&job_for_result, &safe);
             Err(OrchestratorError::Saves(err))
         }
     })
     .await;
+    daemon.orchestrator.finish_prefix_seed_copy(&job);
     daemon.publish_state();
     match result {
         Ok(result) => {

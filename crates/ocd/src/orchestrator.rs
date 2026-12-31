@@ -617,6 +617,7 @@ struct SeedEntry {
     token: u64,
     console: u32,
     cancel: Arc<AtomicBool>,
+    finishing: bool,
 }
 
 type SeedKey = (String, String, String);
@@ -632,6 +633,7 @@ struct State {
     seeds: BTreeMap<SeedKey, SeedEntry>,
     next_prefix_token: u64,
     rebuilt: bool,
+    shutting_down: bool,
     next_epoch: u64,
 }
 
@@ -710,6 +712,7 @@ pub struct Orchestrator {
     game_changed: Condvar,
     seed_changed: Condvar,
     console_locks: Mutex<BTreeMap<u32, Arc<Mutex<()>>>>,
+    launch_gate: Mutex<()>,
     rebuild_lock: RwLock<()>,
     state_observer: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     game_observer: RwLock<Option<GameObserver>>,
@@ -726,6 +729,7 @@ impl Orchestrator {
             game_changed: Condvar::new(),
             seed_changed: Condvar::new(),
             console_locks: Mutex::new(BTreeMap::new()),
+            launch_gate: Mutex::new(()),
             rebuild_lock: RwLock::new(()),
             state_observer: RwLock::new(None),
             game_observer: RwLock::new(None),
@@ -869,33 +873,53 @@ impl Orchestrator {
             .any(|(seed_profile, _, _)| seed_profile == profile)
     }
 
-    pub(crate) fn finish_prefix_seed_copy(&self, job: &PrefixSeedJob) {
+    pub(crate) fn mark_prefix_seed_finishing(&self, job: &PrefixSeedJob) {
         let key = Self::seed_key(job.source, &job.id, &job.profile);
-        let removed = {
+        let changed = {
             let mut state = self.lock_state();
-            match state.seeds.get(&key) {
-                Some(seed) if seed.token == job.token => {
-                    state.seeds.remove(&key);
+            match state.seeds.get_mut(&key) {
+                Some(seed) if seed.token == job.token && !seed.finishing => {
+                    seed.finishing = true;
                     true
                 }
                 _ => false,
             }
         };
-        if removed {
+        if changed {
             self.seed_changed.notify_all();
         }
     }
 
-    fn cancel_and_wait_seed_keys(&self, targets: Vec<(SeedKey, Arc<AtomicBool>)>) {
-        for (_, cancel) in &targets {
+    pub(crate) fn finish_prefix_seed_copy(&self, job: &PrefixSeedJob) {
+        let key = Self::seed_key(job.source, &job.id, &job.profile);
+        {
+            let mut state = self.lock_state();
+            if matches!(state.seeds.get(&key), Some(seed) if seed.token == job.token) {
+                state.seeds.remove(&key);
+            }
+        }
+        // Worker exit always notifies so no waiter can sleep through a removal.
+        self.seed_changed.notify_all();
+    }
+
+    fn cancel_and_wait_seed_keys(
+        &self,
+        targets: Vec<(SeedKey, u64, Arc<AtomicBool>)>,
+        wait_finishing: bool,
+    ) {
+        for (_, _, cancel) in &targets {
             cancel.store(true, Ordering::SeqCst);
         }
         if targets.is_empty() {
             return;
         }
         let mut state = self.lock_state();
-        for (key, _) in targets {
-            while state.seeds.contains_key(&key) {
+        for (key, token, _) in targets {
+            while state
+                .seeds
+                .get(&key)
+                .is_some_and(|seed| seed.token == token && (wait_finishing || !seed.finishing))
+            {
                 state = self
                     .seed_changed
                     .wait(state)
@@ -911,10 +935,10 @@ impl Orchestrator {
                 .seeds
                 .iter()
                 .filter(|(_, seed)| seed.console == console)
-                .map(|(key, seed)| (key.clone(), seed.cancel.clone()))
+                .map(|(key, seed)| (key.clone(), seed.token, seed.cancel.clone()))
                 .collect()
         };
-        self.cancel_and_wait_seed_keys(targets);
+        self.cancel_and_wait_seed_keys(targets, false);
     }
 
     /// Cancel the deferred launch and wait for any live prefix copy for this
@@ -926,17 +950,26 @@ impl Orchestrator {
     }
 
     /// Cancel every in-flight prefix copy and wait for it to stop, used on
-    /// daemon shutdown and before dropping runtime state.
+    /// daemon shutdown and before dropping runtime state. No new seed can
+    /// register once shutdown begins and finishing workers stay tracked until
+    /// their launch decision is made.
     pub fn cancel_all_prefix_seeds_and_wait(&self) {
         let targets = {
-            let state = self.lock_state();
+            let _launch_guard = self
+                .launch_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.lock_state();
+            state.shutting_down = true;
+            state.prefix_preps.clear();
             state
                 .seeds
                 .iter()
-                .map(|(key, seed)| (key.clone(), seed.cancel.clone()))
+                .map(|(key, seed)| (key.clone(), seed.token, seed.cancel.clone()))
                 .collect()
         };
-        self.cancel_and_wait_seed_keys(targets);
+        self.seed_changed.notify_all();
+        self.cancel_and_wait_seed_keys(targets, true);
     }
 
     /// Mark the current game as closing because the player asked
@@ -2479,11 +2512,21 @@ impl Orchestrator {
                 let key = Self::seed_key(source, id, &active_profile);
                 {
                     let mut state = self.lock_state();
-                    while state.seeds.contains_key(&key) {
-                        state = self
-                            .seed_changed
-                            .wait(state)
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    loop {
+                        if state.shutting_down {
+                            return Err(OrchestratorError::ConfigReload(
+                                "the daemon is shutting down".to_string(),
+                            ));
+                        }
+                        match state.seeds.get(&key) {
+                            Some(seed) if !seed.finishing => {
+                                state = self
+                                    .seed_changed
+                                    .wait(state)
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            }
+                            _ => break,
+                        }
                     }
                 }
                 let data_dir = self.data_dir();
@@ -2509,6 +2552,11 @@ impl Orchestrator {
             let cancel = Arc::new(AtomicBool::new(false));
             let token = {
                 let mut state = self.lock_state();
+                if state.shutting_down {
+                    return Err(OrchestratorError::ConfigReload(
+                        "the daemon is shutting down".to_string(),
+                    ));
+                }
                 state.next_prefix_token += 1;
                 let token = state.next_prefix_token;
                 state.prefix_preps.insert(
@@ -2526,6 +2574,7 @@ impl Orchestrator {
                         token,
                         console,
                         cancel: cancel.clone(),
+                        finishing: false,
                     },
                 );
                 token
@@ -2578,10 +2627,34 @@ impl Orchestrator {
                 },
             );
         }
-        match self
-            .runtime()
-            .exec_launch(console, &entry.instance, source.container_arg(), id)
-        {
+        let runtime = self.runtime();
+        let launch = {
+            let _launch_guard = self
+                .launch_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.lock_state().shutting_down {
+                None
+            } else {
+                Some(runtime.exec_launch(console, &entry.instance, source.container_arg(), id))
+            }
+        };
+        let result = match launch {
+            Some(result) => result,
+            None => {
+                if started_new {
+                    self.clear_game(
+                        console,
+                        GameEndReason::Failed,
+                        Some("the daemon is shutting down".to_string()),
+                    );
+                }
+                return Err(OrchestratorError::ConfigReload(
+                    "the daemon is shutting down".to_string(),
+                ));
+            }
+        };
+        match result {
             Ok(()) => Ok(LaunchOutcome::Launched),
             Err(err) => {
                 let exists = self.container_exists_for_reconcile(console);
@@ -2676,12 +2749,33 @@ impl Orchestrator {
         next.stage = None;
         next.progress = None;
         self.set_game(job.console, next);
-        match self.runtime().exec_launch(
-            job.console,
-            &entry.instance,
-            job.source.container_arg(),
-            &job.id,
-        ) {
+        let runtime = self.runtime();
+        let launch = {
+            let _launch_guard = self
+                .launch_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.lock_state().shutting_down {
+                None
+            } else {
+                Some(runtime.exec_launch(
+                    job.console,
+                    &entry.instance,
+                    job.source.container_arg(),
+                    &job.id,
+                ))
+            }
+        };
+        let result = match launch {
+            Some(result) => result,
+            None => {
+                self.clear_still_opening(job, "the daemon is shutting down");
+                return Err(OrchestratorError::ConfigReload(
+                    "the daemon is shutting down".to_string(),
+                ));
+            }
+        };
+        match result {
             Ok(()) => Ok(()),
             Err(err) => {
                 let exists = self.container_exists_for_reconcile(job.console);
@@ -3470,9 +3564,12 @@ impl Orchestrator {
             state.snapshots.clear();
             state.games = games;
             state.prefix_preps.clear();
-            state.seeds.clear();
+            for seed in state.seeds.values() {
+                seed.cancel.store(true, Ordering::SeqCst);
+            }
             state.rebuilt = true;
         }
+        self.seed_changed.notify_all();
         let registry_snapshot = self.registry.snapshot();
         for console in running_for_capture {
             let non_idle = registry_snapshot
