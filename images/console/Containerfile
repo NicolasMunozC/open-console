@@ -153,7 +153,7 @@ RUN chmod 0755 /usr/local/bin/oc-slot-root /usr/local/bin/oc-slot-session \
     && ! ldd /usr/local/bin/open-console-launcher | grep 'not found'
 
 WORKDIR /
-# Container contract version (must match ocd's CONTAINER_CONTRACT_VERSION).
+# Contract label: must match CONTAINER_CONTRACT_VERSION in crates/ocd/src/runtime.rs (checked by test.sh).
 ENV OC_IMAGE_CONTRACT=5
 LABEL open-console.contract="5"
 ENTRYPOINT ["/usr/local/bin/oc-slot-root"]

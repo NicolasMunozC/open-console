@@ -468,19 +468,33 @@ fn check_real_dir_components_below(library: &Path, target: &Path) -> Result<(), 
     Ok(())
 }
 
-/// Refuse any symlink component at or below the Steam library in a lexical
-/// path a user supplied or a hand-edited config stored. Canonicalization
-/// alone would hide an intermediate symlink.
+fn prefix_layout_path(dir: &Path, library: &Path) -> bool {
+    let resolved = resolved_home(dir);
+    [library.to_path_buf(), resolved_home(library)]
+        .iter()
+        .any(|base| {
+            let compat = base.join("compatdata");
+            dir.starts_with(&compat) || resolved.starts_with(&compat)
+        })
+}
+
+/// Refuse any symlink component in the Steam prefix layout (lexically or
+/// resolved under `<steamapps>/compatdata`). Other library paths keep their
+/// pre-prefix symlink rules.
 fn reject_symlink_components_under_library(
     id: &str,
     raw_dir: &Path,
     library: &Path,
 ) -> Result<(), String> {
+    if !prefix_layout_path(raw_dir, library) {
+        return Ok(());
+    }
     let mut bases = vec![library.to_path_buf()];
     let resolved_library = resolved_home(library);
     if resolved_library != library {
         bases.push(resolved_library);
     }
+    let mut checked = false;
     for base in bases {
         if raw_dir == base {
             continue;
@@ -488,6 +502,7 @@ fn reject_symlink_components_under_library(
         let Ok(relative) = raw_dir.strip_prefix(&base) else {
             continue;
         };
+        checked = true;
         let mut current = base.clone();
         for component in relative.components() {
             let Component::Normal(part) = component else {
@@ -514,6 +529,12 @@ fn reject_symlink_components_under_library(
                 }
             }
         }
+    }
+    if !checked && resolved_home(raw_dir) != raw_dir {
+        return Err(format!(
+            "game '{id}' dir '{}' has a symlink component reaching the Steam library prefix layout; refusing",
+            raw_dir.display()
+        ));
     }
     Ok(())
 }
@@ -2271,6 +2292,135 @@ mod host_path_tests {
         ] {
             let result = check("bad", denied, None, Some(runtime));
             assert!(result.is_err(), "{denied} was allowed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod prefix_symlink_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct TempRoot(PathBuf);
+    impl TempRoot {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("oc-pfx-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn proton(common: &Path) {
+        let d = common.join("GE-Proton11-14");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("toolmanifest.vdf"), "\"manifest\"\n{\n}\n").unwrap();
+        fs::write(d.join("proton"), "#!/bin/sh\n").unwrap();
+    }
+
+    fn game(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("game.exe"), b"exe").unwrap();
+    }
+
+    fn config(library: &Path) -> Config {
+        let mut c = Config::default();
+        c.library.steamapps = Some(library.to_path_buf());
+        c
+    }
+
+    fn validate(c: &Config, id: &str, dir: &Path) -> Result<LocalGame, OcdError> {
+        validate_local_game_for_config(
+            c,
+            &LocalGameInput {
+                id: id.into(),
+                name: id.into(),
+                dir: dir.to_str().unwrap().into(),
+                exe: "game.exe".into(),
+                args: None,
+                proton: Some("GE-Proton11-14".into()),
+                no_conhost: None,
+                from: None,
+                edit: false,
+            },
+        )
+    }
+
+    fn unavailable(game: &LocalGame, library: &Path) -> Option<String> {
+        local_game_unavailable_reason_with(game, &[], &[], None, None, Some(library), None, None)
+    }
+
+    #[test]
+    fn symlinked_common_game_validates_and_stays_available() {
+        let root = TempRoot::new("common");
+        let library = root.0.join("steamapps");
+        let disk_common = root.0.join("other-disk/common");
+        proton(&disk_common);
+        game(&disk_common.join("My Game"));
+        fs::create_dir_all(&library).unwrap();
+        symlink(&disk_common, library.join("common")).unwrap();
+        let config = config(&library);
+        let lexical = library.join("common/My Game");
+        let added = validate(&config, "symcommon", &lexical)
+            .expect("game reached through a symlinked steamapps/common must validate");
+        assert_eq!(
+            added.dir,
+            fs::canonicalize(disk_common.join("My Game")).unwrap()
+        );
+        assert_eq!(
+            unavailable(&added, &library),
+            None,
+            "added game must be available"
+        );
+        let configured = LocalGame {
+            dir: lexical,
+            ..added
+        };
+        assert_eq!(
+            unavailable(&configured, &library),
+            None,
+            "configured game through symlinked common must be available"
+        );
+    }
+
+    #[test]
+    fn prefix_symlinks_inside_and_crossing_compatdata_are_refused() {
+        let root = TempRoot::new("prefix");
+        let library = root.0.join("steamapps");
+        proton(&library.join("common"));
+        let compat = library.join("compatdata");
+
+        game(&compat.join("100/pfx/drive_c/Real"));
+        let inside = compat.join("100/pfx/drive_c/Game");
+        symlink(compat.join("100/pfx/drive_c/Real"), &inside).unwrap();
+
+        game(&compat.join("200/pfx/drive_c/Game"));
+        symlink(compat.join("200/pfx"), library.join("common/alias")).unwrap();
+        let cross_in = library.join("common/alias/drive_c/Game");
+
+        game(&root.0.join("outside/300/pfx/drive_c/Game"));
+        symlink(root.0.join("outside/300"), compat.join("300")).unwrap();
+        let cross_out = compat.join("300/pfx/drive_c/Game");
+
+        game(&compat.join("400/pfx/drive_c/Game"));
+        let outside_in = root.0.join("alias400");
+        symlink(compat.join("400/pfx/drive_c/Game"), &outside_in).unwrap();
+
+        let config = config(&library);
+        for (id, dir) in [
+            ("inside", &inside),
+            ("cross-in", &cross_in),
+            ("cross-out", &cross_out),
+            ("outside-in", &outside_in),
+        ] {
+            let err =
+                validate(&config, id, dir).expect_err("symlinked prefix game must be refused");
+            assert!(err.to_string().contains("symlink"), "case {id}: {err}");
         }
     }
 }

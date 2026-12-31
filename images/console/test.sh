@@ -50,6 +50,13 @@ assert_not_grep() { # text regex message
     if printf '%s\n' "$1" | grep -qE -- "$2"; then fail "${3:-unexpected pattern /$2/}"; fi
 }
 
+# Image label and ocd's production constant must agree before any podman work.
+contract_const=$(sed -n 's/^pub const CONTAINER_CONTRACT_VERSION: &str = "\([0-9][0-9]*\)";$/\1/p' "$DIR/../../crates/ocd/src/runtime.rs")
+contract_label=$(sed -n 's/^LABEL open-console\.contract="\([0-9][0-9]*\)"$/\1/p' "$DIR/Containerfile")
+[ -n "$contract_const" ] || fail "cannot read CONTAINER_CONTRACT_VERSION from crates/ocd/src/runtime.rs"
+[ -n "$contract_label" ] || fail "cannot read the open-console.contract label from images/console/Containerfile"
+[ "$contract_label" = "$contract_const" ] || fail "Containerfile open-console.contract='$contract_label' differs from ocd CONTAINER_CONTRACT_VERSION='$contract_const'"
+
 run_ok() { # container args...
     local c=$1; shift
     local rc=0 out err
