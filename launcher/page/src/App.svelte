@@ -38,6 +38,7 @@
     'syncing',
     'installing',
     'preparing_graphics',
+    'preparing_prefix',
     'launching',
     'closing_game',
     'closing_client',
@@ -198,6 +199,8 @@
         return { text: s.installing };
       case 'preparing_graphics':
         return { text: s.preparingGraphics, hint: s.preparingGraphicsHint };
+      case 'preparing_prefix':
+        return { text: s.preparingPrefix };
       case 'launching':
         return { text: s.launching };
       case 'closing_game':

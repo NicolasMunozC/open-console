@@ -406,6 +406,8 @@ const PROGRAM_FILES_SYSTEM_SUBFOLDERS: &[&str] = &[
     "windows portable devices",
     "windows security",
     "windowspowershell",
+    "steam",
+    "openxr",
 ];
 
 fn os_component_lower(component: &OsStr) -> Option<String> {

@@ -1391,7 +1391,7 @@ fn background_recheck_resolves_unknown_console_after_restart() {
             ("open-console.console", "1"),
             ("open-console.profiles", "a,b"),
             ("open-console.instance", "inst-test"),
-            ("open-console.contract", "4"),
+            ("open-console.contract", "5"),
             ("open-console.version", env!("CARGO_PKG_VERSION")),
         ],
     );
@@ -4881,6 +4881,33 @@ fn restart_required_survives_daemon_re_adoption_and_detects_changed_homes_and_de
 }
 
 #[test]
+fn picking_profile_mounted_with_changed_home_is_refused_as_not_mounted() {
+    let mut f = TestDaemon::new();
+    let home_b = f.world.profile_home("b");
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    f.fake.set("ps.out", "1\n");
+    assert!(f.terminate_gracefully().is_some());
+    let home_b_new = f.world.temp.path().join("profiles/b-moved");
+    fs::create_dir_all(&home_b_new).unwrap();
+    let mut config = f.config_text();
+    config = config.replace(
+        &format!("home = \"{}\"", home_b.display()),
+        &format!("home = \"{}\"", home_b_new.display()),
+    );
+    f.write_config(&config);
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    assert_eq!(console_json(&f, 1)["running"], true);
+    assert_eq!(restart_required(&f, 1), (vec!["b".to_string()], vec![]));
+    let pick = f.slot(1, "POST", "/session/profile", Some(r#"{"profile":"b"}"#));
+    assert_error(&pick, 409, "profile_not_mounted");
+}
+
+#[test]
 fn restart_required_ignores_removed_profiles_and_games_and_slot_api_never_sees_it() {
     let mut f = TestDaemon::new();
     install_proton(&f.library.join("common"), "Proton - Experimental");
@@ -5089,7 +5116,7 @@ fn stale_profile_homes_metadata_from_another_instance_is_ignored() {
         &[
             ("open-console.console", "1"),
             ("open-console.version", env!("CARGO_PKG_VERSION")),
-            ("open-console.contract", "4"),
+            ("open-console.contract", "5"),
             ("open-console.profiles", "a,b"),
             ("open-console.games", ""),
             ("open-console.instance", "inst-other"),

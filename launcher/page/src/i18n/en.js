@@ -92,6 +92,7 @@ export default {
     syncing: 'Syncing your save',
     installing: 'Installing what’s needed',
     preparingGraphics: 'Preparing graphics',
+    preparingPrefix: 'Preparing the game for the first time…',
     preparingGraphicsHint: 'This happens the first time or after a driver update.',
     launching: 'Opening the game',
     closingGame: 'Closing the game',
@@ -176,6 +177,10 @@ export default {
       title: 'The console needs a restart',
       body: 'The profile or game was added or changed after the console started. Restart the console from the desktop app and try again.',
     },
+    image_update_required: {
+      title: 'The console image is out of date',
+      body: 'The console uses an image that does not match this PC’s service. Update or rebuild the console image on the PC; the image itself is out of date, not the console session.',
+    },
     game_not_ready: {
       title: 'This game cannot be opened yet',
       body: 'The game is pending confirmation on the PC or is not available. Check it in the desktop app.',
@@ -259,6 +264,10 @@ export default {
     storage: {
       title: 'Could not complete the operation',
       body: 'The PC could not save the change. Try again.',
+    },
+    invalid_saves_path: {
+      title: 'The profile or saves path is not valid',
+      body: 'The PC rejected a profile or data path because it is not a real folder or contains a symlink. Check it on the PC or choose another profile.',
     },
     internal: {
       title: 'Something did not work as expected',

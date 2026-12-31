@@ -536,6 +536,17 @@ fn temp_siblings(dir: &Path, appid: &str) -> Vec<String> {
     }
 }
 
+fn hidden_temp_siblings(profile_dir: &Path) -> Vec<String> {
+    let root = profile_dir.join(".oc-prefix-tmp");
+    match fs::read_dir(root) {
+        Ok(entries) => entries
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".oc-import-"))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 fn backup_siblings(dir: &Path, appid: &str) -> Vec<String> {
     match fs::read_dir(dir) {
         Ok(entries) => entries
@@ -1100,6 +1111,7 @@ fn import_checks_space_first_and_cleans_interrupted_leftovers_on_next_import() {
     let response = daemon.import_admin("a", "steam", appid, true);
     assert_eq!(response.status, 200, "{}", response.body);
     assert!(temp_siblings(&compat, appid).is_empty());
+    assert!(hidden_temp_siblings(&daemon.profile_dir("a")).is_empty());
     assert!(fs::read_dir(&compat).unwrap().any(|entry| entry
         .unwrap()
         .file_name()
@@ -1142,7 +1154,11 @@ fn import_checks_space_first_and_cleans_interrupted_leftovers_on_next_import() {
     wait_for_path(&pause);
     assert_eq!(snapshot_tree(&old), old_snapshot);
     let compat = daemon.dest_compatdata("a");
-    assert_eq!(temp_siblings(&compat, appid).len(), 1);
+    assert!(
+        temp_siblings(&compat, appid).is_empty(),
+        "temp copy must stay hidden from the slot view"
+    );
+    assert_eq!(hidden_temp_siblings(&daemon.profile_dir("a")).len(), 1);
     daemon.kill_daemon();
     let _ = import_thread.join();
     fs::remove_file(&pause).unwrap();
@@ -1152,6 +1168,7 @@ fn import_checks_space_first_and_cleans_interrupted_leftovers_on_next_import() {
     let response = daemon.import_admin("a", "steam", appid, true);
     assert_eq!(response.status, 200, "{}", response.body);
     assert!(temp_siblings(&compat, appid).is_empty());
+    assert!(hidden_temp_siblings(&daemon.profile_dir("a")).is_empty());
     assert!(fs::symlink_metadata(&old).unwrap().is_dir());
 }
 
@@ -1356,7 +1373,11 @@ fn interrupted_copy_midway_and_after_exchange_preserve_old_data_and_clean_up() {
     wait_for_path(&pause);
     assert_eq!(snapshot_tree(&old), old_snapshot);
     let compat = daemon.dest_compatdata("a");
-    assert_eq!(temp_siblings(&compat, appid).len(), 1);
+    assert!(
+        temp_siblings(&compat, appid).is_empty(),
+        "temp copy must stay hidden from the slot view"
+    );
+    assert_eq!(hidden_temp_siblings(&daemon.profile_dir("a")).len(), 1);
     daemon.kill_daemon();
     let _ = import_thread.join();
     fs::remove_file(&pause).unwrap();
@@ -1365,6 +1386,7 @@ fn interrupted_copy_midway_and_after_exchange_preserve_old_data_and_clean_up() {
     let response = daemon.import_admin("a", "steam", appid, true);
     assert_eq!(response.status, 200, "{}", response.body);
     assert!(temp_siblings(&compat, appid).is_empty());
+    assert!(hidden_temp_siblings(&daemon.profile_dir("a")).is_empty());
     assert!(fs::read_dir(&compat).unwrap().any(|entry| entry
         .unwrap()
         .file_name()

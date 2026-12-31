@@ -46,6 +46,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -864,7 +865,9 @@ async fn seed_and_finish_prefix(
     job: PrefixSeedJob,
 ) -> Result<(), OrchestratorError> {
     let job_for_seed = job.clone();
+    let cancel = job.cancel.clone();
     let seed = tokio::task::spawn_blocking(move || {
+        let cancelled = || cancel.load(Ordering::SeqCst);
         crate::saves::seed_prefix_for_game(
             &job_for_seed.data_dir,
             &job_for_seed.profile,
@@ -872,9 +875,11 @@ async fn seed_and_finish_prefix(
             &job_for_seed.pc_prefix,
             &job_for_seed.relative_dir,
             None,
+            Some(&cancelled),
         )
     })
     .await;
+    daemon.orchestrator.finish_prefix_seed_copy(&job);
     let seed_result = match seed {
         Ok(result) => result,
         Err(_) => Err(crate::saves::SavesError::Io {
@@ -885,6 +890,12 @@ async fn seed_and_finish_prefix(
     let orchestrator = daemon.orchestrator.clone();
     let result = tokio::task::spawn_blocking(move || match seed_result {
         Ok(_) => orchestrator.finish_prefix_launch(&job),
+        Err(crate::saves::SavesError::Cancelled) => {
+            orchestrator.abandon_prefix_launch(&job);
+            Err(OrchestratorError::Saves(
+                crate::saves::SavesError::Cancelled,
+            ))
+        }
         Err(err) => {
             let safe = safe_prefix_failure_message(&err);
             orchestrator.fail_prefix_launch(&job, &safe);

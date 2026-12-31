@@ -52,6 +52,7 @@ describe('T11 stage text and progress on opening', () => {
       ['syncing', 'Sincronizando tu partida'],
       ['installing', 'Instalando lo necesario'],
       ['preparing_graphics', 'Preparando los gráficos'],
+      ['preparing_prefix', 'Preparando el juego por primera vez…'],
       ['launching', 'Abriendo el juego'],
     ];
     for (const [stage, label] of expected) {
@@ -71,6 +72,10 @@ describe('T11 stage text and progress on opening', () => {
     await h.push(openingState({ stage: 'preparing_graphics' }, { locale: 'en' }));
     expect(text(h.target.querySelector('[data-opening-stage]'))).toBe('Preparing graphics');
     expect(text(h.target.querySelector('[data-stage-hint]'))).toMatch(/first time|driver/i);
+    await h.push(openingState({ stage: 'preparing_prefix' }, { locale: 'en' }));
+    expect(text(h.target.querySelector('[data-opening-stage]'))).toBe(
+      'Preparing the game for the first time…',
+    );
   });
 
   it('shows progress as a percentage and a bar, and ignores invalid progress', async () => {

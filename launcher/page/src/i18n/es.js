@@ -92,6 +92,7 @@ export default {
     syncing: 'Sincronizando tu partida',
     installing: 'Instalando lo necesario',
     preparingGraphics: 'Preparando los gráficos',
+    preparingPrefix: 'Preparando el juego por primera vez…',
     preparingGraphicsHint: 'La primera vez o después de actualizar los controladores.',
     launching: 'Abriendo el juego',
     closingGame: 'Cerrando el juego',
@@ -176,6 +177,10 @@ export default {
       title: 'La consola necesita reiniciarse',
       body: 'El perfil o el juego se agregó o cambió después de encender la consola. Reinicia la consola desde la app de escritorio y vuelve a intentarlo.',
     },
+    image_update_required: {
+      title: 'La imagen de la consola está desactualizada',
+      body: 'La consola usa una imagen que no coincide con el servicio de este equipo. Actualiza o reconstruye la imagen de la consola en el PC; el problema está en la imagen, no en la consola.',
+    },
     game_not_ready: {
       title: 'Este juego no se puede abrir todavía',
       body: 'El juego está pendiente de confirmar en el equipo o no está disponible. Revísalo en la app de escritorio.',
@@ -259,6 +264,10 @@ export default {
     storage: {
       title: 'No se pudo completar la operación',
       body: 'El equipo no pudo guardar el cambio. Vuelve a intentarlo.',
+    },
+    invalid_saves_path: {
+      title: 'La ruta del perfil o de las partidas no es válida',
+      body: 'El equipo rechazó una ruta del perfil o de sus datos porque no es una carpeta real o contiene un enlace simbólico. Revísalo en el equipo o elige otro perfil.',
     },
     internal: {
       title: 'Algo no salió como esperaba',

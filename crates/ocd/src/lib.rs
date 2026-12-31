@@ -7,6 +7,7 @@ mod config;
 mod console;
 mod daemon;
 mod details;
+mod dirfd;
 mod discovery;
 mod doctor;
 mod error;

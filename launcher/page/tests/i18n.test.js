@@ -181,6 +181,7 @@ describe('profile change failure text', () => {
       'profile_unavailable',
       'profile_missing',
       'restart_required',
+      'image_update_required',
       'game_not_ready',
       'game_missing',
       'pick_failed',
@@ -319,5 +320,30 @@ describe('profile change failure text', () => {
       expect(formatError(s, 'game_not_ready').title).not.toBe(s.errors.generic.title);
       expect(formatError(s, 'game_missing').title).not.toBe(s.errors.generic.title);
     }
+  });
+});
+
+
+describe('image mismatch and invalid saves path launcher text', () => {
+  it('says the image must be updated on the PC instead of advising a restart', () => {
+    for (const [lang, pattern] of [
+      ['es', /imagen|imagen de la consola/i],
+      ['en', /image/i],
+    ]) {
+      const msg = formatError(getStrings(lang), 'contract_mismatch');
+      expect(msg.title).toMatch(pattern);
+      expect(`${msg.title} ${msg.body}`).not.toMatch(lang === 'es' ? /reinici/i : /restart/i);
+      expect(`${msg.title} ${msg.body}`).toMatch(lang === 'es' ? /actualiza|reconstruye|PC/i : /update|rebuild|PC/i);
+    }
+  });
+
+  it('gives invalid_saves_path its own clear message, not the generic storage text', () => {
+    const esMsg = formatError(es, 'invalid_saves_path');
+    const enMsg = formatError(en, 'invalid_saves_path');
+    expect(errorKeyFor('invalid_saves_path')).toBe('invalid_saves_path');
+    expect(esMsg.title).not.toBe(es.errors.storage.title);
+    expect(enMsg.title).not.toBe(en.errors.storage.title);
+    expect(`${esMsg.title} ${esMsg.body}`).toMatch(/ruta|perfil/i);
+    expect(`${enMsg.title} ${enMsg.body}`).toMatch(/path|profile/i);
   });
 });

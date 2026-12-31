@@ -647,8 +647,9 @@ and one line says they appear by themselves on the consoles.
   a stale request.
 - **Prefix-installed games (T13)**: an admin game carrying additive
   `prefix_installed: true` shows that it lives inside a Steam prefix and that
-  each profile prepares its own prefix the first time, without receiving the
-  PC's saves unless they are imported. While a profile prefix is being seeded
+  each profile prepares its own prefix the first time in a private host temp
+  outside the slot view, without receiving the PC's `drive_c/users` saves or
+  prefix Steam client folders unless they are imported. While a profile prefix is being seeded
   the console session game has stage `preparing_prefix`; the console card and
   the test panel show it in Spanish (preparing the prefix may take longer than
   a normal opening) and the test panel stays in its starting state until the

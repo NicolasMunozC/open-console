@@ -1879,6 +1879,12 @@ async fn serve_async(
     recheck_handle.abort();
     let _ = tokio::time::timeout(Duration::from_millis(400), events_handle).await;
     let _ = tokio::time::timeout(Duration::from_millis(800), discovery_handle).await;
+    let seed_orchestrator = state.orchestrator.clone();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || seed_orchestrator.cancel_all_prefix_seeds_and_wait()),
+    )
+    .await;
     state.abort_listeners().await;
     let _ = fs::remove_file(&admin_path);
     for console in config.consoles {

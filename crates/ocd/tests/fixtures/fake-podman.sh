@@ -97,7 +97,7 @@ case "$cmd" in
       if [ -f "$control/image.contract" ]; then
         cat "$control/image.contract"
       else
-        printf '4'
+        printf '5'
       fi
     fi
     exit "$rc"

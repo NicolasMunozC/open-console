@@ -821,9 +821,10 @@ impl Flow {
                         | Some("profile_not_found")
                         | Some("legacy_profile_layer") => ErrorCode::ProfileUnavailable,
                         Some("profile_home_missing") => ErrorCode::ProfileMissing,
-                        Some("profile_not_mounted")
-                        | Some("helper_profile_not_mounted")
-                        | Some("contract_mismatch") => ErrorCode::RestartRequired,
+                        Some("profile_not_mounted") | Some("helper_profile_not_mounted") => {
+                            ErrorCode::RestartRequired
+                        }
+                        Some("contract_mismatch") => ErrorCode::ImageUpdateRequired,
                         _ => operation_failure_code(&failure, ErrorCode::PickFailed),
                     };
                     let retry = !matches!(
@@ -831,6 +832,7 @@ impl Flow {
                         ErrorCode::ProfileUnavailable
                             | ErrorCode::ProfileMissing
                             | ErrorCode::RestartRequired
+                            | ErrorCode::ImageUpdateRequired
                     );
                     self.set_error(code, retry, Some(RetryTarget::Pick(profile)));
                 }
@@ -900,8 +902,8 @@ impl Flow {
                             Some("profile_home_missing") => ErrorCode::ProfileMissing,
                             Some("profile_not_mounted")
                             | Some("helper_profile_not_mounted")
-                            | Some("contract_mismatch")
                             | Some("game_not_available") => ErrorCode::RestartRequired,
+                            Some("contract_mismatch") => ErrorCode::ImageUpdateRequired,
                             Some("game_not_ready") | Some("game_not_pending") => {
                                 ErrorCode::GameNotReady
                             }
@@ -916,6 +918,7 @@ impl Flow {
                                 | ErrorCode::ProfileUnavailable
                                 | ErrorCode::ProfileMissing
                                 | ErrorCode::RestartRequired
+                                | ErrorCode::ImageUpdateRequired
                                 | ErrorCode::GameNotReady
                                 | ErrorCode::GameMissing
                         );

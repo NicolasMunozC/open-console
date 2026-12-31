@@ -212,7 +212,7 @@ impl Fixture {
             format!("ok\tconfig\tvalid ({})", self.config_path.display()),
             "ok\tprofiles\t1 profile home exists".to_string(),
             format!("ok\tlibrary\texists ({})", self.library.display()),
-            "ok\timage\timage 'localhost/open-console:dev' has contract '4'".to_string(),
+            "ok\timage\timage 'localhost/open-console:dev' has contract '5'".to_string(),
             "ok\tnvidia_driver\tloaded driver 620.85.02".to_string(),
             format!(
                 "ok\tcdi\tNVIDIA CDI spec matches driver 620.85.02 ({})",
@@ -550,7 +550,7 @@ fn doctor_fails_for_a_missing_image_and_a_contract_mismatch() {
     set_check(
         &mut expected,
         "image",
-        "fail\timage\tcontainer image 'localhost/open-console:dev' has contract '2' but ocd expects contract '4'; rebuild the image with: podman build -t localhost/open-console:dev -f images/console/Containerfile . (and install matching ocd if the image is already current)\tpodman build -t localhost/open-console:dev -f images/console/Containerfile .",
+        "fail\timage\tcontainer image 'localhost/open-console:dev' has contract '2' but ocd expects contract '5'; rebuild the image with: podman build -t localhost/open-console:dev -f images/console/Containerfile . (and install matching ocd if the image is already current)\tpodman build -t localhost/open-console:dev -f images/console/Containerfile .",
     );
     assert_doctor(&fixture, &[], 1, &expected);
 }

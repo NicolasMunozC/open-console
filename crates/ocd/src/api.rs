@@ -244,6 +244,9 @@ impl From<SavesError> for ApiError {
                 "insufficient_space",
                 message,
             ),
+            SavesError::Cancelled => {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
+            }
             SavesError::InvalidPath(_) => {
                 ApiError::new(StatusCode::CONFLICT, "invalid_saves_path", message)
             }

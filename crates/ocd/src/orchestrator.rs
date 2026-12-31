@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,7 @@ pub struct PrefixSeedJob {
     pub data_dir: PathBuf,
     pub pc_prefix: PathBuf,
     pub relative_dir: PathBuf,
+    pub cancel: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -610,6 +612,15 @@ struct PendingPrefix {
     profile: String,
 }
 
+#[derive(Debug)]
+struct SeedEntry {
+    token: u64,
+    console: u32,
+    cancel: Arc<AtomicBool>,
+}
+
+type SeedKey = (String, String, String);
+
 #[derive(Default)]
 struct State {
     running: BTreeMap<u32, RunningConsole>,
@@ -618,6 +629,7 @@ struct State {
     snapshots: BTreeMap<u32, Option<LibrarySnapshot>>,
     games: BTreeMap<u32, GameRecord>,
     prefix_preps: BTreeMap<u32, PendingPrefix>,
+    seeds: BTreeMap<SeedKey, SeedEntry>,
     next_prefix_token: u64,
     rebuilt: bool,
     next_epoch: u64,
@@ -696,6 +708,7 @@ pub struct Orchestrator {
     runtime: RwLock<Arc<PodmanRuntime>>,
     state: Mutex<State>,
     game_changed: Condvar,
+    seed_changed: Condvar,
     console_locks: Mutex<BTreeMap<u32, Arc<Mutex<()>>>>,
     rebuild_lock: RwLock<()>,
     state_observer: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -711,6 +724,7 @@ impl Orchestrator {
             runtime: RwLock::new(Arc::new(runtime)),
             state: Mutex::new(State::default()),
             game_changed: Condvar::new(),
+            seed_changed: Condvar::new(),
             console_locks: Mutex::new(BTreeMap::new()),
             rebuild_lock: RwLock::new(()),
             state_observer: RwLock::new(None),
@@ -840,12 +854,96 @@ impl Orchestrator {
         }
     }
 
+    fn seed_key(source: GameSource, id: &str, profile: &str) -> SeedKey {
+        (
+            profile.to_string(),
+            source.name().to_string(),
+            id.to_string(),
+        )
+    }
+
+    fn any_seed_for_profile(&self, profile: &str) -> bool {
+        self.lock_state()
+            .seeds
+            .keys()
+            .any(|(seed_profile, _, _)| seed_profile == profile)
+    }
+
+    pub(crate) fn finish_prefix_seed_copy(&self, job: &PrefixSeedJob) {
+        let key = Self::seed_key(job.source, &job.id, &job.profile);
+        let removed = {
+            let mut state = self.lock_state();
+            match state.seeds.get(&key) {
+                Some(seed) if seed.token == job.token => {
+                    state.seeds.remove(&key);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if removed {
+            self.seed_changed.notify_all();
+        }
+    }
+
+    fn cancel_and_wait_seed_keys(&self, targets: Vec<(SeedKey, Arc<AtomicBool>)>) {
+        for (_, cancel) in &targets {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let mut state = self.lock_state();
+        for (key, _) in targets {
+            while state.seeds.contains_key(&key) {
+                state = self
+                    .seed_changed
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+    }
+
+    fn cancel_and_wait_seeds_for_console(&self, console: u32) {
+        let targets = {
+            let state = self.lock_state();
+            state
+                .seeds
+                .iter()
+                .filter(|(_, seed)| seed.console == console)
+                .map(|(key, seed)| (key.clone(), seed.cancel.clone()))
+                .collect()
+        };
+        self.cancel_and_wait_seed_keys(targets);
+    }
+
+    /// Cancel the deferred launch and wait for any live prefix copy for this
+    /// console to stop and clean its temporary tree before its profile can be
+    /// released or reused.
+    fn detach_prefix_launch_for_console(&self, console: u32) {
+        self.lock_state().prefix_preps.remove(&console);
+        self.cancel_and_wait_seeds_for_console(console);
+    }
+
+    /// Cancel every in-flight prefix copy and wait for it to stop, used on
+    /// daemon shutdown and before dropping runtime state.
+    pub fn cancel_all_prefix_seeds_and_wait(&self) {
+        let targets = {
+            let state = self.lock_state();
+            state
+                .seeds
+                .iter()
+                .map(|(key, seed)| (key.clone(), seed.cancel.clone()))
+                .collect()
+        };
+        self.cancel_and_wait_seed_keys(targets);
+    }
+
     /// Mark the current game as closing because the player asked
     /// (close-game, release/pick/switch or console stop). A state change
     /// without a stage clears any previous opening stage.
     fn begin_closing_game(&self, console: u32) -> Option<GameRecord> {
         let previous = self.game_for(console)?;
-        self.lock_state().prefix_preps.remove(&console);
         let mut next = previous.clone();
         next.close_requested = true;
         if next.state != GameState::Closing {
@@ -1274,6 +1372,11 @@ impl Orchestrator {
     /// another import holds it.
     pub fn reserve_import_saves(&self, profile: &str) -> Result<ImportReservation, SavesError> {
         self.begin_operation().map_err(|_| SavesError::NotReady)?;
+        if self.any_seed_for_profile(profile) {
+            return Err(SavesError::Registry(RegistryError::ProfileImporting {
+                profile: profile.to_string(),
+            }));
+        }
         let ticket = self.registry.begin_import(profile)?;
         Ok(ImportReservation {
             profile: profile.to_string(),
@@ -1338,8 +1441,7 @@ impl Orchestrator {
                     &runtime_config.library_steamapps,
                     &configured.dir,
                 )
-                .ok()
-                .flatten();
+                .map_err(SavesError::InvalidPath)?;
                 let options = prefix_game
                     .as_ref()
                     .map(|info| saves::PrefixCopyOptions::for_import(&info.relative_dir, game));
@@ -1768,6 +1870,7 @@ impl Orchestrator {
             };
             match self.runtime().stop(console, &entry.instance) {
                 Ok(()) => {
+                    self.detach_prefix_launch_for_console(console);
                     self.lock_state().running.remove(&console);
                     self.remove_snapshot(console);
                     self.clear_game(console, GameEndReason::Closed, None);
@@ -1793,6 +1896,7 @@ impl Orchestrator {
             self.notify_state_observer();
             match self.runtime().stop(console, &entry.instance) {
                 Ok(()) => {
+                    self.detach_prefix_launch_for_console(console);
                     ticket.confirm_success()?;
                     self.lock_state().running.remove(&console);
                     self.remove_snapshot(console);
@@ -1840,6 +1944,7 @@ impl Orchestrator {
         self.notify_state_observer();
         match self.runtime().exec_pick(console, &entry.instance, profile) {
             Ok(()) => {
+                self.detach_prefix_launch_for_console(console);
                 ticket.confirm_success()?;
                 self.clear_game(console, GameEndReason::Closed, None);
                 Ok(())
@@ -1896,8 +2001,12 @@ impl Orchestrator {
         self.ensure_library_baseline(console);
         let previous_game = self.begin_closing_game(console);
         self.notify_state_observer();
+        let was_opening = previous_game
+            .as_ref()
+            .is_some_and(|game| game.state == GameState::Opening);
         match self.runtime().exec_stop_default(console, &entry.instance) {
             Ok(()) => {
+                self.detach_prefix_launch_for_console(console);
                 let start_ticket = switch_ticket.confirm_old_stopped()?;
                 match self.runtime().exec_pick(console, &entry.instance, profile) {
                     Ok(()) => {
@@ -1913,13 +2022,33 @@ impl Orchestrator {
                             if exists == Some(false) {
                                 self.lock_state().running.remove(&console);
                                 self.clear_game_on_console_end(console);
+                            } else if was_opening {
+                                self.clear_game(
+                                    console,
+                                    GameEndReason::Failed,
+                                    Some(
+                                        "could not switch profile while the game was opening"
+                                            .to_string(),
+                                    ),
+                                );
                             } else {
                                 self.restore_game_if_closing(console, previous_game);
                             }
                             Err(OrchestratorError::Runtime(err))
                         } else {
                             drop(start_ticket);
-                            self.restore_game_if_closing(console, previous_game);
+                            if was_opening {
+                                self.clear_game(
+                                    console,
+                                    GameEndReason::Failed,
+                                    Some(
+                                        "could not switch profile while the game was opening"
+                                            .to_string(),
+                                    ),
+                                );
+                            } else {
+                                self.restore_game_if_closing(console, previous_game);
+                            }
                             Err(OrchestratorError::Runtime(err))
                         }
                     }
@@ -1928,6 +2057,7 @@ impl Orchestrator {
             Err(err) => {
                 let exists = self.container_exists_for_reconcile(console);
                 if exists == Some(false) {
+                    self.detach_prefix_launch_for_console(console);
                     let start_ticket = switch_ticket.confirm_old_stopped()?;
                     start_ticket.confirm_failure()?;
                     self.remove_snapshot(console);
@@ -1961,6 +2091,7 @@ impl Orchestrator {
         };
         match self.runtime().exec_stop_default(console, &entry.instance) {
             Ok(()) => {
+                self.detach_prefix_launch_for_console(console);
                 ticket.confirm_success()?;
                 self.remove_snapshot(console);
                 self.clear_game(console, GameEndReason::Closed, None);
@@ -1969,6 +2100,7 @@ impl Orchestrator {
             Err(err) => {
                 let exists = self.container_exists_for_reconcile(console);
                 if exists == Some(false) {
+                    self.detach_prefix_launch_for_console(console);
                     ticket.confirm_success()?;
                     self.remove_snapshot(console);
                     self.lock_state().running.remove(&console);
@@ -2320,23 +2452,6 @@ impl Orchestrator {
         }
         let mut prefix_seed: Option<(PathBuf, PathBuf)> = None;
         if let Some((pc_prefix, relative_dir)) = prefix_candidate {
-            let data_dir = self.data_dir();
-            let dest = saves::local_prefix_path(&data_dir, &active_profile, id);
-            let has_data =
-                saves::profile_prefix_has_data(&dest).map_err(OrchestratorError::Saves)?;
-            if !has_data {
-                saves::precheck_prefix_seed(
-                    &data_dir,
-                    &active_profile,
-                    id,
-                    &pc_prefix,
-                    &relative_dir,
-                    None,
-                )?;
-                prefix_seed = Some((pc_prefix, relative_dir));
-            }
-        }
-        if let Some((pc_prefix, relative_dir)) = prefix_seed {
             if existing
                 .as_ref()
                 .is_none_or(|game| game.state == GameState::Opening)
@@ -2349,50 +2464,88 @@ impl Orchestrator {
                         return Ok(LaunchOutcome::AlreadyPreparing);
                     }
                 }
-                let token = {
+                let key = Self::seed_key(source, id, &active_profile);
+                {
                     let mut state = self.lock_state();
-                    state.next_prefix_token += 1;
-                    let token = state.next_prefix_token;
-                    state.prefix_preps.insert(
-                        console,
-                        PendingPrefix {
-                            token,
-                            source,
-                            id: id.to_string(),
-                            profile: active_profile.clone(),
-                        },
-                    );
-                    token
-                };
-                let name = existing
-                    .as_ref()
-                    .and_then(|game| game.name.clone())
-                    .or_else(|| self.lookup_game_name(&source_name, id));
-                self.set_game(
+                    while state.seeds.contains_key(&key) {
+                        state = self
+                            .seed_changed
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                }
+                let data_dir = self.data_dir();
+                let dest = saves::local_prefix_path(&data_dir, &active_profile, id);
+                let has_data =
+                    saves::profile_prefix_has_data(&dest).map_err(OrchestratorError::Saves)?;
+                if !has_data {
+                    saves::precheck_prefix_seed(
+                        &data_dir,
+                        &active_profile,
+                        id,
+                        &pc_prefix,
+                        &relative_dir,
+                        None,
+                    )?;
+                    prefix_seed = Some((pc_prefix, relative_dir));
+                }
+            }
+        }
+        if let Some((pc_prefix, relative_dir)) = prefix_seed {
+            let key = Self::seed_key(source, id, &active_profile);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let token = {
+                let mut state = self.lock_state();
+                state.next_prefix_token += 1;
+                let token = state.next_prefix_token;
+                state.prefix_preps.insert(
                     console,
-                    GameRecord {
-                        source: source_name.clone(),
+                    PendingPrefix {
+                        token,
+                        source,
                         id: id.to_string(),
-                        name,
-                        state: GameState::Opening,
-                        attention: false,
-                        stage: Some(GameStage::PreparingPrefix),
-                        progress: None,
-                        close_requested: false,
-                        reached_running: false,
+                        profile: active_profile.clone(),
                     },
                 );
-                return Ok(LaunchOutcome::Preparing(PrefixSeedJob {
-                    console,
-                    source,
+                state.seeds.insert(
+                    key,
+                    SeedEntry {
+                        token,
+                        console,
+                        cancel: cancel.clone(),
+                    },
+                );
+                token
+            };
+            let name = existing
+                .as_ref()
+                .and_then(|game| game.name.clone())
+                .or_else(|| self.lookup_game_name(&source_name, id));
+            self.set_game(
+                console,
+                GameRecord {
+                    source: source_name.clone(),
                     id: id.to_string(),
-                    profile: active_profile,
-                    token,
-                    data_dir: self.data_dir(),
-                    pc_prefix,
-                    relative_dir,
-                }));
-            }
+                    name,
+                    state: GameState::Opening,
+                    attention: false,
+                    stage: Some(GameStage::PreparingPrefix),
+                    progress: None,
+                    close_requested: false,
+                    reached_running: false,
+                },
+            );
+            return Ok(LaunchOutcome::Preparing(PrefixSeedJob {
+                console,
+                source,
+                id: id.to_string(),
+                profile: active_profile,
+                token,
+                data_dir: self.data_dir(),
+                pc_prefix,
+                relative_dir,
+                cancel,
+            }));
         }
         let started_new = existing.is_none();
         if started_new {
@@ -2475,12 +2628,26 @@ impl Orchestrator {
                 console: job.console,
             });
         }
-        let entry = self.resolve_running_entry(job.console)?.ok_or(
-            OrchestratorError::ConsoleNotRunning {
-                console: job.console,
-            },
-        )?;
-        self.check_profile_mounted_and_home(job.console, &job.profile, &entry)?;
+        let entry = match self.resolve_running_entry(job.console) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                self.clear_still_opening(job, "the console stopped before the game could open");
+                return Err(OrchestratorError::ConsoleNotRunning {
+                    console: job.console,
+                });
+            }
+            Err(err) => {
+                self.clear_still_opening(job, "the console could not open the game");
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.check_profile_mounted_and_home(job.console, &job.profile, &entry) {
+            self.clear_still_opening(
+                job,
+                "the profile is no longer available for the game; restart the console",
+            );
+            return Err(err);
+        }
         let current = self.game_for(job.console);
         let Some(current) = current.filter(|game| {
             game.source == job.source.name()
@@ -2533,6 +2700,25 @@ impl Orchestrator {
         }
     }
 
+    fn clear_still_opening(&self, job: &PrefixSeedJob, message: &str) {
+        let still_opening = self
+            .lock_state()
+            .games
+            .get(&job.console)
+            .is_some_and(|game| {
+                game.source == job.source.name()
+                    && game.id == job.id
+                    && game.state == GameState::Opening
+            });
+        if still_opening {
+            self.clear_game(
+                job.console,
+                GameEndReason::Failed,
+                Some(message.to_string()),
+            );
+        }
+    }
+
     /// Clear a deferred local-game launch whose prefix preparation failed.
     pub fn fail_prefix_launch(&self, job: &PrefixSeedJob, message: &str) {
         let _op = self
@@ -2573,6 +2759,51 @@ impl Orchestrator {
                 job.console,
                 GameEndReason::Failed,
                 Some(sanitize_failed_message(Some(message))),
+            );
+        }
+    }
+
+    /// Clear a deferred launch whose prefix copy was cancelled (close,
+    /// release, switch or stop). Never touches a newer job or game state.
+    pub fn abandon_prefix_launch(&self, job: &PrefixSeedJob) {
+        let _op = self
+            .rebuild_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.begin_operation().is_err() {
+            return;
+        }
+        let lock = self.console_lock(job.console);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pending = {
+            let mut state = self.lock_state();
+            match state.prefix_preps.get(&job.console) {
+                Some(pending) if pending.token == job.token => {
+                    state.prefix_preps.remove(&job.console)
+                }
+                _ => None,
+            }
+        };
+        let Some(pending) = pending else {
+            return;
+        };
+        if pending.source != job.source || pending.id != job.id || pending.profile != job.profile {
+            return;
+        }
+        let still_opening = self
+            .lock_state()
+            .games
+            .get(&job.console)
+            .is_some_and(|game| {
+                game.source == job.source.name()
+                    && game.id == job.id
+                    && game.state == GameState::Opening
+            });
+        if still_opening {
+            self.clear_game(
+                job.console,
+                GameEndReason::Failed,
+                Some("the game prefix preparation was cancelled".to_string()),
             );
         }
     }
@@ -2676,8 +2907,9 @@ impl Orchestrator {
         let entry = self
             .resolve_running_entry(console)?
             .ok_or(OrchestratorError::ConsoleNotRunning { console })?;
-        let pending_prefix = self.lock_state().prefix_preps.remove(&console);
-        if pending_prefix.is_some() {
+        let pending_prefix = self.lock_state().prefix_preps.contains_key(&console);
+        if pending_prefix {
+            self.detach_prefix_launch_for_console(console);
             self.clear_game(console, GameEndReason::Closed, None);
             return Ok(GameCloseReport {
                 source: current.source,
@@ -2868,6 +3100,7 @@ impl Orchestrator {
         let entry = match self.reinspect_running_console_with(console, command_timeout, abort)? {
             Some(entry) => entry,
             None => {
+                self.detach_prefix_launch_for_console(console);
                 if was_active {
                     let ticket = self.registry.begin_release(console)?;
                     self.notify_state_observer();
@@ -2892,6 +3125,7 @@ impl Orchestrator {
             ContainerLifecycle::Stopped => {
                 // Definitely ended container: no profile can be active.
                 self.set_sunshine_ready(console, false);
+                self.detach_prefix_launch_for_console(console);
                 if was_active {
                     let ticket = self.registry.begin_release(console)?;
                     self.notify_state_observer();
@@ -2931,6 +3165,7 @@ impl Orchestrator {
                             // stays reserved until release.
                             Ok(RecheckOutcome::Unknown)
                         } else if was_unknown {
+                            self.detach_prefix_launch_for_console(console);
                             self.registry
                                 .resolve_unknown(console, None, LibraryAccess::Play)?;
                             self.remove_snapshot(console);
@@ -2993,6 +3228,7 @@ impl Orchestrator {
                 };
                 match exists {
                     Ok(false) => {
+                        self.detach_prefix_launch_for_console(console);
                         if was_active {
                             let ticket = self.registry.begin_release(console)?;
                             self.notify_state_observer();
@@ -3220,6 +3456,8 @@ impl Orchestrator {
             state.running = running;
             state.snapshots.clear();
             state.games = games;
+            state.prefix_preps.clear();
+            state.seeds.clear();
             state.rebuilt = true;
         }
         let registry_snapshot = self.registry.snapshot();
@@ -3459,6 +3697,22 @@ impl Orchestrator {
                 console,
                 profile: profile.to_string(),
             });
+        }
+        let recorded = crate::runtime::read_mounted_profile_homes(
+            &self.mounted_profiles_metadata_path(console),
+            &entry.instance,
+        );
+        if let Some(recorded) = recorded {
+            if let Some((_, old_home)) = recorded.iter().find(|(id, _)| id == profile) {
+                if crate::config::resolved_home(old_home)
+                    != crate::config::resolved_home(&profile_config.home)
+                {
+                    return Err(OrchestratorError::ProfileNotMounted {
+                        console,
+                        profile: profile.to_string(),
+                    });
+                }
+            }
         }
         Ok(())
     }

@@ -203,8 +203,10 @@ kill it.
 ## Container contract (L16/L20)
 
 - Container name `open-console-<n>`, labels `open-console.console=<n>`,
-  `open-console.version`, `open-console.profiles=<ids>` and
-  `open-console.games=<ids>` (local games mounted at start).
+  `open-console.version`, `open-console.profiles=<ids>`,
+  `open-console.games=<ids>` (local games mounted at start) and
+  `open-console.contract=5` (the image declares the matching
+  `OC_IMAGE_CONTRACT=5` and `ocd` passes `OC_CONTRACT=5`).
 - Environment: `OC_CONSOLE=<n>`, `OC_PORT=<base port>` (console n =
   `28989 + 100*(n-1)` (below the default Linux ephemeral range)), `OC_NAME=<Sunshine display name>`,
   `OC_SLOT_TAG=oc-console-<n>`, `OC_SLOT_GID=<2010 + n>`, and `TZ=<host IANA timezone name>`
@@ -229,8 +231,10 @@ kill it.
     read-only; empty tmpfs when absent). Session and profiles detach these
     views fail-closed; profiles mount game overlays at `/games/<id>`,
     per-game prefixes at `/local-games/<id>/compatdata` (the per-game parent
-    `lib-upper/local/<id>` is bound at `/local-games/<id>`, so `ocd` can build
-    a missing prefix on the host atomically while the profile is mounted) and
+    `lib-upper/local/<id>` is bound at `/local-games/<id>`, so `ocd` can
+    install a missing prefix atomically while the profile is mounted; `ocd`
+    builds it in its own hidden temp under the profile directory, never inside
+    the bound slot view) and
     read-only metadata at `/local-games/config`.
   - `/run/oc-host-dev` (host `/dev`, read-only; broker only)
   - `/run/oc-api` (optional; the host's slot-scoped `ocd` socket directory,

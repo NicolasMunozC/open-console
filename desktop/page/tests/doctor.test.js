@@ -79,7 +79,7 @@ function allOkStdout() {
     ['config', 'valid (/home/ana/.config/open-console/config.toml)'],
     ['profiles', '1 profile home exists'],
     ['library', 'exists (/home/ana/.steam/steamapps)'],
-    ['image', "image 'localhost/open-console:dev' has contract '4'"],
+    ['image', "image 'localhost/open-console:dev' has contract '5'"],
     ['nvidia_driver', 'loaded driver 620.85.02'],
     ['cdi', 'NVIDIA CDI spec matches driver 620.85.02'],
     ['stale_cdi', 'no stale or conflicting CDI specs'],

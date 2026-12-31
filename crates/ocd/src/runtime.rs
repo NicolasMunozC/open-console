@@ -81,7 +81,7 @@ const INSPECT_COMMAND_TIMEOUT_SECS: u64 = 5;
 pub const DEFAULT_CONTAINER_GONE_TIMEOUT_SECS: u64 = 60;
 /// Container label contract version. The package version label is
 /// informational; this one gates new picks, never stop/release/recheck.
-pub const CONTAINER_CONTRACT_VERSION: &str = "4";
+pub const CONTAINER_CONTRACT_VERSION: &str = "5";
 
 /// Typed failure of the in-container `oc-profile` helper.
 #[derive(Debug, Clone, PartialEq, Eq)]

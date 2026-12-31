@@ -2218,12 +2218,8 @@ fn profile_change_real_failures_use_release_failed() {
 
 #[test]
 fn restart_required_refusals_map_to_no_retry_messages() {
-    // Pick: profile not mounted (and equivalent helper/contract refusals).
-    for code in [
-        "profile_not_mounted",
-        "helper_profile_not_mounted",
-        "contract_mismatch",
-    ] {
+    // Pick: profile not mounted (and equivalent helper refusals).
+    for code in ["profile_not_mounted", "helper_profile_not_mounted"] {
         let mut flow = start_on_profiles();
         let eff = feed(
             &mut flow,
@@ -2249,7 +2245,6 @@ fn restart_required_refusals_map_to_no_retry_messages() {
         "game_not_available",
         "profile_not_mounted",
         "helper_profile_not_mounted",
-        "contract_mismatch",
     ] {
         let mut flow = start_on_games();
         let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(1) }));
@@ -2269,6 +2264,45 @@ fn restart_required_refusals_map_to_no_retry_messages() {
         // Retry is ignored when the error has no retry.
         let eff = feed(&mut flow, FlowEvent::Action(Action::Retry));
         assert!(eff.is_empty(), "{code}: {eff:?}");
+    }
+
+    // An incompatible container contract means the image on the PC must be
+    // updated; restarting the console cannot help.
+    for (pick, code) in [(true, "contract_mismatch"), (false, "contract_mismatch")] {
+        let mut flow = if pick {
+            start_on_profiles()
+        } else {
+            start_on_games()
+        };
+        let eff = if pick {
+            feed(
+                &mut flow,
+                FlowEvent::Action(Action::PickProfile { id: "a".into() }),
+            )
+        } else {
+            feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(1) }))
+        };
+        let token = find_api(&eff, |r| {
+            matches!(
+                r,
+                ApiRequest::PickProfile { .. } | ApiRequest::LaunchGame { .. }
+            )
+        })
+        .unwrap();
+        feed(
+            &mut flow,
+            FlowEvent::ApiResult {
+                token,
+                result: api_err(409, code),
+            },
+        );
+        let s = flow.state();
+        assert_eq!(s.screen, Screen::Error);
+        let err = s.error.as_ref().unwrap();
+        assert_eq!(err.code, ErrorCode::ImageUpdateRequired);
+        assert!(!err.retry);
+        let eff = feed(&mut flow, FlowEvent::Action(Action::Retry));
+        assert!(eff.is_empty(), "image mismatch must not retry: {eff:?}");
     }
 
     // A pending/unavailable game has its own truthful message with no retry.

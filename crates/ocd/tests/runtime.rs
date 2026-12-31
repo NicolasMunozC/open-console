@@ -182,7 +182,7 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         "--label".into(),
         version_label,
         "--label".into(),
-        "open-console.contract=4".into(),
+        "open-console.contract=5".into(),
         "--label".into(),
         "open-console.profiles=a,b".into(),
         "--label".into(),
@@ -231,7 +231,7 @@ fn start_builds_exact_podman_argv_and_private_host_layout() {
         "-e".into(),
         "OC_SLOT_GID=2011".into(),
         "-e".into(),
-        "OC_CONTRACT=4".into(),
+        "OC_CONTRACT=5".into(),
         "-e".into(),
         "TZ=Test/Zone".into(),
         "-v".into(),
@@ -1369,7 +1369,7 @@ fn stop_removes_a_stopped_leftover_by_id_without_stop_command() {
         &[
             ("open-console.console", "1"),
             ("open-console.version", env!("CARGO_PKG_VERSION")),
-            ("open-console.contract", "4"),
+            ("open-console.contract", "5"),
             ("open-console.profiles", "a,b"),
             ("open-console.instance", "inst-test"),
         ],
@@ -1427,7 +1427,7 @@ fn absence_is_only_confirmed_by_container_exists_exit_one() {
         &[
             ("open-console.console", "1"),
             ("open-console.version", env!("CARGO_PKG_VERSION")),
-            ("open-console.contract", "4"),
+            ("open-console.contract", "5"),
             ("open-console.profiles", "a,b"),
             ("open-console.instance", "inst-test"),
         ],
@@ -1506,7 +1506,7 @@ fn console_api_dir_is_created_at_0700_before_the_container_starts_and_mounted_re
         .iter()
         .find(|arg| arg.starts_with("open-console.contract="))
         .expect("contract label");
-    assert_eq!(contract, "open-console.contract=4");
+    assert_eq!(contract, "open-console.contract=5");
 }
 
 #[test]

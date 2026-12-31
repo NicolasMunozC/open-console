@@ -214,7 +214,7 @@ start_console() { # name state profiles library hostdev console_num port [api_di
         --userns=keep-id --user 0 --security-opt no-new-privileges \
         --cap-add SYS_ADMIN --init --network=none \
         -e OC_CONSOLE="$num" -e OC_PORT="$port" -e OC_NAME="Open Console $num" \
-        -e "OC_SLOT_TAG=oc-console-$num" -e "OC_SLOT_GID=$((2010 + num))" -e OC_CONTRACT=4 \
+        -e "OC_SLOT_TAG=oc-console-$num" -e "OC_SLOT_GID=$((2010 + num))" -e OC_CONTRACT=5 \
         -v "$state:/var/lib/oc-slot" \
         -v "$profiles:/run/oc-profiles" \
         -v "$HOME_A:/run/oc-profiles/a/home" \
@@ -800,7 +800,7 @@ start_w4_console() {
         --userns=keep-id --user 0 --security-opt no-new-privileges \
         --cap-add SYS_ADMIN --init --network=none \
         -e OC_CONSOLE=8 -e OC_PORT=29789 -e OC_NAME="Open Console 8" \
-        -e OC_SLOT_TAG=oc-console-8 -e OC_SLOT_GID=2018 -e OC_CONTRACT=4 \
+        -e OC_SLOT_TAG=oc-console-8 -e OC_SLOT_GID=2018 -e OC_CONTRACT=5 \
         -v "$W4_STATE:/var/lib/oc-slot" \
         -v "$W4_PROFILES:/run/oc-profiles" \
         -v "$W4_LIB:/run/oc-library:ro" \
@@ -2343,7 +2343,7 @@ podman run -d --name "$REAL_C" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
     --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=3 -e OC_PORT=29389 -e OC_NAME="Real Password Test" \
-    -e OC_SLOT_TAG=oc-console-3 -e OC_SLOT_GID=2013 -e OC_CONTRACT=4 -e WLR_RENDERER=pixman \
+    -e OC_SLOT_TAG=oc-console-3 -e OC_SLOT_GID=2013 -e OC_CONTRACT=5 -e WLR_RENDERER=pixman \
     -v "$REAL_STATE:/var/lib/oc-slot" \
     -v "$REAL_REALPROFILES:/run/oc-profiles" \
     -v "$LIB:/run/oc-library:ro" \
@@ -5842,7 +5842,7 @@ podman run -d --name "$E2E_C" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
     --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=7 -e OC_PORT=29589 -e OC_NAME="Sala de prueba" \
-    -e OC_SLOT_TAG=oc-console-7 -e OC_SLOT_GID=2017 -e OC_CONTRACT=4 -e WLR_RENDERER=pixman \
+    -e OC_SLOT_TAG=oc-console-7 -e OC_SLOT_GID=2017 -e OC_CONTRACT=5 -e WLR_RENDERER=pixman \
     -e TZ=Etc/GMT+5 \
     -v "$E2E_STATE:/var/lib/oc-slot" \
     -v "$E2E_PROFILES:/run/oc-profiles" \
@@ -6646,7 +6646,7 @@ podman run -d --name "$BK" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
     --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=5 -e OC_PORT=29489 -e OC_NAME="Broker 5" \
-    -e OC_SLOT_TAG=oc-console-5 -e OC_SLOT_GID=2015 -e OC_CONTRACT=4 \
+    -e OC_SLOT_TAG=oc-console-5 -e OC_SLOT_GID=2015 -e OC_CONTRACT=5 \
     -v "$BSTATE:/var/lib/oc-slot" \
     -v "$BPROF:/run/oc-profiles" \
     -v "$LIB:/run/oc-library:ro" \
@@ -6792,7 +6792,7 @@ podman run -d --name "$AUDIO_C" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
     --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=9 -e OC_PORT=29889 -e OC_NAME="Audio 9" \
-    -e OC_SLOT_TAG=oc-console-9 -e OC_SLOT_GID=2019 -e OC_CONTRACT=4 -e WLR_RENDERER=pixman \
+    -e OC_SLOT_TAG=oc-console-9 -e OC_SLOT_GID=2019 -e OC_CONTRACT=5 -e WLR_RENDERER=pixman \
     -e TZ=Etc/GMT+5 \
     -v "$AUDIO_STATE:/var/lib/oc-slot" \
     -v "$AUDIO_PROFILES:/run/oc-profiles" \
@@ -7090,7 +7090,7 @@ podman run -d --name "$CUR_C" \
     --userns=keep-id --user 0 --security-opt no-new-privileges \
     --cap-add SYS_ADMIN --init --network=none \
     -e OC_CONSOLE=8 -e OC_PORT=29689 -e OC_NAME="Cursor" \
-    -e OC_SLOT_TAG=oc-console-8 -e OC_SLOT_GID=2018 -e OC_CONTRACT=4 -e WLR_RENDERER=pixman \
+    -e OC_SLOT_TAG=oc-console-8 -e OC_SLOT_GID=2018 -e OC_CONTRACT=5 -e WLR_RENDERER=pixman \
     -e TZ=Etc/GMT+5 \
     -v "$CUR_STATE:/var/lib/oc-slot" \
     -v "$CUR_PROFILES:/run/oc-profiles" \
