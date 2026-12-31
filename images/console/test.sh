@@ -6686,6 +6686,22 @@ podman run -d --name "$BK" \
         # Leftover hidraw bind from a previous image version must be cleaned.
         : > /dev/hidraw7
         mount --bind /dev/null /dev/hidraw7
+        # Leftover published symlink/target and old placeholder must be cleaned.
+        mkdir -p /dev/.oc-input
+        : > /dev/.oc-input/event99
+        /usr/bin/mount --bind /dev/null /dev/.oc-input/event99
+        ln -s /dev/.oc-input/event99 /dev/input/event99
+        : > /dev/input/event98
+        # Test-only slow bind into /dev/input: a placeholder/bind race must be
+        # observable on the first IN_CREATE (old assembly fails deterministically).
+        cat > /usr/local/sbin/mount <<"MNT"
+#!/bin/sh
+case "$*" in
+    *" /dev/input/"*) sleep 0.3 ;;
+esac
+exec /usr/bin/mount "$@"
+MNT
+        chmod 0755 /usr/local/sbin/mount
         exec /usr/local/bin/oc-slot-root
     ' >/dev/null
 wait_session "$BK"
@@ -6734,6 +6750,260 @@ assert_grep "$prof_out" '^hidraw7_denied$' "profile could open hidraw7"
 assert_grep "$prof_out" '^hidraw8_denied$' "profile could open hidraw8"
 assert_not_grep "$prof_out" 'hidraw_nodes_present' "profile sees hidden hidraw nodes"
 pass "T6f L86: broker binds only event nodes (never hidraw), clears stale hidraw binds, keeps pre-T6f caps, and profiles cannot open hidraw"
+
+# --- T14/S14: a pad that appears after the game sees one atomic IN_CREATE ---
+# Wine in pressure-vessel (no udev in the container) and SDL discover pads by
+# watching /dev/input with inotify. The broker must publish the node with one
+# IN_CREATE whose path already opens as the verified character device (not an
+# empty placeholder followed by a bind mount that produces no new event).
+cat > "$TMP/oc-test-inotify.py" <<'PYWATCH'
+import ctypes, os, select, stat, struct, sys, time
+dirp, out, ready = sys.argv[1:4]
+IN_CREATE, IN_DELETE, IN_MOVED_TO = 0x100, 0x200, 0x80
+libc = ctypes.CDLL(None, use_errno=True)
+libc.inotify_init1.argtypes = [ctypes.c_int]
+libc.inotify_init1.restype = ctypes.c_int
+libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+libc.inotify_add_watch.restype = ctypes.c_int
+fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+if fd < 0:
+    raise OSError(ctypes.get_errno(), "inotify_init1")
+if libc.inotify_add_watch(fd, dirp.encode(), IN_CREATE | IN_DELETE | IN_MOVED_TO) < 0:
+    raise OSError(ctypes.get_errno(), "inotify_add_watch")
+with open(ready, "w") as f:
+    f.write("ready\n")
+log = open(out, "a", buffering=1)
+deadline = time.time() + 120
+while time.time() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.5)
+    if not r:
+        continue
+    data = os.read(fd, 65536)
+    off = 0
+    while off + 16 <= len(data):
+        wd, mask, cookie, length = struct.unpack_from("iIII", data, off)
+        off += 16
+        raw = data[off:off + length]
+        off += length
+        name = raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+        if not name.startswith("event"):
+            continue
+        if mask & IN_CREATE:
+            path = os.path.join(dirp, name)
+            try:
+                dfd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                st = os.fstat(dfd)
+                os.close(dfd)
+                if stat.S_ISCHR(st.st_mode):
+                    kind = "char"
+                elif stat.S_ISREG(st.st_mode):
+                    kind = "reg"
+                else:
+                    kind = "other"
+                rdev = "%d:%d" % (os.major(st.st_rdev), os.minor(st.st_rdev))
+                log.write("CREATE name=%s type=%s rdev=%s\n" % (name, kind, rdev))
+            except OSError as e:
+                log.write("CREATE name=%s open_err=%s\n" % (name, e.errno))
+        elif mask & (IN_DELETE | IN_MOVED_TO):
+            log.write("DELETE name=%s\n" % name)
+PYWATCH
+podman exec -i -u 0 "$BK" sh -c 'cat > /usr/local/bin/oc-test-inotify.py && chmod 0755 /usr/local/bin/oc-test-inotify.py' < "$TMP/oc-test-inotify.py"
+
+wait_watch_line() { # file regex message [ticks]
+    local f=$1 pat=$2 msg=$3 ticks=${4:-120} i
+    for i in $(seq 1 "$ticks"); do
+        [ -f "$f" ] && grep -qE -- "$pat" "$f" && return 0
+        sleep 0.05
+    done
+    fail "$msg (pattern /$pat/ not in $f: $(cat "$f" 2>/dev/null || true))"
+}
+wait_bk_absent() { # path ticks message
+    local path=$1 ticks=${2:-160} msg=$3 i
+    for i in $(seq 1 "$ticks"); do
+        if podman exec -u 0 "$BK" sh -c "[ ! -e '$path' ] && [ ! -L '$path' ]" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    fail "$msg ($path is still present)"
+}
+watch_create_line() { # file event-name
+    grep -E "^CREATE name=$2 " "$1" 2>/dev/null | head -n 1 || true
+}
+watch_create_count() { # file event-name
+    grep -cE "^CREATE name=$2 " "$1" 2>/dev/null || true
+}
+
+# Disconnect the initial pads, then start watchers before any pad exists.
+podman exec -u 0 "$BK" sh -c 'rm -rf /sys/class/input/event90 /sys/class/input/event91'
+wait_bk_absent /dev/input/event90 160 "initial event90 was not withdrawn"
+wait_bk_absent /dev/input/event91 160 "initial event91 was not withdrawn"
+P_WATCH_OUT="$BPROF/a/home/watch-profile.log"
+N_WATCH_OUT="$BPROF/a/home/watch-nested.log"
+podman exec -d -u 0 "$BK" sh -c '
+    exec nsenter --mount=/run/oc-ctl/profile.mnt --pid=/run/oc-ctl/profile.pidns -- \
+      setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all \
+      --bounding-set=-all --no-new-privs -- env -i HOME=/home/player \
+      PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin python3 /usr/local/bin/oc-test-inotify.py \
+      /dev/input /home/player/watch-profile.log /home/player/watch-profile.ready
+' >/dev/null
+podman exec -d -u 0 "$BK" sh -c '
+    exec nsenter --mount=/run/oc-ctl/profile.mnt --pid=/run/oc-ctl/profile.pidns -- \
+      setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all \
+      --bounding-set=-all --no-new-privs -- env -i HOME=/home/player \
+      PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin bwrap --ro-bind / / --dev-bind /dev /dev \
+      --bind /home/player /home/player --proc /proc --tmpfs /tmp -- \
+      python3 /usr/local/bin/oc-test-inotify.py /dev/input \
+      /home/player/watch-nested.log /home/player/watch-nested.ready
+' >/dev/null
+wait_for_file "$BPROF/a/home/watch-profile.ready" "profile inotify watcher did not start"
+wait_for_file "$BPROF/a/home/watch-nested.ready" "nested pressure-vessel-like watcher did not start"
+
+# A pad appears after the watcher exists: the first IN_CREATE must open as the
+# verified character device in the profile and in the nested /dev bind.
+podman exec -u 0 "$BK" sh -c '
+    mkdir -p /sys/class/input/event90/device
+    printf "1:3\n" > /sys/class/input/event90/dev
+    printf "f/input@oc-console-5\n" > /sys/class/input/event90/device/phys
+    printf "FakeEvent\n" > /sys/class/input/event90/device/name'
+wait_watch_line "$P_WATCH_OUT" '^CREATE name=event90 ' "profile watcher saw no IN_CREATE for event90"
+wait_watch_line "$N_WATCH_OUT" '^CREATE name=event90 ' "nested watcher saw no IN_CREATE for event90"
+line=$(watch_create_line "$P_WATCH_OUT" event90)
+assert_eq "$line" "CREATE name=event90 type=char rdev=1:3" "profile first IN_CREATE did not open a character device"
+line=$(watch_create_line "$N_WATCH_OUT" event90)
+assert_eq "$line" "CREATE name=event90 type=char rdev=1:3" "nested /dev bind first IN_CREATE did not open a character device"
+assert_eq "$(watch_create_count "$P_WATCH_OUT" event90)" "1" "profile got more than one IN_CREATE for one pad"
+assert_not_grep "$(cat "$P_WATCH_OUT")" '^CREATE name=event90 type=reg' "profile saw an empty regular placeholder on IN_CREATE"
+assert_eq "$(podman exec -u 0 "$BK" readlink /dev/input/event90)" "/dev/.oc-input/event90" "published node is not the verified hidden mount symlink"
+pass "T14: a pad appearing after start produces one IN_CREATE that opens a character device in profile and nested /dev namespace"
+
+# Disconnect and reconnect with the same event number.
+podman exec -u 0 "$BK" sh -c 'rm -rf /sys/class/input/event90'
+wait_bk_absent /dev/input/event90 160 "event90 symlink survived disconnect"
+wait_bk_absent /dev/.oc-input/event90 160 "event90 hidden mount survived disconnect"
+podman exec -u 0 "$BK" sh -c '
+    mkdir -p /sys/class/input/event90/device
+    printf "1:3\n" > /sys/class/input/event90/dev
+    printf "f/input@oc-console-5\n" > /sys/class/input/event90/device/phys
+    printf "FakeEvent\n" > /sys/class/input/event90/device/name'
+for _ in $(seq 1 120); do
+    [ "$(watch_create_count "$P_WATCH_OUT" event90)" -ge 2 ] && break
+    sleep 0.05
+done
+[ "$(watch_create_count "$P_WATCH_OUT" event90)" = "2" ] || fail "same-number reconnect did not produce a second IN_CREATE: $(cat "$P_WATCH_OUT")"
+line=$(watch_create_line "$P_WATCH_OUT" event90)
+assert_eq "$line" "CREATE name=event90 type=char rdev=1:3" "reconnect same number did not open a character device"
+for _ in $(seq 1 120); do
+    [ "$(watch_create_count "$N_WATCH_OUT" event90)" -ge 2 ] && break
+    sleep 0.05
+done
+assert_eq "$(watch_create_count "$N_WATCH_OUT" event90)" "2" "nested namespace did not see the same-number reconnect"
+pass "T14: disconnect/reconnect with the same event number gives a fresh IN_CREATE opening a character device"
+
+# Reconnect with another event number.
+podman exec -u 0 "$BK" sh -c 'rm -rf /sys/class/input/event90'
+wait_bk_absent /dev/input/event90 160 "event90 symlink survived second disconnect"
+podman exec -u 0 "$BK" sh -c '
+    mkdir -p /sys/class/input/event91/device
+    printf "1:3\n" > /sys/class/input/event91/dev
+    printf "f/input@oc-console-5\n" > /sys/class/input/event91/device/phys
+    printf "FakeEvent2\n" > /sys/class/input/event91/device/name'
+wait_watch_line "$P_WATCH_OUT" '^CREATE name=event91 ' "profile watcher saw no IN_CREATE for event91"
+wait_watch_line "$N_WATCH_OUT" '^CREATE name=event91 ' "nested watcher saw no IN_CREATE for event91"
+line=$(watch_create_line "$P_WATCH_OUT" event91)
+assert_eq "$line" "CREATE name=event91 type=char rdev=1:3" "new event number did not open a character device"
+assert_eq "$(watch_create_count "$P_WATCH_OUT" event91)" "1" "new event number produced extra IN_CREATE events"
+pass "T14: reconnect with another event number publishes it with one IN_CREATE opening a character device"
+
+# Another slot's pad or a host device reusing the number must never become
+# visible, even when the switch happens between broker checks.
+before91=$(watch_create_count "$P_WATCH_OUT" event91)
+podman exec -u 0 "$BK" sh -c '
+    rm -rf /sys/class/input/event91
+    mkdir -p /sys/class/input/event91/device
+    printf "1:3\n" > /sys/class/input/event91/dev
+    printf "f/input@oc-console-6\n" > /sys/class/input/event91/device/phys
+    printf "ForeignPad\n" > /sys/class/input/event91/device/name'
+wait_bk_absent /dev/input/event91 160 "event91 symlink survived reuse by another slot"
+wait_bk_absent /dev/.oc-input/event91 160 "event91 hidden mount survived reuse by another slot"
+podman exec -u 0 "$BK" sh -c '
+    rm -rf /sys/class/input/event91
+    mkdir -p /sys/class/input/event91/device
+    printf "1:3\n" > /sys/class/input/event91/dev
+    printf "f/input/not-ours\n" > /sys/class/input/event91/device/phys
+    printf "HostDevice\n" > /sys/class/input/event91/device/name'
+sleep 0.8
+podman exec -u 0 "$BK" sh -c '[ ! -e /dev/input/event91 ] && [ ! -L /dev/input/event91 ] && [ ! -e /dev/.oc-input/event91 ] && [ ! -L /dev/.oc-input/event91 ]' \
+    || fail "event91 became visible for an untagged host device"
+assert_eq "$(watch_create_count "$P_WATCH_OUT" event91)" "$before91" "reused number produced an IN_CREATE for a foreign device"
+# The number becoming ours again is published afresh.
+podman exec -u 0 "$BK" sh -c '
+    rm -rf /sys/class/input/event91
+    mkdir -p /sys/class/input/event91/device
+    printf "1:3\n" > /sys/class/input/event91/dev
+    printf "f/input@oc-console-5\n" > /sys/class/input/event91/device/phys
+    printf "FakeEvent2\n" > /sys/class/input/event91/device/name'
+for _ in $(seq 1 120); do
+    [ "$(watch_create_count "$P_WATCH_OUT" event91)" -gt "$before91" ] && break
+    sleep 0.05
+done
+[ "$(watch_create_count "$P_WATCH_OUT" event91)" = "$((before91 + 1))" ] || fail "restored pad did not produce exactly one new IN_CREATE"
+line=$(watch_create_line "$P_WATCH_OUT" event91)
+assert_eq "$line" "CREATE name=event91 type=char rdev=1:3" "restored pad did not open a character device"
+pass "T14: an event number reused by another slot or a host device is never published, and becomes ours cleanly when restored"
+
+# Failed verification leaves nothing visible in /dev/input or the hidden dir.
+podman exec -u 0 "$BK" sh -c '
+    : > /run/oc-host-dev/input/event92
+    mount --bind /dev/null /run/oc-host-dev/input/event92
+    mkdir -p /sys/class/input/event92/device
+    printf "2:3\n" > /sys/class/input/event92/dev
+    printf "f/input@oc-console-5\n" > /sys/class/input/event92/device/phys
+    printf "BadDev\n" > /sys/class/input/event92/device/name'
+sleep 0.8
+podman exec -u 0 "$BK" sh -c '
+    [ ! -e /dev/input/event92 ] && [ ! -L /dev/input/event92 ] &&
+    [ ! -e /dev/.oc-input/event92 ] && [ ! -L /dev/.oc-input/event92 ] &&
+    [ ! -e /run/oc-ctl/broker-stage/event92 ] && [ ! -L /run/oc-ctl/broker-stage/event92 ]
+' || fail "failed verification left event92 visible or staged"
+broker_log=$(podman exec -u 0 "$BK" cat /run/oc-ctl/broker.log 2>/dev/null || true)
+assert_not_grep "$broker_log" '\[broker\] \+ /dev/input/event92' "broker published an event node that failed verification"
+assert_eq "$(watch_create_count "$P_WATCH_OUT" event92)" "0" "failed verification produced an IN_CREATE"
+assert_eq "$(watch_create_count "$N_WATCH_OUT" event92)" "0" "failed verification produced a nested IN_CREATE"
+pass "T14: failed verification leaves no visible node, hidden mount or staged file"
+
+# Stale entries seeded before broker start are gone; both directories are
+# root-owned and not writable by the player.
+podman exec -u 0 "$BK" sh -c '
+    for p in /dev/input/event98 /dev/input/event99 /dev/.oc-input/event99; do
+        if [ -e "$p" ] || [ -L "$p" ]; then exit 1; fi
+    done
+    [ "$(stat -c "%u:%g %a" /dev/input)" = "0:0 755" ] || exit 2
+    [ "$(stat -c "%u:%g %a" /dev/.oc-input)" = "0:0 711" ] || exit 3
+' || fail "broker did not clean stale symlink/target/placeholder or left directories writable"
+pass "T14: broker cleans stale published symlink/target/placeholder and keeps /dev/input and /dev/.oc-input root-only"
+
+# Player isolation: cannot create, replace or remove entries in either dir.
+prof_out=$(prof_run_broker "$BK" '
+    test -c /dev/input/event91 && echo event91=char
+    [ "$(readlink /dev/input/event91)" = "/dev/.oc-input/event91" ] && echo event91=hidden-link
+    if ( : > /dev/input/oc-probe ) 2>/dev/null; then echo input_writable; else echo input_denied; fi
+    if ( : > /dev/.oc-input/oc-probe ) 2>/dev/null; then echo hidden_writable; else echo hidden_denied; fi
+    if ln -sf /dev/null /dev/input/event91 2>/dev/null; then echo input_replaced; else echo input_replace_denied; fi
+    if rm -f /dev/input/event91 2>/dev/null && [ ! -L /dev/input/event91 ]; then echo input_removed; else echo input_remove_denied; fi
+    if rm -f /dev/.oc-input/event91 2>/dev/null && [ ! -e /dev/.oc-input/event91 ]; then echo hidden_removed; else echo hidden_remove_denied; fi
+' 2>&1 || true)
+assert_grep "$prof_out" '^event91=char$' "profile does not see event91 char device"
+assert_grep "$prof_out" '^event91=hidden-link$' "profile does not follow event91 to the hidden mount"
+assert_grep "$prof_out" '^input_denied$' "profile could create an entry in /dev/input"
+assert_grep "$prof_out" '^hidden_denied$' "profile could create an entry in /dev/.oc-input"
+assert_grep "$prof_out" '^input_replace_denied$' "profile could replace the event91 symlink"
+assert_grep "$prof_out" '^input_remove_denied$' "profile could remove the event91 symlink"
+assert_grep "$prof_out" '^hidden_remove_denied$' "profile could remove the hidden mount placeholder"
+assert_not_grep "$prof_out" 'writable|removed|replaced' "profile modified broker directories"
+pass "T14: session/profile uid 1000 cannot create, replace or remove entries in /dev/input or /dev/.oc-input"
+
+podman exec -u 0 "$BK" pkill -f oc-test-inotify.py >/dev/null 2>&1 || true
 
 # SIGTERM: launcher exits cleanly and releases the pad; supervisor restarts it.
 OLD=$(launcher_pid "$E2E_C")

@@ -352,15 +352,34 @@ kill it.
   reaps the helper/service groups without orphans. Long-running
   labwc/Sunshine output is capped by the same helper; total log storage per
   console is bounded. The broker log is root-only at `/run/oc-ctl/broker.log`.
-  On restart the broker detaches stale binds from `/dev/input/event*` and
-  `/dev/hidraw*` left by the previous run and removes their placeholders
-  before publishing this run's devices; it still refuses any `HOST_DEV` that
-  is not `devtmpfs`.
-- Input nodes (T6f/L86): the broker binds only this console's tagged `event`
-  nodes into shared `/dev`; hidraw nodes are never bound into the container,
-  for the session or for profiles, so neither Steam nor a game can open the
-  pad's hidraw device (the emulated Xbox One pad needs only evdev, including
-  rumble; a DualSense-type pad would need this revisited). The launcher reads
+  On restart the broker detaches stale binds from `/dev/input/event*`,
+  `/dev/.oc-input/event*` and `/dev/hidraw*` left by the previous run, unlinks
+  stale published symlinks and removes placeholders/targets before publishing
+  this run's devices; it still refuses any `HOST_DEV` that is not `devtmpfs`.
+- Input nodes (T6f/L86, T14/L24): the broker binds only this console's tagged
+  `event` nodes into shared `/dev`; hidraw nodes are never bound into the
+  container, for the session or for profiles, so neither Steam nor a game can
+  open the pad's hidraw device (the emulated Xbox One pad needs only evdev,
+  including rumble; a DualSense-type pad would need this revisited). Each
+  tagged node is first bind-mounted and verified (character device,
+  major:minor, sysfs tag, non-revoked mode) in root-only
+  `/run/oc-ctl/broker-stage`, moved to root-owned `/dev/.oc-input/eventN`
+  (mode 0711), verified again there, and only then published atomically as a
+  symlink `/dev/input/eventN -> /dev/.oc-input/eventN`. Consumers watching
+  `/dev/input` with inotify (pressure-vessel Wine's winebus, SDL when udevd is
+  bypassed) get one `IN_CREATE` whose path already opens as the character
+  device; creating a regular placeholder and binding over it gave an
+  `IN_CREATE` with an empty file and no later directory event. On removal the
+  symlink is unlinked first (`IN_DELETE`), then the hidden mount is detached
+  and its placeholder removed. A failed verification leaves nothing in either
+  directory; an event number reused by another slot's pad or a host device is
+  never published and any old symlink/mount is withdrawn; stale symlinks,
+  targets and legacy placeholder files are cleaned at broker start; uid 1000
+  cannot create, replace or remove entries in `/dev/input` or
+  `/dev/.oc-input`. The hidden mount propagates through the shared `/dev` into
+  the session, profiles and nested pressure-vessel/bwrap `--dev-bind /dev /dev`
+  namespaces. Path-based readers (Wine, SDL, Steam, the launcher's `evdev`
+  reader) follow the symlink and stat/fstat the character device. The launcher reads
   the event node and holds `EVIOCGRAB` whenever it is in front, releasing it
   when it gives way, on exit and on crash (the kernel releases open fds). A
   pad counts as resting when every button is up, hats are zero, sticks are
@@ -801,7 +820,15 @@ appid ignored, cancel during `Install=1` (guard closes the later real start
 unseen), watcher restart during `Install=1`, guard 5-minute expiry and reset by
 another game, broker binding event nodes only (never hidraw, including hotplug,
 stale hidraw binds cleaned, pre-T6f container capabilities, profile cannot open
-a hidraw node), plus in the real-session launcher: source window on
+a hidraw node); T14 adds: broker publication as verified hidden mount plus
+atomic symlink (a simulated slow placeholder/bind race fails), an inotify
+watcher in the profile and in a nested bwrap `--dev-bind /dev /dev` namespace
+started before the pad gets one `IN_CREATE` opening a character device,
+disconnect/reconnect with the same and another event number, an event number
+reused by another slot's pad or host device never visible, failed verification
+leaving nothing, stale symlink/target/placeholders cleaned at broker start,
+and uid 1000 unable to write either directory, plus in the real-session
+launcher: source window on
 games/opening seen behind the launcher with seat focus kept, attention hiding
 the launcher to show the source with pad delivered there, `Ver qué está
 pasando` + chord return, running without a window showing the `playing` waiting
@@ -901,9 +928,14 @@ log focuses the game and never the Steam client with bounded focus commands.
   software rendering at 1920x1080 and 1280x720.
 - Real `ocd` talking on `/run/oc-api` (the tests use a host Unix-socket
   server) and real Podman slot-API mount/lifecycle behavior.
-- Broker stale-bind cleanup and supervised restarts against a real
-  `devtmpfs` host `/dev` with real `uhid` devices; the tests only cover refusal
-  of a non-devtmpfs device view and the supervisor/backoff/log-cap loop.
+- Broker hotplug and stale-bind cleanup against a real `devtmpfs` host `/dev`
+  with real `uhid` devices through Steam's pressure-vessel Wine (winebus) and
+  an SDL client after a game has started: the image suite uses a fake sysfs,
+  `/dev/null`-backed character nodes, a simulated placeholder/bind delay and
+  an inotify watcher in the profile and in a nested bwrap `/dev` bind (the
+  image has no system SDL library); refusal of a non-devtmpfs view and the
+  supervisor/backoff/log-cap loop are also covered. The real pad after game
+  start remains T14's owner check.
 - Legacy `UHID_CREATE` phys width: this environment's `linux/uhid.h` still
   declares both legacy and `UHID_CREATE2` phys fields as 64 bytes; the shim
   derives each field's limit from that header and asserts the expected sizes

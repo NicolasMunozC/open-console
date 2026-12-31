@@ -30,7 +30,7 @@ The phase-0 slots mount the profile's HOME at container start (ADR 0001). A slot
    - it detaches the profile store, the library lower, the host `/dev` and the slot state, and checks that.
 
    It then signals "ready" and drops to uid 1000 with the slot group, `--inh-caps=-all --bounding-set=-all --no-new-privs`.
-4. **Gamepads reach the profile through mount propagation.** The broker binds the slot's tagged nodes into R's shared `/dev`. Both P and every profile namespace are slaves of it, so binds and unbinds (hot-plug) arrive without any per-profile step.
+4. **Gamepads reach the profile through mount propagation.** The broker stages each tagged event node in a root-only directory, verifies it (major:minor and tag), moves the verified bind mount to `/dev/.oc-input/eventN` under R's shared `/dev`, and publishes it atomically as a symlink at `/dev/input/eventN` (removal unlinks the symlink first, then unmounts). Both P, every profile namespace and nested pressure-vessel/bwrap `/dev` binds receive the mount and the directory event, so hot-plug arrives without any per-profile step and an inotify watcher on `/dev/input` sees one `IN_CREATE` with the working character device behind it (L24).
 5. **Switching profiles** works like this:
    - `SIGKILL` the pid-namespace init, after a graceful app shutdown in the product; the kernel kills the whole profile.
    - Wait until no process is in a nested pid namespace. The mount namespace and its mounts disappear with it.
