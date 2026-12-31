@@ -476,9 +476,19 @@ list is refetched (immediately if still connected, otherwise on reconnect).
 
 Opening a profile fetches `GET /profiles/{id}/saves` (`profile_saves`) and
 shows each game's name, source, whether it is in the profile (with its size when
-present) and whether the PC has data to import (`pc_has_data`; local games
-always report `false` and let the person type the explicit PC prefix folder
-required by `from`). Empty and load-error states are separate:
+present) and whether the PC has data to import (`pc_has_data`). Configured local
+games from a new daemon also carry `pc_status` (`found`/`ambiguous`/`none`) and
+`pc_candidates` (`from`, `origin`, `last_used`, `size`): `found` shows the same
+one-button import as Steam games with a plain Spanish line saying when the PC
+data was last modified (`Datos del PC modificados por última vez el 29 de
+diciembre`), without asking for a folder, and sends that candidate's `from` so
+`ocd` cannot resolve to another one meanwhile; `none` says plainly `No
+encontramos partidas de este juego en el PC`; `ambiguous` lists the candidates
+described by last modified date and size (not raw paths, omitting unknown values)
+with one `Importar estas partidas` button each; choosing another folder is always
+secondary under `Usar otra carpeta`. Old daemons
+without these fields keep the previous local behaviour (explicit PC prefix
+input as the main path). Empty and load-error states are separate:
 `legacy_profile_layer`, `invalid_saves_path` and `profile_not_found` have
 Spanish explanations with the daemon message as detail and the code, and other
 failures fall back to the daemon message and code. A profile held by a console
@@ -491,15 +501,17 @@ profile data but no installed manifest that name contains the identifier
 requests and are never logged.
 
 Importing one game shows what is copied from where to where (PC Steam Proton
-prefix to the profile, or the typed PC folder for a local game; the PC copy is
-never changed). When the game already exists in the profile, `ConfirmDialog`
+prefix to the profile, the auto-resolved PC data for a local game, or the typed
+PC folder when using `Usar otra carpeta`; the PC copy is never changed). When the game already exists in the profile, `ConfirmDialog`
 asks for confirmation naming the exact profile and game, saying the save will
 be replaced and the previous copy is kept as a backup and never deleted. The
 confirmation is bound to the facts it showed (profile instance, source, game id
-and name, `in_profile`, `pc_has_data`, the explicit `from` path and the
-connection session): if the connection leaves ready or a refetch changes any of
-them, the dialog closes and nothing is sent; `replace: true` only leaves from a
-live confirmation for that exact profile and game. Cancel/Escape sends nothing,
+and name, `in_profile`, `pc_has_data`, the explicit `from` path, the chosen
+candidate still being listed and the connection session), and names the source
+with its date and size when it came from a candidate; if the connection leaves
+ready or a refetch changes any of them, the dialog closes and nothing is sent;
+`replace: true` only leaves from a live confirmation for that exact profile and
+game. Text left in `Usar otra carpeta` never overrides the shown candidate. Cancel/Escape sends nothing,
 and retrying after a failure always asks again instead of sending
 `replace: true` automatically.
 `import_saves` has no client deadline: each profile has its own busy state with
@@ -519,9 +531,9 @@ request or its answer may not have reached the daemon and that the profile's
 saves are refetched when the connection returns. Error codes
 `saves_already_present`, `game_running_on_pc`, `legacy_profile_layer`,
 `insufficient_space`, `profile_in_use` / `profile_may_be_in_use`,
-`saves_not_found`, `profile_not_found`, `game_not_found`, `invalid_saves_path`,
-`bad_request`, `invalid_game_id`, `invalid_game_source`, `daemon_not_ready` and
-`io_error` get Spanish messages that state only what the code proves, with the
+`saves_source_ambiguous`, `saves_not_found`, `profile_not_found`,
+`game_not_found`, `invalid_saves_path`, `bad_request`, `invalid_game_id`,
+`invalid_game_source`, `daemon_not_ready` and `io_error` get Spanish messages that state only what the code proves, with the
 daemon message as `Detalle:` and `Código: <code>`; `invalid_saves_path` lists
 the valid path rules instead of blaming the profile or telling everyone to
 create a new one, `saves_not_found` distinguishes an explicit `from` folder
@@ -536,8 +548,8 @@ never clears or overwrites it.
 To reach each state with the fake bridge in the browser: default data shows the
 existing replace confirmation on `LEGO Worlds`, a direct import on `Hollow
 Knight`, no PC data on `Sin Datos` and a local explicit-folder import on
-`Example local game`; `?profiles=empty` and `?saves=empty` show the empty
-states; `?import=slow` keeps a copy busy long enough to see elapsed time and
+`Example local game` (as an old-daemon local entry without the additive fields);
+`?profiles=empty` and `?saves=empty` show the empty states; `?import=slow` keeps a copy busy long enough to see elapsed time and
 switch to `Consolas`; `?import=drop` shows the unknown result after a dropped
 connection; `?import_error=<code>` shows each mapped error (for example
 `game_running_on_pc`, `legacy_profile_layer`, `insufficient_space`,

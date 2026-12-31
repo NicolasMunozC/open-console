@@ -383,14 +383,25 @@ fn import_report_json(report: &crate::saves::ImportReport) -> Value {
 fn saves_listing_json(listing: &crate::saves::SavesListing) -> Value {
     json!({
         "profile": listing.profile,
-        "games": listing.games.iter().map(|game| json!({
-            "name": game.name,
-            "source": game.source,
-            "id": game.id,
-            "size": game.size,
-            "in_profile": game.in_profile,
-            "pc_has_data": game.pc_has_data,
-        })).collect::<Vec<_>>(),
+        "games": listing.games.iter().map(|game| {
+            let mut object = json!({
+                "name": game.name,
+                "source": game.source,
+                "id": game.id,
+                "size": game.size,
+                "in_profile": game.in_profile,
+                "pc_has_data": game.pc_has_data,
+            });
+            if let Some(status) = game.pc_status {
+                object["pc_status"] = json!(status.as_str());
+                object["pc_candidates"] = json!(game
+                    .pc_candidates
+                    .iter()
+                    .map(|candidate| candidate.to_json())
+                    .collect::<Vec<_>>());
+            }
+            object
+        }).collect::<Vec<_>>(),
     })
 }
 
@@ -420,11 +431,6 @@ async fn profile_import_saves(
                     "invalid game id",
                 )
             })?;
-            if request.from.is_none() {
-                return Err(ApiError::bad_request(
-                    "a local game import requires 'from' (the PC prefix directory)",
-                ));
-            }
             request.id.clone()
         }
     };

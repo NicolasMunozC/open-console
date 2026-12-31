@@ -856,3 +856,96 @@ pub fn link_hint_message(game: &LocalGame, hints: &[LinkHint], edit: bool) -> Op
         "{label} {list} in the same folder; link one with: {commands}{note}"
     ))
 }
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn strip_quotes(value: &str) -> &str {
+    let mut current = value.trim();
+    loop {
+        if current.len() >= 2 && current.starts_with('"') && current.ends_with('"') {
+            current = current[1..current.len() - 1].trim();
+        } else {
+            return current;
+        }
+    }
+}
+
+/// Steam's stable unsigned appid variants for a non-Steam shortcut, matching
+/// `oc-steam`'s compat mapping lookup. All are tried read-only when looking
+/// for the shortcut's Proton prefix.
+fn shortcut_app_id_candidates(raw_exe: &str, app_name: &str) -> Vec<u32> {
+    let unquoted = strip_quotes(raw_exe);
+    let quoted = format!("\"{unquoted}\"");
+    let mut combined = Vec::new();
+    for exe in [raw_exe, quoted.as_str(), unquoted] {
+        for name in [app_name, &app_name.to_ascii_lowercase()] {
+            combined.push(format!("{exe}{name}"));
+            combined.push(format!("{name}{exe}"));
+        }
+    }
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    for text in combined {
+        let id = crc32(text.as_bytes()) | 0x8000_0000;
+        if seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// Read-only candidate PC prefix directories for a configured local game from
+/// Steam's non-Steam shortcuts: the shortcut explicitly linked to the game
+/// (stored identity) or an exact resolved exe + folder match. Never guesses by
+/// name or folder alone, and returns every possible shortcut appid prefix so
+/// the caller can refuse to choose silently when more than one has data.
+pub fn shortcut_prefix_candidates_for_game(library: &Path, game: &LocalGame) -> Vec<PathBuf> {
+    let library = resolved_home(library);
+    let steam_root = steam_root_from_steamapps(&library);
+    let game_dir = fs::canonicalize(&game.dir).unwrap_or_else(|_| resolved_home(&game.dir));
+    let game_exe_identity = executable_identity(&game_dir.join(&game.exe));
+    let mut prefixes = BTreeSet::new();
+    for shortcut in oc_steam::scan_shortcuts(&steam_root) {
+        if sanitize_name(&shortcut.app_name).is_none() {
+            continue;
+        }
+        let Some(exe_path) = normalize_shortcut_path(&shortcut.exe) else {
+            continue;
+        };
+        if !is_windows_exe_path(&exe_path) {
+            continue;
+        }
+        let exe_identity = executable_identity(&exe_path);
+        let start_dir = normalize_shortcut_path(&shortcut.start_dir);
+        let chosen_dir = shortcut_chosen_dir(start_dir, &exe_path);
+        let canonical_dir = fs::canonicalize(&chosen_dir).unwrap_or(chosen_dir);
+        let identity_key =
+            shortcut_identity_key(&exe_identity, &canonical_dir, &shortcut.launch_options);
+        let linked = game.detected_shortcut.as_deref() == Some(identity_key.as_str());
+        let exact = canonical_dir == game_dir && exe_identity == game_exe_identity;
+        if !linked && !exact {
+            continue;
+        }
+        let appids = match shortcut.appid {
+            Some(appid) if appid != 0 => vec![appid],
+            _ => shortcut_app_id_candidates(&shortcut.exe, &shortcut.app_name),
+        };
+        for appid in appids {
+            prefixes.insert(library.join("compatdata").join(appid.to_string()));
+        }
+    }
+    prefixes.into_iter().collect()
+}

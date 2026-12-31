@@ -1505,11 +1505,13 @@ impl Orchestrator {
                         id: game.to_string(),
                     });
                 };
-                let from = from.ok_or_else(|| {
-                    SavesError::InvalidPath(
-                        "a local game import requires --from <prefix dir>".to_string(),
-                    )
-                })?;
+                let from = match from {
+                    Some(from) => from,
+                    None => saves::resolve_local_pc_prefix(
+                        &runtime_config.library_steamapps,
+                        configured,
+                    )?,
+                };
                 let prefix_game = crate::local_game::prefix_installed_game_info_for(
                     &runtime_config.library_steamapps,
                     &configured.dir,

@@ -236,6 +236,14 @@ impl From<SavesError> for ApiError {
             SavesError::PrefixInUse { .. } | SavesError::PrefixInUseLaunch { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "game_running_on_pc", message)
             }
+            SavesError::AmbiguousLocal { candidates, .. } => {
+                let list = candidates
+                    .iter()
+                    .map(|candidate| candidate.to_json())
+                    .collect::<Vec<_>>();
+                ApiError::new(StatusCode::CONFLICT, "saves_source_ambiguous", message)
+                    .with_fields(json!({"candidates": list}))
+            }
             SavesError::LegacyLayer { .. } => {
                 ApiError::new(StatusCode::CONFLICT, "legacy_profile_layer", message)
             }
