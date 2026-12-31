@@ -3,7 +3,6 @@
   import DoctorResult from '../components/DoctorResult.svelte';
   import {
     doctorActionErrorMessage,
-    doctorActionKey,
     doctorActionLabel,
     doctorErrorMessage,
     doctorFirewallStateLabel,
@@ -127,22 +126,14 @@
       if (consoles.length === 0) return;
       safeAction = { ...safeAction, consoles };
     }
-    const key = doctorActionKey(entryName, safeAction);
-    if (!key) return;
     actionSeq += 1;
     const token = actionSeq;
-    activeActionKey = key;
-    actionStates = { ...actionStates, [key]: { status: 'running' } };
+    activeActionKey = entryName;
+    actionStates = {
+      ...actionStates,
+      [entryName]: { action: safeAction, status: 'running' },
+    };
     const factSeq = nextFirewallFactSeq();
-    if (
-      entryName === 'firewall_ports' &&
-      Array.isArray(safeAction.consoles) &&
-      safeAction.consoles.length > 0
-    ) {
-      // Clear old privileged facts before a new privileged step so a failed
-      // or cancelled attempt never leaves a stale result looking current.
-      clearFirewallFacts(safeAction.consoles, factSeq);
-    }
     announce(doctorActionLabel(safeAction, true));
     try {
       const raw = await bridge.runDoctorAction({ ...safeAction });
@@ -159,7 +150,10 @@
         for (const item of parsed.consoles) {
           setFirewallFact(item.console, { state: item.state, checkedAt: now }, factSeq);
         }
-        actionStates = { ...actionStates, [key]: { status: 'ok' } };
+        actionStates = {
+          ...actionStates,
+          [entryName]: { action: safeAction, status: 'ok' },
+        };
         announce(
           `Firewall comprobado: ${parsed.consoles
             .map((item) => `consola ${item.console} ${doctorFirewallStateLabel(item.state)}`)
@@ -169,14 +163,20 @@
         for (const consoleNumber of parsed.consoles) {
           setFirewallFact(consoleNumber, { state: 'open', checkedAt: now }, factSeq);
         }
-        actionStates = { ...actionStates, [key]: { status: 'ok' } };
+        actionStates = {
+          ...actionStates,
+          [entryName]: { action: safeAction, status: 'ok' },
+        };
         announce(
           parsed.consoles.length > 1
             ? `Firewall abierto para las consolas ${parsed.consoles.join(', ')}`
             : `Firewall abierto para la consola ${parsed.consoles[0]}`,
         );
       } else {
-        actionStates = { ...actionStates, [key]: { status: 'ok' } };
+        actionStates = {
+          ...actionStates,
+          [entryName]: { action: safeAction, status: 'ok' },
+        };
         announce('Acción completada; revisando el PC de nuevo');
       }
       await runDoctorInternal({ announceStart: false });
@@ -195,7 +195,8 @@
         clearFirewallFacts(partial.notChecked, factSeq);
         actionStates = {
           ...actionStates,
-          [key]: {
+          [entryName]: {
+            action: safeAction,
             status: 'error',
             error: mapped,
             partial: { notChecked: partial.notChecked },
@@ -207,9 +208,28 @@
             .join(', ')}`,
         );
       } else {
+        const keepsFacts = [
+          'action_cancelled',
+          'action_not_authorized',
+          'action_no_agent',
+          'action_not_started',
+          'action_helper_missing',
+          'action_busy',
+          'invalid_action',
+        ].includes(mapped.code);
+        if (
+          entryName === 'firewall_ports' &&
+          !keepsFacts &&
+          Array.isArray(safeAction.consoles) &&
+          safeAction.consoles.length > 0
+        ) {
+          // An unknown outcome (for example a timeout) must not leave the old
+          // closed result looking current.
+          clearFirewallFacts(safeAction.consoles, factSeq);
+        }
         actionStates = {
           ...actionStates,
-          [key]: { status: 'error', error: mapped },
+          [entryName]: { action: safeAction, status: 'error', error: mapped },
         };
         announce(`${mapped.title}: ${mapped.code}`);
       }

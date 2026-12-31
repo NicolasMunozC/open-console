@@ -511,15 +511,23 @@ prompt (for example «Tienes 2 consolas: te pedirá la contraseña 2 veces»).
 Cancelled prompts, wrong passwords/refusals, a missing agent or `pkexec`, a
 missing helper, timeout and a second click while busy each show a clear state;
 a check cancelled midway keeps the consoles already checked and names the ones
-not checked. Each console keeps its own checked time (with the date when it is
-not today), a closed result also offers «Volver a comprobar», and the headline,
-counts and badge use the effective result: all open is correct and any
-closed/partial is a problem. The privileged result survives the unprivileged
-re-run (which skips it again) only for consoles the current doctor run lists,
-is dropped when the daemon reconnects, and is cleared or refreshed when the
-firewall is opened or closed elsewhere (ordered by sequence so a slow check
-never overwrites a later open); a manual «Volver a revisar» also clears old
-action errors. Only one doctor action runs at a time; the guard lives in the
+not checked. While «Abrir el firewall» waits, its button says «Abriendo el
+firewall…»; a cancelled, refused or not-started open keeps the earlier closed
+result (nothing changed) and shows its code, while a timeout or failed action
+drops the old result because the outcome is unknown. Each console keeps its own
+checked time (with the date when it is not today), a closed result also offers
+«Volver a comprobar», and the headline, counts and badge use the effective
+result: all open is correct (and does not show ocd's raw `needs root` line) and
+any closed/partial is a problem. The privileged result survives the unprivileged
+re-run (which skips it again) only for consoles the current doctor run lists and
+only for live consoles: live console-list changes drop removed consoles and
+start a recreated index unknown, an in-flight reply for a removed/recreated
+console is dropped, and facts are dropped when the daemon reconnects. Console
+identity uses the available data (index, name and port); a removal/recreation
+with the same index, name and port between two snapshots cannot be detected. A
+doctor re-run while an open from the consoles view waits keeps that open's
+result, sequence ordering keeps a slow check from overwriting a later open, and
+a manual «Volver a revisar» clears old action errors. Only one doctor action runs at a time; the guard lives in the
 running host process and is released when the action finishes or times out,
 so dropping the page or closing the window never leaves a stuck guard for the
 next run. The firewall port check stops after the

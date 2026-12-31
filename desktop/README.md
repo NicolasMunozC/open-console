@@ -781,16 +781,27 @@ only their command under a collapsed detail.
   own checked time (plus the date when it is not today); app-level
   `firewallFacts` keep it visible across the unprivileged re-run only for
   consoles the current doctor run lists, drop facts when the daemon reconnects
-  and are ordered by a sequence so a slow check never overwrites a later open
-  from the consoles view. A closed/partial state turns the primary button into
+  and when the live console list changes (a removed console or a recreated
+  index/name/port starts unknown and in-flight replies for it are dropped), and
+  are ordered by a sequence so a slow check never overwrites a later open from
+  the consoles view; a doctor re-run while an open from the consoles view waits
+  keeps that open's result. A closed/partial state turns the primary button into
   `Abrir el firewall` and keeps a secondary `Volver a comprobar`; a successful
   open updates it to open, and the page never sends an open for a console not
-  listed in the current action. A cancelled multi-console check keeps the
-  states already obtained and names the consoles not checked. Headline, counts
-  and card badge use the effective result (doctor plus valid privileged
-  facts): all listed consoles open makes the check correct, and any
-  closed/partial state is a problem; failure copy does not point to a command
-  when the card has a button.
+  listed in the current action. Running and failed action identity is
+  independent of the facts: an open shows `Abriendo el firewall…` while pending, a
+  cancelled/refused/not-started open keeps the earlier closed result (nothing
+  changed) and shows its error code, while a timeout or failed action drops the
+  old result because the outcome is unknown. A cancelled multi-console check
+  keeps the states already obtained and names the consoles not checked. Headline,
+  counts and card badge use the effective result (doctor plus valid privileged
+  facts): all listed consoles open makes the check correct and hides ocd's raw
+  `needs root` found line, and any closed/partial state is a problem; failure
+  copy does not point to a command when the card has a button. Console identity
+  for fact pruning is the console data available (index, name and port); a
+  removal and recreation of the same index with the same name and port between
+  two snapshots cannot be distinguished and is only cleared by the next doctor
+  run, reconnect or other invalidation.
 - **Other failures**: a signal, any exit other than 0/1, a timeout/error from
   the host (including `doctor_timeout_output`), truncated output, invalid or
   empty JSON is shown as a failure with its truthful cause and bounded

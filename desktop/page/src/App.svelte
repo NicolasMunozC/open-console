@@ -50,6 +50,8 @@
   let firewallFactFloor = 0;
   /** @type {Map<number, number>} */
   const firewallFactConsoleSeq = new Map();
+  /** @type {Map<number, string>} */
+  const consoleFirewallIdentities = new Map();
   let lastFirewallConnection = null;
   let lastFirewallResync = 0;
   let alive = false;
@@ -85,6 +87,7 @@
     adminStore = store;
     const off = store.subscribe((next) => {
       viewState = next;
+      syncConsoleFirewallFacts(next.consoles || []);
     });
     return () => {
       alive = false;
@@ -124,6 +127,49 @@
   function nextFirewallFactSeq() {
     firewallFactSeqCounter += 1;
     return firewallFactSeqCounter;
+  }
+
+  /** @param {number} index */
+  function invalidateFirewallFact(index) {
+    const seq = nextFirewallFactSeq();
+    firewallFactConsoleSeq.set(
+      index,
+      Math.max(firewallFactConsoleSeq.get(index) || 0, seq),
+    );
+    if (Object.hasOwn(firewallFacts, index)) {
+      const next = { ...firewallFacts };
+      delete next[index];
+      firewallFacts = next;
+    }
+  }
+
+  /**
+   * Live console data identifies a console by index, name and port. A removed
+   * index, a recreated index or a changed identity starts unknown and drops
+   * any in-flight privileged reply. A removal and recreation of the same
+   * index with the same name and port between two snapshots cannot be told
+   * apart from an unchanged console by this data.
+   * @param {any[]} consoles
+   */
+  function syncConsoleFirewallFacts(consoles) {
+    const seen = new Set();
+    for (const item of Array.isArray(consoles) ? consoles : []) {
+      const index = Number(item?.index);
+      if (!Number.isInteger(index) || index < 1 || index > 8) continue;
+      seen.add(index);
+      const identity = `${index}\u0000${item?.name ?? ''}\u0000${item?.port ?? ''}`;
+      const previous = consoleFirewallIdentities.get(index);
+      if (previous !== identity) {
+        consoleFirewallIdentities.set(index, identity);
+        invalidateFirewallFact(index);
+      }
+    }
+    for (const index of [...consoleFirewallIdentities.keys()]) {
+      if (!seen.has(index)) {
+        consoleFirewallIdentities.delete(index);
+        invalidateFirewallFact(index);
+      }
+    }
   }
 
   /**
@@ -173,7 +219,6 @@
   /** @param {number[]} indices */
   function retainFirewallFacts(indices) {
     const pruneSeq = nextFirewallFactSeq();
-    firewallFactFloor = Math.max(firewallFactFloor, pruneSeq);
     const keep = new Set(
       (Array.isArray(indices) ? indices : []).filter(
         (value) => Number.isInteger(value) && value >= 1 && value <= 8,
@@ -182,8 +227,16 @@
     const next = {};
     let changed = false;
     for (const [key, fact] of Object.entries(firewallFacts)) {
-      if (keep.has(Number(key))) next[key] = fact;
-      else changed = true;
+      const index = Number(key);
+      if (keep.has(index)) {
+        next[key] = fact;
+      } else {
+        changed = true;
+        firewallFactConsoleSeq.set(
+          index,
+          Math.max(firewallFactConsoleSeq.get(index) || 0, pruneSeq),
+        );
+      }
     }
     if (changed) firewallFacts = next;
   }

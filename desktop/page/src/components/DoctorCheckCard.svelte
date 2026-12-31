@@ -2,7 +2,6 @@
   import { copyText } from '../lib/clipboard.js';
   import {
     doctorActionExplanation,
-    doctorActionKey,
     doctorActionLabel,
     doctorEffectiveAction,
     doctorFirewallFactsForEntry,
@@ -28,17 +27,14 @@
   );
   const commands = $derived(Array.isArray(entry.commands) ? entry.commands : []);
   const effectiveAction = $derived(doctorEffectiveAction(entry, firewallFacts));
-  const actionKey = $derived(doctorActionKey(entry.name, effectiveAction));
-  const baseActionKey = $derived(doctorActionKey(entry.name, entry.action || null));
-  const actionState = $derived(
-    (actionKey && actionStates[actionKey]) ||
-      (baseActionKey && actionStates[baseActionKey]) ||
-      null,
+  const actionState = $derived(actionStates[entry.name] || null);
+  const runningAction = $derived(actionState?.status === 'running');
+  const displayAction = $derived(
+    runningAction && actionState?.action ? actionState.action : effectiveAction,
   );
-  const runningAction = $derived(Boolean(actionKey && actionState?.status === 'running'));
-  const actionLabel = $derived(doctorActionLabel(effectiveAction, runningAction));
-  const actionExplanation = $derived(doctorActionExplanation(effectiveAction));
-  const hasAction = $derived(Boolean(effectiveAction && actionLabel));
+  const actionLabel = $derived(doctorActionLabel(displayAction, runningAction));
+  const actionExplanation = $derived(doctorActionExplanation(displayAction));
+  const hasAction = $derived(Boolean(displayAction && actionLabel));
   const firewallFactsList = $derived(
     entry.name === 'firewall_ports' ? doctorFirewallFactsForEntry(entry, firewallFacts) : [],
   );
@@ -76,8 +72,10 @@
     <span class="doctor-badge">{badgeLabel}</span>
     <h2>{entry.title}</h2>
   </div>
-  <div class="fix-label">Encontrado (texto de ocd, en inglés):</div>
-  <p class="doctor-found">{entry.found}</p>
+  {#if !(entry.name === 'firewall_ports' && firewallFactsList.length > 0)}
+    <div class="fix-label">Encontrado (texto de ocd, en inglés):</div>
+    <p class="doctor-found">{entry.found}</p>
+  {/if}
 
   {#if hasAction}
     {#if firewallFactsList.length > 0}
@@ -127,10 +125,10 @@
         type="button"
         class="btn primary"
         data-action-doctor
-        data-action-id={effectiveAction.id}
+        data-action-id={displayAction.id}
         aria-busy={runningAction ? 'true' : undefined}
         disabled={actionLocked || runningAction}
-        onclick={() => onRunAction(entry.name, effectiveAction)}
+        onclick={() => onRunAction(entry.name, displayAction)}
       >
         {actionLabel}
       </button>

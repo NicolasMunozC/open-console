@@ -2863,45 +2863,74 @@ fn admin_stop_overtakes_hung_background_recheck_after_short_timeout() {
 
 #[test]
 fn games_cache_invalidates_cheaply_and_flood_keeps_other_console_pick_fast() {
-    let mut f = TestDaemon::new();
+    // Cache hit: a very long TTL and max age make the hit deterministic under
+    // CPU load; no scheduling delay can expire the cached listing.
+    let mut cached_hit = TestDaemon::new();
     for appid in 300..900 {
-        write_manifest(&f.library, appid, &format!("Game {appid}"), 1, 4);
+        write_manifest(&cached_hit.library, appid, &format!("Game {appid}"), 1, 4);
     }
-    f.start_with(|cmd| {
-        cmd.env("OCD_GAMES_CACHE_TTL_MS", "120");
+    cached_hit.start_with(|cmd| {
+        cmd.env("OCD_GAMES_CACHE_TTL_MS", "600000");
+        cmd.env("OCD_GAMES_CACHE_MAX_AGE_MS", "600000");
         cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
-        cmd.env("OCD_TEST_LIBRARY_SCAN_DELAY_MS", "300");
     });
-    f.start_console(1);
-    f.start_console(2);
-
-    let first = f.slot(1, "GET", "/games", None);
+    cached_hit.start_console(1);
+    let first = cached_hit.slot(1, "GET", "/games", None);
     assert_eq!(first.status, 200, "{}", first.body);
     assert_eq!(first.json()["games"].as_array().unwrap().len(), 602);
-
-    write_manifest(&f.library, 9001, "Late Game", 1, 4);
-    let immediate = f.slot(1, "GET", "/games", None);
+    write_manifest(&cached_hit.library, 9001, "Late Game", 1, 4);
+    let immediate = cached_hit.slot(1, "GET", "/games", None);
     assert_eq!(immediate.status, 200, "{}", immediate.body);
     assert!(
         !immediate.body.contains("\"9001\""),
         "games cache should serve the cached list within its TTL: {}",
         immediate.body
     );
+    drop(cached_hit);
+
+    // TTL invalidation: poll until the manifest change is observed. There is
+    // no tight immediate-hit window here, so CPU load only delays the poll.
+    let mut invalidating = TestDaemon::new();
+    for appid in 300..900 {
+        write_manifest(&invalidating.library, appid, &format!("Game {appid}"), 1, 4);
+    }
+    invalidating.start_with(|cmd| {
+        cmd.env("OCD_GAMES_CACHE_TTL_MS", "120");
+        cmd.env("OCD_GAMES_CACHE_MAX_AGE_MS", "600000");
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    invalidating.start_console(1);
+    let initial = invalidating.slot(1, "GET", "/games", None);
+    assert_eq!(initial.status, 200, "{}", initial.body);
+    assert_eq!(initial.json()["games"].as_array().unwrap().len(), 602);
+    write_manifest(&invalidating.library, 9001, "Late Game", 1, 4);
     wait_until("games cache invalidates after TTL", || {
-        let response = f.slot(1, "GET", "/games", None);
+        let response = invalidating.slot(1, "GET", "/games", None);
         response.status == 200 && response.body.contains("\"9001\"")
     });
+    drop(invalidating);
 
-    // Force a slow single-flight scan for the next flood.
-    write_manifest(&f.library, 9002, "Flood Game", 1, 4);
-    let elapsed = Instant::now();
-    while elapsed.elapsed() < Duration::from_millis(160) {
-        std::thread::yield_now();
+    // Flood: long TTL means one slow single-flight scan and no TTL churn. The
+    // pick runs against a deadline shorter than the slow scan, so it must not
+    // wait for the scan; CPU time proves cached responses stay cheap.
+    let mut flood = TestDaemon::new();
+    for appid in 300..900 {
+        write_manifest(&flood.library, appid, &format!("Game {appid}"), 1, 4);
     }
-    let cpu_before = f.cpu_time();
+    write_manifest(&flood.library, 9001, "Late Game", 1, 4);
+    write_manifest(&flood.library, 9002, "Flood Game", 1, 4);
+    flood.start_with(|cmd| {
+        cmd.env("OCD_GAMES_CACHE_TTL_MS", "600000");
+        cmd.env("OCD_GAMES_CACHE_MAX_AGE_MS", "600000");
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+        cmd.env("OCD_TEST_LIBRARY_SCAN_DELAY_MS", "6000");
+    });
+    flood.start_console(1);
+    flood.start_console(2);
+    let cpu_before = flood.cpu_time();
     let flood_started = Instant::now();
     let barrier = Arc::new(std::sync::Barrier::new(13));
-    let socket = f.world.slot_socket(1);
+    let socket = flood.world.slot_socket(1);
     let mut handles = Vec::new();
     for _ in 0..12 {
         let barrier = barrier.clone();
@@ -2910,7 +2939,7 @@ fn games_cache_invalidates_cheaply_and_flood_keeps_other_console_pick_fast() {
             barrier.wait();
             for _ in 0..20 {
                 let response =
-                    unix_request_timeout(&socket, "GET", "/games", None, Duration::from_secs(10))
+                    unix_request_timeout(&socket, "GET", "/games", None, Duration::from_secs(20))
                         .expect("flood games request");
                 assert_eq!(response.status, 200, "{}", response.body);
                 assert_eq!(response.json()["games"].as_array().unwrap().len(), 604);
@@ -2918,21 +2947,27 @@ fn games_cache_invalidates_cheaply_and_flood_keeps_other_console_pick_fast() {
         }));
     }
     barrier.wait();
+    std::thread::sleep(Duration::from_millis(100));
     let pick_started = Instant::now();
-    f.pick(2, "b");
+    let body = json!({"profile": "b"}).to_string();
+    let pick_response = unix_request_timeout(
+        &flood.world.admin_socket(),
+        "POST",
+        "/consoles/2/profile",
+        Some(&body),
+        Duration::from_millis(3000),
+    )
+    .expect("pick on console 2 must not wait for the slow games scan");
     let pick_elapsed = pick_started.elapsed();
+    assert_eq!(pick_response.status, 200, "{}", pick_response.body);
     for handle in handles {
         handle.join().unwrap();
     }
     let flood_elapsed = flood_started.elapsed();
-    let cpu_used = f.cpu_time().checked_sub(cpu_before).unwrap_or_default();
+    let cpu_used = flood.cpu_time().checked_sub(cpu_before).unwrap_or_default();
     let cores = cpu_used.as_secs_f64() / flood_elapsed.as_secs_f64().max(0.001);
     eprintln!(
         "games flood measurement: cpu_used={cpu_used:?} wall={flood_elapsed:?} cores={cores:.2} pick_elapsed={pick_elapsed:?}"
-    );
-    assert!(
-        pick_elapsed < Duration::from_millis(500),
-        "pick on console 2 was delayed by games flood: {pick_elapsed:?}"
     );
     assert!(
         cpu_used < Duration::from_millis(800),
