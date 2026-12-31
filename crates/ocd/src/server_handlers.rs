@@ -1857,6 +1857,7 @@ async fn local_game_test_result(
         )
     })??;
     ctx.daemon.publish_games_changed("local", &id);
+    ctx.daemon.publish_state();
     Ok(value)
 }
 

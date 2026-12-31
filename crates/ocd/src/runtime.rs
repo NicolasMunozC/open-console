@@ -20,6 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -767,6 +769,47 @@ pub struct PodmanRuntime {
     port_probe: Arc<dyn PortProbe + Send + Sync>,
 }
 
+/// Read the host-only profile-home record written at console start. Missing,
+/// unreadable, symlinked or malformed files yield `None` (no false positives).
+pub(crate) fn read_mounted_profile_homes(path: &Path) -> Option<Vec<(String, PathBuf)>> {
+    const MAX_BYTES: u64 = 64 * 1024;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut fields = bytes.split(|byte| *byte == 0);
+    while let Some(id) = fields.next() {
+        if id.is_empty() {
+            // `split` yields one trailing empty field after the last NUL;
+            // any other empty token means a malformed file.
+            return if fields.next().is_none() {
+                Some(out)
+            } else {
+                None
+            };
+        }
+        let home = fields.next()?;
+        if home.is_empty() {
+            return None;
+        }
+        let id = std::str::from_utf8(id).ok()?.to_string();
+        if validate_profile_id(&id).is_err() {
+            return None;
+        }
+        #[cfg(unix)]
+        let home = PathBuf::from(std::ffi::OsString::from_vec(home.to_vec()));
+        #[cfg(not(unix))]
+        let home = PathBuf::from(String::from_utf8_lossy(home).into_owned());
+        out.push((id, home));
+    }
+    Some(out)
+}
+
 impl PodmanRuntime {
     pub fn new(config: RuntimeConfig, port_probe: Box<dyn PortProbe + Send + Sync>) -> Self {
         Self::new_arc(config, Arc::from(port_probe))
@@ -998,6 +1041,7 @@ impl PodmanRuntime {
 
         let container_gid = self.resolve_container_gid(console.index)?;
         self.prepare_host_layout(console.index, &existing_profiles)?;
+        self.write_mounted_profiles_metadata(console.index, &existing_profiles)?;
         self.write_local_game_metadata(&metadata_dir, &existing_games, &game_protons)?;
 
         self.check_image_contract()?;
@@ -2060,6 +2104,48 @@ impl PodmanRuntime {
             ensure_private_dir(&self.profile_layer_dir(&profile.id, "lib-work"))?;
         }
         ensure_private_dir(&self.console_state_dir(console).join("compat-tools-empty"))?;
+        Ok(())
+    }
+
+    fn mounted_profiles_metadata_path(&self, console: u32) -> PathBuf {
+        self.console_state_dir(console).join("profile-homes")
+    }
+
+    /// Host-only record of the profile homes mounted when the container was
+    /// created, used to tell a changed home apart from the mounted one after a
+    /// daemon restart. Never mounted into the console.
+    fn write_mounted_profiles_metadata(
+        &self,
+        console: u32,
+        profiles: &[&Profile],
+    ) -> Result<(), RuntimeError> {
+        let path = self.mounted_profiles_metadata_path(console);
+        let tmp = self.console_state_dir(console).join(".profile-homes.tmp");
+        let mut bytes = Vec::new();
+        for profile in profiles {
+            bytes.extend_from_slice(profile.id.as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(profile.home.as_os_str().as_bytes());
+            bytes.push(0);
+        }
+        fs::write(&tmp, &bytes).map_err(|err| RuntimeError::Io {
+            context: format!("cannot write '{}'", tmp.display()),
+            message: err.to_string(),
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|err| {
+                RuntimeError::Io {
+                    context: format!("cannot chmod '{}'", tmp.display()),
+                    message: err.to_string(),
+                }
+            })?;
+        }
+        fs::rename(&tmp, &path).map_err(|err| RuntimeError::Io {
+            context: format!("cannot install '{}'", path.display()),
+            message: err.to_string(),
+        })?;
         Ok(())
     }
 

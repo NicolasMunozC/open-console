@@ -1,7 +1,7 @@
 /**
  * @typedef {'connecting' | 'ready' | 'rebuilding' | 'stopped'} ConnectionState
  * @typedef {{ id: string, name: string, state: string, console?: number, console_name?: string, message?: string }} Profile
- * @typedef {{ index: number, name: string, port: number, running: boolean, session?: Record<string, unknown> }} Console
+ * @typedef {{ index: number, name: string, port: number, running: boolean, session?: Record<string, unknown>, restart_required?: { profiles?: string[], games?: string[] } }} Console
  * @typedef {{ source: string, id: string, name: string, fully_installed: boolean, state?: string, reason?: string | null }} Game
  * @typedef {{ console?: number, name?: string, port?: number, state?: string, announced_name?: string | null, reason?: string | null }} DiscoveryConsole
  * @typedef {{ enabled?: boolean, state?: string, reason?: string | null, consoles?: DiscoveryConsole[] }} Discovery

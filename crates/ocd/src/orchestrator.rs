@@ -533,6 +533,14 @@ struct RunningConsole {
     epoch: u64,
 }
 
+/// Additive admin field on each running console: configured profiles and
+/// ready local games the running container cannot use until it is restarted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestartRequired {
+    pub profiles: Vec<String>,
+    pub games: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveConsole {
     pub console: u32,
@@ -1309,6 +1317,70 @@ impl Orchestrator {
 
     pub fn running_consoles(&self) -> Vec<u32> {
         self.lock_state().running.keys().copied().collect()
+    }
+
+    fn mounted_profiles_metadata_path(&self, console: u32) -> PathBuf {
+        self.data_dir()
+            .join("consoles")
+            .join(console.to_string())
+            .join("profile-homes")
+    }
+
+    /// Configured profiles and ready local games this running console cannot
+    /// use because they were added or changed after it started. Computed from
+    /// the container labels and host metadata so a re-adopted console after a
+    /// daemon restart still reports it; removed, pending and unavailable
+    /// entries never appear.
+    pub fn restart_required(&self, console: u32) -> RestartRequired {
+        let config = self.config_snapshot();
+        let entry = {
+            let state = self.lock_state();
+            match state.running.get(&console) {
+                Some(entry)
+                    if entry.lifecycle == ContainerLifecycle::Running
+                        && entry.conflict.is_none()
+                        && !entry.pending =>
+                {
+                    entry.clone()
+                }
+                _ => return RestartRequired::default(),
+            }
+        };
+        let recorded = crate::runtime::read_mounted_profile_homes(
+            &self.mounted_profiles_metadata_path(console),
+        );
+        let mut profiles = Vec::new();
+        for profile in &config.profiles {
+            if !entry.mounted_profiles.contains(&profile.id) {
+                profiles.push(profile.id.clone());
+                continue;
+            }
+            if let Some(recorded) = &recorded {
+                if let Some((_, old_home)) = recorded.iter().find(|(id, _)| id == &profile.id) {
+                    if crate::config::resolved_home(old_home)
+                        != crate::config::resolved_home(&profile.home)
+                    {
+                        profiles.push(profile.id.clone());
+                    }
+                }
+            }
+        }
+        let mut games = Vec::new();
+        for game in &config.games {
+            let status = crate::local_game::local_game_status(&config, game);
+            if status.state != "ready" {
+                continue;
+            }
+            if !entry.mounted_games.contains(&game.id) {
+                games.push(game.id.clone());
+                continue;
+            }
+            let path = self.mounted_game_metadata_path(console, &game.id);
+            if crate::local_game::local_game_ready_launch_check(&path, &config, game).is_err() {
+                games.push(game.id.clone());
+            }
+        }
+        RestartRequired { profiles, games }
     }
 
     /// A console that is truly running and ready to be driven by pairing:

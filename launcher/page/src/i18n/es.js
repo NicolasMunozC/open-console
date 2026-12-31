@@ -164,6 +164,38 @@ export default {
       title: 'Algo no salió como esperaba',
       body: 'Vuelve a intentarlo o vuelve a la pantalla anterior.',
     },
+    connection_lost: {
+      title: 'Se perdió la conexión con la consola',
+      body: 'Vuelve a intentarlo cuando se recupere la conexión.',
+    },
+    games_unavailable: {
+      title: 'No se pudieron cargar los juegos',
+      body: 'Los juegos no están disponibles ahora mismo. Vuelve a intentarlo o elige otro perfil.',
+    },
+    restart_required: {
+      title: 'La consola necesita reiniciarse',
+      body: 'El perfil o el juego se agregó o cambió después de encender la consola. Reinicia la consola desde la app de escritorio y vuelve a intentarlo.',
+    },
+    game_not_ready: {
+      title: 'Este juego no se puede abrir todavía',
+      body: 'El juego está pendiente de confirmar en el equipo o no está disponible. Revísalo en la app de escritorio.',
+    },
+    pick_failed: {
+      title: 'No se pudo abrir el perfil',
+      body: 'El perfil no se pudo abrir en la consola. Vuelve a intentarlo o elige otro perfil.',
+    },
+    launch_failed: {
+      title: 'No se pudo abrir el juego',
+      body: 'El juego no se pudo abrir en la consola. Vuelve a intentarlo o elige otro juego.',
+    },
+    close_failed: {
+      title: 'No se pudo cerrar el juego',
+      body: 'El juego no se cerró en la consola. Vuelve a intentarlo.',
+    },
+    console_state: {
+      title: 'La consola no está lista',
+      body: 'La consola está cambiando de estado o no está disponible ahora mismo. Espera un momento y vuelve a intentarlo.',
+    },
     profile_in_use: {
       title: 'Ese perfil está en uso',
       body: 'Otra consola lo está usando ahora mismo. Elige otro perfil o espera a que se libere.',

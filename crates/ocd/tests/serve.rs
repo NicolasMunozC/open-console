@@ -1,6 +1,6 @@
 mod common;
 
-use common::{stderr, stdout, FakePodman, TestEnv};
+use common::{install_proton, make_game_dir, stderr, stdout, FakePodman, TestEnv};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
@@ -4678,4 +4678,300 @@ fn t11_waiting_for_a_closing_client_is_bounded() {
     );
     assert_eq!(ended.status, 200, "{}", ended.body);
     assert!(f.session_state(1).get("game").is_none());
+}
+
+fn console_json(f: &TestDaemon, index: u32) -> Value {
+    f.admin("GET", "/consoles", None)
+        .json()
+        .get("consoles")
+        .and_then(Value::as_array)
+        .and_then(|consoles| {
+            consoles
+                .iter()
+                .find(|entry| entry["index"].as_u64() == Some(index as u64))
+                .cloned()
+        })
+        .unwrap_or_else(|| panic!("console {index} missing from GET /consoles"))
+}
+
+fn restart_required(f: &TestDaemon, index: u32) -> (Vec<String>, Vec<String>) {
+    let entry = console_json(f, index);
+    let value = entry
+        .get("restart_required")
+        .unwrap_or_else(|| panic!("restart_required missing from console: {entry}"));
+    let list = |key: &str| -> Vec<String> {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("restart_required.{key} missing: {value}"))
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .unwrap_or_else(|| panic!("restart_required.{key} item not a string: {item}"))
+                    .to_string()
+            })
+            .collect()
+    };
+    (list("profiles"), list("games"))
+}
+
+fn add_ready_game(f: &TestDaemon, id: &str, name: &str) -> PathBuf {
+    let dir = make_game_dir(&f.world.home.join("Juegos"), id, "game.exe");
+    let out = f.cli(&[
+        "game",
+        "add",
+        id,
+        "--name",
+        name,
+        "--dir",
+        &dir.display().to_string(),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    dir
+}
+
+fn add_pending_game(f: &TestDaemon, id: &str, name: &str) {
+    let dir = make_game_dir(&f.world.home.join("Juegos"), id, "game.exe");
+    let out = f.cli(&[
+        "game",
+        "confirm",
+        id,
+        "--name",
+        name,
+        "--dir",
+        &dir.display().to_string(),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "",
+        "--no-args",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+fn restart_required_lists_only_unusable_profile_and_game_changes_and_updates_events() {
+    let mut f = TestDaemon::new();
+    install_proton(&f.library.join("common"), "Proton - Experimental");
+    add_ready_game(&f, "g1", "Game One");
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    assert_eq!(restart_required(&f, 1), (vec![], vec![]));
+    f.start_console(1);
+    assert_eq!(restart_required(&f, 1), (vec![], vec![]));
+
+    let mut ws = WsClient::connect(&f.world.admin_socket(), "/events");
+    let first = ws.read_json().expect("initial snapshot");
+    assert_eq!(
+        first["snapshot"]["consoles"][0]["restart_required"],
+        json!({"profiles": [], "games": []})
+    );
+
+    let home_c = f.world.profile_home("c");
+    let out = f.cli(&[
+        "profile",
+        "add",
+        "c",
+        "--name",
+        "Profile C",
+        "--home",
+        &home_c.display().to_string(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(restart_required(&f, 1), (vec!["c".to_string()], vec![]));
+    let event = read_matching_event(&mut ws, |event| {
+        event["type"] == "state"
+            && event["snapshot"]["consoles"][0]["restart_required"]["profiles"]
+                .as_array()
+                .is_some_and(|profiles| profiles.iter().any(|id| id == "c"))
+    });
+    assert_eq!(event["snapshot"]["consoles"][0]["running"], true);
+
+    // Pending and unavailable games never ask for a restart.
+    add_pending_game(&f, "p1", "Pending One");
+    assert_eq!(restart_required(&f, 1), (vec!["c".to_string()], vec![]));
+    let dir2 = add_ready_game(&f, "g2", "Game Two");
+    assert_eq!(
+        restart_required(&f, 1),
+        (vec!["c".to_string()], vec!["g2".to_string()])
+    );
+    let event = read_matching_event(&mut ws, |event| {
+        event["type"] == "state"
+            && event["snapshot"]["consoles"][0]["restart_required"]["games"]
+                .as_array()
+                .is_some_and(|games| games.iter().any(|id| id == "g2"))
+    });
+    assert_eq!(
+        event["snapshot"]["consoles"][0]["restart_required"]["profiles"],
+        json!(["c"])
+    );
+
+    fs::remove_dir_all(&dir2).unwrap();
+    assert_eq!(restart_required(&f, 1), (vec!["c".to_string()], vec![]));
+    assert_eq!(
+        make_game_dir(&f.world.home.join("Juegos"), "g2", "game.exe"),
+        dir2
+    );
+    assert_eq!(
+        restart_required(&f, 1),
+        (vec!["c".to_string()], vec!["g2".to_string()])
+    );
+
+    let stopped = f.admin("POST", "/consoles/1/stop", None);
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    assert_eq!(restart_required(&f, 1), (vec![], vec![]));
+    let started = f.admin("POST", "/consoles/1/start", None);
+    assert_eq!(started.status, 200, "{}", started.body);
+    assert_eq!(restart_required(&f, 1), (vec![], vec![]));
+}
+
+#[test]
+fn restart_required_survives_daemon_re_adoption_and_detects_changed_homes_and_definitions() {
+    let mut f = TestDaemon::new();
+    install_proton(&f.library.join("common"), "Proton - Experimental");
+    add_ready_game(&f, "g1", "Game One");
+    let home_b = f.world.profile_home("b");
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    assert_eq!(restart_required(&f, 1), (vec![], vec![]));
+
+    f.fake.set("ps.out", "1\n");
+    assert!(f.terminate_gracefully().is_some());
+    let home_b_new = f.world.temp.path().join("profiles/b-moved");
+    fs::create_dir_all(&home_b_new).unwrap();
+    let home_c = f.world.profile_home("c");
+    let mut config = f.config_text();
+    config = config.replace(
+        &format!("home = \"{}\"", home_b.display()),
+        &format!("home = \"{}\"", home_b_new.display()),
+    );
+    config = config.replace("name = \"Game One\"", "name = \"Game One Edited\"");
+    let extra = format!(
+        "[[profiles]]\nid = \"c\"\nname = \"Profile C\"\nhome = \"{}\"\n",
+        home_c.display()
+    );
+    config = f.with_before_library(&config, &extra);
+    f.write_config(&config);
+    add_ready_game(&f, "g2", "Game Two");
+    add_pending_game(&f, "p1", "Pending One");
+
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    assert_eq!(console_json(&f, 1)["running"], true);
+    assert_eq!(
+        restart_required(&f, 1),
+        (
+            vec!["b".to_string(), "c".to_string()],
+            vec!["g1".to_string(), "g2".to_string()]
+        )
+    );
+    let stopped = f.admin("POST", "/consoles/1/stop", None);
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    let started = f.admin("POST", "/consoles/1/start", None);
+    assert_eq!(started.status, 200, "{}", started.body);
+    assert_eq!(restart_required(&f, 1), (vec![], vec![]));
+}
+
+#[test]
+fn restart_required_ignores_removed_profiles_and_games_and_slot_api_never_sees_it() {
+    let mut f = TestDaemon::new();
+    install_proton(&f.library.join("common"), "Proton - Experimental");
+    add_ready_game(&f, "g1", "Game One");
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    let home_b = f.world.profile_home("b");
+    let home_a = f.world.profile_home("a");
+    f.fake.set("ps.out", "1\n");
+    assert!(f.terminate_gracefully().is_some());
+
+    // New config keeps profile a and drops b and g1, both mounted in the
+    // still-running container; removed entries do not ask for a restart.
+    let library = &f.library;
+    f.write_config(&format!(
+        "[[profiles]]\nid = \"a\"\nname = \"Profile A\"\nhome = \"{}\"\n\
+         [[consoles]]\nindex = 1\nname = \"TV comedor\"\nport = 28989\n\
+         [[consoles]]\nindex = 2\nname = \"Sala\"\nport = 29089\n\
+         [library]\nsteamapps = \"{}\"\n",
+        home_a.display(),
+        library.display()
+    ));
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "999999");
+    });
+    assert_eq!(console_json(&f, 1)["running"], true);
+    assert_eq!(restart_required(&f, 1), (vec![], vec![]));
+
+    // Add a distinctive profile and game, then check admin answers contain only
+    // ids and the slot API never exposes the field or host paths.
+    let custom_home = f.world.temp.path().join("secret-profile-home");
+    fs::create_dir_all(&custom_home).unwrap();
+    let added = f.admin(
+        "POST",
+        "/config/profiles",
+        Some(&format!(
+            "{{\"id\":\"secretp\",\"name\":\"Secret Profile\",\"home\":\"{}\"}}",
+            custom_home.display()
+        )),
+    );
+    assert_eq!(added.status, 200, "{}", added.body);
+    let game_dir = make_game_dir(
+        &f.world.temp.path().join("secret-games"),
+        "secretgame",
+        "game.exe",
+    );
+    let out = f.cli(&[
+        "game",
+        "add",
+        "secretg",
+        "--name",
+        "Secret Game",
+        "--dir",
+        &game_dir.display().to_string(),
+        "--exe",
+        "game.exe",
+        "--proton",
+        "",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let admin = f.admin("GET", "/consoles", None);
+    assert_eq!(admin.status, 200);
+    assert!(
+        !admin.body.contains(&custom_home.display().to_string()),
+        "{}",
+        admin.body
+    );
+    assert!(
+        !admin.body.contains(&game_dir.display().to_string()),
+        "{}",
+        admin.body
+    );
+    assert_eq!(
+        restart_required(&f, 1),
+        (vec!["secretp".to_string()], vec!["secretg".to_string()])
+    );
+
+    let session = f.slot(1, "GET", "/session", None);
+    assert_eq!(session.status, 200);
+    assert!(
+        !session.body.contains("restart_required"),
+        "{}",
+        session.body
+    );
+    let mut slot_ws = WsClient::connect(&f.world.slot_socket(1), "/events");
+    let snapshot = slot_ws.read_json().expect("slot snapshot");
+    let text = snapshot.to_string();
+    assert!(!text.contains("restart_required"), "{text}");
+    assert!(!text.contains(&custom_home.display().to_string()), "{text}");
+    assert!(!text.contains(&game_dir.display().to_string()), "{text}");
+    let _ = home_b;
 }

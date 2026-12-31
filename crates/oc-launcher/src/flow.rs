@@ -821,9 +821,15 @@ impl Flow {
                         | Some("profile_not_found")
                         | Some("profile_home_missing")
                         | Some("legacy_profile_layer") => ErrorCode::ProfileUnavailable,
+                        Some("profile_not_mounted")
+                        | Some("helper_profile_not_mounted")
+                        | Some("contract_mismatch") => ErrorCode::RestartRequired,
                         _ => operation_failure_code(&failure, ErrorCode::PickFailed),
                     };
-                    let retry = code != ErrorCode::ProfileUnavailable;
+                    let retry = !matches!(
+                        code,
+                        ErrorCode::ProfileUnavailable | ErrorCode::RestartRequired
+                    );
                     self.set_error(code, retry, Some(RetryTarget::Pick(profile)));
                 }
             },
@@ -886,12 +892,30 @@ impl Flow {
                             Some("game_running") => ErrorCode::GameRunning,
                             Some("launch_requires_active")
                             | Some("console_not_active")
-                            | Some("profile_not_mounted")
-                            | Some("profile_not_found") => ErrorCode::ProfileUnavailable,
+                            | Some("profile_not_found")
+                            | Some("profile_may_be_in_use")
+                            | Some("profile_home_missing")
+                            | Some("legacy_profile_layer") => ErrorCode::ProfileUnavailable,
+                            Some("profile_not_mounted")
+                            | Some("helper_profile_not_mounted")
+                            | Some("contract_mismatch")
+                            | Some("game_not_available") => ErrorCode::RestartRequired,
+                            Some("game_not_ready") | Some("game_not_pending") => {
+                                ErrorCode::GameNotReady
+                            }
+                            Some("game_not_found")
+                            | Some("invalid_game_source")
+                            | Some("invalid_game_id") => ErrorCode::GameMissing,
                             _ => operation_failure_code(&failure, ErrorCode::LaunchFailed),
                         };
-                        let retry =
-                            code != ErrorCode::GameRunning && code != ErrorCode::ProfileUnavailable;
+                        let retry = !matches!(
+                            code,
+                            ErrorCode::GameRunning
+                                | ErrorCode::ProfileUnavailable
+                                | ErrorCode::RestartRequired
+                                | ErrorCode::GameNotReady
+                                | ErrorCode::GameMissing
+                        );
                         let target = if retry {
                             Some(RetryTarget::Launch { key: key.clone() })
                         } else {

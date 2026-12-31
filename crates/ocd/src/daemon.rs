@@ -567,12 +567,17 @@ impl DaemonState {
             .map(|console| {
                 let state = session_state(snapshot, console.index);
                 let game = self.orchestrator.game_for(console.index);
+                let restart = self.orchestrator.restart_required(console.index);
                 json!({
                     "index": console.index,
                     "name": console.name,
                     "port": console.port,
                     "running": running.contains(&console.index),
                     "session": session_json(&state, game.as_ref()),
+                    "restart_required": {
+                        "profiles": restart.profiles,
+                        "games": restart.games,
+                    },
                 })
             })
             .collect()

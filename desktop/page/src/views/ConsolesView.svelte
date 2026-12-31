@@ -13,6 +13,9 @@
     isTransitional,
     profileDisplay,
     gameOf,
+    restartConfirmMessage,
+    restartConfirmTitle,
+    restartRequiredOf,
     resourceErrors,
     sessionOf,
   } from '../lib/consoleText.js';
@@ -41,7 +44,7 @@
 
   /**
    * @typedef {{ code: string, message: string, status?: number, outcome?: any }} ErrorShape
-   * @typedef {{ epoch: number, token: number, busy: 'start' | 'stop' | null, lastAction: 'start' | 'stop' | null, error: ErrorShape | null, warnings: string[], syncing: boolean, confirmedRunning: boolean | null, confirmedRevision?: number | null }} Feedback
+   * @typedef {{ epoch: number, token: number, busy: 'start' | 'stop' | 'restart' | null, lastAction: 'start' | 'stop' | 'restart' | 'restart_start' | null, error: ErrorShape | null, warnings: string[], syncing: boolean, confirmedRunning: boolean | null, confirmedRevision?: number | null }} Feedback
    * @typedef {{ epoch: number, connectionSession: number, runningPeriod: number, attemptSeq: number, status: 'loading' | 'waiting' | 'known' | 'unknown', devices: any[], error: ErrorShape | null, waitingSince?: number | null }} DevicesEntry
    * @typedef {{ epoch: number, token: number, status: 'pending' | 'opening' | 'open' | 'needs', error: ErrorShape | null, setupComplete?: boolean }} FirewallEntry
    * @typedef {{ epoch: number, notice: { kind: 'ok' | 'err' | 'info', title: string, body: string, code?: string | null, pairingSuccess?: boolean } }} NoticeEntry
@@ -145,6 +148,7 @@
         starting: entry.busy === 'start',
         pairingLocked: Boolean(pairing && pairing.submitting),
         unpairEntry: unpairFor(rawItem.index),
+        restartRequired: restartRequiredOf(item, viewState.profiles, viewState.games),
       };
     });
   });
@@ -829,6 +833,275 @@
     const entry = feedbackFor(index);
     if (entry.busy || entry.syncing) return;
     void executePower(item, 'stop', null, { focusAfterIndex: index });
+  }
+
+  /** @param {any} item */
+  function sessionSignature(item) {
+    const session = sessionOf(item);
+    if (!session) return '';
+    const game =
+      session.game && typeof session.game === 'object'
+        ? {
+            source: session.game.source ?? null,
+            id: session.game.id ?? null,
+            name: session.game.name ?? null,
+            state: session.game.state ?? null,
+            stage: session.game.stage ?? null,
+            progress: session.game.progress ?? null,
+          }
+        : null;
+    return JSON.stringify({
+      state: session.state ?? null,
+      profile: session.profile ?? null,
+      profiles: Array.isArray(session.profiles) ? session.profiles : null,
+      game,
+    });
+  }
+
+  /** @param {number} index @param {number} epoch */
+  function restartFacts(index, epoch) {
+    const item = (viewState.consoles || []).find((entry) => entry.index === index);
+    const rp = runningPeriods.get(index);
+    const entry = feedbackFor(index);
+    return {
+      index,
+      epoch,
+      connectionSession: linkSession,
+      ready: viewState.connection === 'ready' && viewState.ready === true,
+      exists: Boolean(item),
+      consoleName: item?.name ?? '',
+      port: item?.port ?? null,
+      running: Boolean(item && item.running === true),
+      runningPeriod: rp && rp.epoch === epoch ? rp.period : null,
+      session: item ? sessionSignature(item) : '',
+      busy: entry.busy !== null || entry.syncing,
+    };
+  }
+
+  /**
+   * @param {any} expected
+   * @param {any} state
+   */
+  function restartFactsValid(expected, state) {
+    if (!expected) return false;
+    if (!(state && state.connection === 'ready' && state.ready === true)) return false;
+    if (!expected.ready || !expected.exists || !expected.running || !expected.session) return false;
+    if (linkSession !== expected.connectionSession) return false;
+    if (epochOf(expected.index) !== expected.epoch) return false;
+    const item = (state.consoles || []).find((entry) => entry.index === expected.index);
+    if (!item || item.running !== true) return false;
+    if ((item.name ?? '') !== expected.consoleName || item.port !== expected.port) return false;
+    if (isTransitional(item)) return false;
+    const rp = runningPeriods.get(expected.index);
+    if (!rp || rp.epoch !== expected.epoch || rp.period !== expected.runningPeriod) return false;
+    const entry = feedbackFor(expected.index);
+    const busy = entry.busy !== null || entry.syncing;
+    if (busy !== expected.busy) return false;
+    if (sessionSignature(item) !== expected.session) return false;
+    return true;
+  }
+
+  /** @param {any} item @param {HTMLButtonElement | null} button */
+  function requestRestart(item, button) {
+    if (dialogOpen) return;
+    const index = item.index;
+    const epoch = epochOf(index);
+    const entry = feedbackFor(index);
+    if (entry.busy || entry.syncing) return;
+    if (!sameInstance(index, epoch)) return;
+    if (!item.running || isTransitional(item)) return;
+    const current = (viewState.consoles || []).find((row) => row.index === index);
+    if (!current || !current.running) return;
+    if (!hasOpenSession(current)) {
+      void executeRestart(current, button, {});
+      return;
+    }
+    const facts = restartFacts(index, epoch);
+    if (!facts.ready || !facts.running || !facts.session || facts.busy) return;
+    const triggerEl = button && button.isConnected ? button : null;
+    openConfirm({
+      kicker: 'Reiniciar consola',
+      confirmLabel: 'Sí, reiniciar',
+      cancelLabel: 'Cancelar',
+      danger: true,
+      title: (state) => restartConfirmTitle(state, index),
+      body: (state) => restartConfirmMessage(state, index),
+      valid: (state) => restartFactsValid(facts, state),
+      onConfirm: () => acceptRestart(index, epoch, facts),
+      onCancel: () => void restoreDialogFocus(triggerEl),
+    });
+  }
+
+  /** @param {number} index @param {number} epoch @param {any} facts */
+  function acceptRestart(index, epoch, facts) {
+    if (!restartFactsValid(facts, viewState)) return;
+    const item = (viewState.consoles || []).find((entry) => entry.index === index);
+    if (!item || !item.running || !hasOpenSession(item) || isTransitional(item)) return;
+    const entry = feedbackFor(index);
+    if (entry.busy || entry.syncing) return;
+    void executeRestart(item, null, { focusAfterIndex: index });
+  }
+
+  /**
+   * @param {any} item
+   * @param {HTMLButtonElement | null} button
+   * @param {{ focusAfterIndex?: number }} options
+   */
+  async function executeRestart(item, button, options = {}) {
+    if (!alive) return;
+    const index = item.index;
+    const epoch = epochOf(index);
+    const currentEntry = feedbackFor(index);
+    if (currentEntry.busy || currentEntry.syncing) return;
+    if (!sameInstance(index, epoch)) return;
+    if (!item.running || isTransitional(item)) return;
+    const token = ++actionSeq;
+    const hadFocus = Boolean(button && document.activeElement === button);
+    const focusAfter = options.focusAfterIndex ?? null;
+    updateFeedback(index, epoch, undefined, {
+      token,
+      busy: 'restart',
+      lastAction: 'restart',
+      error: null,
+      warnings: [],
+      syncing: false,
+      confirmedRunning: null,
+    });
+    announce(`Reiniciando ${item.name}…`);
+    if (focusAfter !== null) {
+      await tick();
+      if (alive && !dialogOpen) focusCard(focusAfter);
+    }
+
+    try {
+      await bridge.request({ op: 'stop_console', console: index });
+    } catch (stopErr) {
+      if (!alive) return;
+      if (!sameInstance(index, epoch)) {
+        if (focusAfter !== null) await restorePowerFocus(index, epoch, button, hadFocus, focusAfter);
+        return;
+      }
+      if (feedbackFor(index).token !== token) return;
+      const current = (viewState.consoles || []).find((entry) => entry.index === index);
+      if (!current) return;
+      const error = normalizeError(stopErr);
+      updateFeedback(index, epoch, token, {
+        busy: null,
+        error,
+        warnings: [],
+        syncing: false,
+        confirmedRunning: null,
+        lastAction: 'restart',
+      });
+      announce(
+        error.code === 'timeout'
+          ? `Tiempo de espera agotado al reiniciar ${current.name}`
+          : `No se pudo reiniciar ${current.name}: ${error.message}`,
+      );
+      if (store && (viewState.connection === 'ready' || viewState.connection === 'rebuilding')) {
+        void store.refreshFresh('status').catch(() => {});
+        void store.refreshFresh('consoles').catch(() => {});
+      }
+      await restorePowerFocus(index, epoch, button, hadFocus, focusAfter);
+      return;
+    }
+
+    if (!alive) return;
+    if (!sameInstance(index, epoch)) {
+      if (focusAfter !== null) await restorePowerFocus(index, epoch, button, hadFocus, focusAfter);
+      return;
+    }
+    if (feedbackFor(index).token !== token) return;
+
+    // The stop succeeded: the console is off while the start request runs.
+    runningPeriods.delete(index);
+    invalidateDevices(index, epoch);
+    updateFeedback(index, epoch, token, { confirmedRunning: false });
+    await tick();
+
+    let result;
+    try {
+      result = await bridge.request({ op: 'start_console', console: index });
+    } catch (startErr) {
+      if (!alive) return;
+      if (!sameInstance(index, epoch)) {
+        if (focusAfter !== null) await restorePowerFocus(index, epoch, button, hadFocus, focusAfter);
+        return;
+      }
+      if (feedbackFor(index).token !== token) return;
+      const current = (viewState.consoles || []).find((entry) => entry.index === index);
+      if (!current) return;
+      const error = normalizeError(startErr);
+      updateFeedback(index, epoch, token, {
+        busy: null,
+        error,
+        warnings: [],
+        syncing: false,
+        confirmedRunning: false,
+        lastAction: 'restart_start',
+      });
+      announce(
+        error.code === 'timeout'
+          ? `Se apagó ${current.name}, pero no se sabe si volvió a encender`
+          : `Se apagó ${current.name}, pero no se pudo volver a encender: ${error.message}`,
+      );
+      if (store && (viewState.connection === 'ready' || viewState.connection === 'rebuilding')) {
+        void store.refreshFresh('status').catch(() => {});
+        void store.refreshFresh('consoles').catch(() => {});
+      }
+      await restorePowerFocus(index, epoch, button, hadFocus, focusAfter);
+      return;
+    }
+
+    if (!alive) return;
+    if (!sameInstance(index, epoch)) {
+      if (focusAfter !== null) await restorePowerFocus(index, epoch, button, hadFocus, focusAfter);
+      return;
+    }
+    if (feedbackFor(index).token !== token) return;
+    const current = (viewState.consoles || []).find((entry) => entry.index === index);
+    if (!current) return;
+    const shaped =
+      result && typeof result === 'object' ? /** @type {Record<string, unknown>} */ (result) : {};
+    const running = typeof shaped.running === 'boolean' ? shaped.running : true;
+    const warnings = Array.isArray(shaped.warnings)
+      ? shaped.warnings.filter((warning) => typeof warning === 'string' && warning.length > 0)
+      : [];
+    runningPeriods.delete(index);
+    invalidateDevices(index, epoch);
+    updateFeedback(index, epoch, token, {
+      busy: null,
+      error: null,
+      warnings,
+      syncing: running !== null,
+      confirmedRunning: running,
+      confirmedRevision: running === null ? null : consolesRevision,
+    });
+    announce(`${current.name} reiniciada`);
+    let refreshed = true;
+    if (store && (viewState.connection === 'ready' || viewState.connection === 'rebuilding')) {
+      void store.refreshFresh('status').catch(() => {});
+      const consolesRefresh = store.refreshFresh('consoles');
+      refreshed = await waitBounded(consolesRefresh, POWER_SYNC_TIMEOUT_MS);
+      if (!refreshed) {
+        void consolesRefresh.then(
+          (applied) => {
+            if (applied !== true) return;
+            if (!alive || !sameInstance(index, epoch)) return;
+            if (feedbackFor(index).token !== token) return;
+            updateFeedback(index, epoch, token, { confirmedRunning: null });
+          },
+          () => {},
+        );
+      }
+    }
+    if (!alive || !sameInstance(index, epoch)) return;
+    if (feedbackFor(index).token !== token) return;
+    updateFeedback(index, epoch, token, {
+      syncing: false,
+      ...(refreshed ? { confirmedRunning: null } : {}),
+    });
+    await restorePowerFocus(index, epoch, button, hadFocus, focusAfter);
   }
 
   /** @param {HTMLButtonElement | null} trigger */
@@ -2124,7 +2397,9 @@
           hostName={row.hostName}
           starting={row.starting}
           unpairEntry={row.unpairEntry}
+          restartRequired={row.restartRequired}
           onPower={onPower}
+          onRestart={(item, button) => requestRestart(item, button)}
           onFirewallOpen={(button) => toggleFirewallOpen(row.item.index, button)}
           onFirewallSkip={() => skipFirewallNow(row.item.index)}
           onOpenPair={() => openPairing(row.item)}

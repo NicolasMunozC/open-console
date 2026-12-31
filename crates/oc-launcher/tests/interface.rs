@@ -321,7 +321,7 @@ fn actions_inputs_screens_and_error_codes_are_closed_lists() {
         assert_eq!(text.as_str(), Some(code.as_str()));
         assert!(seen.insert(code.as_str()), "duplicate error code");
     }
-    assert_eq!(seen.len(), 11);
+    assert_eq!(seen.len(), 14);
 }
 
 #[test]

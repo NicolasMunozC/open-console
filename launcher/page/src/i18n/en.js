@@ -164,6 +164,38 @@ export default {
       title: 'Something did not work as expected',
       body: 'Try again or go back to the previous screen.',
     },
+    connection_lost: {
+      title: 'The connection to the console was lost',
+      body: 'Try again when the connection comes back.',
+    },
+    games_unavailable: {
+      title: 'Could not load the games',
+      body: 'Games are not available right now. Try again or choose another profile.',
+    },
+    restart_required: {
+      title: 'The console needs a restart',
+      body: 'The profile or game was added or changed after the console started. Restart the console from the desktop app and try again.',
+    },
+    game_not_ready: {
+      title: 'This game cannot be opened yet',
+      body: 'The game is pending confirmation on the PC or is not available. Check it in the desktop app.',
+    },
+    pick_failed: {
+      title: 'Could not open the profile',
+      body: 'The profile could not be opened on the console. Try again or choose another profile.',
+    },
+    launch_failed: {
+      title: 'Could not open the game',
+      body: 'The game could not be opened on the console. Try again or choose another game.',
+    },
+    close_failed: {
+      title: 'Could not close the game',
+      body: 'The game was not closed on the console. Try again.',
+    },
+    console_state: {
+      title: 'The console is not ready',
+      body: 'The console is changing state or is not available right now. Wait a moment and try again.',
+    },
     profile_in_use: {
       title: 'That profile is in use',
       body: 'Another console is using it right now. Choose another profile or wait for it to be released.',

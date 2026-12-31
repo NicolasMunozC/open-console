@@ -168,7 +168,14 @@ Admin only (not on slot sockets). Lists the installed Steam games, the configure
 
 ### `GET /consoles`
 
-`200 {"consoles":[<console>, ...]}` ordered by index.
+`200 {"consoles":[<console>, ...]}` ordered by index. Each console includes the additive `restart_required` object, also sent in admin state/snapshot event consoles:
+
+```json
+{"index":1,"name":"TV comedor","port":28989,"running":true,"session":{"state":"idle"},
+ "restart_required":{"profiles":["new-profile"],"games":["new-game"]}}
+```
+
+`restart_required.profiles` lists configured profile ids the running console cannot use until it is restarted: profiles added after it started, profiles not mounted at start (for example a missing home that later appeared), and mounted profiles whose configured home changed. `restart_required.games` lists configured local game ids whose live state is `ready` and that the running console cannot use until restarted: ready games added after start and mounted games whose launch definition changed (for example exe, args, Proton or PC default Proton changed). Removed entries, pending games and unavailable games never appear. The field is computed from the container labels and host-only start metadata, so a daemon that restarts and re-adopts a running console still reports it. It is always present on admin console objects (empty arrays when nothing is pending) and is never present on slot responses, which keep exposing only their existing slot data and no host paths.
 
 ### `POST /consoles/{n}/start`
 
