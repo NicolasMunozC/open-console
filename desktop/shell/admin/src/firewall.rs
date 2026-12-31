@@ -24,6 +24,7 @@ pub const CONSOLE_FIREWALL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_READ_BYTES: usize = 64 * 1024;
 const MAX_DETAIL_CHARS: usize = 4000;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const READER_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(unix)]
@@ -350,6 +351,7 @@ fn process_group_alive(pid: u32) -> bool {
     }
 }
 
+// A descendant that leaves the group with setsid(2) cannot be observed here.
 fn kill_process_group(pid: u32) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -381,7 +383,7 @@ fn detach_reaper(consoles: Vec<u32>, mut child: Child) {
         // Killing pkexec may leave the privileged helper running in the same
         // process group, so keep the consoles reserved until the group is gone.
         while process_group_alive(pid) {
-            std::thread::sleep(POLL_INTERVAL);
+            std::thread::sleep(GROUP_POLL_INTERVAL);
         }
         release_consoles(&consoles, Some(pid));
     });
@@ -391,6 +393,7 @@ fn stop_and_detach(
     consoles: &[u32],
     child: Child,
     kill_action: &dyn Fn(u32) -> io::Result<()>,
+    on_detached: &mut dyn FnMut(u32),
 ) -> String {
     let pid = child.id();
     let stopped = match kill_action(pid) {
@@ -400,6 +403,7 @@ fn stop_and_detach(
         ),
     };
     detach_reaper(consoles.to_vec(), child);
+    on_detached(pid);
     stopped
 }
 
@@ -448,6 +452,7 @@ fn run_helper_with_kill(
     helper: &Path,
     timeout: Duration,
     kill_action: &dyn Fn(u32) -> io::Result<()>,
+    on_detached: &mut dyn FnMut(u32),
 ) -> Result<(Vec<u8>, Vec<u8>), FirewallError> {
     if consoles.is_empty() {
         return Err(FirewallError::invalid_console());
@@ -513,13 +518,13 @@ fn run_helper_with_kill(
         Ok(None) => {
             drop(stdout);
             drop(stderr);
-            let stop = stop_and_detach(consoles, child, kill_action);
+            let stop = stop_and_detach(consoles, child, kill_action, on_detached);
             return Err(FirewallError::timed_out(timeout, &stop));
         }
         Err(err) => {
             drop(stdout);
             drop(stderr);
-            let stop = stop_and_detach(consoles, child, kill_action);
+            let stop = stop_and_detach(consoles, child, kill_action, on_detached);
             return Err(FirewallError::failed(format!(
                 "cannot wait for pkexec: {err}; {stop}"
             )));
@@ -541,7 +546,17 @@ fn open_console_firewall_with_kill(
     timeout: Duration,
     kill_action: &dyn Fn(u32) -> io::Result<()>,
 ) -> Result<(), FirewallError> {
-    run_helper_with_kill(&[console], "open", pkexec, helper, timeout, kill_action).map(|_| ())
+    let mut ignore = |_: u32| {};
+    run_helper_with_kill(
+        &[console],
+        "open",
+        pkexec,
+        helper,
+        timeout,
+        kill_action,
+        &mut ignore,
+    )
+    .map(|_| ())
 }
 
 /// Opens the firewall ports of several validated consoles in one helper call
@@ -552,6 +567,8 @@ pub fn open_console_firewalls_with(
     pkexec: &Path,
     helper: &Path,
     timeout: Duration,
+    kill_action: &dyn Fn(u32) -> io::Result<()>,
+    on_detached: &mut dyn FnMut(u32),
 ) -> Result<(), FirewallError> {
     run_helper_with_kill(
         consoles,
@@ -559,7 +576,8 @@ pub fn open_console_firewalls_with(
         pkexec,
         helper,
         timeout,
-        &kill_process_group,
+        kill_action,
+        on_detached,
     )
     .map(|_| ())
 }
@@ -574,6 +592,8 @@ pub fn check_console_firewalls_partial_with(
     pkexec: &Path,
     helper: &Path,
     timeout: Duration,
+    kill_action: &dyn Fn(u32) -> io::Result<()>,
+    on_detached: &mut dyn FnMut(u32),
 ) -> FirewallCheckOutcome {
     let fail_all = |err: FirewallError| FirewallCheckOutcome {
         states: Vec::new(),
@@ -602,7 +622,8 @@ pub fn check_console_firewalls_partial_with(
             pkexec,
             helper,
             timeout,
-            &kill_process_group,
+            kill_action,
+            on_detached,
         );
         let (stdout, _stderr) = match outcome {
             Ok(output) => output,

@@ -31,6 +31,7 @@ pub const ACTION_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_READ_BYTES: usize = 64 * 1024;
 const MAX_DETAIL_CHARS: usize = 4000;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const READER_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(unix)]
@@ -310,12 +311,22 @@ impl ActiveAction {
         self.detached = true;
         std::thread::spawn(move || {
             let _ = child.wait();
-            while process_group_alive(pid) {
-                std::thread::sleep(POLL_INTERVAL);
-            }
-            release_slot(Some(pid));
+            wait_for_group_gone(pid);
         });
     }
+
+    fn retain_until_group_gone(&mut self, pid: u32) {
+        self.set_pid(pid);
+        self.detached = true;
+        std::thread::spawn(move || wait_for_group_gone(pid));
+    }
+}
+
+fn wait_for_group_gone(pid: u32) {
+    while process_group_alive(pid) {
+        std::thread::sleep(GROUP_POLL_INTERVAL);
+    }
+    release_slot(Some(pid));
 }
 
 impl Drop for ActiveAction {
@@ -346,6 +357,7 @@ fn process_group_alive(pid: u32) -> bool {
     }
 }
 
+// A descendant that leaves the group with setsid(2) cannot be observed here.
 fn kill_process_group(pid: u32) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -479,14 +491,19 @@ struct ProcessOutput {
     stderr: Vec<u8>,
 }
 
-fn stop_timed_out(active: &mut ActiveAction, child: Child, pid: u32) -> String {
-    let stopped = match kill_process_group(pid) {
+fn stop_timed_out(
+    active: &mut ActiveAction,
+    child: Child,
+    pid: u32,
+    kill_action: &dyn Fn(u32) -> io::Result<()>,
+) -> String {
+    let stopped = match kill_action(pid) {
         Ok(()) => "stop signal sent to the process group".to_string(),
         Err(err) => format!("could not stop the process ({err})"),
     };
     let mut child = child;
     match wait_for_child(&mut child, Duration::from_millis(500)) {
-        Ok(Some(_)) => stopped,
+        Ok(Some(_)) if !process_group_alive(pid) => stopped,
         _ => {
             active.detach(child);
             format!("{stopped}; it will be reaped when it exits")
@@ -510,6 +527,7 @@ fn run_process(
     args: &[String],
     timeout: Duration,
     label: &str,
+    kill_action: &dyn Fn(u32) -> io::Result<()>,
 ) -> Result<ProcessOutput, ActionError> {
     let mut command = Command::new(program);
     command
@@ -545,13 +563,13 @@ fn run_process(
         Ok(None) => {
             drop(stdout);
             drop(stderr);
-            let stop = stop_timed_out(active, child, pid);
+            let stop = stop_timed_out(active, child, pid, kill_action);
             return Err(timeout_error(label, timeout, &stop));
         }
         Err(err) => {
             drop(stdout);
             drop(stderr);
-            let stop = stop_timed_out(active, child, pid);
+            let stop = stop_timed_out(active, child, pid, kill_action);
             return Err(ActionError::new(
                 "action_failed",
                 format!("cannot wait for {label}: {err}; {stop}"),
@@ -613,13 +631,21 @@ fn run_pkexec(
     programs: &ActionPrograms,
     target: &Path,
     args: &[String],
+    kill_action: &dyn Fn(u32) -> io::Result<()>,
 ) -> Result<(), ActionError> {
     let mut full = vec![
         "--disable-internal-agent".to_string(),
         target.display().to_string(),
     ];
     full.extend(args.iter().cloned());
-    let output = run_process(active, &programs.pkexec, &full, programs.timeout, "pkexec")?;
+    let output = run_process(
+        active,
+        &programs.pkexec,
+        &full,
+        programs.timeout,
+        "pkexec",
+        kill_action,
+    )?;
     if output.success {
         return Ok(());
     }
@@ -631,6 +657,7 @@ fn run_service(
     active: &mut ActiveAction,
     programs: &ActionPrograms,
     enable: bool,
+    kill_action: &dyn Fn(u32) -> io::Result<()>,
 ) -> Result<(), ActionError> {
     let args = if enable {
         vec![
@@ -652,6 +679,7 @@ fn run_service(
         &args,
         programs.timeout,
         "systemctl",
+        kill_action,
     )?;
     if output.success {
         return Ok(());
@@ -692,6 +720,17 @@ pub fn execute_doctor_action_with(
     value: &Value,
     programs: &ActionPrograms,
 ) -> Result<ActionResult, ActionError> {
+    execute_doctor_action_with_kill(value, programs, &kill_process_group)
+}
+
+/// Test seam: like [`execute_doctor_action_with`] with an explicit process-group
+/// signalling function so tests can model a root child that refuses signals.
+#[doc(hidden)]
+pub fn execute_doctor_action_with_kill(
+    value: &Value,
+    programs: &ActionPrograms,
+    kill_action: &dyn Fn(u32) -> io::Result<()>,
+) -> Result<ActionResult, ActionError> {
     let action = parse_doctor_action_with(value)?;
     let mut active = ActiveAction::acquire()?;
     match action {
@@ -701,6 +740,8 @@ pub fn execute_doctor_action_with(
                 &programs.pkexec,
                 &programs.firewall_helper,
                 programs.timeout,
+                kill_action,
+                &mut |pid| active.retain_until_group_gone(pid),
             );
             if let Some(err) = outcome.error {
                 return Err(
@@ -720,16 +761,18 @@ pub fn execute_doctor_action_with(
                 &programs.pkexec,
                 &programs.firewall_helper,
                 programs.timeout,
+                kill_action,
+                &mut |pid| active.retain_until_group_gone(pid),
             )
             .map_err(map_firewall_error)?;
             Ok(ActionResult::FirewallOpened { consoles })
         }
         DoctorAction::ServiceStart => {
-            run_service(&mut active, programs, false)?;
+            run_service(&mut active, programs, false, kill_action)?;
             Ok(ActionResult::Done)
         }
         DoctorAction::ServiceEnable => {
-            run_service(&mut active, programs, true)?;
+            run_service(&mut active, programs, true, kill_action)?;
             Ok(ActionResult::Done)
         }
         DoctorAction::ModprobeNvidia => {
@@ -738,6 +781,7 @@ pub fn execute_doctor_action_with(
                 programs,
                 &programs.modprobe,
                 &["nvidia".to_string()],
+                kill_action,
             )?;
             Ok(ActionResult::Done)
         }
@@ -747,6 +791,7 @@ pub fn execute_doctor_action_with(
                 programs,
                 &programs.modprobe,
                 &["uhid".to_string()],
+                kill_action,
             )?;
             Ok(ActionResult::Done)
         }
@@ -760,6 +805,7 @@ pub fn execute_doctor_action_with(
                     "--now".to_string(),
                     "avahi-daemon".to_string(),
                 ],
+                kill_action,
             )?;
             Ok(ActionResult::Done)
         }
@@ -770,6 +816,7 @@ pub fn execute_doctor_action_with(
                 programs,
                 &programs.nvidia_ctk,
                 &["cdi".to_string(), "generate".to_string(), output_arg],
+                kill_action,
             )?;
             Ok(ActionResult::Done)
         }

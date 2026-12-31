@@ -2,12 +2,13 @@ mod common;
 
 use common::TempDir;
 use oc_admin::{
-    execute_doctor_action_with, ActionError, ActionPrograms, ActionResult,
-    CONSOLE_FIREWALL_HELPER_PATH, CONSOLE_FIREWALL_PKEXEC_PATH, MODPROBE_PATH, NVIDIA_CTK_PATH,
-    SYSTEMCTL_PATH,
+    execute_doctor_action_with, execute_doctor_action_with_kill, ActionError, ActionPrograms,
+    ActionResult, CONSOLE_FIREWALL_HELPER_PATH, CONSOLE_FIREWALL_PKEXEC_PATH, MODPROBE_PATH,
+    NVIDIA_CTK_PATH, SYSTEMCTL_PATH,
 };
 use serde_json::json;
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -663,4 +664,73 @@ fn action_error_serializes_code_and_message_only() {
     assert_eq!(value["code"], "invalid_action");
     assert!(value["message"].is_string());
     assert_eq!(value.as_object().expect("object").len(), 2);
+}
+
+#[test]
+fn timed_out_process_group_keeps_the_global_slot_until_the_group_ends() {
+    let _guard = serial();
+    let temp = TempDir::new();
+    let systemctl = executable(temp.path(), "systemctl");
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let kill_child = |pid: u32| {
+        // SAFETY: signals only the fake pkexec process started by this test.
+        if unsafe { kill(pid as i32, 9) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    let branches = [
+        ("direct", json!({"id": "modprobe_nvidia"})),
+        (
+            "firewall_check",
+            json!({"id": "firewall_check", "consoles": [1]}),
+        ),
+        (
+            "firewall_open",
+            json!({"id": "firewall_open", "consoles": [1]}),
+        ),
+    ];
+    for (name, first) in branches {
+        let slow_pkexec = script(temp.path(), &format!("pkexec-{name}"), "sleep 1 &\nwait");
+        let quick_pkexec = script(temp.path(), &format!("quick-{name}"), "exit 0");
+        let mut slow = programs(&temp, &slow_pkexec, &systemctl);
+        slow.timeout = Duration::from_millis(100);
+        let mut quick = slow.clone();
+        quick.pkexec = quick_pkexec;
+        quick.timeout = Duration::from_secs(2);
+        let err =
+            execute_doctor_action_with_kill(&first, &slow, &kill_child).expect_err("must time out");
+        assert_eq!(err.code, "action_timeout", "{name}: {err:?}");
+        let next = [
+            json!({"id": "firewall_open", "consoles": [2]}),
+            json!({"id": "modprobe_nvidia"}),
+        ];
+        for second in &next {
+            let refused = execute_retry(second, &quick)
+                .expect_err("second action must be refused until the group ends");
+            assert_eq!(refused.code, "action_busy", "{name} {second}: {refused:?}");
+        }
+        for second in &next {
+            let mut allowed = false;
+            for _ in 0..100 {
+                match execute_retry(second, &quick) {
+                    Ok(_) => {
+                        allowed = true;
+                        break;
+                    }
+                    Err(err) if err.code == "action_busy" => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err) => panic!("{name} {second}: unexpected error: {err:?}"),
+                }
+            }
+            assert!(
+                allowed,
+                "{name} {second}: slot must release after the group ends"
+            );
+        }
+    }
 }

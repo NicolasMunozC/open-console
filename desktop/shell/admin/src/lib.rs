@@ -14,10 +14,10 @@ mod firewall;
 mod operations;
 
 pub use action::{
-    execute_doctor_action, execute_doctor_action_with, parse_doctor_action, ActionError,
-    ActionPartial, ActionPrograms, ActionResult, DoctorAction, ACTION_TIMEOUT, CDI_ETC_JSON_PATH,
-    CDI_ETC_YAML_PATH, CDI_RUN_JSON_PATH, CDI_RUN_YAML_PATH, MODPROBE_PATH, NVIDIA_CTK_PATH,
-    SYSTEMCTL_PATH,
+    execute_doctor_action, execute_doctor_action_with, execute_doctor_action_with_kill,
+    parse_doctor_action, ActionError, ActionPartial, ActionPrograms, ActionResult, DoctorAction,
+    ACTION_TIMEOUT, CDI_ETC_JSON_PATH, CDI_ETC_YAML_PATH, CDI_RUN_JSON_PATH, CDI_RUN_YAML_PATH,
+    MODPROBE_PATH, NVIDIA_CTK_PATH, SYSTEMCTL_PATH,
 };
 pub use client::{
     admin_socket_path, admin_socket_path_from_env, AdminClient, ClientTimeouts, Status,
