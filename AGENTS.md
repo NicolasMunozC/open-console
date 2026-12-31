@@ -40,3 +40,5 @@ New tests must spawn `ocd` only through the shared temp-environment constructor 
 - GPU and real-device tests (Moonlight, gamepads, games) are run by Nicolas on his PC; prepare exact steps instead of claiming results.
 - Code, comments, commits and docs in English; `plan.md` stays in Spanish.
 - Commits follow Conventional Commits.
+- **After each commit, push the branch to the remote** (standing owner instruction, 2026-12-31), after checking the diff has no private data.
+- **The desktop app never tells the person to run a command it can run itself**; anything that needs root goes through `pkexec` with fixed arguments.
