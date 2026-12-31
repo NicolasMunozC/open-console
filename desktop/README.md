@@ -302,6 +302,32 @@ already starting/stopping; a confirmed stop restores focus to that console's
 power control (or the nearest console's power control if it disappeared); and
 `status` is polled at a low bounded rate while the daemon says it is not ready.
 
+## New profile or game on a running console (T11)
+
+- The admin `GET /consoles` and admin state events carry additive
+  `restart_required` (`profiles` and `games` id arrays) on each console; an
+  old daemon without the field, or a malformed value, simply shows no notice.
+  A stopped console never shows it.
+- On a running console with missing profiles or games, the card shows a notice
+  `La consola necesita reiniciarse`, names the missing profiles and games
+  (resolved through the profiles/games already loaded, id as fallback) and
+  offers `Reiniciar consola`. The notice follows console state events, so it
+  appears or clears as soon as a profile/game is created or confirmed.
+- `Reiniciar consola` runs the existing stop then start operations. With no
+  session it runs directly; with a session, profile in use or game open it
+  first asks for confirmation naming who/what is open, explaining the game or
+  session will close. The confirmation is bound to live facts (connection,
+  console instance/name/port, running period, exact session/profile/game and
+  busy state) and closes without acting if any changes. If stop fails, nothing
+  is started and the card shows the stop/restart error; if stop succeeds but
+  start fails, the card clearly says the console stopped and could not be
+  turned back on, showing it as off with the power button available; the off
+  state is pinned to the consoles revision so a failed/stale refresh does not
+  turn it back on. If another client started the console between stop and
+  start, `console_already_running` counts as success. Device list loading,
+  including the quiet `sunshine_unavailable` waiting/retry logic, starts again
+  from a fresh period after a restart.
+
 ## Create console, firewall, devices and pairing (T4)
 
 The consoles view implements S1, S2, S3 and S7 without a replace flow:

@@ -170,4 +170,154 @@ describe('profile change failure text', () => {
       );
     }
   });
+
+
+  it('maps every launcher state error code and every daemon pick/launch error code to its own text', () => {
+    const stateCodes = [
+      'connection_lost',
+      'not_ready',
+      'games_unavailable',
+      'profile_in_use',
+      'profile_unavailable',
+      'profile_missing',
+      'restart_required',
+      'game_not_ready',
+      'game_missing',
+      'pick_failed',
+      'release_failed',
+      'launch_failed',
+      'game_running',
+      'game_failed',
+      'close_failed',
+    ];
+    const apiCodes = [
+      'bad_request',
+      'body_too_large',
+      'config_in_use',
+      'config_write_failed',
+      'console_already_running',
+      'console_busy',
+      'console_has_device',
+      'console_has_session',
+      'console_not_active',
+      'console_not_found',
+      'console_not_ready',
+      'console_not_running',
+      'console_not_unknown',
+      'console_pending',
+      'container_conflict',
+      'container_not_removed',
+      'container_start_pending',
+      'contract_mismatch',
+      'daemon_not_ready',
+      'device_not_found',
+      'game_mismatch',
+      'game_not_available',
+      'game_not_found',
+      'game_not_pending',
+      'game_not_ready',
+      'game_running',
+      'game_running_on_pc',
+      'helper_profile_not_mounted',
+      'helper_setup_failed',
+      'helper_stray_state',
+      'helper_unexpected_exit',
+      'helper_usage_or_state',
+      'host_group_missing',
+      'host_setup_missing',
+      'image_contract_mismatch',
+      'image_missing',
+      'image_not_found',
+      'insufficient_space',
+      'internal_error',
+      'invalid_client_name',
+      'invalid_config',
+      'invalid_console_index',
+      'invalid_device_id',
+      'invalid_game_id',
+      'invalid_game_source',
+      'invalid_helper_status',
+      'invalid_json',
+      'invalid_mount_path',
+      'invalid_pin',
+      'invalid_port_block',
+      'invalid_pairing_request',
+      'invalid_replace',
+      'invalid_saves_path',
+      'io_error',
+      'launch_requires_active',
+      'legacy_profile_layer',
+      'library_in_use',
+      'library_unavailable',
+      'method_not_allowed',
+      'multiple_pairing_requests',
+      'no_game',
+      'no_pairing_request',
+      'not_found',
+      'pairing_busy',
+      'pairing_duplicate_cleanup_failed',
+      'pairing_not_confirmed',
+      'pairing_request_not_found',
+      'pairing_timeout',
+      'path_overlap',
+      'pin_rejected',
+      'podman_failed',
+      'podman_unavailable',
+      'podman_unexpected_output',
+      'port_busy',
+      'port_probe_failed',
+      'profile_home_missing',
+      'profile_in_use',
+      'profile_may_be_in_use',
+      'profile_not_found',
+      'profile_not_found',
+      'profile_not_mounted',
+      'rebuild_already_done',
+      'request_timeout',
+      'runtime_timeout',
+      'saves_already_present',
+      'saves_not_found',
+      'stale_operation',
+      'stop_unconfirmed',
+      'subgid_invalid',
+      'sunshine_auth_failed',
+      'sunshine_bad_response',
+      'sunshine_certificate_mismatch',
+      'sunshine_certificate_unavailable',
+      'sunshine_credentials_unavailable',
+      'sunshine_state_unavailable',
+      'sunshine_unavailable',
+      'sunshine_unexpected_response',
+      'test_in_progress',
+      'test_not_started',
+      'update_not_available',
+      'user_lookup_failed',
+    ];
+    for (const [lang, restartWord] of [['es', /reinici/i], ['en', /restart/i]]) {
+      const s = getStrings(lang);
+      for (const code of stateCodes) {
+        const key = errorKeyFor(code);
+        expect(key, `${lang} ${code}`).toBeTruthy();
+        expect(s.errors[key], `${lang} ${code} -> ${key}`).toBeTruthy();
+        const msg = formatError(s, code);
+        expect(msg.title, code).not.toBe(s.errors.generic.title);
+        expect(msg.body, code).not.toBe(s.errors.generic.body);
+      }
+      for (const code of apiCodes) {
+        const key = errorKeyFor(code);
+        expect(key, `${lang} ${code}`).toBeTruthy();
+        expect(s.errors[key], `${lang} ${code} -> ${key}`).toBeTruthy();
+        const msg = formatError(s, code);
+        expect(`${msg.title} ${msg.body}`, code).not.toContain(code);
+      }
+      const restart = formatError(s, 'restart_required');
+      expect(restart.title).toMatch(restartWord);
+      expect(restart.body).toMatch(restartWord);
+      expect(formatError(s, 'restart_required')).not.toEqual(formatError(s, 'unknown_code'));
+      expect(formatError(s, 'pick_failed').title).not.toBe(s.errors.generic.title);
+      expect(formatError(s, 'launch_failed').title).not.toBe(s.errors.generic.title);
+      expect(formatError(s, 'game_not_ready').title).not.toBe(s.errors.generic.title);
+      expect(formatError(s, 'game_missing').title).not.toBe(s.errors.generic.title);
+    }
+  });
 });

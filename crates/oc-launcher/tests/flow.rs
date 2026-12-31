@@ -2215,3 +2215,148 @@ fn profile_change_real_failures_use_release_failed() {
     let eff = feed(&mut flow, FlowEvent::Action(Action::Retry));
     assert!(find_api(&eff, |r| matches!(r, ApiRequest::CloseGame)).is_some());
 }
+
+#[test]
+fn restart_required_refusals_map_to_no_retry_messages() {
+    // Pick: profile not mounted (and equivalent helper/contract refusals).
+    for code in [
+        "profile_not_mounted",
+        "helper_profile_not_mounted",
+        "contract_mismatch",
+    ] {
+        let mut flow = start_on_profiles();
+        let eff = feed(
+            &mut flow,
+            FlowEvent::Action(Action::PickProfile { id: "a".into() }),
+        );
+        let token = find_api(&eff, |r| matches!(r, ApiRequest::PickProfile { .. })).unwrap();
+        feed(
+            &mut flow,
+            FlowEvent::ApiResult {
+                token,
+                result: api_err(409, code),
+            },
+        );
+        let s = flow.state();
+        assert_eq!(s.screen, Screen::Error, "{code}");
+        let err = s.error.as_ref().unwrap();
+        assert_eq!(err.code, ErrorCode::RestartRequired, "{code}");
+        assert!(!err.retry, "{code}");
+    }
+
+    // Launch: a game/profile that is not mounted or a changed definition.
+    for code in [
+        "game_not_available",
+        "profile_not_mounted",
+        "helper_profile_not_mounted",
+        "contract_mismatch",
+    ] {
+        let mut flow = start_on_games();
+        let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(1) }));
+        let token = find_api(&eff, |r| matches!(r, ApiRequest::LaunchGame { .. })).unwrap();
+        feed(
+            &mut flow,
+            FlowEvent::ApiResult {
+                token,
+                result: api_err(409, code),
+            },
+        );
+        let s = flow.state();
+        assert_eq!(s.screen, Screen::Error, "{code}");
+        let err = s.error.as_ref().unwrap();
+        assert_eq!(err.code, ErrorCode::RestartRequired, "{code}");
+        assert!(!err.retry, "{code}");
+        // Retry is ignored when the error has no retry.
+        let eff = feed(&mut flow, FlowEvent::Action(Action::Retry));
+        assert!(eff.is_empty(), "{code}: {eff:?}");
+    }
+
+    // A pending/unavailable game has its own truthful message with no retry.
+    let mut flow = start_on_games();
+    let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(1) }));
+    let token = find_api(&eff, |r| matches!(r, ApiRequest::LaunchGame { .. })).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token,
+            result: api_err(409, "game_not_ready"),
+        },
+    );
+    let s = flow.state();
+    let err = s.error.as_ref().unwrap();
+    assert_eq!(err.code, ErrorCode::GameNotReady);
+    assert!(!err.retry);
+
+    // A missing game has its own message with no retry.
+    let mut flow = start_on_games();
+    let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(1) }));
+    let token = find_api(&eff, |r| matches!(r, ApiRequest::LaunchGame { .. })).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token,
+            result: api_err(404, "game_not_found"),
+        },
+    );
+    let s = flow.state();
+    let err = s.error.as_ref().unwrap();
+    assert_eq!(err.code, ErrorCode::GameMissing);
+    assert!(!err.retry);
+}
+
+#[test]
+fn pick_and_launch_fallbacks_keep_their_specific_codes() {
+    let mut flow = start_on_profiles();
+    let eff = feed(
+        &mut flow,
+        FlowEvent::Action(Action::PickProfile { id: "a".into() }),
+    );
+    let token = find_api(&eff, |r| matches!(r, ApiRequest::PickProfile { .. })).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token,
+            result: api_err(500, "some_unknown_code"),
+        },
+    );
+    let s = flow.state();
+    let err = s.error.as_ref().unwrap();
+    assert_eq!(err.code, ErrorCode::PickFailed);
+    assert!(err.retry);
+
+    let mut flow = start_on_games();
+    let eff = feed(&mut flow, FlowEvent::Action(Action::Launch { key: key(1) }));
+    let token = find_api(&eff, |r| matches!(r, ApiRequest::LaunchGame { .. })).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token,
+            result: api_err(500, "some_unknown_code"),
+        },
+    );
+    let s = flow.state();
+    let err = s.error.as_ref().unwrap();
+    assert_eq!(err.code, ErrorCode::LaunchFailed);
+    assert!(err.retry);
+}
+
+#[test]
+fn missing_profile_home_uses_the_profile_missing_message_not_restart() {
+    let mut flow = start_on_profiles();
+    let eff = feed(
+        &mut flow,
+        FlowEvent::Action(Action::PickProfile { id: "a".into() }),
+    );
+    let token = find_api(&eff, |r| matches!(r, ApiRequest::PickProfile { .. })).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token,
+            result: api_err(409, "profile_home_missing"),
+        },
+    );
+    let s = flow.state();
+    let err = s.error.as_ref().unwrap();
+    assert_eq!(err.code, ErrorCode::ProfileMissing);
+    assert!(!err.retry);
+}
