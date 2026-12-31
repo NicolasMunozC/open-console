@@ -10,7 +10,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Output, Stdio};
@@ -1645,6 +1645,14 @@ fn marker_symlink_or_non_regular_is_refused_without_following() {
     let response = daemon.admin("GET", "/profiles/a/saves", None);
     assert_error(&response, 409, "invalid_saves_path");
     assert!(fs::symlink_metadata(&marker).unwrap().is_dir());
+
+    fs::remove_dir(&marker).unwrap();
+    let rc = unsafe { libc::mkfifo(c_path(&marker).as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo marker");
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_error(&response, 409, "invalid_saves_path");
+    assert!(!daemon.dest_compatdata("a").exists());
+    assert!(fs::symlink_metadata(&marker).unwrap().file_type().is_fifo());
 }
 
 #[test]
@@ -1703,6 +1711,31 @@ fn old_compatdata_and_shadercache_dirs_are_legacy_without_marker_and_ignored_wit
         .unwrap()
         .file_type()
         .is_symlink());
+}
+
+#[test]
+fn dangling_old_compatdata_symlink_is_not_legacy() {
+    let daemon = SavesDaemon::new();
+    build_source_prefix(
+        &daemon.library,
+        "100",
+        &daemon.world.temp.path().join("outside"),
+    );
+    let profile = daemon.profile_dir("a");
+    fs::create_dir_all(&profile).unwrap();
+    let dangling = profile.join("compatdata");
+    std::os::unix::fs::symlink(daemon.world.temp.path().join("missing-target"), &dangling).unwrap();
+    let response = daemon.import_admin("a", "steam", "100", false);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(daemon.marker_path("a").is_file());
+    assert!(fs::symlink_metadata(&dangling)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read_link(&dangling).unwrap(),
+        daemon.world.temp.path().join("missing-target")
+    );
 }
 
 #[test]

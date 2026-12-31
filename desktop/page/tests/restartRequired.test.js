@@ -542,3 +542,28 @@ describe('restart required notice and console restart', () => {
     expect(button(cardOne, 'Reiniciar consola')).toBeFalsy();
   });
 });
+
+
+describe('image outdated notice', () => {
+  it('shows the outdated image notice on a running console with the restart action', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse(
+      'consoles',
+      consolesResponse([
+        consoleOne({ image_outdated: true }),
+        consoleOne({ index: 2, name: 'Sala', port: 29089, running: false, image_outdated: true }),
+      ]),
+    );
+    const h = await bootReady(bridge);
+    const one = card(h.target, 1);
+    expect(one.querySelector('[data-image-outdated]')).toBeTruthy();
+    expect(text(one)).toMatch(/imagen/i);
+    expect(text(one)).toMatch(/desactualizada/i);
+    expect(text(one)).toMatch(/PC/i);
+    expect(button(one, 'Reiniciar consola')).toBeTruthy();
+
+    const stopped = card(h.target, 2);
+    expect(stopped.querySelector('[data-image-outdated]')).toBeFalsy();
+    expect(button(stopped, 'Reiniciar consola')).toBeFalsy();
+  });
+});

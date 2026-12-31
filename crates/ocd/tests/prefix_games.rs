@@ -7,6 +7,7 @@ mod common;
 use common::{stderr, stdout, FakePodman, TestEnv};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::ffi::CString;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -321,7 +322,11 @@ fn wait_for_path(path: &Path) {
 }
 
 fn wait_until(label: &str, condition: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_until_for(label, Duration::from_secs(10), condition);
+}
+
+fn wait_until_for(label: &str, timeout: Duration, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + timeout;
     while !condition() {
         assert!(Instant::now() < deadline, "timed out waiting for {label}");
         std::thread::sleep(Duration::from_millis(10));
@@ -1803,4 +1808,562 @@ fn daemon_restart_mid_seed_leaves_no_half_prefix_and_next_launch_seeds_again() {
         leftovers.is_empty(),
         "stale hidden temp left after restart: {leftovers:?}"
     );
+}
+
+fn retry_fd(mut call: impl FnMut() -> libc::c_int) -> std::io::Result<libc::c_int> {
+    loop {
+        let fd = call();
+        if fd >= 0 {
+            return Ok(fd);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn retry_rc(mut call: impl FnMut() -> libc::c_int) -> std::io::Result<()> {
+    loop {
+        let rc = call();
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn create_deep_chain(parent: &Path, root_name: &str, depth: usize) -> std::io::Result<()> {
+    fs::create_dir_all(parent)?;
+    let parent_c = CString::new(parent.to_str().unwrap()).unwrap();
+    let parent_fd = retry_fd(|| unsafe {
+        libc::open(
+            parent_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    })?;
+    let root_c = CString::new(root_name).unwrap();
+    let mk = |dir: libc::c_int, name: &str| -> std::io::Result<()> {
+        let c = CString::new(name).unwrap();
+        retry_rc(|| unsafe { libc::mkdirat(dir, c.as_ptr(), 0o700) })
+    };
+    if let Err(err) = mk(parent_fd, root_name) {
+        unsafe { libc::close(parent_fd) };
+        return Err(err);
+    }
+    let mut cur = match retry_fd(|| unsafe {
+        libc::openat(
+            parent_fd,
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    }) {
+        Ok(fd) => fd,
+        Err(err) => {
+            unsafe { libc::close(parent_fd) };
+            return Err(err);
+        }
+    };
+    unsafe { libc::close(parent_fd) };
+    for _ in 0..depth {
+        if let Err(err) = mk(cur, "d") {
+            unsafe { libc::close(cur) };
+            return Err(err);
+        }
+        let next = match retry_fd(|| unsafe {
+            libc::openat(
+                cur,
+                CString::new("d").unwrap().as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        }) {
+            Ok(fd) => fd,
+            Err(err) => {
+                unsafe { libc::close(cur) };
+                return Err(err);
+            }
+        };
+        unsafe { libc::close(cur) };
+        cur = next;
+    }
+    unsafe { libc::close(cur) };
+    Ok(())
+}
+
+fn remove_deep_chain(parent: &Path, root_name: &str) -> std::io::Result<()> {
+    let parent_c = match CString::new(parent.to_str().unwrap()) {
+        Ok(value) => value,
+        Err(_) => return Ok(()),
+    };
+    let parent_fd = match retry_fd(|| unsafe {
+        libc::open(
+            parent_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    }) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let root_c = CString::new(root_name).unwrap();
+    let mut cur = match retry_fd(|| unsafe {
+        libc::openat(
+            parent_fd,
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    }) {
+        Ok(fd) => fd,
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+            ) =>
+        {
+            let _ = retry_rc(|| unsafe { libc::unlinkat(parent_fd, root_c.as_ptr(), 0) });
+            unsafe { libc::close(parent_fd) };
+            return Ok(());
+        }
+        Err(err) => {
+            unsafe { libc::close(parent_fd) };
+            return Err(err);
+        }
+    };
+    let mut root_stat: libc::stat = unsafe { std::mem::zeroed() };
+    retry_rc(|| unsafe { libc::fstat(cur, &mut root_stat) })?;
+    let d_c = CString::new("d").unwrap();
+    loop {
+        match retry_fd(|| unsafe {
+            libc::openat(
+                cur,
+                d_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        }) {
+            Ok(next) => {
+                unsafe { libc::close(cur) };
+                cur = next;
+            }
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+                ) =>
+            {
+                break;
+            }
+            Err(err) => {
+                unsafe { libc::close(cur) };
+                unsafe { libc::close(parent_fd) };
+                return Err(err);
+            }
+        }
+    }
+    loop {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        retry_rc(|| unsafe { libc::fstat(cur, &mut stat) })?;
+        if stat.st_dev == root_stat.st_dev && stat.st_ino == root_stat.st_ino {
+            unsafe { libc::close(cur) };
+            let rc = unsafe { libc::unlinkat(parent_fd, root_c.as_ptr(), libc::AT_REMOVEDIR) };
+            let err = if rc != 0 {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
+            unsafe { libc::close(parent_fd) };
+            if let Some(err) = err {
+                if !matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOENT | libc::ENOTEMPTY | libc::EEXIST)
+                ) {
+                    return Err(err);
+                }
+            }
+            return Ok(());
+        }
+        let dotdot = CString::new("..").unwrap();
+        let parent_of_cur = retry_fd(|| unsafe {
+            libc::openat(
+                cur,
+                dotdot.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        })?;
+        unsafe { libc::close(cur) };
+        let rc = unsafe { libc::unlinkat(parent_of_cur, d_c.as_ptr(), libc::AT_REMOVEDIR) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::NotFound {
+                unsafe { libc::close(parent_of_cur) };
+                unsafe { libc::close(parent_fd) };
+                return Err(err);
+            }
+        }
+        cur = parent_of_cur;
+    }
+}
+
+fn cleanup_deep_candidates(parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .filter(|name| {
+            name == "compatdata"
+                || name.starts_with("compatdata.old-")
+                || name.starts_with(".oc-import-")
+        })
+        .collect();
+    for name in names {
+        let _ = remove_deep_chain(parent, &name);
+    }
+}
+
+struct DeepTreeGuard {
+    parent: PathBuf,
+}
+
+impl Drop for DeepTreeGuard {
+    fn drop(&mut self) {
+        cleanup_deep_candidates(&self.parent);
+    }
+}
+
+fn drop_http_request(socket: &Path, request: &str, delay: Duration) {
+    let mut stream = UnixStream::connect(socket).expect("connect slot socket");
+    stream.write_all(request.as_bytes()).expect("write request");
+    stream.flush().expect("flush request");
+    std::thread::sleep(delay);
+    drop(stream);
+}
+
+#[test]
+fn disconnected_launch_client_never_wedges_the_console_or_prefix_seed() {
+    let daemon = Daemon::new();
+    let pc_prefix = daemon.library.join("compatdata/4321");
+    let game_dir = populate_pc_prefix(&pc_prefix);
+    let drive_c = pc_prefix.join("pfx/drive_c");
+    for dir_index in 0..300 {
+        let dir = drive_c.join(format!("windows/many{dir_index}"));
+        fs::create_dir_all(&dir).unwrap();
+        for file_index in 0..100 {
+            fs::write(dir.join(format!("f{file_index}.dll")), b"x\n").unwrap();
+        }
+    }
+    let game_ids: Vec<String> = (0..5).map(|index| format!("lego-{index}")).collect();
+    for id in &game_ids {
+        let out = daemon.cli(&[
+            "game",
+            "add",
+            id,
+            "--name",
+            id,
+            "--dir",
+            arg(&game_dir),
+            "--exe",
+            "LEGO Party.exe",
+            "--proton",
+            "GE-Proton11-14",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{id}: {}", stderr(&out));
+    }
+    daemon.start_console(1);
+    daemon.pick(1, "a");
+    for (index, delay_ms) in [0u64, 5, 30, 100].into_iter().enumerate() {
+        if index > 0 {
+            daemon.start_console(1);
+            daemon.pick(1, "a");
+        }
+        let id = &game_ids[index];
+        let body = format!(r#"{{"source":"local","id":"{id}"}}"#);
+        let request = format!(
+            "POST /session/launch HTTP/1.1\r\nHost: ocd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        drop_http_request(
+            &daemon.world.slot_socket(1),
+            &request,
+            Duration::from_millis(delay_ms),
+        );
+        let started = Instant::now();
+        let stop = raw_http(
+            &daemon.world.admin_socket(),
+            "POST",
+            "/consoles/1/stop",
+            None,
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap_or_else(|err| panic!("stop after {delay_ms} ms did not answer in 10 s: {err}"));
+        assert_eq!(stop.status, 200, "delay {delay_ms}: {}", stop.body);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "delay {delay_ms}: stop took {:?}",
+            started.elapsed()
+        );
+    }
+    daemon.start_console(1);
+    daemon.pick(1, "a");
+    daemon.fake.clear_log();
+    let final_id = &game_ids[4];
+    let response = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(&format!(r#"{{"source":"local","id":"{final_id}"}}"#)),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let dest_prefix = daemon
+        .data_dir
+        .join(format!("profiles/a/lib-upper/local/{final_id}/compatdata"));
+    wait_until_for(
+        "new launch after disconnected clients",
+        Duration::from_secs(60),
+        || dest_prefix.join("pfx/system.reg").is_file() && daemon.has_launch_invocation(final_id),
+    );
+    assert_eq!(
+        daemon.admin("GET", "/consoles", None).status,
+        200,
+        "daemon must stay alive"
+    );
+}
+
+#[test]
+fn deep_stale_temp_does_not_crash_daemon_on_launch() {
+    let daemon = Daemon::new();
+    let pc_prefix = daemon.library.join("compatdata/4321");
+    let game_dir = populate_pc_prefix(&pc_prefix);
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "lego-party",
+        "--name",
+        "LEGO Party",
+        "--dir",
+        arg(&game_dir),
+        "--exe",
+        "LEGO Party.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    daemon.start_console(1);
+    daemon.pick(1, "a");
+    let profile_dir = daemon.data_dir.join("profiles/a");
+    fs::create_dir_all(&profile_dir).unwrap();
+    let marker = profile_dir.join(".steamapps-v2");
+    fs::write(&marker, b"").unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    let dest_parent = profile_dir.join("lib-upper/local/lego-party");
+    fs::create_dir_all(&dest_parent).unwrap();
+    let guard = DeepTreeGuard {
+        parent: dest_parent.clone(),
+    };
+    let stale = ".oc-import-compatdata-new-9-9-0";
+    create_deep_chain(&dest_parent, stale, 20_000).unwrap();
+    let response = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"lego-party"}"#),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    wait_until_for(
+        "deep stale temp removed and prefix installed",
+        Duration::from_secs(60),
+        || {
+            fs::symlink_metadata(dest_parent.join(stale)).is_err()
+                && dest_parent.join("compatdata/pfx/system.reg").is_file()
+        },
+    );
+    let consoles = daemon.admin("GET", "/consoles", None);
+    assert_eq!(consoles.status, 200, "{}", consoles.body);
+    drop(guard);
+}
+
+#[test]
+fn deep_existing_compatdata_replaced_by_import_saves_does_not_crash_daemon() {
+    let daemon = Daemon::new();
+    let pc_prefix = daemon.library.join("compatdata/4321");
+    let game_dir = populate_pc_prefix(&pc_prefix);
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "lego-party",
+        "--name",
+        "LEGO Party",
+        "--dir",
+        arg(&game_dir),
+        "--exe",
+        "LEGO Party.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let profile_dir = daemon.data_dir.join("profiles/a");
+    fs::create_dir_all(&profile_dir).unwrap();
+    let marker = profile_dir.join(".steamapps-v2");
+    fs::write(&marker, b"").unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    let dest_parent = profile_dir.join("lib-upper/local/lego-party");
+    fs::create_dir_all(&dest_parent).unwrap();
+    let guard = DeepTreeGuard {
+        parent: dest_parent.clone(),
+    };
+    create_deep_chain(&dest_parent, "compatdata", 20_000).unwrap();
+    let body = json!({
+        "source": "local",
+        "id": "lego-party",
+        "from": pc_prefix,
+        "replace": true,
+    })
+    .to_string();
+    let response = daemon.admin("POST", "/profiles/a/import-saves", Some(&body));
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        fs::read(dest_parent.join("compatdata/pfx/system.reg")).unwrap(),
+        b"registry data\n"
+    );
+    let entries: Vec<String> = fs::read_dir(&dest_parent)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries
+            .iter()
+            .any(|name| name.starts_with("compatdata.old-")),
+        "{entries:?}"
+    );
+    let consoles = daemon.admin("GET", "/consoles", None);
+    assert_eq!(consoles.status, 200, "{}", consoles.body);
+    drop(guard);
+}
+
+#[test]
+fn contract_four_running_console_refuses_prefix_seed_and_reports_image_outdated() {
+    let daemon = Daemon::new();
+    let pc_prefix = daemon.library.join("compatdata/4321");
+    let game_dir = populate_pc_prefix(&pc_prefix);
+    let out = daemon.cli(&[
+        "game",
+        "add",
+        "lego-party",
+        "--name",
+        "LEGO Party",
+        "--dir",
+        arg(&game_dir),
+        "--exe",
+        "LEGO Party.exe",
+        "--proton",
+        "GE-Proton11-14",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    daemon.start_console(1);
+    let label = daemon
+        .fake
+        .control
+        .join("containers/open-console-1/labels/open-console.contract");
+    fs::write(&label, b"4").unwrap();
+    daemon.fake.set("ps.out", "1\n");
+    daemon.fake.status_file(
+        "open-console-1",
+        r#"{"profile":"a","running":true,"session_ready":true,"busy":false}"#,
+    );
+    let mut daemon = daemon;
+    daemon.respawn();
+    let consoles = daemon.admin("GET", "/consoles", None);
+    assert_eq!(consoles.status, 200, "{}", consoles.body);
+    let entry = consoles.json()["consoles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["index"] == 1)
+        .cloned()
+        .expect("console 1 listed");
+    assert_eq!(entry["running"], true, "{entry}");
+    assert_eq!(entry["image_outdated"], true, "{entry}");
+    let response = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"lego-party"}"#),
+    );
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(
+        response.json()["error"]["code"],
+        "contract_mismatch",
+        "{}",
+        response.body
+    );
+    let dest = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/lego-party");
+    assert!(
+        !dest.join("compatdata").exists() && !dest.join("compatdata/pfx").exists(),
+        "contract refusal must happen before seeding"
+    );
+    assert!(!daemon.has_launch_invocation("lego-party"));
+}
+
+#[test]
+fn launching_a_different_mounted_game_while_one_is_seeding_is_refused() {
+    let daemon = Daemon::new_paused();
+    let pc_prefix = daemon.library.join("compatdata/4321");
+    let game_dir = populate_pc_prefix(&pc_prefix);
+    for id in ["lego-a", "lego-b"] {
+        let out = daemon.cli(&[
+            "game",
+            "add",
+            id,
+            "--name",
+            id,
+            "--dir",
+            arg(&game_dir),
+            "--exe",
+            "LEGO Party.exe",
+            "--proton",
+            "GE-Proton11-14",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{id}: {}", stderr(&out));
+    }
+    daemon.start_console(1);
+    daemon.pick(1, "a");
+    let first = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"lego-a"}"#),
+    );
+    assert_eq!(first.status, 200, "{}", first.body);
+    let marker = daemon.pause_marker.clone().expect("pause marker");
+    wait_for_path(&marker);
+    let second = daemon.slot(
+        1,
+        "POST",
+        "/session/launch",
+        Some(r#"{"source":"local","id":"lego-b"}"#),
+    );
+    assert_eq!(second.status, 409, "{}", second.body);
+    assert_eq!(
+        second.json()["error"]["code"],
+        "game_running",
+        "{}",
+        second.body
+    );
+    let second_prefix = daemon
+        .data_dir
+        .join("profiles/a/lib-upper/local/lego-b/compatdata");
+    assert!(!second_prefix.exists());
+    fs::write(marker.with_extension("release"), b"go\n").unwrap();
+    wait_until("first game launches after refusal", || {
+        daemon.has_launch_invocation("lego-a")
+    });
+    assert!(!second_prefix.exists());
 }

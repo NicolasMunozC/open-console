@@ -285,6 +285,14 @@ export function restartRequiredOf(item, profiles, games) {
   };
 }
 
+/** @param {any} item */
+export function imageOutdatedOf(item) {
+  if (!item || item.running !== true || item.image_outdated !== true) return null;
+  return {
+    body: 'La imagen de la consola en el PC está desactualizada. Actualiza o reconstruye la imagen en el PC y reinicia la consola para usar la nueva.',
+  };
+}
+
 /** @param {any} state @param {number} index */
 export function restartConfirmTitle(state, index) {
   const item = (state?.consoles || []).find((entry) => entry.index === index);

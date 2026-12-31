@@ -276,7 +276,7 @@ power control (or the nearest console's power control if it disappeared); and
 ## New profile or game on a running console (T11)
 
 - The admin `GET /consoles` and admin state events carry additive
-  `restart_required` (`profiles` and `games` id arrays) on each console; an
+  `restart_required` (`profiles` and `games` id arrays) and `image_outdated` on each console; the card shows an outdated-image notice with «Reiniciar consola» after the person updates/rebuilds the image on the PC; an
   old daemon without the field, or a malformed value, simply shows no notice.
   A stopped console never shows it.
 - On a running console with missing profiles or games, the card shows a notice

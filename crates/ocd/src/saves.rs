@@ -31,7 +31,7 @@
 use crate::dirfd::{
     create_dir_at, entry_inode_at, is_dir_stat, is_regular_stat, is_symlink_stat,
     read_file_at_no_follow, remove_empty_dir_at, remove_entry_at, rename_at, rename_exchange_at,
-    sync_dir_fd, sync_filesystem_fd, unlink_file_at, write_new_file_at, DirFd,
+    same_filesystem, sync_dir_fd, sync_filesystem_fd, unlink_file_at, write_new_file_at, DirFd,
 };
 use crate::registry::RegistryError;
 use crate::test_overrides;
@@ -41,7 +41,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -420,6 +420,11 @@ pub(crate) fn precheck_prefix_seed(
         if let Some(lib) = root.open_optional_dir("lib-upper")? {
             if let Some(local) = lib.open_optional_dir("local")? {
                 if let Some(game_dir) = local.open_optional_dir(game_id)? {
+                    if !same_filesystem(&root, &game_dir)? {
+                        return Err(SavesError::InvalidPath(
+                            "the profile temporary directory and lib-upper are on different filesystems; cannot install the prefix atomically".to_string(),
+                        ));
+                    }
                     cleanup_stale_temps(&game_dir, "compatdata")?;
                 }
             }
@@ -775,9 +780,16 @@ fn old_profile_dir_has_data_fd(root: &DirFd, name: &str) -> Result<bool, SavesEr
         return Ok(false);
     };
     if is_symlink_stat(&stat) {
-        // Fail closed: a symlink in an old layer is treated as legacy data
-        // and is never followed or modified.
-        return Ok(true);
+        // Preserve the previous legacy check for an old directory that is a
+        // symlink: read-only probe of the target, dangling or empty is not
+        // legacy, a non-directory or non-empty target is. Never modified.
+        let path = root.path.join(name);
+        return match fs::read_dir(&path) {
+            Ok(mut entries) => Ok(entries.next().is_some()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) if err.kind() == io::ErrorKind::NotADirectory => Ok(true),
+            Err(err) => Err(io_error(format!("cannot read '{}'", path.display()), err)),
+        };
     }
     if !is_dir_stat(&stat) {
         return Ok(true);
@@ -899,8 +911,7 @@ fn cleanup_hidden_temps(root: &DirFd, temp_key: &str) -> Result<(), SavesError> 
     Ok(())
 }
 
-fn create_hidden_temp(root: &DirFd, temp_key: &str) -> Result<(DirFd, String), SavesError> {
-    let temp_root = root.ensure_dir(TEMP_ROOT_NAME, 0o700)?;
+fn create_hidden_temp(temp_root: &DirFd, temp_key: &str) -> Result<String, SavesError> {
     for attempt in 0..100u32 {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -910,8 +921,8 @@ fn create_hidden_temp(root: &DirFd, temp_key: &str) -> Result<(DirFd, String), S
             ".oc-import-{temp_key}-new-{}-{stamp}-{attempt}",
             std::process::id()
         );
-        if create_dir_at(&temp_root, OsStr::new(&name), 0o700)?.is_some() {
-            return Ok((temp_root, name));
+        if create_dir_at(temp_root, OsStr::new(&name), 0o700)?.is_some() {
+            return Ok(name);
         }
     }
     Err(SavesError::Io {
@@ -921,13 +932,21 @@ fn create_hidden_temp(root: &DirFd, temp_key: &str) -> Result<(DirFd, String), S
 }
 
 fn tree_size_nofollow(root: &Path) -> Result<u64, SavesError> {
+    const MAX_TREE_DEPTH: usize = 256;
     let meta = fs::symlink_metadata(root)
         .map_err(|err| io_error(format!("cannot inspect '{}'", root.display()), err))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Ok(0);
     }
-    fn walk(path: &Path, total: &mut u64) -> Result<(), SavesError> {
-        let entries = fs::read_dir(path)
+    let mut total = 0u64;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((path, depth)) = stack.pop() {
+        if depth > MAX_TREE_DEPTH {
+            return Err(SavesError::InvalidPath(
+                "profile data directory tree is too deep".to_string(),
+            ));
+        }
+        let entries = fs::read_dir(&path)
             .map_err(|err| io_error(format!("cannot read '{}'", path.display()), err))?;
         for entry in entries {
             let entry = entry.map_err(|err| io_error("cannot read directory entry", err))?;
@@ -939,19 +958,17 @@ fn tree_size_nofollow(root: &Path) -> Result<u64, SavesError> {
                 continue;
             }
             if meta.is_dir() {
-                walk(&entry_path, total)?;
+                stack.push((entry_path, depth + 1));
             } else if meta.is_file() {
-                *total = total.saturating_add(meta.len());
+                total = total.saturating_add(meta.len());
             }
         }
-        Ok(())
     }
-    let mut total = 0;
-    walk(root, &mut total)?;
     Ok(total)
 }
 
 fn measure_source_tree(root: &Path, rules: &CopyRules) -> Result<u64, SavesError> {
+    const MAX_TREE_DEPTH: usize = 256;
     let meta = fs::symlink_metadata(root)
         .map_err(|err| io_error(format!("cannot inspect '{}'", root.display()), err))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -960,13 +977,15 @@ fn measure_source_tree(root: &Path, rules: &CopyRules) -> Result<u64, SavesError
             root.display()
         )));
     }
-    fn walk(
-        path: &Path,
-        relative: &Path,
-        total: &mut u64,
-        rules: &CopyRules,
-    ) -> Result<(), SavesError> {
-        let entries = fs::read_dir(path)
+    let mut total = 0u64;
+    let mut stack = vec![(root.to_path_buf(), PathBuf::new(), 0usize)];
+    while let Some((path, relative, depth)) = stack.pop() {
+        if depth > MAX_TREE_DEPTH {
+            return Err(SavesError::InvalidPath(
+                "source prefix directory tree is too deep".to_string(),
+            ));
+        }
+        let entries = fs::read_dir(&path)
             .map_err(|err| io_error(format!("cannot read '{}'", path.display()), err))?;
         for entry in entries {
             let entry = entry.map_err(|err| io_error("cannot read directory entry", err))?;
@@ -985,15 +1004,12 @@ fn measure_source_tree(root: &Path, rules: &CopyRules) -> Result<u64, SavesError
                 if rules.skips_users(&child_rel) {
                     continue;
                 }
-                walk(&entry_path, &child_rel, total, rules)?;
+                stack.push((entry_path, child_rel, depth + 1));
             } else if meta.is_file() {
-                *total = total.saturating_add(meta.len());
+                total = total.saturating_add(meta.len());
             }
         }
-        Ok(())
     }
-    let mut total = 0;
-    walk(root, Path::new(""), &mut total, rules)?;
     Ok(total)
 }
 
@@ -1371,22 +1387,28 @@ fn set_times_no_follow(path: &Path, meta: &fs::Metadata) -> Result<(), SavesErro
 fn open_source_file(path: &Path) -> Result<File, SavesError> {
     let cpath = c_path(path)?;
     let base = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let fd = unsafe { libc::open(cpath.as_ptr(), base | libc::O_NOATIME) };
-    if fd >= 0 {
-        return Ok(unsafe { File::from_raw_fd(fd) });
-    }
-    let first = io::Error::last_os_error();
-    if first.raw_os_error() == Some(libc::EPERM) {
-        let fd = unsafe { libc::open(cpath.as_ptr(), base) };
-        if fd >= 0 {
-            return Ok(unsafe { File::from_raw_fd(fd) });
+    fn retry_open(cpath: &CString, flags: libc::c_int) -> Result<RawFd, io::Error> {
+        loop {
+            let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+            if fd >= 0 {
+                return Ok(fd);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
-        return Err(io_error(
-            format!("cannot read '{}'", path.display()),
-            io::Error::last_os_error(),
-        ));
     }
-    Err(io_error(format!("cannot read '{}'", path.display()), first))
+    match retry_open(&cpath, base | libc::O_NOATIME) {
+        Ok(fd) => Ok(unsafe { File::from_raw_fd(fd) }),
+        Err(first) if first.raw_os_error() == Some(libc::EPERM) => {
+            let fd = retry_open(&cpath, base)
+                .map_err(|err| io_error(format!("cannot read '{}'", path.display()), err))?;
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+        Err(err) => Err(io_error(format!("cannot read '{}'", path.display()), err)),
+    }
 }
 
 fn cancelled(cancel: Option<&dyn Fn() -> bool>) -> bool {
@@ -1825,8 +1847,14 @@ fn import_prefix_at(
     // Marker creation happens inside ensure_profile_layout before lib-upper
     // becomes non-empty.
     let root = ensure_profile_layout(data_dir, profile)?;
-    let _ = ensure_dest_parent(&root, extra_dest_components)?;
-    let (temp_root, temp_name) = create_hidden_temp(&root, &temp_key)?;
+    let dest_parent = ensure_dest_parent(&root, extra_dest_components)?;
+    let temp_root = root.ensure_dir(TEMP_ROOT_NAME, 0o700)?;
+    if !same_filesystem(&temp_root, &dest_parent)? {
+        return Err(SavesError::InvalidPath(
+            "the profile temporary directory and lib-upper are on different filesystems; cannot install the prefix atomically".to_string(),
+        ));
+    }
+    let temp_name = create_hidden_temp(&temp_root, &temp_key)?;
     let temp_path = temp_root.path.join(&temp_name);
     let mut guard = ImportTempGuard::new(temp_root.try_clone()?, temp_name.clone());
 

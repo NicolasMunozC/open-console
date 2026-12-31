@@ -578,6 +578,7 @@ impl DaemonState {
                         "profiles": restart.profiles,
                         "games": restart.games,
                     },
+                    "image_outdated": self.orchestrator.image_outdated(console.index),
                 })
             })
             .collect()

@@ -445,7 +445,7 @@ impl fmt::Display for OrchestratorError {
             ),
             Self::ContractMismatch { console } => write!(
                 f,
-                "console {console} runs an incompatible container contract version; restart the console to pick profiles again"
+                "console {console} runs an outdated console image contract version; update or rebuild the console image on the PC and restart the console"
             ),
             Self::LaunchRequiresActive { console } => {
                 write!(f, "console {console} has no active profile; pick one first")
@@ -1581,6 +1581,18 @@ impl Orchestrator {
         RestartRequired { profiles, games }
     }
 
+    /// True for a running console adopted/started with a container image whose
+    /// contract does not match this daemon.
+    pub fn image_outdated(&self, console: u32) -> bool {
+        let state = self.lock_state();
+        state.running.get(&console).is_some_and(|entry| {
+            entry.lifecycle == ContainerLifecycle::Running
+                && !entry.contract_compatible
+                && entry.conflict.is_none()
+                && !entry.pending
+        })
+    }
+
     /// A console that is truly running and ready to be driven by pairing:
     /// not pending, unknown, stopped or conflicted.
     pub fn live_console(&self, console: u32) -> Result<LiveConsole, OrchestratorError> {
@@ -2479,6 +2491,7 @@ impl Orchestrator {
                 let has_data =
                     saves::profile_prefix_has_data(&dest).map_err(OrchestratorError::Saves)?;
                 if !has_data {
+                    self.ensure_contract_compatible(console, &entry)?;
                     saves::precheck_prefix_seed(
                         &data_dir,
                         &active_profile,

@@ -179,7 +179,7 @@ export default {
     },
     image_update_required: {
       title: 'La imagen de la consola está desactualizada',
-      body: 'La consola usa una imagen que no coincide con el servicio de este equipo. Actualiza o reconstruye la imagen de la consola en el PC; el problema está en la imagen, no en la consola.',
+      body: 'La consola usa una imagen que no coincide con el servicio de este equipo. Actualiza o reconstruye la imagen de la consola en el PC y reinicia la consola.',
     },
     game_not_ready: {
       title: 'Este juego no se puede abrir todavía',

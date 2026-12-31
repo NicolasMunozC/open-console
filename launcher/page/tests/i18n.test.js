@@ -332,8 +332,10 @@ describe('image mismatch and invalid saves path launcher text', () => {
     ]) {
       const msg = formatError(getStrings(lang), 'contract_mismatch');
       expect(msg.title).toMatch(pattern);
-      expect(`${msg.title} ${msg.body}`).not.toMatch(lang === 'es' ? /reinici/i : /restart/i);
-      expect(`${msg.title} ${msg.body}`).toMatch(lang === 'es' ? /actualiza|reconstruye|PC/i : /update|rebuild|PC/i);
+      const all = `${msg.title} ${msg.body}`;
+      expect(all).toMatch(lang === 'es' ? /actualiza|reconstruye/i : /update|rebuild/i);
+      expect(all).toMatch(lang === 'es' ? /PC/i : /PC/i);
+      expect(all).toMatch(lang === 'es' ? /reinicia/i : /restart/i);
     }
   });
 

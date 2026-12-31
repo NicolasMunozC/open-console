@@ -860,10 +860,40 @@ fn safe_prefix_failure_message(err: &crate::saves::SavesError) -> String {
     }
 }
 
+struct PrefixSeedGuard {
+    orchestrator: Arc<Orchestrator>,
+    job: PrefixSeedJob,
+    armed: bool,
+}
+
+impl PrefixSeedGuard {
+    fn new(orchestrator: Arc<Orchestrator>, job: PrefixSeedJob) -> Self {
+        Self {
+            orchestrator,
+            job,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PrefixSeedGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.orchestrator.finish_prefix_seed_copy(&self.job);
+            self.orchestrator.abandon_prefix_launch(&self.job);
+        }
+    }
+}
+
 async fn seed_and_finish_prefix(
     daemon: Arc<DaemonState>,
     job: PrefixSeedJob,
 ) -> Result<(), OrchestratorError> {
+    let mut guard = PrefixSeedGuard::new(daemon.orchestrator.clone(), job.clone());
     let job_for_seed = job.clone();
     let cancel = job.cancel.clone();
     let seed = tokio::task::spawn_blocking(move || {
@@ -905,7 +935,10 @@ async fn seed_and_finish_prefix(
     .await;
     daemon.publish_state();
     match result {
-        Ok(result) => result,
+        Ok(result) => {
+            guard.disarm();
+            result
+        }
         Err(_) => Err(OrchestratorError::Saves(crate::saves::SavesError::Io {
             context: "prefix preparation task failed".to_string(),
             message: "task join error".to_string(),
@@ -913,8 +946,12 @@ async fn seed_and_finish_prefix(
     }
 }
 
-fn spawn_prefix_launch(daemon: Arc<DaemonState>, job: PrefixSeedJob) {
-    tokio::spawn(async move {
+fn spawn_prefix_launch_on(
+    handle: &tokio::runtime::Handle,
+    daemon: Arc<DaemonState>,
+    job: PrefixSeedJob,
+) {
+    handle.spawn(async move {
         let _ = seed_and_finish_prefix(daemon, job).await;
     });
 }
@@ -947,17 +984,22 @@ async fn admin_launch(
     if let Some(err) = ctx.daemon.orchestrator.closing_game_error(console) {
         return Err(ApiError::from(err));
     }
-    let outcome = run_orchestrator(
+    let handle = tokio::runtime::Handle::current();
+    let daemon = ctx.daemon.clone();
+    run_orchestrator(
         &ctx.daemon,
         console,
         false,
         RequestPriority::User,
-        move |orch| orch.launch(console, source, &id),
+        move |orch| match orch.launch(console, source, &id)? {
+            LaunchOutcome::Preparing(job) => {
+                spawn_prefix_launch_on(&handle, daemon, job);
+                Ok(())
+            }
+            _ => Ok(()),
+        },
     )
     .await?;
-    if let LaunchOutcome::Preparing(job) = outcome {
-        spawn_prefix_launch(ctx.daemon.clone(), job);
-    }
     Ok(Json(json!({
         "console": console,
         "launched": {"source": request.source, "id": request.id}
@@ -1215,17 +1257,22 @@ async fn slot_launch(State(ctx): State<Ctx>, body: Bytes) -> Result<Json<Value>,
     if let Some(err) = ctx.daemon.orchestrator.closing_game_error(console) {
         return Err(slot_orchestrator_error(&ctx.daemon, console, err));
     }
-    let outcome = run_orchestrator(
+    let handle = tokio::runtime::Handle::current();
+    let daemon = ctx.daemon.clone();
+    run_orchestrator(
         &ctx.daemon,
         console,
         true,
         RequestPriority::User,
-        move |orch| orch.launch(console, source, &id),
+        move |orch| match orch.launch(console, source, &id)? {
+            LaunchOutcome::Preparing(job) => {
+                spawn_prefix_launch_on(&handle, daemon, job);
+                Ok(())
+            }
+            _ => Ok(()),
+        },
     )
     .await?;
-    if let LaunchOutcome::Preparing(job) = outcome {
-        spawn_prefix_launch(ctx.daemon.clone(), job);
-    }
     Ok(Json(json!({
         "launched": {"source": request.source, "id": request.id}
     })))

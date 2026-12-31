@@ -34,6 +34,7 @@
     starting = false,
     unpairEntry = null,
     restartRequired = null,
+    imageOutdated = null,
     onPower = () => {},
     onRestart = () => {},
     onFirewallOpen = () => {},
@@ -98,6 +99,28 @@
             type="button"
             class="btn small primary"
             data-restart-console={item.index}
+            aria-label={`Reiniciar consola ${item.name}`}
+            disabled={entry.busy !== null || entry.syncing || transition || pairingLocked}
+            aria-busy={entry.busy === 'restart' ? 'true' : undefined}
+            onclick={(event) => onRestart(item, event.currentTarget)}
+          >
+            Reiniciar consola
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if imageOutdated}
+    <div class="notice card-notice" data-image-outdated role="status">
+      <div>
+        <div class="n-title">La imagen de la consola está desactualizada</div>
+        <div class="n-body">{imageOutdated.body}</div>
+        <div class="btn-row firewall-actions">
+          <button
+            type="button"
+            class="btn small primary"
+            data-image-restart-console={item.index}
             aria-label={`Reiniciar consola ${item.name}`}
             disabled={entry.busy !== null || entry.syncing || transition || pairingLocked}
             aria-busy={entry.busy === 'restart' ? 'true' : undefined}

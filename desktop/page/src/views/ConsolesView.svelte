@@ -13,6 +13,7 @@
     isTransitional,
     profileDisplay,
     gameOf,
+    imageOutdatedOf,
     restartConfirmMessage,
     restartConfirmTitle,
     restartRequiredOf,
@@ -149,6 +150,7 @@
         pairingLocked: Boolean(pairing && pairing.submitting),
         unpairEntry: unpairFor(rawItem.index),
         restartRequired: restartRequiredOf(item, viewState.profiles, viewState.games),
+        imageOutdated: imageOutdatedOf(item),
       };
     });
   });
@@ -2408,6 +2410,7 @@
           starting={row.starting}
           unpairEntry={row.unpairEntry}
           restartRequired={row.restartRequired}
+          imageOutdated={row.imageOutdated}
           onPower={onPower}
           onRestart={(item, button) => requestRestart(item, button)}
           onFirewallOpen={(button) => toggleFirewallOpen(row.item.index, button)}

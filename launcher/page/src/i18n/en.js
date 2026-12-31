@@ -179,7 +179,7 @@ export default {
     },
     image_update_required: {
       title: 'The console image is out of date',
-      body: 'The console uses an image that does not match this PC’s service. Update or rebuild the console image on the PC; the image itself is out of date, not the console session.',
+      body: 'The console uses an image that does not match this PC’s service. Update or rebuild the console image on the PC and restart the console.',
     },
     game_not_ready: {
       title: 'This game cannot be opened yet',
