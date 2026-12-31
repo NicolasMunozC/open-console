@@ -219,6 +219,8 @@ pub fn scan_shortcuts(steam_root: &Path) -> Vec<Shortcut> {
         }
         let start_dir = block.get_str("StartDir").unwrap_or("").to_string();
         let launch_options = block.get_str("LaunchOptions").unwrap_or("").to_string();
+        // Block::get compares keys ASCII case-insensitively, so this also
+        // reads the lowercase `appid` field that Steam writes.
         let stored_appid = block
             .get_str("AppId")
             .map(str::trim)
@@ -255,4 +257,90 @@ pub fn shortcut_watch_paths(steam_root: &Path) -> Vec<PathBuf> {
         }
     }
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir()
+                .join(format!("oc-steam-shortcuts-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn cstr(out: &mut Vec<u8>, text: &str) {
+        out.extend_from_slice(text.as_bytes());
+        out.push(0);
+    }
+
+    fn vdf_string(out: &mut Vec<u8>, key: &str, value: &str) {
+        out.push(1);
+        cstr(out, key);
+        cstr(out, value);
+    }
+
+    #[test]
+    fn reads_shortcut_appid_case_insensitively_and_selects_mapped_compat_tool() {
+        let entries = [
+            ("Lowercase", "appid", 0x8000_1234u32, "GE-Proton11-14"),
+            ("Canonical", "AppId", 0x8000_1235u32, "Proton 9.0"),
+            ("Mixed", "appID", 0x8000_1236u32, "Proton Experimental"),
+        ];
+        let mut bytes = vec![0];
+        cstr(&mut bytes, "shortcuts");
+        for (index, (name, key, appid, _)) in entries.iter().enumerate() {
+            bytes.push(0);
+            cstr(&mut bytes, &index.to_string());
+            vdf_string(&mut bytes, "AppName", name);
+            vdf_string(&mut bytes, "Exe", &format!("\"C:\\Games\\{name}.exe\""));
+            vdf_string(&mut bytes, "StartDir", "\"C:\\Games\"");
+            vdf_string(&mut bytes, "LaunchOptions", "");
+            bytes.push(2);
+            cstr(&mut bytes, key);
+            bytes.extend_from_slice(&appid.to_le_bytes());
+            bytes.push(8);
+        }
+        bytes.push(8);
+
+        let tmp = TempDir::new();
+        let shortcuts_path = tmp.0.join("userdata/account/config/shortcuts.vdf");
+        fs::create_dir_all(shortcuts_path.parent().unwrap()).unwrap();
+        fs::write(&shortcuts_path, &bytes).unwrap();
+        let mut config = String::from(
+            "\"InstallConfigStore\"\n{\n \"Software\"\n{\n \"Valve\"\n{\n \"Steam\"\n{\n \"CompatToolMapping\"\n{\n",
+        );
+        for (_, _, appid, tool) in entries {
+            config.push_str(&format!(
+                "  \"{appid}\"\n  {{\n   \"name\" \"{tool}\"\n  }}\n"
+            ));
+        }
+        config.push_str("  \"0\"\n  {\n   \"name\" \"Default Proton\"\n  }\n }\n}\n}\n}\n}\n");
+        let config_path = tmp.0.join("config/config.vdf");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(config_path, config).unwrap();
+
+        let found = scan_shortcuts(&tmp.0);
+        assert_eq!(found.len(), entries.len());
+        for (shortcut, (_, _, appid, tool)) in found.iter().zip(entries) {
+            assert_eq!(shortcut.appid, Some(appid));
+            assert_eq!(shortcut.compat_tool.as_deref(), Some(tool));
+        }
+    }
 }
