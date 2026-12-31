@@ -4975,3 +4975,136 @@ fn restart_required_ignores_removed_profiles_and_games_and_slot_api_never_sees_i
     assert!(!text.contains(&game_dir.display().to_string()), "{text}");
     let _ = home_b;
 }
+
+#[test]
+fn restart_required_ignores_a_profile_whose_home_is_missing() {
+    let mut f = TestDaemon::new();
+    let home_b = f.world.profile_home("b");
+    fs::remove_dir_all(&home_b).unwrap();
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    assert_eq!(restart_required(&f, 1), (vec![], vec![]));
+
+    // Picking it while the home is missing says the home is missing, not that
+    // the console needs a restart.
+    let pick = f.slot(1, "POST", "/session/profile", Some(r#"{"profile":"b"}"#));
+    assert_error(&pick, 409, "profile_home_missing");
+    assert!(
+        pick.json()["error"]["message"]
+            .as_str()
+            .is_some_and(|message| !message.contains(&home_b.display().to_string())),
+        "{}",
+        pick.body
+    );
+
+    // When the home comes back the running console still cannot mount it, so
+    // it is listed until the console is restarted.
+    fs::create_dir_all(&home_b).unwrap();
+    f.admin("POST", "/config/reload", None);
+    wait_until("profile listed once home returns", || {
+        restart_required(&f, 1).0 == vec!["b".to_string()]
+    });
+    let pick = f.slot(1, "POST", "/session/profile", Some(r#"{"profile":"b"}"#));
+    assert_error(&pick, 409, "profile_not_mounted");
+    assert_eq!(f.admin("POST", "/consoles/1/stop", None).status, 200);
+    assert_eq!(f.admin("POST", "/consoles/1/start", None).status, 200);
+    assert_eq!(restart_required(&f, 1), (vec![], vec![]));
+    let pick = f.slot(1, "POST", "/session/profile", Some(r#"{"profile":"b"}"#));
+    assert_eq!(pick.status, 200, "{}", pick.body);
+}
+
+#[test]
+fn game_added_while_a_console_starts_is_usable_after_restart() {
+    let mut f = TestDaemon::new();
+    install_proton(&f.library.join("common"), "Proton - Experimental");
+    add_ready_game(&f, "g1", "Game One");
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    f.fake.set("run.gate", "1");
+    let socket = f.world.admin_socket();
+    let starting = thread::spawn(move || unix_request(&socket, "POST", "/consoles/2/start", None));
+    wait_for_path(&f.fake.control.join("run.started"));
+    add_ready_game(&f, "g2", "Game Two");
+    fs::remove_file(f.fake.control.join("run.gate")).unwrap();
+    assert_eq!(starting.join().unwrap().unwrap().status, 200);
+
+    // The start already in flight kept the pre-add snapshot: labels match the
+    // mounted games and neither claims g2.
+    let console2_games = fs::read_to_string(
+        f.fake
+            .control
+            .join("containers/open-console-2/labels/open-console.games"),
+    )
+    .unwrap();
+    assert_eq!(console2_games, "g1", "labels must match the mounts");
+    let run2 = f
+        .fake
+        .invocations()
+        .into_iter()
+        .find(|call| {
+            call.first().map(String::as_str) == Some("run")
+                && call.windows(2).any(|w| w == ["--name", "open-console-2"])
+        })
+        .expect("console 2 run call");
+    assert!(
+        !run2.iter().any(|arg| arg.contains("/run/oc-games/g2")),
+        "{run2:?}"
+    );
+
+    assert_eq!(f.admin("POST", "/consoles/1/stop", None).status, 200);
+    assert_eq!(f.admin("POST", "/consoles/1/start", None).status, 200);
+    assert_eq!(restart_required(&f, 1), (vec![], vec![]));
+    let console1_games = fs::read_to_string(
+        f.fake
+            .control
+            .join("containers/open-console-1/labels/open-console.games"),
+    )
+    .unwrap();
+    assert!(console1_games.contains("g2"), "{console1_games}");
+}
+
+#[test]
+fn stale_profile_homes_metadata_from_another_instance_is_ignored() {
+    let mut f = TestDaemon::new();
+    let home_b = f.world.profile_home("b");
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    f.start_console(1);
+    assert_eq!(restart_required(&f, 1), (vec![], vec![]));
+    f.fake.set("ps.out", "1\n");
+    assert!(f.terminate_gracefully().is_some());
+
+    // Leave console 1's host metadata from the old instance in place, but
+    // adopt a container with another instance label and a changed profile
+    // home: the old record must not produce a false restart notice.
+    f.fake.remove_container("open-console-1");
+    f.fake.create_container(
+        "open-console-1",
+        "id-other-instance",
+        &[
+            ("open-console.console", "1"),
+            ("open-console.version", env!("CARGO_PKG_VERSION")),
+            ("open-console.contract", "4"),
+            ("open-console.profiles", "a,b"),
+            ("open-console.games", ""),
+            ("open-console.instance", "inst-other"),
+        ],
+    );
+    let home_b_new = f.world.temp.path().join("profiles/b-new-instance");
+    fs::create_dir_all(&home_b_new).unwrap();
+    let config = f.config_text().replace(
+        &format!("home = \"{}\"", home_b.display()),
+        &format!("home = \"{}\"", home_b_new.display()),
+    );
+    f.write_config(&config);
+    f.start_with(|cmd| {
+        cmd.env("OCD_RECHECK_INTERVAL_MS", "600000");
+    });
+    assert_eq!(console_json(&f, 1)["running"], true);
+    assert_eq!(restart_required(&f, 1), (vec![], vec![]));
+}

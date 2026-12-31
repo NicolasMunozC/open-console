@@ -179,6 +179,7 @@ describe('profile change failure text', () => {
       'games_unavailable',
       'profile_in_use',
       'profile_unavailable',
+      'profile_missing',
       'restart_required',
       'game_not_ready',
       'game_missing',

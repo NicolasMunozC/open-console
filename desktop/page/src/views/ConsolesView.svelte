@@ -1016,7 +1016,10 @@
     // The stop succeeded: the console is off while the start request runs.
     runningPeriods.delete(index);
     invalidateDevices(index, epoch);
-    updateFeedback(index, epoch, token, { confirmedRunning: false });
+    updateFeedback(index, epoch, token, {
+      confirmedRunning: false,
+      confirmedRevision: consolesRevision,
+    });
     await tick();
 
     let result;
@@ -1029,28 +1032,35 @@
         return;
       }
       if (feedbackFor(index).token !== token) return;
-      const current = (viewState.consoles || []).find((entry) => entry.index === index);
-      if (!current) return;
       const error = normalizeError(startErr);
-      updateFeedback(index, epoch, token, {
-        busy: null,
-        error,
-        warnings: [],
-        syncing: false,
-        confirmedRunning: false,
-        lastAction: 'restart_start',
-      });
-      announce(
-        error.code === 'timeout'
-          ? `Se apagó ${current.name}, pero no se sabe si volvió a encender`
-          : `Se apagó ${current.name}, pero no se pudo volver a encender: ${error.message}`,
-      );
-      if (store && (viewState.connection === 'ready' || viewState.connection === 'rebuilding')) {
-        void store.refreshFresh('status').catch(() => {});
-        void store.refreshFresh('consoles').catch(() => {});
+      if (error.code === 'console_already_running') {
+        // Another client started it between our stop and start: the console
+        // is running again, which is what this restart asked for.
+        result = { console: index, running: true, warnings: [] };
+      } else {
+        const current = (viewState.consoles || []).find((entry) => entry.index === index);
+        if (!current) return;
+        updateFeedback(index, epoch, token, {
+          busy: null,
+          error,
+          warnings: [],
+          syncing: false,
+          confirmedRunning: false,
+          confirmedRevision: consolesRevision,
+          lastAction: 'restart_start',
+        });
+        announce(
+          error.code === 'timeout'
+            ? `Se apagó ${current.name}, pero no se sabe si volvió a encender`
+            : `Se apagó ${current.name}, pero no se pudo volver a encender: ${error.message}`,
+        );
+        if (store && (viewState.connection === 'ready' || viewState.connection === 'rebuilding')) {
+          void store.refreshFresh('status').catch(() => {});
+          void store.refreshFresh('consoles').catch(() => {});
+        }
+        await restorePowerFocus(index, epoch, button, hadFocus, focusAfter);
+        return;
       }
-      await restorePowerFocus(index, epoch, button, hadFocus, focusAfter);
-      return;
     }
 
     if (!alive) return;

@@ -1060,6 +1060,7 @@ impl Orchestrator {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = candidate.clone();
             self.registry.sync_catalog(&candidate);
+            self.sync_runtime_config(&candidate);
             self.notify_state_observer();
             return Ok(candidate);
         };
@@ -1079,6 +1080,7 @@ impl Orchestrator {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = candidate.clone();
             self.registry.sync_catalog(&candidate);
+            self.sync_runtime_config(&candidate);
             self.notify_state_observer();
             return Ok(candidate);
         }
@@ -1156,7 +1158,6 @@ impl Orchestrator {
         let old_library = current.steamapps_path().ok();
         let new_library = candidate.steamapps_path().ok();
         let library_changed = old_library != new_library;
-        let games_changed = current.games != candidate.games;
         let any_in_use = !running.is_empty()
             || registry_snapshot
                 .sessions
@@ -1182,21 +1183,36 @@ impl Orchestrator {
             *config = candidate.clone();
         }
         self.registry.sync_catalog(&candidate);
-        if library_changed || games_changed {
-            let old_runtime = self.runtime();
-            let mut runtime_config = old_runtime.config().clone();
-            if let Ok(path) = candidate.steamapps_path() {
-                runtime_config.library_steamapps = path;
-            }
-            runtime_config.local_games = candidate.games.clone();
-            let runtime = PodmanRuntime::new_arc(runtime_config, old_runtime.port_probe());
-            *self
-                .runtime
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(runtime);
-        }
+        self.sync_runtime_config(&candidate);
         self.notify_state_observer();
         Ok(candidate)
+    }
+
+    /// Keep the runtime's config-derived fields in step with the applied
+    /// configuration on every reload path, including additions applied while
+    /// another console operation is in flight.
+    fn sync_runtime_config(&self, candidate: &Config) {
+        let old_runtime = self.runtime();
+        let mut runtime_config = old_runtime.config().clone();
+        let mut changed = false;
+        if let Ok(path) = candidate.steamapps_path() {
+            if runtime_config.library_steamapps != path {
+                runtime_config.library_steamapps = path;
+                changed = true;
+            }
+        }
+        if runtime_config.local_games != candidate.games {
+            runtime_config.local_games = candidate.games.clone();
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        let runtime = PodmanRuntime::new_arc(runtime_config, old_runtime.port_probe());
+        *self
+            .runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(runtime);
     }
 
     pub fn snapshot(&self) -> RegistrySnapshot {
@@ -1348,9 +1364,19 @@ impl Orchestrator {
         };
         let recorded = crate::runtime::read_mounted_profile_homes(
             &self.mounted_profiles_metadata_path(console),
+            &entry.instance,
         );
         let mut profiles = Vec::new();
         for profile in &config.profiles {
+            // A missing home cannot be mounted even after a restart, so it is
+            // not a restart notice; once the home returns while the console
+            // runs, the unmounted profile is listed.
+            if !fs::metadata(&profile.home)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false)
+            {
+                continue;
+            }
             if !entry.mounted_profiles.contains(&profile.id) {
                 profiles.push(profile.id.clone());
                 continue;
@@ -1542,7 +1568,8 @@ impl Orchestrator {
                 return Err(OrchestratorError::ConsoleHasSession { console });
             }
         }
-        match self.runtime().start(&console_config, &config.profiles) {
+        let runtime = self.runtime();
+        match runtime.start_with_local_games(&console_config, &config.profiles, &config.games) {
             Ok(started) => {
                 let warnings = started.warnings.clone();
                 self.insert_running_entry(
@@ -3110,12 +3137,6 @@ impl Orchestrator {
         let Some(profile_config) = config.profiles.iter().find(|p| p.id == profile) else {
             return Ok(());
         };
-        if !entry.mounted_profiles.contains(profile) {
-            return Err(OrchestratorError::ProfileNotMounted {
-                console,
-                profile: profile.to_string(),
-            });
-        }
         let exists = fs::metadata(&profile_config.home)
             .map(|meta| meta.is_dir())
             .unwrap_or(false);
@@ -3123,6 +3144,12 @@ impl Orchestrator {
             return Err(OrchestratorError::ProfileHomeMissing {
                 profile: profile.to_string(),
                 path: profile_config.home.clone(),
+            });
+        }
+        if !entry.mounted_profiles.contains(profile) {
+            return Err(OrchestratorError::ProfileNotMounted {
+                console,
+                profile: profile.to_string(),
             });
         }
         Ok(())

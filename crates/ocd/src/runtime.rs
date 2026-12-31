@@ -769,10 +769,19 @@ pub struct PodmanRuntime {
     port_probe: Arc<dyn PortProbe + Send + Sync>,
 }
 
+const MOUNTED_PROFILES_MAGIC: &[u8] = b"oc-profile-homes-v1";
+
 /// Read the host-only profile-home record written at console start. Missing,
-/// unreadable, symlinked or malformed files yield `None` (no false positives).
-pub(crate) fn read_mounted_profile_homes(path: &Path) -> Option<Vec<(String, PathBuf)>> {
+/// unreadable, symlinked, malformed or other-instance records yield `None`
+/// (no false positives).
+pub(crate) fn read_mounted_profile_homes(
+    path: &Path,
+    expected_instance: &str,
+) -> Option<Vec<(String, PathBuf)>> {
     const MAX_BYTES: u64 = 64 * 1024;
+    if expected_instance.is_empty() {
+        return None;
+    }
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_BYTES {
         return None;
@@ -781,8 +790,14 @@ pub(crate) fn read_mounted_profile_homes(path: &Path) -> Option<Vec<(String, Pat
     if bytes.len() as u64 > MAX_BYTES {
         return None;
     }
-    let mut out = Vec::new();
     let mut fields = bytes.split(|byte| *byte == 0);
+    if fields.next()? != MOUNTED_PROFILES_MAGIC {
+        return None;
+    }
+    if fields.next()? != expected_instance.as_bytes() {
+        return None;
+    }
+    let mut out = Vec::new();
     while let Some(id) = fields.next() {
         if id.is_empty() {
             // `split` yields one trailing empty field after the last NUL;
@@ -892,6 +907,18 @@ impl PodmanRuntime {
         console: &Console,
         profiles: &[Profile],
     ) -> Result<StartedConsole, RuntimeError> {
+        self.start_with_local_games(console, profiles, &self.config.local_games)
+    }
+
+    /// Start using an explicit local-game snapshot from the caller's config,
+    /// so a config addition seen while a start is in flight cannot split the
+    /// mounted games from their labels and metadata.
+    pub(crate) fn start_with_local_games(
+        &self,
+        console: &Console,
+        profiles: &[Profile],
+        local_games: &[LocalGame],
+    ) -> Result<StartedConsole, RuntimeError> {
         if console.index == 0 || console.index > MAX_CONSOLE_INDEX {
             return Err(RuntimeError::InvalidConsoleIndex {
                 console: console.index,
@@ -957,11 +984,11 @@ impl PodmanRuntime {
         let mut warnings: Vec<String> = Vec::new();
         let mut existing_games: Vec<&LocalGame> = Vec::new();
         let mut game_protons: BTreeMap<String, String> = BTreeMap::new();
-        for game in &self.config.local_games {
+        for game in local_games {
             if let Some(reason) = crate::local_game::local_game_unavailable_reason_with(
                 game,
                 profiles,
-                &self.config.local_games,
+                local_games,
                 Some(&self.config.user_home),
                 Some(&self.config.data_dir),
                 Some(&self.config.library_steamapps),
@@ -1041,7 +1068,7 @@ impl PodmanRuntime {
 
         let container_gid = self.resolve_container_gid(console.index)?;
         self.prepare_host_layout(console.index, &existing_profiles)?;
-        self.write_mounted_profiles_metadata(console.index, &existing_profiles)?;
+        self.write_mounted_profiles_metadata(console.index, &instance, &existing_profiles)?;
         self.write_local_game_metadata(&metadata_dir, &existing_games, &game_protons)?;
 
         self.check_image_contract()?;
@@ -2117,11 +2144,16 @@ impl PodmanRuntime {
     fn write_mounted_profiles_metadata(
         &self,
         console: u32,
+        instance: &str,
         profiles: &[&Profile],
     ) -> Result<(), RuntimeError> {
         let path = self.mounted_profiles_metadata_path(console);
         let tmp = self.console_state_dir(console).join(".profile-homes.tmp");
         let mut bytes = Vec::new();
+        bytes.extend_from_slice(MOUNTED_PROFILES_MAGIC);
+        bytes.push(0);
+        bytes.extend_from_slice(instance.as_bytes());
+        bytes.push(0);
         for profile in profiles {
             bytes.extend_from_slice(profile.id.as_bytes());
             bytes.push(0);

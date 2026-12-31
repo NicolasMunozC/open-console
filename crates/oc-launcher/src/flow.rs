@@ -819,8 +819,8 @@ impl Flow {
                         Some("profile_in_use") => ErrorCode::ProfileInUse,
                         Some("profile_may_be_in_use")
                         | Some("profile_not_found")
-                        | Some("profile_home_missing")
                         | Some("legacy_profile_layer") => ErrorCode::ProfileUnavailable,
+                        Some("profile_home_missing") => ErrorCode::ProfileMissing,
                         Some("profile_not_mounted")
                         | Some("helper_profile_not_mounted")
                         | Some("contract_mismatch") => ErrorCode::RestartRequired,
@@ -828,7 +828,9 @@ impl Flow {
                     };
                     let retry = !matches!(
                         code,
-                        ErrorCode::ProfileUnavailable | ErrorCode::RestartRequired
+                        ErrorCode::ProfileUnavailable
+                            | ErrorCode::ProfileMissing
+                            | ErrorCode::RestartRequired
                     );
                     self.set_error(code, retry, Some(RetryTarget::Pick(profile)));
                 }
@@ -894,8 +896,8 @@ impl Flow {
                             | Some("console_not_active")
                             | Some("profile_not_found")
                             | Some("profile_may_be_in_use")
-                            | Some("profile_home_missing")
                             | Some("legacy_profile_layer") => ErrorCode::ProfileUnavailable,
+                            Some("profile_home_missing") => ErrorCode::ProfileMissing,
                             Some("profile_not_mounted")
                             | Some("helper_profile_not_mounted")
                             | Some("contract_mismatch")
@@ -912,6 +914,7 @@ impl Flow {
                             code,
                             ErrorCode::GameRunning
                                 | ErrorCode::ProfileUnavailable
+                                | ErrorCode::ProfileMissing
                                 | ErrorCode::RestartRequired
                                 | ErrorCode::GameNotReady
                                 | ErrorCode::GameMissing

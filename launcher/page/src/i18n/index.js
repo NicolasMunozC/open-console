@@ -12,6 +12,7 @@ export const ERROR_CODE_MAP = {
   games_unavailable: 'games_unavailable',
   profile_in_use: 'profile_in_use',
   profile_unavailable: 'profile_unavailable',
+  profile_missing: 'profile_missing',
   restart_required: 'restart_required',
   game_not_ready: 'game_not_ready',
   game_missing: 'game_missing',

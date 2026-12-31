@@ -465,4 +465,80 @@ describe('restart required notice and console restart', () => {
     expect(text(card(h.target, 1))).toContain('Tablet');
     expect(text(card(h.target, 1))).not.toContain('La consola está terminando de arrancar');
   });
+
+  it('treats already running as a successful restart when another client started it', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', {
+      profiles: [{ id: 'newp', name: 'Perfil Nuevo', state: 'free' }],
+    });
+    let running = true;
+    bridge.setHandler('consoles', () =>
+      Promise.resolve(
+        consolesResponse([
+          consoleOne({
+            running,
+            restart_required: running ? { profiles: ['newp'], games: [] } : { profiles: [], games: [] },
+          }),
+        ]),
+      ),
+    );
+    bridge.setResponse(
+      'consoles',
+      consolesResponse([consoleOne({ restart_required: { profiles: ['newp'], games: [] } })]),
+    );
+    const h = await bootReady(bridge);
+    bridge.clearHandler('consoles');
+    bridge.setHandler('stop_console', () => {
+      running = false;
+      return Promise.resolve({ console: 1, running: false });
+    });
+    bridge.setHandler('start_console', () => {
+      running = true;
+      return Promise.reject({ code: 'console_already_running', message: 'console 1 is already running' });
+    });
+
+    await click(h, button(card(h.target, 1), 'Reiniciar consola'));
+    await flush(h);
+    expect(ops(bridge.requests).filter((op) => op === 'stop_console' || op === 'start_console')).toEqual([
+      'stop_console',
+      'start_console',
+    ]);
+    const view = text(card(h.target, 1));
+    expect(view).toContain('Encendida');
+    expect(view).not.toContain('no se pudo volver a encender');
+    expect(view).not.toContain('No se pudo reiniciar');
+    expect(view).not.toContain('console_already_running');
+    expect(
+      [...card(h.target, 1).querySelectorAll('[role="alert"]')].some((el) =>
+        text(el).includes('volver a encender'),
+      ),
+    ).toBe(false);
+  });
+
+  it('keeps the console off after a failed start without a fresh consoles answer', async () => {
+    const bridge = makeManualBridge();
+    bridge.setResponse('profiles', {
+      profiles: [{ id: 'newp', name: 'Perfil Nuevo', state: 'free' }],
+    });
+    bridge.setResponse(
+      'consoles',
+      consolesResponse([consoleOne({ restart_required: { profiles: ['newp'], games: [] } })]),
+    );
+    const h = await bootReady(bridge);
+    // Even when no fresh consoles answer arrives, the stop/start facts keep
+    // the card truthfully off after the start fails.
+    bridge.setFailure('consoles', { code: 'transport', message: 'consoles did not answer' });
+    bridge.setHandler('stop_console', () => Promise.resolve({ console: 1, running: false }));
+    bridge.setHandler('start_console', () =>
+      Promise.reject({ code: 'console_not_ready', message: 'console 1 did not become ready' }),
+    );
+
+    await click(h, button(card(h.target, 1), 'Reiniciar consola'));
+    await flush(h);
+    const cardOne = card(h.target, 1);
+    expect(text(cardOne)).toContain('Apagada');
+    expect(text(cardOne)).toContain('Se apagó TV comedor, pero no se pudo volver a encender');
+    expect(button(cardOne, 'Encender consola TV comedor')).toBeTruthy();
+    expect(button(cardOne, 'Reiniciar consola')).toBeFalsy();
+  });
 });

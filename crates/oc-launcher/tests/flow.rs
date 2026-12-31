@@ -2339,3 +2339,24 @@ fn pick_and_launch_fallbacks_keep_their_specific_codes() {
     assert_eq!(err.code, ErrorCode::LaunchFailed);
     assert!(err.retry);
 }
+
+#[test]
+fn missing_profile_home_uses_the_profile_missing_message_not_restart() {
+    let mut flow = start_on_profiles();
+    let eff = feed(
+        &mut flow,
+        FlowEvent::Action(Action::PickProfile { id: "a".into() }),
+    );
+    let token = find_api(&eff, |r| matches!(r, ApiRequest::PickProfile { .. })).unwrap();
+    feed(
+        &mut flow,
+        FlowEvent::ApiResult {
+            token,
+            result: api_err(409, "profile_home_missing"),
+        },
+    );
+    let s = flow.state();
+    let err = s.error.as_ref().unwrap();
+    assert_eq!(err.code, ErrorCode::ProfileMissing);
+    assert!(!err.retry);
+}

@@ -292,9 +292,12 @@ power control (or the nearest console's power control if it disappeared); and
   busy state) and closes without acting if any changes. If stop fails, nothing
   is started and the card shows the stop/restart error; if stop succeeds but
   start fails, the card clearly says the console stopped and could not be
-  turned back on, showing it as off with the power button available. Device
-  list loading, including the quiet `sunshine_unavailable` waiting/retry logic,
-  starts again from a fresh period after a restart.
+  turned back on, showing it as off with the power button available; the off
+  state is pinned to the consoles revision so a failed/stale refresh does not
+  turn it back on. If another client started the console between stop and
+  start, `console_already_running` counts as success. Device list loading,
+  including the quiet `sunshine_unavailable` waiting/retry logic, starts again
+  from a fresh period after a restart.
 
 ## Create console, firewall, devices and pairing (T4)
 

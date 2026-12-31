@@ -130,7 +130,8 @@ and lengths bounded.
 | `not_ready` | true | slot answered `daemon_not_ready` |
 | `games_unavailable` | true | `GET /games` failed on the games screen |
 | `profile_in_use` | true | pick answered `profile_in_use` |
-| `profile_unavailable` | false | pick/launch answered `profile_not_found`, `profile_may_be_in_use`, `profile_home_missing`, `legacy_profile_layer`, `launch_requires_active`, `console_not_active` |
+| `profile_unavailable` | false | pick/launch answered `profile_not_found`, `profile_may_be_in_use`, `legacy_profile_layer`, `launch_requires_active`, `console_not_active` |
+| `profile_missing` | false | pick/launch answered `profile_home_missing`; the page explains the profile folder is unavailable |
 | `restart_required` | false | pick/launch answered `profile_not_mounted`, `helper_profile_not_mounted`, `contract_mismatch` or launch answered `game_not_available`; the page shows an explicit «needs a restart» message and never a retry |
 | `game_not_ready` | false | launch answered `game_not_ready` or `game_not_pending` (pending/unavailable game) |
 | `game_missing` | false | launch answered `game_not_found`, `invalid_game_source` or `invalid_game_id` |
