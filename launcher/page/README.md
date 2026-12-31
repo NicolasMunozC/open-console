@@ -116,8 +116,12 @@ Sent whole at start and on every change:
 - `locale`: anything starting with `es` selects Spanish; everything else uses
   English. Missing pieces fall back to English. Texts live in
   `src/i18n/es.js` and `src/i18n/en.js`.
-- `error.code` is mapped to readable title/body plus a way out. Known codes are
-  listed in `src/i18n/index.js`; unknown codes use the general error. The page
+- `error.code` is mapped to readable title/body plus a way out. Every launcher
+  state code and daemon pick/launch error code is listed in
+  `src/i18n/index.js` (including `restart_required`, `game_not_ready`,
+  `game_missing`, `pick_failed` and `launch_failed`); unknown codes use the
+  general error. `restart_required` tells the player the console must be
+  restarted from the desktop app and offers no retry. The page
   never shows a raw code or a system/daemon message.
 - `error.retry` shows the retry button. `retry()` and `dismiss_error()` are sent
   only when the error screen is shown.

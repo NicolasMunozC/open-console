@@ -163,6 +163,9 @@ export function hasOpenSession(item) {
 /** @param {any} item @param {{ busy?: string | null }} entry */
 export function consoleBadge(item, entry) {
   const session = sessionOf(item);
+  if (entry.busy === 'restart') {
+    return { label: 'Reiniciando…', tone: 'busy' };
+  }
   if (entry.busy === 'start' || session?.state === 'starting') {
     return { label: 'Arrancando…', tone: 'busy' };
   }
@@ -177,6 +180,7 @@ export function consoleBadge(item, entry) {
 /** @param {any} item @param {{ busy?: string | null, syncing?: boolean }} entry */
 export function powerLabel(item, entry) {
   const session = sessionOf(item);
+  if (entry.busy === 'restart') return 'Reiniciando…';
   if (entry.busy === 'start' || session?.state === 'starting') return 'Encendiendo…';
   if (entry.busy === 'stop' || session?.state === 'stopping') return 'Apagando…';
   return item.running ? 'Apagar consola' : 'Encender consola';
@@ -187,6 +191,9 @@ export function powerHint(item, entry) {
   const session = sessionOf(item);
   if (entry.syncing) {
     return 'Actualizando el estado de la consola…';
+  }
+  if (entry.busy === 'restart') {
+    return 'Apagando y volviendo a encender la consola…';
   }
   if (entry.busy === 'start' || session?.state === 'starting') {
     return 'Puede tardar hasta medio minuto; no hace falta hacer nada.';
@@ -202,12 +209,115 @@ export function powerHint(item, entry) {
 
 /** @param {any} item @param {any} entry */
 export function actionErrorTitle(item, entry) {
+  if (entry.lastAction === 'restart_start') {
+    if (entry.error?.code === 'timeout') {
+      return `Se apagó ${item.name}, pero no se sabe si volvió a encender`;
+    }
+    if (entry.error?.code === 'daemon_stopped') {
+      return `Se apagó ${item.name}, pero el servicio se detuvo al volver a encenderla`;
+    }
+    return `Se apagó ${item.name}, pero no se pudo volver a encender`;
+  }
+  if (entry.lastAction === 'restart') {
+    if (entry.error?.code === 'timeout') return `Tiempo de espera agotado al reiniciar ${item.name}`;
+    if (entry.error?.code === 'daemon_stopped') {
+      return `El servicio se detuvo al reiniciar ${item.name}`;
+    }
+    return `No se pudo reiniciar ${item.name}`;
+  }
   const action = entry.lastAction === 'stop' ? 'apagar' : 'encender';
   if (entry.error?.code === 'timeout') return `Tiempo de espera agotado al ${action} ${item.name}`;
   if (entry.error?.code === 'daemon_stopped') {
     return `El servicio se detuvo al ${action} ${item.name}`;
   }
   return `No se pudo ${action} ${item.name}`;
+}
+
+/** @param {unknown} value */
+function restartIds(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of value) {
+    const id =
+      typeof entry === 'string'
+        ? entry
+        : entry && typeof entry === 'object' && typeof entry.id === 'string'
+          ? entry.id
+          : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+/** @param {any} item @param {any[]} profiles @param {any[]} games */
+export function restartRequiredOf(item, profiles, games) {
+  if (!item || item.running !== true) return null;
+  const raw = item.restart_required;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const profileIds = restartIds(raw.profiles);
+  const gameIds = restartIds(raw.games);
+  if (profileIds.length === 0 && gameIds.length === 0) return null;
+  const profileName = (id) => {
+    const p = (profiles || []).find((entry) => entry && entry.id === id);
+    return p && typeof p.name === 'string' && p.name.trim() ? p.name.trim() : id;
+  };
+  const gameName = (id) => {
+    const list = Array.isArray(games) ? games : [];
+    const g =
+      list.find((entry) => entry && entry.id === id && entry.source === 'local') ||
+      list.find((entry) => entry && entry.id === id);
+    return g && typeof g.name === 'string' && g.name.trim() ? g.name.trim() : id;
+  };
+  const profileNames = profileIds.map(profileName);
+  const gameNames = gameIds.map(gameName);
+  const parts = [];
+  if (profileNames.length > 0) parts.push(`Perfiles nuevos o cambiados: ${profileNames.join(', ')}.`);
+  if (gameNames.length > 0) parts.push(`Juegos nuevos o cambiados: ${gameNames.join(', ')}.`);
+  return {
+    profileIds,
+    gameIds,
+    profileNames,
+    gameNames,
+    body: `Se agregaron o cambiaron después de encender la consola y no se pueden usar hasta reiniciarla. ${parts.join(' ')}`,
+  };
+}
+
+/** @param {any} state @param {number} index */
+export function restartConfirmTitle(state, index) {
+  const item = (state?.consoles || []).find((entry) => entry.index === index);
+  return `¿Reiniciar ${item?.name || `consola ${index}`}?`;
+}
+
+/** @param {any} state @param {number} index */
+export function canConfirmRestart(state, index) {
+  const item = (state?.consoles || []).find((entry) => entry.index === index);
+  return Boolean(item && item.running && hasOpenSession(item) && !isTransitional(item));
+}
+
+/** @param {any} state @param {number} index */
+export function restartConfirmMessage(state, index) {
+  const item = (state?.consoles || []).find((entry) => entry.index === index);
+  if (!item) return '';
+  const session = sessionOf(item);
+  const profiles = state?.profiles || [];
+  const profile = profileDisplay(item, profiles);
+  const game = gameOf(item);
+  if (game) {
+    if (profile) {
+      return `${profile.name} está jugando a ${game.name}. Si reinicias la consola se cerrará el juego y se perderá lo que no se haya guardado.`;
+    }
+    return `Hay un juego abierto: ${game.name}. Si reinicias la consola se cerrará el juego y se perderá lo que no se haya guardado.`;
+  }
+  if (profile) {
+    return `${profile.name} tiene una sesión abierta en esta consola. Si reinicias la consola se cerrará la sesión.`;
+  }
+  if (session) {
+    return 'La consola tiene una sesión abierta. Si reinicias la consola se cerrará la sesión.';
+  }
+  return 'La consola tiene una sesión abierta. Si reinicias la consola se cerrará la sesión.';
 }
 
 /** @param {string} value */

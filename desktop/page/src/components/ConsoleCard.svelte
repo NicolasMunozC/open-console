@@ -33,7 +33,9 @@
     hostName = '',
     starting = false,
     unpairEntry = null,
+    restartRequired = null,
     onPower = () => {},
+    onRestart = () => {},
     onFirewallOpen = () => {},
     onFirewallSkip = () => {},
     onOpenPair = () => {},
@@ -85,6 +87,28 @@
     </button>
     <span class="small muted">{powerHint(item, entry)}</span>
   </div>
+
+  {#if restartRequired}
+    <div class="notice card-notice" data-restart-required role="status">
+      <div>
+        <div class="n-title">La consola necesita reiniciarse</div>
+        <div class="n-body">{restartRequired.body}</div>
+        <div class="btn-row firewall-actions">
+          <button
+            type="button"
+            class="btn small primary"
+            data-restart-console={item.index}
+            aria-label={`Reiniciar consola ${item.name}`}
+            disabled={entry.busy !== null || entry.syncing || transition || pairingLocked}
+            aria-busy={entry.busy === 'restart' ? 'true' : undefined}
+            onclick={(event) => onRestart(item, event.currentTarget)}
+          >
+            Reiniciar consola
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
 
   {#if entry.error}
     <div class="notice err card-notice" role="alert">

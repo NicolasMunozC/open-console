@@ -565,6 +565,14 @@ struct RunningConsole {
     epoch: u64,
 }
 
+/// Additive admin field on each running console: configured profiles and
+/// ready local games the running container cannot use until it is restarted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestartRequired {
+    pub profiles: Vec<String>,
+    pub games: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveConsole {
     pub console: u32,
@@ -1102,6 +1110,7 @@ impl Orchestrator {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = candidate.clone();
             self.registry.sync_catalog(&candidate);
+            self.sync_runtime_config(&candidate);
             self.notify_state_observer();
             return Ok(candidate);
         };
@@ -1121,6 +1130,7 @@ impl Orchestrator {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = candidate.clone();
             self.registry.sync_catalog(&candidate);
+            self.sync_runtime_config(&candidate);
             self.notify_state_observer();
             return Ok(candidate);
         }
@@ -1198,7 +1208,6 @@ impl Orchestrator {
         let old_library = current.steamapps_path().ok();
         let new_library = candidate.steamapps_path().ok();
         let library_changed = old_library != new_library;
-        let games_changed = current.games != candidate.games;
         let any_in_use = !running.is_empty()
             || registry_snapshot
                 .sessions
@@ -1224,21 +1233,36 @@ impl Orchestrator {
             *config = candidate.clone();
         }
         self.registry.sync_catalog(&candidate);
-        if library_changed || games_changed {
-            let old_runtime = self.runtime();
-            let mut runtime_config = old_runtime.config().clone();
-            if let Ok(path) = candidate.steamapps_path() {
-                runtime_config.library_steamapps = path;
-            }
-            runtime_config.local_games = candidate.games.clone();
-            let runtime = PodmanRuntime::new_arc(runtime_config, old_runtime.port_probe());
-            *self
-                .runtime
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(runtime);
-        }
+        self.sync_runtime_config(&candidate);
         self.notify_state_observer();
         Ok(candidate)
+    }
+
+    /// Keep the runtime's config-derived fields in step with the applied
+    /// configuration on every reload path, including additions applied while
+    /// another console operation is in flight.
+    fn sync_runtime_config(&self, candidate: &Config) {
+        let old_runtime = self.runtime();
+        let mut runtime_config = old_runtime.config().clone();
+        let mut changed = false;
+        if let Ok(path) = candidate.steamapps_path() {
+            if runtime_config.library_steamapps != path {
+                runtime_config.library_steamapps = path;
+                changed = true;
+            }
+        }
+        if runtime_config.local_games != candidate.games {
+            runtime_config.local_games = candidate.games.clone();
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        let runtime = PodmanRuntime::new_arc(runtime_config, old_runtime.port_probe());
+        *self
+            .runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(runtime);
     }
 
     pub fn snapshot(&self) -> RegistrySnapshot {
@@ -1379,6 +1403,80 @@ impl Orchestrator {
 
     pub fn running_consoles(&self) -> Vec<u32> {
         self.lock_state().running.keys().copied().collect()
+    }
+
+    fn mounted_profiles_metadata_path(&self, console: u32) -> PathBuf {
+        self.data_dir()
+            .join("consoles")
+            .join(console.to_string())
+            .join("profile-homes")
+    }
+
+    /// Configured profiles and ready local games this running console cannot
+    /// use because they were added or changed after it started. Computed from
+    /// the container labels and host metadata so a re-adopted console after a
+    /// daemon restart still reports it; removed, pending and unavailable
+    /// entries never appear.
+    pub fn restart_required(&self, console: u32) -> RestartRequired {
+        let config = self.config_snapshot();
+        let entry = {
+            let state = self.lock_state();
+            match state.running.get(&console) {
+                Some(entry)
+                    if entry.lifecycle == ContainerLifecycle::Running
+                        && entry.conflict.is_none()
+                        && !entry.pending =>
+                {
+                    entry.clone()
+                }
+                _ => return RestartRequired::default(),
+            }
+        };
+        let recorded = crate::runtime::read_mounted_profile_homes(
+            &self.mounted_profiles_metadata_path(console),
+            &entry.instance,
+        );
+        let mut profiles = Vec::new();
+        for profile in &config.profiles {
+            // A missing home cannot be mounted even after a restart, so it is
+            // not a restart notice; once the home returns while the console
+            // runs, the unmounted profile is listed.
+            if !fs::metadata(&profile.home)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if !entry.mounted_profiles.contains(&profile.id) {
+                profiles.push(profile.id.clone());
+                continue;
+            }
+            if let Some(recorded) = &recorded {
+                if let Some((_, old_home)) = recorded.iter().find(|(id, _)| id == &profile.id) {
+                    if crate::config::resolved_home(old_home)
+                        != crate::config::resolved_home(&profile.home)
+                    {
+                        profiles.push(profile.id.clone());
+                    }
+                }
+            }
+        }
+        let mut games = Vec::new();
+        for game in &config.games {
+            let status = crate::local_game::local_game_status(&config, game);
+            if status.state != "ready" {
+                continue;
+            }
+            if !entry.mounted_games.contains(&game.id) {
+                games.push(game.id.clone());
+                continue;
+            }
+            let path = self.mounted_game_metadata_path(console, &game.id);
+            if crate::local_game::local_game_ready_launch_check(&path, &config, game).is_err() {
+                games.push(game.id.clone());
+            }
+        }
+        RestartRequired { profiles, games }
     }
 
     /// A console that is truly running and ready to be driven by pairing:
@@ -1540,7 +1638,8 @@ impl Orchestrator {
                 return Err(OrchestratorError::ConsoleHasSession { console });
             }
         }
-        match self.runtime().start(&console_config, &config.profiles) {
+        let runtime = self.runtime();
+        match runtime.start_with_local_games(&console_config, &config.profiles, &config.games) {
             Ok(started) => {
                 let warnings = started.warnings.clone();
                 self.insert_running_entry(
@@ -3346,12 +3445,6 @@ impl Orchestrator {
         let Some(profile_config) = config.profiles.iter().find(|p| p.id == profile) else {
             return Ok(());
         };
-        if !entry.mounted_profiles.contains(profile) {
-            return Err(OrchestratorError::ProfileNotMounted {
-                console,
-                profile: profile.to_string(),
-            });
-        }
         let exists = fs::metadata(&profile_config.home)
             .map(|meta| meta.is_dir())
             .unwrap_or(false);
@@ -3359,6 +3452,12 @@ impl Orchestrator {
             return Err(OrchestratorError::ProfileHomeMissing {
                 profile: profile.to_string(),
                 path: profile_config.home.clone(),
+            });
+        }
+        if !entry.mounted_profiles.contains(profile) {
+            return Err(OrchestratorError::ProfileNotMounted {
+                console,
+                profile: profile.to_string(),
             });
         }
         Ok(())
