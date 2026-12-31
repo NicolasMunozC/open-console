@@ -333,8 +333,10 @@ const FAKE_DOCTOR_OK_IDS = [
   ['daemon', 'daemon is running'],
 ];
 
-function fakeDoctorCheck(id, status, found, fix = null, commands = []) {
-  return { id, status, found, fix, commands };
+function fakeDoctorCheck(id, status, found, fix = null, commands = [], action = undefined) {
+  const entry = { id, status, found, fix, commands };
+  if (action !== undefined) entry.action = action;
+  return entry;
 }
 
 function fakeDoctorOkChecks() {
@@ -365,6 +367,7 @@ const FAKE_DOCTOR_MIXED = [
     'the CDI spec is stale',
     'sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml',
     ['sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml'],
+    { id: 'cdi_generate_etc_yaml' },
   ),
   fakeDoctorCheck(
     'firewall_ports',
@@ -372,6 +375,7 @@ const FAKE_DOCTOR_MIXED = [
     'console 1 firewall status not checked',
     'ocd console firewall 1 status',
     ['ocd console firewall 1 status'],
+    { id: 'firewall_check', consoles: [1] },
   ),
   fakeDoctorCheck(
     'daemon',
@@ -379,6 +383,7 @@ const FAKE_DOCTOR_MIXED = [
     'daemon is not running',
     'start it with: systemctl --user start ocd.service',
     ['systemctl --user start ocd.service'],
+    { id: 'service_start' },
   ),
   fakeDoctorCheck('disk_space', 'ok', 'shared filesystem with 20.0 GiB free'),
 ];
@@ -415,6 +420,7 @@ function fakeDoctorScenario(scenario) {
             'console 1 firewall status not checked',
             'ocd console firewall 1 status',
             ['ocd console firewall 1 status'],
+            { id: 'firewall_check', consoles: [1] },
           ),
         ]),
       });
@@ -517,6 +523,7 @@ export function createFakeBridge(options = {}) {
   const pairingScenario = params.get('pairing') || '';
   const firewallScenario = params.get('firewall') || '';
   const doctorScenario = params.get('doctor') || 'ok';
+  const doctorActionScenario = params.get('doctor_action') || '';
   const savesEmpty = params.get('saves') === 'empty';
   const testScenario = params.get('test') || 'ok';
   const testResultScenario = params.get('test_result') || '';
@@ -551,6 +558,7 @@ export function createFakeBridge(options = {}) {
   const eventCallbacks = new Set();
   const requests = [];
   let doctorCalls = 0;
+  let doctorActionCalls = 0;
   let seq = 1;
   let timer = null;
   let disposed = false;
@@ -1493,10 +1501,50 @@ export function createFakeBridge(options = {}) {
     return Promise.resolve(fakeDoctorScenario(doctorScenario));
   }
 
+  const FAKE_DOCTOR_ACTION_ERRORS = {
+    cancel: ['action_cancelled', 'authorization cancelled (pkexec exit 126)'],
+    wrong: ['action_not_authorized', 'authorization was not granted or the password was not accepted (pkexec exit 127)'],
+    noagent: ['action_no_agent', 'no authentication agent found (pkexec exit 127)'],
+    missingpkexec: ['action_not_started', 'cannot start pkexec: No such file or directory'],
+    missinghelper: ['action_helper_missing', 'firewall helper is not installed (/usr/lib/open-console/oc-firewall)'],
+    timeout: ['action_timeout', 'pkexec did not finish within 300 seconds; outcome unknown'],
+    busy: ['action_busy', 'another doctor action is still running; wait for it to end before retrying'],
+    fail: ['action_failed', 'the privileged action failed (exit 1)'],
+    invalid: ['invalid_action', 'unknown doctor action id'],
+  };
+
+  function runDoctorAction(action) {
+    doctorActionCalls += 1;
+    const mapped = FAKE_DOCTOR_ACTION_ERRORS[doctorActionScenario];
+    if (mapped) {
+      return Promise.reject({ code: mapped[0], message: mapped[1] });
+    }
+    if (!action || typeof action !== 'object' || typeof action.id !== 'string') {
+      return Promise.reject({ code: 'invalid_action', message: 'doctor action must be an object' });
+    }
+    if (action.id === 'firewall_check') {
+      const consoles = Array.isArray(action.consoles) ? action.consoles : [];
+      const state = params.get('firewall_state') === 'open' ? 'open' : 'closed';
+      return Promise.resolve({
+        kind: 'firewall_status',
+        consoles: consoles.map((console) => ({ console, state })),
+      });
+    }
+    if (action.id === 'firewall_open') {
+      const consoles = Array.isArray(action.consoles) ? action.consoles.slice() : [];
+      consoles.sort((a, b) => a - b);
+      return Promise.resolve({ kind: 'firewall_opened', consoles });
+    }
+    return Promise.resolve({ kind: 'done' });
+  }
+
   return {
     requests,
     get doctorCalls() {
       return doctorCalls;
+    },
+    get doctorActionCalls() {
+      return doctorActionCalls;
     },
     onConnection(cb) {
       connectionCallbacks.add(cb);
@@ -1510,6 +1558,7 @@ export function createFakeBridge(options = {}) {
     request,
     openFirewall,
     runDoctor,
+    runDoctorAction,
     debugEmitEvent(event) {
       emitEvent(event);
     },
@@ -1537,3 +1586,4 @@ export const onEvent = (cb) => defaultFake.onEvent(cb);
 export const request = (op) => defaultFake.request(op);
 export const openFirewall = (console) => defaultFake.openFirewall(console);
 export const runDoctor = () => defaultFake.runDoctor();
+export const runDoctorAction = (action) => defaultFake.runDoctorAction(action);

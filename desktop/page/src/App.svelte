@@ -45,6 +45,15 @@
   let activeSectionId = $state(SECTIONS[0].id);
   let dialogRequest = $state.raw(/** @type {ConfirmRequest | null} */ (null));
   let announcement = $state('');
+  let firewallFacts = $state(/** @type {Record<number, { state: string, checkedAt: number, seq?: number }>} */ ({}));
+  let firewallFactSeqCounter = 0;
+  let firewallFactFloor = 0;
+  /** @type {Map<number, number>} */
+  const firewallFactConsoleSeq = new Map();
+  /** @type {Map<number, string>} */
+  const consoleFirewallIdentities = new Map();
+  let lastFirewallConnection = null;
+  let lastFirewallResync = 0;
   let alive = false;
 
   const activeDialog = $derived.by(() => {
@@ -78,6 +87,7 @@
     adminStore = store;
     const off = store.subscribe((next) => {
       viewState = next;
+      syncConsoleFirewallFacts(next.consoles || []);
     });
     return () => {
       alive = false;
@@ -113,6 +123,136 @@
   function announce(message) {
     if (alive) announcement = message;
   }
+
+  function nextFirewallFactSeq() {
+    firewallFactSeqCounter += 1;
+    return firewallFactSeqCounter;
+  }
+
+  /** @param {number} index */
+  function invalidateFirewallFact(index) {
+    const seq = nextFirewallFactSeq();
+    firewallFactConsoleSeq.set(
+      index,
+      Math.max(firewallFactConsoleSeq.get(index) || 0, seq),
+    );
+    if (Object.hasOwn(firewallFacts, index)) {
+      const next = { ...firewallFacts };
+      delete next[index];
+      firewallFacts = next;
+    }
+  }
+
+  /**
+   * Live console data identifies a console by index, name and port. A removed
+   * index, a recreated index or a changed identity starts unknown and drops
+   * any in-flight privileged reply. A removal and recreation of the same
+   * index with the same name and port between two snapshots cannot be told
+   * apart from an unchanged console by this data.
+   * @param {any[]} consoles
+   */
+  function syncConsoleFirewallFacts(consoles) {
+    const seen = new Set();
+    for (const item of Array.isArray(consoles) ? consoles : []) {
+      const index = Number(item?.index);
+      if (!Number.isInteger(index) || index < 1 || index > 8) continue;
+      seen.add(index);
+      const identity = `${index}\u0000${item?.name ?? ''}\u0000${item?.port ?? ''}`;
+      const previous = consoleFirewallIdentities.get(index);
+      if (previous !== identity) {
+        consoleFirewallIdentities.set(index, identity);
+        invalidateFirewallFact(index);
+      }
+    }
+    for (const index of [...consoleFirewallIdentities.keys()]) {
+      if (!seen.has(index)) {
+        consoleFirewallIdentities.delete(index);
+        invalidateFirewallFact(index);
+      }
+    }
+  }
+
+  /**
+   * @param {number} index
+   * @param {{ state: string, checkedAt: number }} fact
+   * @param {number | null} [seq]
+   */
+  function setFirewallFact(index, fact, seq = null) {
+    const writeSeq = typeof seq === 'number' ? seq : nextFirewallFactSeq();
+    const floor = Math.max(firewallFactFloor, firewallFactConsoleSeq.get(index) || 0);
+    if (writeSeq < floor) return;
+    firewallFactConsoleSeq.set(
+      index,
+      Math.max(firewallFactConsoleSeq.get(index) || 0, writeSeq),
+    );
+    firewallFacts = { ...firewallFacts, [index]: { ...fact, seq: writeSeq } };
+  }
+
+  /**
+   * @param {number[] | null} [indices]
+   * @param {number | null} [seq]
+   */
+  function clearFirewallFacts(indices = null, seq = null) {
+    const clearSeq = typeof seq === 'number' ? seq : nextFirewallFactSeq();
+    if (!Array.isArray(indices)) {
+      firewallFactFloor = Math.max(firewallFactFloor, clearSeq);
+      firewallFacts = {};
+      return;
+    }
+    for (const index of indices) {
+      firewallFactConsoleSeq.set(
+        index,
+        Math.max(firewallFactConsoleSeq.get(index) || 0, clearSeq),
+      );
+    }
+    const next = { ...firewallFacts };
+    let changed = false;
+    for (const index of indices) {
+      if (Object.hasOwn(next, index)) {
+        delete next[index];
+        changed = true;
+      }
+    }
+    if (changed) firewallFacts = next;
+  }
+
+  /** @param {number[]} indices */
+  function retainFirewallFacts(indices) {
+    const pruneSeq = nextFirewallFactSeq();
+    const keep = new Set(
+      (Array.isArray(indices) ? indices : []).filter(
+        (value) => Number.isInteger(value) && value >= 1 && value <= 8,
+      ),
+    );
+    const next = {};
+    let changed = false;
+    for (const [key, fact] of Object.entries(firewallFacts)) {
+      const index = Number(key);
+      if (keep.has(index)) {
+        next[key] = fact;
+      } else {
+        changed = true;
+        firewallFactConsoleSeq.set(
+          index,
+          Math.max(firewallFactConsoleSeq.get(index) || 0, pruneSeq),
+        );
+      }
+    }
+    if (changed) firewallFacts = next;
+  }
+
+  $effect(() => {
+    const connection = viewState.connection;
+    const resync = viewState.resyncSeq;
+    if (
+      lastFirewallConnection !== null &&
+      (connection !== lastFirewallConnection || resync !== lastFirewallResync)
+    ) {
+      clearFirewallFacts();
+    }
+    lastFirewallConnection = connection;
+    lastFirewallResync = resync;
+  });
 </script>
 
 <div class="window" data-connection={viewState.connection}>
@@ -170,6 +310,11 @@
               store={adminStore}
               {openConfirm}
               {announce}
+              {firewallFacts}
+              {setFirewallFact}
+              {clearFirewallFacts}
+              {retainFirewallFacts}
+              {nextFirewallFactSeq}
               dialogOpen={activeDialog !== null}
               active={activeSectionId === section.id}
             />

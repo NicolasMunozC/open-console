@@ -24,12 +24,26 @@ pub const CONSOLE_FIREWALL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_READ_BYTES: usize = 64 * 1024;
 const MAX_DETAIL_CHARS: usize = 4000;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const READER_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(unix)]
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn setsid() -> i32;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FirewallConsoleState {
+    pub console: u32,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallCheckOutcome {
+    pub states: Vec<FirewallConsoleState>,
+    pub not_checked: Vec<u32>,
+    pub error: Option<FirewallError>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -208,36 +222,44 @@ fn live_children() -> &'static Mutex<HashMap<u32, u32>> {
     LIVE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn reserve_console(console: u32) -> Result<(), FirewallError> {
+fn reserve_consoles(consoles: &[u32]) -> Result<(), FirewallError> {
     let mut map = live_children()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(&pid) = map.get(&console) {
-        return Err(FirewallError::pending(console, pid));
+    for console in consoles {
+        if let Some(&pid) = map.get(console) {
+            return Err(FirewallError::pending(*console, pid));
+        }
     }
-    map.insert(console, 0);
+    for console in consoles {
+        map.insert(*console, 0);
+    }
     Ok(())
 }
 
-fn set_console_pid(console: u32, pid: u32) {
+fn set_consoles_pid(consoles: &[u32], pid: u32) {
     let mut map = live_children()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if map.contains_key(&console) {
-        map.insert(console, pid);
+    for console in consoles {
+        if map.contains_key(console) {
+            map.insert(*console, pid);
+        }
     }
 }
 
-fn release_console(console: u32, pid: Option<u32>) {
+fn release_consoles(consoles: &[u32], pid: Option<u32>) {
     let mut map = live_children()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let matches = match pid {
-        Some(pid) => map.get(&console) == Some(&pid),
-        None => true,
-    };
-    if matches {
-        map.remove(&console);
+    for console in consoles {
+        let matches = match pid {
+            Some(pid) => map.get(console) == Some(&pid),
+            None => true,
+        };
+        if matches {
+            map.remove(console);
+        }
     }
 }
 
@@ -329,6 +351,7 @@ fn process_group_alive(pid: u32) -> bool {
     }
 }
 
+// A descendant that leaves the group with setsid(2) cannot be observed here.
 fn kill_process_group(pid: u32) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -353,23 +376,24 @@ fn kill_process_group(pid: u32) -> io::Result<()> {
     }
 }
 
-fn detach_reaper(console: u32, mut child: Child) {
+fn detach_reaper(consoles: Vec<u32>, mut child: Child) {
     let pid = child.id();
     std::thread::spawn(move || {
         let _ = child.wait();
         // Killing pkexec may leave the privileged helper running in the same
-        // process group, so keep the console reserved until the group is gone.
+        // process group, so keep the consoles reserved until the group is gone.
         while process_group_alive(pid) {
-            std::thread::sleep(POLL_INTERVAL);
+            std::thread::sleep(GROUP_POLL_INTERVAL);
         }
-        release_console(console, Some(pid));
+        release_consoles(&consoles, Some(pid));
     });
 }
 
 fn stop_and_detach(
-    console: u32,
+    consoles: &[u32],
     child: Child,
     kill_action: &dyn Fn(u32) -> io::Result<()>,
+    on_detached: &mut dyn FnMut(u32),
 ) -> String {
     let pid = child.id();
     let stopped = match kill_action(pid) {
@@ -378,7 +402,8 @@ fn stop_and_detach(
             "could not stop the process ({err}); pkexec will be reaped when it exits, but the privileged helper may still be running and change the firewall; outcome unknown"
         ),
     };
-    detach_reaper(console, child);
+    detach_reaper(consoles.to_vec(), child);
+    on_detached(pid);
     stopped
 }
 
@@ -420,21 +445,28 @@ fn open_console_firewall_with_timeout(
     open_console_firewall_with_kill(console, pkexec, helper, timeout, &kill_process_group)
 }
 
-fn open_console_firewall_with_kill(
-    console: u32,
+fn run_helper_with_kill(
+    consoles: &[u32],
+    verb: &str,
     pkexec: &Path,
     helper: &Path,
     timeout: Duration,
     kill_action: &dyn Fn(u32) -> io::Result<()>,
-) -> Result<(), FirewallError> {
-    validate_console(console)?;
+    on_detached: &mut dyn FnMut(u32),
+) -> Result<(Vec<u8>, Vec<u8>), FirewallError> {
+    if consoles.is_empty() {
+        return Err(FirewallError::invalid_console());
+    }
+    for console in consoles {
+        validate_console(*console)?;
+    }
     if !helper_installed_at(helper) {
         return Err(FirewallError::new(
             "firewall_helper_missing",
             "firewall helper is not installed (/usr/lib/open-console/oc-firewall)",
         ));
     }
-    reserve_console(console)?;
+    reserve_consoles(consoles)?;
     let mut command = Command::new(pkexec);
     // No terminal prompt: only the graphical polkit agent may ask for the
     // password, with stdin closed and a separate session/process group.
@@ -442,8 +474,11 @@ fn open_console_firewall_with_kill(
         .env("LC_ALL", "C")
         .arg("--disable-internal-agent")
         .arg(helper)
-        .arg("open")
-        .arg(console.to_string())
+        .arg(verb);
+    for console in consoles {
+        command.arg(console.to_string());
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -465,31 +500,31 @@ fn open_console_firewall_with_kill(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
-            release_console(console, None);
+            release_consoles(consoles, None);
             return Err(FirewallError::not_started(format!(
                 "cannot start pkexec: {err}"
             )));
         }
     };
     let pid = child.id();
-    set_console_pid(console, pid);
+    set_consoles_pid(consoles, pid);
     let stdout = spawn_reader(child.stdout.take());
     let stderr = spawn_reader(child.stderr.take());
     let status = match wait_for_child(&mut child, timeout) {
         Ok(Some(status)) => {
-            release_console(console, Some(pid));
+            release_consoles(consoles, Some(pid));
             status
         }
         Ok(None) => {
             drop(stdout);
             drop(stderr);
-            let stop = stop_and_detach(console, child, kill_action);
+            let stop = stop_and_detach(consoles, child, kill_action, on_detached);
             return Err(FirewallError::timed_out(timeout, &stop));
         }
         Err(err) => {
             drop(stdout);
             drop(stderr);
-            let stop = stop_and_detach(console, child, kill_action);
+            let stop = stop_and_detach(consoles, child, kill_action, on_detached);
             return Err(FirewallError::failed(format!(
                 "cannot wait for pkexec: {err}; {stop}"
             )));
@@ -497,10 +532,133 @@ fn open_console_firewall_with_kill(
     };
     let (out_bytes, err_bytes) = collect_streams(stdout, stderr);
     if status.success() {
-        Ok(())
+        Ok((out_bytes, err_bytes))
     } else {
         let detail = collapse_detail(&out_bytes, &err_bytes);
         Err(exit_error(status.code(), detail))
+    }
+}
+
+fn open_console_firewall_with_kill(
+    console: u32,
+    pkexec: &Path,
+    helper: &Path,
+    timeout: Duration,
+    kill_action: &dyn Fn(u32) -> io::Result<()>,
+) -> Result<(), FirewallError> {
+    let mut ignore = |_: u32| {};
+    run_helper_with_kill(
+        &[console],
+        "open",
+        pkexec,
+        helper,
+        timeout,
+        kill_action,
+        &mut ignore,
+    )
+    .map(|_| ())
+}
+
+/// Opens the firewall ports of several validated consoles in one helper call
+/// (one password prompt).
+#[doc(hidden)]
+pub fn open_console_firewalls_with(
+    consoles: &[u32],
+    pkexec: &Path,
+    helper: &Path,
+    timeout: Duration,
+    kill_action: &dyn Fn(u32) -> io::Result<()>,
+    on_detached: &mut dyn FnMut(u32),
+) -> Result<(), FirewallError> {
+    run_helper_with_kill(
+        consoles,
+        "open",
+        pkexec,
+        helper,
+        timeout,
+        kill_action,
+        on_detached,
+    )
+    .map(|_| ())
+}
+
+/// Reads the real firewall state of each console through `pkexec`. The helper
+/// only checks one console per call, so each console needs its own invocation.
+/// When a check fails or is cancelled midway, the states already obtained are
+/// kept and the remaining consoles are listed in `not_checked`.
+#[doc(hidden)]
+pub fn check_console_firewalls_partial_with(
+    consoles: &[u32],
+    pkexec: &Path,
+    helper: &Path,
+    timeout: Duration,
+    kill_action: &dyn Fn(u32) -> io::Result<()>,
+    on_detached: &mut dyn FnMut(u32),
+) -> FirewallCheckOutcome {
+    let fail_all = |err: FirewallError| FirewallCheckOutcome {
+        states: Vec::new(),
+        not_checked: consoles.to_vec(),
+        error: Some(err),
+    };
+    if consoles.is_empty() {
+        return fail_all(FirewallError::invalid_console());
+    }
+    for console in consoles {
+        if let Err(err) = validate_console(*console) {
+            return fail_all(err);
+        }
+    }
+    if !helper_installed_at(helper) {
+        return fail_all(FirewallError::new(
+            "firewall_helper_missing",
+            "firewall helper is not installed (/usr/lib/open-console/oc-firewall)",
+        ));
+    }
+    let mut states = Vec::with_capacity(consoles.len());
+    for (index, console) in consoles.iter().enumerate() {
+        let outcome = run_helper_with_kill(
+            &[*console],
+            "status",
+            pkexec,
+            helper,
+            timeout,
+            kill_action,
+            on_detached,
+        );
+        let (stdout, _stderr) = match outcome {
+            Ok(output) => output,
+            Err(err) => {
+                return FirewallCheckOutcome {
+                    states,
+                    not_checked: consoles[index..].to_vec(),
+                    error: Some(err),
+                }
+            }
+        };
+        let text = String::from_utf8_lossy(&stdout);
+        let state = text.lines().find_map(|line| {
+            line.strip_prefix("state\t")
+                .map(|state| state.trim().to_string())
+                .filter(|state| !state.is_empty())
+        });
+        let Some(state) = state else {
+            return FirewallCheckOutcome {
+                states,
+                not_checked: consoles[index..].to_vec(),
+                error: Some(FirewallError::failed(format!(
+                    "firewall helper did not report a state for console {console}"
+                ))),
+            };
+        };
+        states.push(FirewallConsoleState {
+            console: *console,
+            state,
+        });
+    }
+    FirewallCheckOutcome {
+        states,
+        not_checked: Vec::new(),
+        error: None,
     }
 }
 

@@ -161,6 +161,24 @@ async fn run_doctor() -> Result<oc_admin::DoctorRun, oc_admin::DoctorError> {
     }
 }
 
+#[tauri::command]
+async fn run_doctor_action(action: Value) -> Result<oc_admin::ActionResult, oc_admin::ActionError> {
+    // The action id is a key into the host's fixed allowlist; console numbers
+    // are validated in Rust and CDI output paths come only from the host's
+    // fixed literal list before anything runs.
+    log("doctor: action");
+    match tauri::async_runtime::spawn_blocking(move || oc_admin::execute_doctor_action(&action))
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => Err(oc_admin::ActionError {
+            code: "action_failed",
+            message: format!("doctor action task failed: {err}"),
+            partial: None,
+        }),
+    }
+}
+
 fn operation_name(operation: &oc_admin::AdminOperation) -> &'static str {
     match operation {
         oc_admin::AdminOperation::Status => "status",
@@ -278,7 +296,8 @@ fn main() {
             admin_ready,
             admin_request,
             open_console_firewall,
-            run_doctor
+            run_doctor,
+            run_doctor_action
         ])
         .on_permission_request(|_webview, _kind| PermissionResponse::Deny)
         .setup(move |app| {

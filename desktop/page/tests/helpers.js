@@ -26,6 +26,8 @@ export function makeManualBridge() {
   let firewallHandler = null;
   let doctorCalls = 0;
   let doctorHandler = null;
+  const doctorActionCalls = [];
+  let doctorActionHandler = null;
   const defaultDoctorRun = {
     exit_code: 0,
     signal: null,
@@ -111,6 +113,27 @@ export function makeManualBridge() {
       doctorCalls += 1;
       if (doctorHandler) return Promise.resolve().then(() => doctorHandler());
       return Promise.resolve({ ...defaultDoctorRun });
+    },
+    doctorActionCalls,
+    setDoctorActionHandler(handler) {
+      doctorActionHandler = handler;
+    },
+    clearDoctorActionCalls() {
+      doctorActionCalls.length = 0;
+    },
+    runDoctorAction(action) {
+      doctorActionCalls.push(JSON.parse(JSON.stringify(action)));
+      if (doctorActionHandler) return Promise.resolve().then(() => doctorActionHandler(action));
+      if (action && action.id === 'firewall_check') {
+        return Promise.resolve({
+          kind: 'firewall_status',
+          consoles: (action.consoles || []).map((console) => ({ console, state: 'closed' })),
+        });
+      }
+      if (action && action.id === 'firewall_open') {
+        return Promise.resolve({ kind: 'firewall_opened', consoles: action.consoles || [] });
+      }
+      return Promise.resolve({ kind: 'done' });
     },
     openFirewall(console) {
       firewallCalls.push(console);

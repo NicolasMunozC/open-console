@@ -141,6 +141,33 @@ Tauri commands (page -> host):
   Errors have codes `doctor_binary_missing`, `doctor_binary_untrusted`,
   `doctor_unsupported`, `doctor_timeout`, `doctor_timeout_output`, `doctor_busy`
   and `doctor_failed`. See the Doctor view section below.
+- `run_doctor_action({ action })`: receives only the structured `action` object
+  from `ocd doctor --json`; the action id is a key into a fixed Rust allowlist.
+  Console numbers are validated 1..8 with no duplicates; CDI actions carry no
+  path and the shell maps their ids to the fixed literal outputs
+  `/etc/cdi/nvidia.yaml`, `/var/run/cdi/nvidia.yaml` and the matching `.json`
+  names. Unknown or malformed actions are refused as `invalid_action` before
+  anything runs. Program paths are fixed and absolute in Rust
+  (`/usr/bin/pkexec`, `/usr/lib/open-console/oc-firewall`,
+  `/usr/bin/systemctl`, `/usr/bin/modprobe`, `/usr/bin/nvidia-ctk`), no shell
+  is used, stdin is closed, output is bounded and timeouts stop the process
+  group. `firewall_check` runs one `status <n>` per console through pkexec (the
+  helper accepts only one console per check) and on a mid-way failure returns
+  `partial: {kind:"firewall_status", consoles:[...], not_checked:[...]}` so
+  obtained states are kept; `firewall_open` opens all listed consoles in one
+  helper call (one password prompt). `service_start` runs
+  `systemctl --user start ocd.service` and `service_enable` runs
+  `systemctl --user enable --now ocd.service`. Only one doctor action runs at a
+  time (`action_busy`); other error codes are `action_cancelled`,
+  `action_not_authorized`, `action_no_agent`, `action_not_started`,
+  `action_helper_missing`, `action_timeout` and `action_failed`. Results are
+  `{"kind":"firewall_status","consoles":[{"console":n,"state":"..."}]}`,
+  `{"kind":"firewall_opened","consoles":[...]}` or `{"kind":"done"}`. The
+  guard lives in the running host process: it is released when the action
+  finishes or times out, and closing the window exits the host so the next run
+  starts clean; dropping or reloading the page while a prompt waits leaves the
+  host action running until it finishes or times out, after which the guard is
+  free (covered by `guard_is_released_when_the_caller_goes_away_while_an_action_waits`).
 
 Events (host -> page):
 
@@ -170,7 +197,9 @@ next poll and the PIN returns `pairing_request_not_found`) and
 `firewall_cancelled`, `firewall_helper_missing` or `firewall_failed`) and
 `?doctor=ok|problems|warnings|skipped|unknown|malformed|huge|exit2|signal|no-output|missing|not-executable|old|timeout|busy|slow`
 (plus `?doctor_ms=<n>` for `slow`; the last group rejects with the matching
-`doctor_*` error). By
+`doctor_*` error), and the doctor actions of T12 are fake too with
+`?doctor_action=cancel|wrong|noagent|missingpkexec|missinghelper|timeout|busy|fail|invalid`
+(and `?firewall_state=open`). By
 default the fake bridge adds consoles at the first free index with port
 `28989 + 100*(n-1)`, gives console 1 one paired device, gives a running empty
 console one waiting request (PIN `0000` is rejected with `pin_rejected`, any
@@ -698,9 +727,12 @@ empty home is rejected.
 
 `Doctor` is registered in `App.svelte`'s `SECTIONS` with `Consolas` and
 `Perfiles` and follows the doctor screen of
-`design/desktop-app/02-consolas-primero.html`. It is read-only and keeps T14's
-contract: it never asks for a password, never changes the host and never
-executes any command shown in the result.
+`design/desktop-app/02-consolas-primero.html`. The `ocd doctor --json` review
+itself stays read-only: it never asks for a password, never changes the host
+and never executes anything. Since T12 the view can also run the fixed
+allowlisted `action` objects from that JSON with an explicit button (S12); it
+never runs commands from prose, and fixes that install files or packages keep
+only their command under a collapsed detail.
 
 - **Reachable in every connection state**: the tabs are always present, and
   the connecting, rebuilding and stopped screens keep their full-screen state
@@ -728,26 +760,70 @@ executes any command shown in the result.
   unknown-option text) returns `doctor_unsupported` with a clear "update ocd"
   answer.
 - **Result**: exit `0` or `1` with a valid version 1 JSON document
-  (`{"version":1,"checks":[{"id","status","found","fix","commands"}]}`) is a
-  normal result. The whole document is validated first; malformed fields reject
-  it and no partial checks or commands are used. The page maps the 20 stable
-  check ids to Spanish titles and shows unknown ids with their raw name.
-  Problems (`fail`) come first, then warnings (`warn`), skipped (`skip`) and
-  `ok`; each card shows the found text and the fix/check command exactly as
-  `ocd` printed them (English, clearly labelled as coming from ocd). A result
-  that contradicts its exit code is called out instead of shown as all well.
+  (`{"version":1,"checks":[{"id","status","found","fix","commands","action"?}]}`)
+  is a normal result. The whole document is validated first; malformed fields
+  reject it and no partial checks or commands are used. The optional `action`
+  is validated leniently: an unknown or malformed action is ignored so the
+  card falls back to the old command view while the rest of the result stays
+  valid. The page maps the 20 stable check ids to Spanish titles and shows
+  unknown ids with their raw name. Problems (`fail`) come first, then warnings
+  (`warn`), skipped (`skip`) and `ok`; each card shows the found text and the
+  fix/check command exactly as `ocd` printed them (English, clearly labelled as
+  coming from ocd). A result that contradicts its exit code is called out
+  instead of shown as all well.
 - **Commands and time**: every fix/check text is shown as selectable text with
   a `Copiar comando` button (clipboard API with a textarea selection fallback);
-  the app only copies the text and never runs it. The result says
+  for a card with an action button the command lives inside a collapsed
+  `<details>` detail, not as the main path. The result says
   `Última revisión: HH:MM:SS` and offers `Volver a revisar`. The running state
   only says `Revisando el PC…` with no fake progress bar or percentage.
+- **Actions (T12)**: a card with a valid `action` shows its primary button
+  (`Comprobar el firewall`, `Abrir el firewall`, `Iniciar el servicio`,
+  `Habilitar e iniciar el servicio`, `Cargar el driver NVIDIA`,
+  `Cargar el módulo uhid`, `Activar Avahi`, `Regenerar el CDI`). The page sends
+  only the normalized action to `runDoctorAction`, explains in one line when a
+  password is needed and how many prompts to expect before the first one (for
+  example `Tienes 2 consolas: te pedirá la contraseña 2 veces`, because the
+  helper checks one console per call; opening several consoles is one prompt),
+  disables actions while one runs, maps every error code to clear Spanish copy
+  (`action_cancelled`, `action_not_authorized`, `action_no_agent`,
+  `action_not_started`, `action_helper_missing`, `action_timeout`,
+  `action_busy`, `invalid_action`, `action_failed`) and repeats the doctor run
+  after success. A manual `Volver a revisar` clears old action errors. A skipped
+  firewall check shows the privileged result per console with that console's
+  own checked time (plus the date when it is not today); app-level
+  `firewallFacts` keep it visible across the unprivileged re-run only for
+  consoles the current doctor run lists, drop facts when the daemon reconnects
+  and when the live console list changes (a removed console or a recreated
+  index/name/port starts unknown and in-flight replies for it are dropped), and
+  are ordered by a sequence so a slow check never overwrites a later open from
+  the consoles view; a doctor re-run while an open from the consoles view waits
+  keeps that open's result. A closed/partial state turns the primary button into
+  `Abrir el firewall` and keeps a secondary `Volver a comprobar`; a successful
+  open updates it to open, and the page never sends an open for a console not
+  listed in the current action. Running and failed action identity is
+  independent of the facts: an open shows `Abriendo el firewall…` while pending, a
+  cancelled/refused/not-started open keeps the earlier closed result (nothing
+  changed) and shows its error code, while a timeout or failed action drops the
+  old result because the outcome is unknown. A cancelled multi-console check
+  keeps the states already obtained and names the consoles not checked. Headline,
+  counts and card badge use the effective result (doctor plus valid privileged
+  facts): all listed consoles open makes the check correct and hides ocd's raw
+  `needs root` found line, and any closed/partial state is a problem; failure
+  copy does not point to a command when the card has a button. Console identity
+  for fact pruning is the console data available (index, name and port); a
+  removal and recreation of the same index with the same name and port between
+  two snapshots cannot be distinguished and is only cleared by the next doctor
+  run, reconnect or other invalidation.
 - **Other failures**: a signal, any exit other than 0/1, a timeout/error from
   the host (including `doctor_timeout_output`), truncated output, invalid or
   empty JSON is shown as a failure with its truthful cause and bounded
   stderr/stdout text; nothing is presented as a completed diagnosis.
 - **Fake bridge**: `?doctor=ok|problems|warnings|skipped|unknown|malformed|huge|exit2|signal|no-output|missing|not-executable|old|timeout|busy|slow`
   (and `?doctor_ms=<n>`) lets the page be reviewed in the browser without
-  touching the installed `ocd`. `?connection=stopped&doctor=problems` shows the
+  touching the installed `ocd`; its checks include the T12 actions and
+  `runDoctorAction` supports `?doctor_action=cancel|wrong|noagent|missingpkexec|missinghelper|timeout|busy|fail|invalid`
+  plus `?firewall_state=open`. `?connection=stopped&doctor=problems` shows the
   doctor from the stopped screen.
 
 The firewall notice on a newly created console now also follows what is left:
@@ -852,6 +928,7 @@ cargo test --manifest-path desktop/shell/Cargo.toml --workspace --locked
 #                ?pairing=several|none|timeout|has_device|expired
 #                ?firewall=cancel|missing|fail
 #                ?doctor=ok|problems|warnings|skipped|unknown|malformed|huge|exit2|signal|no-output|missing|not-executable|old|timeout|busy|slow
+#                ?doctor_action=cancel|wrong|noagent|missingpkexec|missinghelper|timeout|busy|fail|invalid
 #                ?games=empty (no local games)
 #                ?test=ok|fail|unknown  ?test_ms=<n>  ?test_result=refused|unknown
 #                ?consoles=empty (then create one and see the firewall step)
@@ -880,10 +957,15 @@ socket, and the page tests use the fake/manual bridges.
 - Minimal capabilities: only `core:event:allow-listen` and
   `core:event:allow-unlisten`; the page capability list stays unchanged. Custom
   commands are allow-listed admin operations plus the narrow firewall command
-  that accepts only a validated console number and `run_doctor`, which takes no
+  that accepts only a validated console number, `run_doctor`, which takes no
   page input at all and runs only the validated `~/.local/bin/ocd` with the
   fixed `doctor --json` arguments (no shell, bounded output/time, one run at a
-  time).
+  time), and `run_doctor_action`, which accepts only a structured doctor
+  action: its id is a key into a fixed Rust allowlist, console numbers are
+  validated 1..8, CDI action ids map in the host to a closed list of fixed
+  literal output paths, all program paths are fixed absolute paths, no shell
+  or page-supplied environment/path is used, and only one action runs at a
+  time.
 - The window disables devtools and drag-and-drop, denies permission requests,
   blocks navigation outside the local page, new windows and downloads.
 - The page never gets a free path, method, program or socket name from the
@@ -892,5 +974,8 @@ socket, and the page tests use the fake/manual bridges.
   uses fixed absolute program paths (`/usr/bin/pkexec`,
   `/usr/lib/open-console/oc-firewall`), fixed arguments and the validated
   console number, with no shell and no environment or command supplied by the
-  page. Pairing PINs are redacted from Rust `Debug` output, parse errors and
-  logs, and the page never logs or announces them.
+  page. Doctor action cards only send the normalized `action` object; the host
+  executes fixed absolute `/usr/bin/pkexec` (or `/usr/bin/systemctl` for the
+  user service) with fixed arguments, never a command or path taken from the
+  page or the doctor's prose. Pairing PINs are redacted from Rust `Debug`
+  output, parse errors and logs, and the page never logs or announces them.

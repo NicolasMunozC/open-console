@@ -1210,6 +1210,34 @@ code,
   tab-size: 4;
 }
 
+.doctor-action-row {
+  margin-top: 10px;
+}
+
+.doctor-command-detail {
+  margin-top: 12px;
+}
+
+.doctor-command-detail summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.doctor-firewall-result {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--r-notice);
+  border: var(--bw) solid var(--edge);
+  background: var(--surface);
+}
+
+.doctor-firewall-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: 13.5px;
+}
+
 .doctor-unknown {
   margin-top: 18px;
   padding-top: 14px;

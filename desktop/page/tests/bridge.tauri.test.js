@@ -90,6 +90,25 @@ describe('Tauri admin bridge adapter', () => {
     await expect(failing.runDoctor()).rejects.toEqual(error);
   });
 
+  it('runs a doctor action through the allow-listed host command and preserves error shape', async () => {
+    const m = mocks();
+    const b = createTauriBridge(m);
+    const action = { id: 'firewall_check', consoles: [1, 2] };
+    await b.runDoctorAction(action);
+    expect(m.invoked).toContainEqual(['run_doctor_action', { action }]);
+    const error = {
+      code: 'action_cancelled',
+      message: 'authorization cancelled (pkexec exit 126)',
+    };
+    const failing = createTauriBridge({
+      invoke: vi.fn(async () => {
+        throw error;
+      }),
+      listen: vi.fn(async () => () => {}),
+    });
+    await expect(failing.runDoctorAction(action)).rejects.toEqual(error);
+  });
+
   it('opens the console firewall through the narrow validated command only', async () => {
     const m = mocks();
     const b = createTauriBridge(m);

@@ -6,6 +6,11 @@
     store,
     openConfirm,
     announce,
+    firewallFacts = {},
+    setFirewallFact = () => {},
+    clearFirewallFacts = () => {},
+    retainFirewallFacts = () => {},
+    nextFirewallFactSeq = () => 0,
     dialogOpen,
     active = true,
   } = $props();
@@ -17,6 +22,11 @@
   {store}
   {openConfirm}
   {announce}
+  {firewallFacts}
+  {setFirewallFact}
+  {clearFirewallFacts}
+  {retainFirewallFacts}
+  {nextFirewallFactSeq}
   {dialogOpen}
   {active}
 />

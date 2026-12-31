@@ -36,6 +36,10 @@ const SHIPPED_UDEV_RULE: &str =
     include_str!("../../../images/console/host/72-open-console-console-input.rules");
 const UDEV_INSTALL: &str = "sudo install -m 644 images/console/host/72-open-console-console-input.rules /etc/udev/rules.d/ && sudo udevadm control --reload";
 const POLICY_INSTALL: &str = "sudo install -Dm644 packaging/polkit/io.github.nicolasmunozc.open-console.firewall.policy /usr/share/polkit-1/actions/io.github.nicolasmunozc.open-console.firewall.policy";
+const CDI_ETC_YAML: &str = "/etc/cdi/nvidia.yaml";
+const CDI_RUN_YAML: &str = "/var/run/cdi/nvidia.yaml";
+const CDI_ETC_JSON: &str = "/etc/cdi/nvidia.json";
+const CDI_RUN_JSON: &str = "/var/run/cdi/nvidia.json";
 const CDI_GENERATE: &str = "sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml";
 const UHID_RULE_INSTALL: &str = "sudo install -m 644 images/console/host/71-open-console-uhid.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=misc --sysname-match=uhid";
 const UHID_ALREADY_INSTALLED_PREFIX: &str = "the uhid rule is installed; access exists only during an active local session: log in locally on the PC or reboot, then run: ";
@@ -103,6 +107,65 @@ fn print_checks(checks: &[Check]) {
     let _ = out.flush();
 }
 
+#[derive(Debug, Clone)]
+enum Action {
+    FirewallCheck { consoles: Vec<u32> },
+    FirewallOpen { consoles: Vec<u32> },
+    ServiceStart,
+    ServiceEnable,
+    ModprobeNvidia,
+    ModprobeUhid,
+    AvahiStart,
+    CdiGenerateEtcYaml,
+    CdiGenerateRunYaml,
+    CdiGenerateEtcJson,
+    CdiGenerateRunJson,
+}
+
+impl Action {
+    fn to_json(&self) -> JsonAction {
+        let (id, consoles) = match self {
+            Self::FirewallCheck { consoles } => ("firewall_check", Some(consoles.clone())),
+            Self::FirewallOpen { consoles } => ("firewall_open", Some(consoles.clone())),
+            Self::ServiceStart => ("service_start", None),
+            Self::ServiceEnable => ("service_enable", None),
+            Self::ModprobeNvidia => ("modprobe_nvidia", None),
+            Self::ModprobeUhid => ("modprobe_uhid", None),
+            Self::AvahiStart => ("avahi_start", None),
+            Self::CdiGenerateEtcYaml => ("cdi_generate_etc_yaml", None),
+            Self::CdiGenerateRunYaml => ("cdi_generate_run_yaml", None),
+            Self::CdiGenerateEtcJson => ("cdi_generate_etc_json", None),
+            Self::CdiGenerateRunJson => ("cdi_generate_run_json", None),
+        };
+        JsonAction { id, consoles }
+    }
+}
+
+fn cdi_action_for_path(path: &Path) -> Option<Action> {
+    match path.to_str()? {
+        CDI_ETC_YAML => Some(Action::CdiGenerateEtcYaml),
+        CDI_RUN_YAML => Some(Action::CdiGenerateRunYaml),
+        CDI_ETC_JSON => Some(Action::CdiGenerateEtcJson),
+        CDI_RUN_JSON => Some(Action::CdiGenerateRunJson),
+        _ => None,
+    }
+}
+
+fn cdi_generate_command(path: &Path) -> String {
+    let shown = path.display().to_string();
+    format!(
+        "sudo nvidia-ctk cdi generate --output={}",
+        crate::text::shell_quote_if_needed(&shown)
+    )
+}
+
+#[derive(Debug, Serialize)]
+struct JsonAction {
+    id: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    consoles: Option<Vec<u32>>,
+}
+
 #[derive(Debug, Serialize)]
 struct JsonCheck {
     id: &'static str,
@@ -110,6 +173,8 @@ struct JsonCheck {
     found: String,
     fix: Option<String>,
     commands: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<JsonAction>,
 }
 
 #[derive(Debug, Serialize)]
@@ -136,6 +201,7 @@ fn json_document(checks: &[Check]) -> JsonDoctor {
                     found: sanitize_field(&check.found),
                     fix,
                     commands,
+                    action: check.action.as_ref().map(Action::to_json),
                 }
             })
             .collect(),
@@ -256,6 +322,7 @@ struct Check {
     name: &'static str,
     found: String,
     fix: Option<Fix>,
+    action: Option<Action>,
 }
 
 impl Check {
@@ -265,6 +332,7 @@ impl Check {
             name,
             found: found.into(),
             fix: None,
+            action: None,
         }
     }
 
@@ -274,6 +342,7 @@ impl Check {
             name,
             found: found.into(),
             fix: Some(fix),
+            action: None,
         }
     }
 
@@ -283,6 +352,7 @@ impl Check {
             name,
             found: found.into(),
             fix: Some(fix),
+            action: None,
         }
     }
 
@@ -292,7 +362,13 @@ impl Check {
             name,
             found: found.into(),
             fix: Some(fix),
+            action: None,
         }
+    }
+
+    fn action(mut self, action: Action) -> Self {
+        self.action = Some(action);
+        self
     }
 }
 
@@ -569,7 +645,8 @@ fn check_nvidia_driver() -> (Option<String>, Check) {
                         path.display()
                     ),
                     nvidia_fix(),
-                ),
+                )
+                .action(Action::ModprobeNvidia),
             )
         }
     };
@@ -584,7 +661,8 @@ fn check_nvidia_driver() -> (Option<String>, Check) {
                 "nvidia_driver",
                 format!("cannot find the driver version in '{}'", path.display()),
                 nvidia_fix(),
-            ),
+            )
+            .action(Action::ModprobeNvidia),
         ),
     }
 }
@@ -1023,7 +1101,8 @@ fn check_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
                 cdi_run_dir().display()
             ),
             Fix::run("generate one with: ", CDI_GENERATE),
-        );
+        )
+        .action(Action::CdiGenerateEtcYaml);
     };
     if !spec_matches(selected, driver) {
         let found = if selected.versions.is_empty() {
@@ -1039,15 +1118,16 @@ fn check_cdi(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
             )
         };
         let shown = selected.path.display().to_string();
-        let command = format!(
-            "sudo nvidia-ctk cdi generate --output={}",
-            crate::text::shell_quote_if_needed(&shown)
-        );
+        let command = cdi_generate_command(&selected.path);
         let fix = Fix {
             text: format!("regenerate it with: sudo nvidia-ctk cdi generate --output={shown}"),
             commands: vec![command],
         };
-        return Check::fail("cdi", found, fix);
+        let check = Check::fail("cdi", found, fix);
+        return match cdi_action_for_path(&selected.path) {
+            Some(action) => check.action(action),
+            None => check,
+        };
     }
     Check::ok(
         "cdi",
@@ -1355,7 +1435,8 @@ fn check_uhid(runtime: &PodmanRuntime) -> Check {
                 "sudo modprobe uhid",
                 ")",
             ),
-        );
+        )
+        .action(Action::ModprobeUhid);
     }
     if path_accessible_rw(path) {
         Check::ok(
@@ -1475,6 +1556,8 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
     let mut any_fail = false;
     let mut any_skip = false;
     let mut timed_out = false;
+    let mut openable_consoles = Vec::new();
+    let mut skipped_consoles = Vec::new();
     for console in consoles {
         let index = console.index;
         let status_fix = format!("ocd console firewall {index} status");
@@ -1515,11 +1598,13 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
                     Some("open") => lines.push(format!("console {index} firewall is open")),
                     Some("closed") => {
                         any_fail = true;
+                        openable_consoles.push(index);
                         lines.push(format!("console {index} firewall is closed"));
                         fail_fixes.push(Fix::command(format!("ocd console firewall {index} open")));
                     }
                     Some("partial") => {
                         any_fail = true;
+                        openable_consoles.push(index);
                         lines.push(format!("console {index} firewall is partial"));
                         fail_fixes.push(Fix::command(format!("ocd console firewall {index} open")));
                     }
@@ -1538,6 +1623,7 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
                 },
                 Some(6) => {
                     any_skip = true;
+                    skipped_consoles.push(index);
                     lines.push(format!("console {index} firewall status needs root"));
                     skip_fixes.push(Fix::command(status_fix));
                 }
@@ -1564,7 +1650,7 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
             },
         }
     }
-    if any_fail {
+    let check = if any_fail {
         Check::fail(
             "firewall_ports",
             lines.join("; "),
@@ -1578,6 +1664,17 @@ fn check_firewall_ports(config: Option<&Config>, helper_installed: bool) -> Chec
         )
     } else {
         Check::ok("firewall_ports", lines.join("; "))
+    };
+    if !openable_consoles.is_empty() {
+        check.action(Action::FirewallOpen {
+            consoles: openable_consoles,
+        })
+    } else if !skipped_consoles.is_empty() {
+        check.action(Action::FirewallCheck {
+            consoles: skipped_consoles,
+        })
+    } else {
+        check
     }
 }
 
@@ -1614,7 +1711,8 @@ fn check_discovery(config: Option<&Config>) -> Check {
                 "install and start Avahi with: ",
                 "sudo systemctl enable --now avahi-daemon",
             ),
-        ),
+        )
+        .action(Action::AvahiStart),
         (false, Err(err)) => Check::fail(
             "discovery",
             format!("no LAN network interface found; {err}"),
@@ -1622,7 +1720,8 @@ fn check_discovery(config: Option<&Config>) -> Check {
                 "connect the PC to the LAN and start Avahi with: ",
                 "sudo systemctl enable --now avahi-daemon",
             ),
-        ),
+        )
+        .action(Action::AvahiStart),
     }
 }
 
@@ -1642,24 +1741,32 @@ fn check_nvenc(driver: Option<&str>, analysis: &CdiAnalysis<'_>) -> Check {
         );
     };
     if spec.encode_paths.is_empty() {
-        return Check::fail(
+        let command = cdi_generate_command(&spec.path);
+        let check = Check::fail(
             "nvenc",
             "NVENC library libnvidia-encode.so is not listed in the NVIDIA CDI spec",
             Fix::wrapped(
                 "make sure the NVIDIA CDI spec includes libnvidia-encode.so (regenerate it with: ",
-                CDI_GENERATE,
+                command,
                 ")",
             ),
         );
+        return match cdi_action_for_path(&spec.path) {
+            Some(action) => check.action(action),
+            None => check,
+        };
     }
     for path in &spec.encode_paths {
         if !path.is_file() {
+            let command = cdi_generate_command(&spec.path);
+            // Regenerating the spec cannot install a missing library file, so
+            // this fix keeps its command without an action button.
             return Check::fail(
                 "nvenc",
                 format!("NVENC library '{}' is missing", path.display()),
                 Fix::run(
                     "install the NVIDIA driver libraries and regenerate the CDI spec with: ",
-                    CDI_GENERATE,
+                    command,
                 ),
             );
         }
@@ -1783,6 +1890,10 @@ fn check_disk_space(config: Option<&Config>) -> Check {
     }
 }
 
+fn user_unit_installed() -> bool {
+    systemd_unit_candidates().iter().any(|path| path.is_file())
+}
+
 fn systemd_unit_candidates() -> Vec<PathBuf> {
     if let Some(spec) = test_overrides::nonempty("OCD_TEST_SYSTEMD_UNIT_PATH") {
         return spec
@@ -1854,6 +1965,7 @@ fn check_service() -> Check {
                     format!("user service is installed but not running ({state})"),
                     Fix::command("systemctl --user enable --now ocd.service"),
                 )
+                .action(Action::ServiceEnable)
             } else {
                 let detail = if !result.stderr.trim().is_empty() {
                     result.stderr.trim().to_string()
@@ -1971,15 +2083,105 @@ fn check_daemon() -> Check {
     };
     match probe_daemon(&socket, doctor_timeout()) {
         DaemonProbe::Running => Check::ok("daemon", "running"),
-        DaemonProbe::NotRunning => Check::warn(
-            "daemon",
-            "daemon is not running",
-            Fix::run("start it with: ", "systemctl --user start ocd.service"),
-        ),
+        DaemonProbe::NotRunning => {
+            let check = Check::warn(
+                "daemon",
+                "daemon is not running",
+                Fix::run("start it with: ", "systemctl --user start ocd.service"),
+            );
+            if user_unit_installed() {
+                check.action(Action::ServiceStart)
+            } else {
+                check
+            }
+        }
         DaemonProbe::Failed(reason) => Check::warn(
             "daemon",
             format!("cannot check daemon: {reason}"),
             Fix::run("check the daemon with: ", "ocd status"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod action_tests {
+    use super::*;
+
+    fn nvenc_spec(path: &str, encode_paths: Vec<PathBuf>) -> CdiSpec {
+        CdiSpec {
+            path: PathBuf::from(path),
+            in_run: path.starts_with("/var/run/cdi"),
+            kind: "nvidia.com/gpu".to_string(),
+            devices: ["all".to_string()].into_iter().collect(),
+            versions: ["620.85.02".to_string()].into_iter().collect(),
+            encode_paths,
+        }
+    }
+
+    #[test]
+    fn cdi_actions_only_target_the_fixed_literal_paths() {
+        let cases = [
+            ("/etc/cdi/nvidia.yaml", "cdi_generate_etc_yaml"),
+            ("/var/run/cdi/nvidia.yaml", "cdi_generate_run_yaml"),
+            ("/etc/cdi/nvidia.json", "cdi_generate_etc_json"),
+            ("/var/run/cdi/nvidia.json", "cdi_generate_run_json"),
+        ];
+        for (path, id) in cases {
+            let action = cdi_action_for_path(Path::new(path)).expect("fixed literal path");
+            assert_eq!(action.to_json().id, id, "{path}");
+        }
+        for path in [
+            "/etc/cdi/nvidia-old.yaml",
+            "/etc/cdi/nvidia.yaml.bak",
+            "/tmp/nvidia.yaml",
+            "/var/run/cdi/other.json",
+        ] {
+            assert!(
+                cdi_action_for_path(Path::new(path)).is_none(),
+                "{path} must not have an action"
+            );
+        }
+    }
+
+    #[test]
+    fn nvenc_action_targets_the_effective_spec_and_skips_fixes_without_effect() {
+        let spec = nvenc_spec("/etc/cdi/nvidia.yaml", Vec::new());
+        let analysis = CdiAnalysis {
+            specs: std::slice::from_ref(&spec),
+            errors: &[],
+            request: None,
+            selected: Some(&spec),
+            conflicts: Vec::new(),
+            superseded: Vec::new(),
+            other_stale: Vec::new(),
+        };
+        let check = check_nvenc(Some("620.85.02"), &analysis);
+        assert_eq!(
+            check.action.as_ref().map(|a| a.to_json().id),
+            Some("cdi_generate_etc_yaml")
+        );
+        let commands = &check.fix.as_ref().expect("fix").commands;
+        assert_eq!(
+            commands,
+            &vec!["sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml".to_string()]
+        );
+
+        let missing = std::env::temp_dir().join("oc-doctor-nvenc-missing-file");
+        let _ = fs::remove_file(&missing);
+        let spec = nvenc_spec("/var/run/cdi/nvidia.yaml", vec![missing.clone()]);
+        let analysis = CdiAnalysis {
+            specs: std::slice::from_ref(&spec),
+            errors: &[],
+            request: None,
+            selected: Some(&spec),
+            conflicts: Vec::new(),
+            superseded: Vec::new(),
+            other_stale: Vec::new(),
+        };
+        let check = check_nvenc(Some("620.85.02"), &analysis);
+        assert!(
+            check.action.is_none(),
+            "regenerating cannot create a missing library file"
+        );
     }
 }

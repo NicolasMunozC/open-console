@@ -16,6 +16,10 @@ import { listen as realListen } from '@tauri-apps/api/event';
  *     host runs the installed helper through pkexec with fixed paths and args
  *   - `run_doctor`: no arguments; the host runs the installed ocd with the
  *     fixed `doctor` argument and never executes fix commands
+ *   - `run_doctor_action`: { action } — one structured action from the doctor
+ *     JSON; the host maps its id to a fixed allowlist and validates its
+ *     console numbers before running anything (CDI output paths are chosen by
+ *     the host from a closed list, never sent by the page)
  */
 
 function normalizeError(err) {
@@ -192,7 +196,17 @@ export function createTauriBridge({ invoke = realInvoke, listen = realListen } =
     }
   }
 
-  return { onConnection, onEvent, request, openFirewall, runDoctor };
+  function runDoctorAction(action) {
+    try {
+      return Promise.resolve(invoke('run_doctor_action', { action })).catch((err) =>
+        Promise.reject(normalizeError(err)),
+      );
+    } catch (err) {
+      return Promise.reject(normalizeError(err));
+    }
+  }
+
+  return { onConnection, onEvent, request, openFirewall, runDoctor, runDoctorAction };
 }
 
 const defaultBridge = createTauriBridge();
@@ -202,3 +216,4 @@ export const onEvent = (cb) => defaultBridge.onEvent(cb);
 export const request = (op) => defaultBridge.request(op);
 export const openFirewall = (console) => defaultBridge.openFirewall(console);
 export const runDoctor = () => defaultBridge.runDoctor();
+export const runDoctorAction = (action) => defaultBridge.runDoctorAction(action);
