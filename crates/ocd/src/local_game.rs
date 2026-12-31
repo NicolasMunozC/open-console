@@ -488,7 +488,11 @@ fn check_no_symlink_below(
     let mut current = start.to_path_buf();
     for component in relative.components() {
         let Component::Normal(part) = component else {
-            continue;
+            return Err(format!(
+                "game '{id}' dir '{}' has an invalid component below the Steam library '{}' that may hide a symlink; refusing",
+                raw_dir.display(),
+                library.display()
+            ));
         };
         current.push(part);
         match fs::symlink_metadata(&current) {
@@ -525,46 +529,42 @@ fn reject_symlink_components_under_library(
     if !prefix_layout_path(raw_dir, library) {
         return Ok(());
     }
+    if path_has_parent_dir(raw_dir) {
+        return Err(format!(
+            "game '{id}' dir '{}' touches the Steam library prefix layout and contains '..' that may hide a symlink; refusing",
+            raw_dir.display()
+        ));
+    }
     let resolved_library = resolved_home(library);
-    let mut bases = vec![library.to_path_buf()];
-    if resolved_library != library {
-        bases.push(resolved_library.clone());
-    }
-    let mut checked = false;
-    for base in &bases {
-        if raw_dir == *base {
+    let mut prefix = PathBuf::new();
+    let mut relative = None;
+    // Walk from the root down to the first lexical prefix that resolves at or
+    // below the library. Aliases above the library are fine only when that
+    // first prefix resolves exactly to the library; anything entering the
+    // prefix layout below it is refused.
+    for component in raw_dir.components() {
+        prefix.push(component.as_os_str());
+        let resolved = resolved_home(&prefix);
+        if !resolved.starts_with(&resolved_library) {
             continue;
         }
-        let Ok(relative) = raw_dir.strip_prefix(base) else {
-            continue;
-        };
-        checked = true;
-        check_no_symlink_below(id, raw_dir, base, base, relative)?;
-    }
-    if checked {
-        return Ok(());
-    }
-    // Steam's usual `~/.steam/steam` alias sits above the library and points
-    // at it or one of its ancestors; such a path is fine as long as it
-    // resolves exactly inside the library and nothing below the library is a
-    // symlink. Any other crossing into the prefix layout stays refused.
-    let resolved = resolved_home(raw_dir);
-    let mut ancestor = Some(raw_dir);
-    while let Some(base) = ancestor {
-        if let Ok(relative) = raw_dir.strip_prefix(base) {
-            let resolved_base = resolved_home(base);
-            if resolved_library.starts_with(&resolved_base)
-                && resolved_base.join(relative) == resolved
-            {
-                return check_no_symlink_below(id, raw_dir, base, &resolved_library, relative);
-            }
+        if resolved != resolved_library {
+            return Err(format!(
+                "game '{id}' dir '{}' has a symlink component entering the Steam library prefix layout below '{}'; refusing",
+                raw_dir.display(),
+                resolved_library.display()
+            ));
         }
-        ancestor = base.parent();
+        relative = raw_dir.strip_prefix(&prefix).ok().map(Path::to_path_buf);
+        break;
     }
-    Err(format!(
-        "game '{id}' dir '{}' has a symlink component reaching the Steam library prefix layout; refusing",
-        raw_dir.display()
-    ))
+    let Some(relative) = relative else {
+        return Err(format!(
+            "game '{id}' dir '{}' has a symlink component reaching the Steam library prefix layout; refusing",
+            raw_dir.display()
+        ));
+    };
+    check_no_symlink_below(id, raw_dir, &resolved_library, library, &relative)
 }
 
 fn validate_prefix_game_dir(
@@ -2456,6 +2456,35 @@ mod prefix_symlink_tests {
         )
         .expect_err("symlink below the library must stay refused through the alias");
         assert!(err.to_string().contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn external_link_into_compatdata_with_inner_link_back_is_refused() {
+        let root = TempRoot::new("loop");
+        let library = root.0.join("steamapps");
+        proton(&library.join("common"));
+        game(&library.join("compatdata/100/pfx/drive_c/Game"));
+        fs::create_dir_all(library.join("compatdata/300")).unwrap();
+        symlink(&library, library.join("compatdata/300/back")).unwrap();
+        let external = root.0.join("external");
+        symlink(library.join("compatdata/300"), &external).unwrap();
+        let dir = external.join("back/compatdata/100/pfx/drive_c/Game");
+        let err = validate(&config(&library), "loop", &dir)
+            .expect_err("external link into compatdata with inner link back must be refused");
+        assert!(err.to_string().contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn dotdot_hiding_a_symlink_in_prefix_layout_is_refused() {
+        let root = TempRoot::new("dotdot");
+        let library = root.0.join("steamapps");
+        fs::create_dir_all(library.join("compatdata")).unwrap();
+        game(&root.0.join("outside/Game"));
+        symlink(root.0.join("outside"), library.join("linked")).unwrap();
+        let dir = library.join("compatdata/../linked/Game");
+        let err = reject_symlink_components_under_library("dotdot", &dir, &library)
+            .expect_err("'..' hiding a symlink in the prefix layout must be refused");
+        assert!(err.contains("symlink"), "{err}");
     }
 
     #[test]
