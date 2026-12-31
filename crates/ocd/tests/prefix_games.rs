@@ -1642,11 +1642,13 @@ fn free_space_check_cleans_stale_hidden_seed_temps_first() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     daemon.start_console(1);
     daemon.pick(1, "a");
-    let stale = daemon
-        .data_dir
-        .join("profiles/a/.oc-prefix-tmp/.oc-import-local-lego-party-new-stale");
+    let temp_root = daemon.data_dir.join("profiles/a/.oc-prefix-tmp");
+    let stale = temp_root.join(".oc-import-local-lego-party-new-4242-123456-0");
     fs::create_dir_all(&stale).unwrap();
     fs::write(stale.join("partial"), vec![0u8; 4096]).unwrap();
+    let other_game = temp_root.join(".oc-import-local-lego-party-extra-new-4242-123457-0");
+    fs::create_dir_all(&other_game).unwrap();
+    fs::write(other_game.join("live"), b"another game's temp\n").unwrap();
     let response = daemon.slot(
         1,
         "POST",
@@ -1663,6 +1665,14 @@ fn free_space_check_cleans_stale_hidden_seed_temps_first() {
     assert!(
         fs::symlink_metadata(&stale).is_err(),
         "stale hidden temp was not cleaned before the free-space check"
+    );
+    assert!(
+        fs::symlink_metadata(&other_game).is_ok(),
+        "cleanup for lego-party deleted another local game's live temp"
+    );
+    assert_eq!(
+        fs::read(other_game.join("live")).unwrap(),
+        b"another game's temp\n"
     );
 }
 
@@ -2166,7 +2176,7 @@ fn deep_stale_temp_does_not_crash_daemon_on_launch() {
         parent: dest_parent.clone(),
     };
     let stale = ".oc-import-compatdata-new-9-9-0";
-    create_deep_chain(&dest_parent, stale, 20_000).unwrap();
+    create_deep_chain(&dest_parent, stale, 60_000).unwrap();
     let response = daemon.slot(
         1,
         "POST",
@@ -2174,6 +2184,7 @@ fn deep_stale_temp_does_not_crash_daemon_on_launch() {
         Some(r#"{"source":"local","id":"lego-party"}"#),
     );
     assert_eq!(response.status, 200, "{}", response.body);
+    let start = Instant::now();
     wait_until_for(
         "deep stale temp removed and prefix installed",
         Duration::from_secs(60),
@@ -2181,6 +2192,11 @@ fn deep_stale_temp_does_not_crash_daemon_on_launch() {
             fs::symlink_metadata(dest_parent.join(stale)).is_err()
                 && dest_parent.join("compatdata/pfx/system.reg").is_file()
         },
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "removing 60,000 nested directories took {elapsed:?}"
     );
     let consoles = daemon.admin("GET", "/consoles", None);
     assert_eq!(consoles.status, 200, "{}", consoles.body);

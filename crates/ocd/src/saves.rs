@@ -237,15 +237,18 @@ fn valid_relative_copy_path(relative: &Path) -> bool {
 }
 
 impl CopyRules {
-    fn from_options(options: Option<&PrefixCopyOptions>) -> Self {
+    fn from_options(options: Option<&PrefixCopyOptions>) -> Result<Self, SavesError> {
         let Some(options) = options else {
-            return Self::default();
+            return Ok(Self::default());
         };
         if !valid_relative_copy_path(&options.relative_dir) {
-            return Self::default();
+            return Err(SavesError::InvalidPath(format!(
+                "game folder '{}' is not a valid relative path inside drive_c",
+                options.relative_dir.display()
+            )));
         }
         let game_rel = Path::new("pfx").join("drive_c").join(&options.relative_dir);
-        Self {
+        Ok(Self {
             skip_game: Some(game_rel.clone()),
             skip_users_dir: options
                 .skip_users
@@ -255,7 +258,7 @@ impl CopyRules {
                 PathBuf::from(format!("/games/{}", options.game_id)),
             )),
             skip_steam_client: true,
-        }
+        })
     }
 
     fn skips_game(&self, relative: &Path) -> bool {
@@ -412,7 +415,7 @@ pub(crate) fn precheck_prefix_seed(
         });
     }
     let options = PrefixCopyOptions::for_seed(relative_dir, game_id);
-    let rules = CopyRules::from_options(Some(&options));
+    let rules = CopyRules::from_options(Some(&options))?;
     // Clean stale temporary copies before checking free space so a crashed
     // earlier job cannot make the copy look too large to fit.
     if let Some(root) = open_existing_profile_root(data_dir, profile)? {
@@ -457,7 +460,7 @@ pub(crate) fn seed_prefix_for_game(
     cancel: Option<&dyn Fn() -> bool>,
 ) -> Result<ImportReport, SavesError> {
     let options = PrefixCopyOptions::for_seed(relative_dir, game_id);
-    let rules = CopyRules::from_options(Some(&options));
+    let rules = CopyRules::from_options(Some(&options))?;
     import_prefix_at(
         data_dir,
         profile,
@@ -749,7 +752,19 @@ fn ensure_profile_root(data_dir: &Path, profile: &str) -> Result<DirFd, SavesErr
         }
     }
     let data = DirFd::open_path(data_dir)?;
-    let _ = unsafe { libc::fchmod(data.raw(), 0o700) };
+    loop {
+        if unsafe { libc::fchmod(data.raw(), 0o700) } == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(io_error(
+            format!("cannot secure '{}'", data_dir.display()),
+            err,
+        ));
+    }
     let profiles = data.ensure_dir("profiles", 0o700)?;
     let root = profiles.ensure_dir(profile, 0o700)?;
     Ok(root)
@@ -890,6 +905,22 @@ fn temp_entry_key(source_name: &str, game_id: &str, entry_name: &str) -> String 
     }
 }
 
+fn valid_hidden_temp_suffix(suffix: &str) -> bool {
+    let mut parts = suffix.split('-');
+    let (Some("new"), Some(pid), Some(stamp), Some(attempt), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    [pid, stamp, attempt]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 fn cleanup_hidden_temps(root: &DirFd, temp_key: &str) -> Result<(), SavesError> {
     let Some(temp_root) = root.open_optional_dir(TEMP_ROOT_NAME)? else {
         return Ok(());
@@ -900,7 +931,10 @@ fn cleanup_hidden_temps(root: &DirFd, temp_key: &str) -> Result<(), SavesError> 
         let Some(text) = name.to_str() else {
             continue;
         };
-        if text.starts_with(&prefix) {
+        let Some(suffix) = text.strip_prefix(&prefix) else {
+            continue;
+        };
+        if valid_hidden_temp_suffix(suffix) {
             remove_entry_at(&temp_root, &name)?;
             changed = true;
         }
@@ -2220,7 +2254,7 @@ pub fn import_local_saves_prefix_with_options(
             from.display()
         )));
     }
-    let rules = CopyRules::from_options(options);
+    let rules = CopyRules::from_options(options)?;
     import_prefix_at(
         data_dir,
         profile,
@@ -2369,4 +2403,87 @@ pub fn list_profile_saves(
         profile: profile.to_string(),
         games,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "oc-saves-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Scratch(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn invalid_relative_game_folder_errors_before_copying() {
+        let scratch = Scratch::new();
+        let data_dir = scratch.0.join("data");
+        let pc_prefix = scratch.0.join("pc/compatdata/4321");
+        let users = pc_prefix.join("pfx/drive_c/users/steamuser");
+        fs::create_dir_all(&users).unwrap();
+        fs::write(users.join("save.dat"), b"private").unwrap();
+        for invalid in [
+            Path::new(""),
+            Path::new("../escape"),
+            Path::new("/absolute"),
+        ] {
+            let options = PrefixCopyOptions::for_import(invalid, "lego-party");
+            assert!(matches!(
+                precheck_prefix_seed(&data_dir, "a", "lego-party", &pc_prefix, invalid, None),
+                Err(SavesError::InvalidPath(_))
+            ));
+            assert!(matches!(
+                seed_prefix_for_game(
+                    &data_dir,
+                    "a",
+                    "lego-party",
+                    &pc_prefix,
+                    invalid,
+                    None,
+                    None
+                ),
+                Err(SavesError::InvalidPath(_))
+            ));
+            assert!(matches!(
+                import_local_saves_prefix_with_options(
+                    &data_dir,
+                    "a",
+                    "lego-party",
+                    &pc_prefix,
+                    false,
+                    None,
+                    Some(&options),
+                ),
+                Err(SavesError::InvalidPath(_))
+            ));
+        }
+        assert!(!data_dir.join("profiles/a").exists());
+    }
+
+    #[test]
+    fn ensure_profile_root_propagates_fchmod_failure() {
+        assert!(matches!(
+            ensure_profile_root(Path::new("/proc/self/fd"), "tester"),
+            Err(SavesError::Io { context, .. })
+                if context.starts_with("cannot secure '/proc/self/fd'")
+        ));
+    }
 }

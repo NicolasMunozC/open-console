@@ -590,11 +590,10 @@ pub(crate) fn is_regular_stat(stat: &libc::stat) -> bool {
     stat.st_mode & libc::S_IFMT == libc::S_IFREG
 }
 
-struct RemoveFrame {
+struct PendingRemoval {
     name: OsString,
     dev: u64,
     ino: u64,
-    pending: Vec<OsString>,
 }
 
 fn dir_changed(path: &Path) -> SavesError {
@@ -602,6 +601,15 @@ fn dir_changed(path: &Path) -> SavesError {
         "directory '{}' changed while being removed",
         path.display()
     ))
+}
+
+/// Bounded description of a directory moved to the removal root, so deep
+/// trees never build and copy the whole path at every level.
+fn nested_removal_path(root_path: &Path, name: &OsStr) -> PathBuf {
+    let mut path = root_path.to_path_buf();
+    path.push("...");
+    path.push(name);
+    path
 }
 
 fn open_at(parent: &DirFd, cname: &CStr, flags: libc::c_int) -> io::Result<Option<RawFd>> {
@@ -621,17 +629,18 @@ fn open_at(parent: &DirFd, cname: &CStr, flags: libc::c_int) -> io::Result<Optio
 fn open_child_dir(
     parent: &DirFd,
     name: &OsStr,
-    expected: &libc::stat,
+    child_path: &Path,
+    expected_dev: u64,
+    expected_ino: u64,
 ) -> Result<Option<DirFd>, SavesError> {
     let cname = c_name(name)?;
-    let child_path = parent.child_path(name);
     let open_err = |err| err_io(format!("cannot open '{}'", child_path.display()), err);
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
     let fd = match open_at(parent, &cname, flags) {
         Ok(Some(fd)) => fd,
         Ok(None) => return Ok(None),
         Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
-            grant_owner_rwx_unreadable(parent, &cname, &child_path, expected)?;
+            grant_owner_rwx_unreadable(parent, &cname, child_path, expected_dev, expected_ino)?;
             match open_at(parent, &cname, flags) {
                 Ok(Some(fd)) => fd,
                 Ok(None) => return Ok(None),
@@ -640,9 +649,9 @@ fn open_child_dir(
         }
         Err(err) => return Err(open_err(err)),
     };
-    let dir = DirFd::from_raw(fd, child_path);
+    let dir = DirFd::from_raw(fd, child_path.to_path_buf());
     let stat = dir.fstat_self()?;
-    if stat.st_dev != expected.st_dev || stat.st_ino != expected.st_ino {
+    if stat.st_dev != expected_dev || stat.st_ino != expected_ino {
         return Err(dir_changed(&dir.path));
     }
     let mode = stat.st_mode & 0o7777;
@@ -657,7 +666,8 @@ fn grant_owner_rwx_unreadable(
     parent: &DirFd,
     cname: &CStr,
     child_path: &Path,
-    expected: &libc::stat,
+    expected_dev: u64,
+    expected_ino: u64,
 ) -> Result<(), SavesError> {
     let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
     let open_err = |err| err_io(format!("cannot open '{}'", child_path.display()), err);
@@ -666,7 +676,7 @@ fn grant_owner_rwx_unreadable(
     };
     let path_fd = DirFd::from_raw(fd, child_path.to_path_buf());
     let stat = path_fd.fstat_self()?;
-    if stat.st_dev != expected.st_dev || stat.st_ino != expected.st_ino {
+    if stat.st_dev != expected_dev || stat.st_ino != expected_ino {
         return Err(dir_changed(child_path));
     }
     let proc_path = CString::new(format!("/proc/self/fd/{}", path_fd.raw()))
@@ -675,6 +685,32 @@ fn grant_owner_rwx_unreadable(
         .map_err(|err| err_io(format!("cannot secure '{}'", child_path.display()), err))
 }
 
+fn unique_removal_name(root: &DirFd, counter: &mut u64) -> Result<OsString, SavesError> {
+    loop {
+        *counter += 1;
+        let candidate = OsString::from(format!(".oc-rm-{}", *counter));
+        if root.fstat_at(&candidate)?.is_none() {
+            return Ok(candidate);
+        }
+    }
+}
+
+fn remove_pending_dir(root: &DirFd, name: &OsStr, display: &Path) -> Result<(), SavesError> {
+    let cname = c_name(name)?;
+    match retry_rc(|| unsafe { libc::unlinkat(root.raw(), cname.as_ptr(), libc::AT_REMOVEDIR) }) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err_io(
+            format!("cannot remove '{}'", display.display()),
+            err,
+        )),
+    }
+}
+
+/// Empties a directory tree iteratively with a bounded number of open
+/// descriptors. Directories to empty are kept as entries directly under the
+/// removal root: child directories are moved there before their parent is
+/// removed, so no ascent with `..` (or long path) is needed at any depth.
 pub(crate) fn remove_entry_at(parent: &DirFd, name: &OsStr) -> Result<(), SavesError> {
     let Some(stat) = parent.fstat_at(name)? else {
         return Ok(());
@@ -682,109 +718,99 @@ pub(crate) fn remove_entry_at(parent: &DirFd, name: &OsStr) -> Result<(), SavesE
     if is_symlink_stat(&stat) || !is_dir_stat(&stat) {
         return unlink_file_at(parent, name);
     }
-    let root_c = c_name(name)?;
     let root_path = parent.child_path(name);
-    let Some(mut current) = open_child_dir(parent, name, &stat)? else {
+    let Some(root_dir) = open_child_dir(parent, name, &root_path, stat.st_dev, stat.st_ino)? else {
         // It changed to a non-directory or vanished after the stat; remove the
         // entry itself if it still exists.
         return unlink_file_at(parent, name);
     };
-    let root_stat = current.fstat_self()?;
-    let root_pending = current.read_entry_names()?;
-    let mut stack = vec![RemoveFrame {
-        name: name.to_os_string(),
-        dev: root_stat.st_dev,
-        ino: root_stat.st_ino,
-        pending: root_pending,
-    }];
-    loop {
-        let next = stack.last_mut().and_then(|frame| frame.pending.pop());
-        if let Some(entry) = next {
-            let Some(entry_stat) = current.fstat_at(&entry)? else {
+    let root_stat = root_dir.fstat_self()?;
+    let mut queue: Vec<PendingRemoval> = Vec::new();
+    let mut counter = 0u64;
+    for entry in root_dir.read_entry_names()? {
+        let Some(entry_stat) = root_dir.fstat_at(&entry)? else {
+            continue;
+        };
+        if is_symlink_stat(&entry_stat) || !is_dir_stat(&entry_stat) {
+            unlink_file_at(&root_dir, &entry)?;
+            continue;
+        }
+        queue.push(PendingRemoval {
+            name: entry,
+            dev: entry_stat.st_dev,
+            ino: entry_stat.st_ino,
+        });
+    }
+    while let Some(pending) = queue.pop() {
+        let display = nested_removal_path(&root_path, &pending.name);
+        let Some(dir) =
+            open_child_dir(&root_dir, &pending.name, &display, pending.dev, pending.ino)?
+        else {
+            // Swapped to a symlink/file or vanished: remove that entry itself.
+            let _ = unlink_file_at(&root_dir, &pending.name);
+            continue;
+        };
+        for entry in dir.read_entry_names()? {
+            let Some(entry_stat) = dir.fstat_at(&entry)? else {
                 continue;
             };
             if is_symlink_stat(&entry_stat) || !is_dir_stat(&entry_stat) {
-                unlink_file_at(&current, &entry)?;
+                unlink_file_at(&dir, &entry)?;
                 continue;
             }
-            let Some(child) = open_child_dir(&current, &entry, &entry_stat)? else {
-                // Swapped to a symlink/file or vanished: remove that entry
-                // itself, never follow it.
-                let _ = unlink_file_at(&current, &entry);
-                continue;
-            };
-            let child_stat = child.fstat_self()?;
-            let pending = child.read_entry_names()?;
-            stack.push(RemoveFrame {
-                name: entry,
-                dev: child_stat.st_dev,
-                ino: child_stat.st_ino,
-                pending,
+            let child_path = dir.child_path(&entry);
+            let mut expected_dev = entry_stat.st_dev;
+            let mut expected_ino = entry_stat.st_ino;
+            if entry_stat.st_mode & 0o700 != 0o700 {
+                let Some(child) = open_child_dir(
+                    &dir,
+                    &entry,
+                    &child_path,
+                    entry_stat.st_dev,
+                    entry_stat.st_ino,
+                )?
+                else {
+                    // Swapped to a symlink/file or vanished: remove that entry itself.
+                    let _ = unlink_file_at(&dir, &entry);
+                    continue;
+                };
+                let child_stat = child.fstat_self()?;
+                expected_dev = child_stat.st_dev;
+                expected_ino = child_stat.st_ino;
+            }
+            let target = unique_removal_name(&root_dir, &mut counter)?;
+            match rename_at(&dir, &entry, &root_dir, &target) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err_io(
+                        format!("cannot move '{}' for removal", child_path.display()),
+                        err,
+                    ))
+                }
+            }
+            queue.push(PendingRemoval {
+                name: target,
+                dev: expected_dev,
+                ino: expected_ino,
             });
-            current = child;
+        }
+        drop(dir);
+        let Some(current) = root_dir.fstat_at(&pending.name)? else {
             continue;
+        };
+        if current.st_dev != pending.dev || current.st_ino != pending.ino {
+            return Err(dir_changed(&display));
         }
-        let frame = stack.pop().expect("non-empty stack");
-        if stack.is_empty() {
-            drop(current);
-            return match retry_rc(|| unsafe {
-                libc::unlinkat(parent.raw(), root_c.as_ptr(), libc::AT_REMOVEDIR)
-            }) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(err_io(
-                    format!("cannot remove '{}'", root_path.display()),
-                    err,
-                )),
-            };
-        }
-        let dotdot = c_str("..")?;
-        let parent_fd = retry_fd(|| unsafe {
-            libc::openat(
-                current.raw(),
-                dotdot.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            )
-        })
-        .map_err(|err| {
-            err_io(
-                format!("cannot ascend from '{}'", current.path.display()),
-                err,
-            )
-        })?;
-        let parent_path = current
-            .path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| current.path.clone());
-        let parent_dir = DirFd::from_raw(parent_fd, parent_path);
-        let parent_stat = parent_dir.fstat_self()?;
-        let expected = stack.last().expect("parent frame");
-        if parent_stat.st_dev != expected.dev || parent_stat.st_ino != expected.ino {
-            return Err(SavesError::InvalidPath(format!(
-                "directory '{}' changed while being removed",
-                current.path.display()
-            )));
-        }
-        drop(current);
-        let child_c = c_name(&frame.name)?;
-        match retry_rc(|| unsafe {
-            libc::unlinkat(parent_dir.raw(), child_c.as_ptr(), libc::AT_REMOVEDIR)
-        }) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err_io(
-                    format!(
-                        "cannot remove '{}'",
-                        parent_dir.child_path(&frame.name).display()
-                    ),
-                    err,
-                ))
-            }
-        }
-        current = parent_dir;
+        remove_pending_dir(&root_dir, &pending.name, &display)?;
     }
+    drop(root_dir);
+    if let Some(now) = parent.fstat_at(name)? {
+        if now.st_dev != root_stat.st_dev || now.st_ino != root_stat.st_ino {
+            return Err(dir_changed(&root_path));
+        }
+    }
+    remove_pending_dir(parent, name, &root_path)
 }
 
 #[cfg(test)]
